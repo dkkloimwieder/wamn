@@ -164,42 +164,6 @@ impl RequirementType {
             Self::Http => ConnectionTypeDescriptor::http_v1(),
         }
     }
-
-    /// Parse the definition once through its owning type.
-    pub fn require_definition(self, definition: &serde_json::Value) -> Result<(), String> {
-        match self {
-            Self::Http => HttpConnectionDefinition::parse(definition).map(|_| ()),
-            Self::Blobstore => BlobstoreDefinition::parse(definition).map(|_| ()),
-        }
-        .map_err(|error| error.to_string())
-    }
-
-    /// Make sure of the credential handle of a validated definition. A `gcs`
-    /// definition takes none, because the host signs with its pod's service
-    /// account, and every other definition needs one.
-    pub fn require_credential_handle(
-        self,
-        definition: &serde_json::Value,
-        credential_handle: Option<&str>,
-    ) -> Result<(), String> {
-        if credential_handle.is_some_and(|handle| handle.starts_with("org:")) {
-            return Err("the org: credential prefix is reserved for org connections".to_owned());
-        }
-        let gcs = definition
-            .get("provider")
-            .and_then(serde_json::Value::as_str)
-            == Some("gcs");
-        match (self, gcs, credential_handle) {
-            (Self::Blobstore, true, Some(_)) => Err(
-                "a gcs definition takes no credential handle; the host signs with its pod's service account"
-                    .to_owned(),
-            ),
-            (Self::Blobstore, false, None | Some("")) | (Self::Http, _, None | Some("")) => Err(
-                "the credential handle must not be empty; the host resolves it by name".to_owned(),
-            ),
-            _ => Ok(()),
-        }
-    }
 }
 
 /// The source of a malformed connection definition.
@@ -273,10 +237,9 @@ impl HttpConnectionDefinition {
 }
 
 /// The storage provider of a connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BlobstoreProvider {
-    #[default]
     S3,
     Gcs,
 }
@@ -291,22 +254,10 @@ pub struct BlobstoreDefinition {
     pub cdn_host: Option<url::Url>,
 }
 impl BlobstoreDefinition {
-    /// Parse a definition and refuse absent confinement coordinates.
-    pub fn parse(value: &serde_json::Value) -> Result<Self, ConnectionDefinitionError> {
-        Self::parse_with_provider(value, None)
-    }
-
     /// Parse parameters using the provider selected by the integration.
     pub fn parse_for(
         value: &serde_json::Value,
         provider: BlobstoreProvider,
-    ) -> Result<Self, ConnectionDefinitionError> {
-        Self::parse_with_provider(value, Some(provider))
-    }
-
-    fn parse_with_provider(
-        value: &serde_json::Value,
-        expected: Option<BlobstoreProvider>,
     ) -> Result<Self, ConnectionDefinitionError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -333,8 +284,10 @@ impl BlobstoreDefinition {
                 "provider must name a storage integration",
             ));
         }
-        let provider = definition.provider.or(expected).unwrap_or_default();
-        if expected.is_some_and(|expected| expected != provider) {
+        if definition
+            .provider
+            .is_some_and(|declared| declared != provider)
+        {
             return Err(ConnectionDefinitionError::coordinates(
                 "storage provider mismatch",
             ));
@@ -393,13 +346,6 @@ impl BlobstoreDefinition {
             cdn_host,
         })
     }
-}
-
-/// Derive the credential handle of an org connection.
-pub fn org_credential_handle(org: &wamn_registry::OrgId, name: &str) -> Result<String, String> {
-    let handle = format!("org:{org}:{name}");
-    parse_org_credential_handle(&handle)?;
-    Ok(handle)
 }
 
 /// Parse an org handle without accepting ambiguous or empty coordinates.
@@ -506,11 +452,6 @@ impl ConnectionTypeDescriptor {
             credential_injection: CredentialInjection::HostSignedRequest,
         }
     }
-
-    /// Stable bytes embedded in persisted connection requirement identities.
-    pub fn identity_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("connection descriptor identity serializes")
-    }
 }
 
 fn ownership(field: ConnectionField, owner: ConnectionFieldOwner) -> ConnectionFieldOwnership {
@@ -551,26 +492,27 @@ mod tests {
 
     #[test]
     fn an_http_definition_needs_exactly_the_coordinates_the_plugin_reads() {
-        RequirementType::Http
-            .require_definition(&serde_json::json!({
-                "primary-authority": "https://erp.example", "tls-verification": "verify-authority"
-            }))
-            .expect("the two coordinates the plugin reads are a complete definition");
+        HttpConnectionDefinition::parse(&serde_json::json!({
+            "primary-authority": "https://erp.example", "tls-verification": "verify-authority"
+        }))
+        .expect("the two coordinates the plugin reads are a complete definition");
     }
 
     #[test]
     fn a_missing_http_primary_authority_is_refused_by_name() {
-        let error = RequirementType::Http
-            .require_definition(&serde_json::json!({"tls-verification": "verify-authority"}))
-            .expect_err("primary-authority is read at resolve time");
+        let error = HttpConnectionDefinition::parse(
+            &serde_json::json!({"tls-verification": "verify-authority"}),
+        )
+        .expect_err("primary-authority is read at resolve time");
         drop(error);
     }
 
     #[test]
     fn a_missing_http_tls_verification_is_refused_by_name() {
-        let error = RequirementType::Http
-            .require_definition(&serde_json::json!({"primary-authority": "https://erp.example"}))
-            .expect_err("tls-verification is read at resolve time");
+        let error = HttpConnectionDefinition::parse(
+            &serde_json::json!({"primary-authority": "https://erp.example"}),
+        )
+        .expect_err("tls-verification is read at resolve time");
         drop(error);
     }
 
@@ -581,11 +523,7 @@ mod tests {
                 "primary-authority": "https://erp.example", "tls-verification": "verify-authority"
             });
             definition[key] = serde_json::json!("unused");
-            assert!(
-                RequirementType::Http
-                    .require_definition(&definition)
-                    .is_err()
-            );
+            assert!(HttpConnectionDefinition::parse(&definition).is_err());
         }
     }
 
@@ -596,8 +534,7 @@ mod tests {
                 "primary-authority": "https://erp.example", "tls-verification": "verify-authority"
             });
             definition[coordinate] = serde_json::json!("");
-            let error = RequirementType::Http
-                .require_definition(&definition)
+            let error = HttpConnectionDefinition::parse(&definition)
                 .expect_err("the plugin needs a nonempty coordinate");
             drop(error);
         }
@@ -610,23 +547,15 @@ mod tests {
                 "primary-authority": "https://erp.example", "tls-verification": "verify-authority"
             });
             definition[coordinate] = serde_json::json!(42);
-            assert!(
-                RequirementType::Http
-                    .require_definition(&definition)
-                    .is_err()
-            );
+            assert!(HttpConnectionDefinition::parse(&definition).is_err());
         }
     }
 
     #[test]
     fn refuses_a_connection_definition_its_type_refuses() {
-        for requirement in [RequirementType::Http, RequirementType::Blobstore] {
-            assert!(
-                requirement
-                    .require_definition(&serde_json::json!("not an object"))
-                    .is_err()
-            );
-        }
+        let invalid = serde_json::json!("not an object");
+        assert!(HttpConnectionDefinition::parse(&invalid).is_err());
+        assert!(BlobstoreDefinition::parse_for(&invalid, BlobstoreProvider::Gcs).is_err());
     }
 
     #[test]
@@ -640,25 +569,6 @@ mod tests {
                 .unwrap_err()
                 .is_data()
         );
-    }
-
-    #[test]
-    fn http_needs_a_nonempty_credential_handle() {
-        let definition = serde_json::json!({
-            "primary-authority": "http://http-fixture:8080/", "tls-verification": "disabled"
-        });
-        for handle in [None, Some("")] {
-            assert_eq!(
-                RequirementType::Http.require_credential_handle(&definition, handle),
-                Err(
-                    "the credential handle must not be empty; the host resolves it by name"
-                        .to_owned()
-                )
-            );
-        }
-        RequirementType::Http
-            .require_credential_handle(&definition, Some("erp"))
-            .expect("the host resolves a named credential");
     }
 
     /// Confinement is the split itself: an author may name an OBJECT, and may
@@ -713,15 +623,12 @@ mod tests {
         );
     }
 
-    /// A descriptor's serialized bytes ARE its persisted requirement identity,
-    /// so the two descriptors must never collide, and neither may quietly
-    /// become the other.
+    /// Each integration selects its own connection contract.
     #[test]
     fn each_descriptor_has_its_own_identity() {
         let http = ConnectionTypeDescriptor::http_v1();
         let blobstore = ConnectionTypeDescriptor::blobstore_v1();
 
-        assert_ne!(http.identity_bytes(), blobstore.identity_bytes());
         assert_eq!(http.requirement_type, "http");
         assert_eq!(blobstore.requirement_type, "blobstore");
         assert_eq!(blobstore.contract, "wasmcloud:blobstore/blobstore@0.1.0");
@@ -757,10 +664,13 @@ mod tests {
     }
     #[test]
     fn blobstore_cdn_host_is_optional_and_accepts_only_an_http_origin() {
-        for provider in ["gcs", "s3"] {
+        for (provider, name) in [
+            (BlobstoreProvider::Gcs, "gcs"),
+            (BlobstoreProvider::S3, "s3"),
+        ] {
             let mut definition =
-                serde_json::json!({"provider": provider, "container": "files", "prefix": "app"});
-            if provider == "s3" {
+                serde_json::json!({"provider": name, "container": "files", "prefix": "app"});
+            if provider == BlobstoreProvider::S3 {
                 definition["endpoint"] = "https://s3.example.com".into();
             }
             for field in definition
@@ -771,44 +681,21 @@ mod tests {
             {
                 let mut absent = definition.clone();
                 absent.as_object_mut().unwrap().remove(field);
-                assert!(BlobstoreDefinition::parse(&absent).is_err());
+                assert!(BlobstoreDefinition::parse_for(&absent, provider).is_err());
                 let mut empty = definition.clone();
                 empty[field] = "".into();
-                assert!(BlobstoreDefinition::parse(&empty).is_err());
+                assert!(BlobstoreDefinition::parse_for(&empty, provider).is_err());
             }
             let mut extra = definition.clone();
             extra["unused"] = "unused".into();
-            assert!(BlobstoreDefinition::parse(&extra).is_err());
-            let handle = (provider == "s3").then_some("credential");
-            assert!(
-                RequirementType::Blobstore
-                    .require_credential_handle(&definition, handle)
-                    .is_ok()
-            );
-            assert!(
-                RequirementType::Blobstore
-                    .require_credential_handle(
-                        &definition,
-                        if handle.is_some() {
-                            None
-                        } else {
-                            Some("credential")
-                        }
-                    )
-                    .is_err()
-            );
-            RequirementType::Blobstore
-                .require_definition(&definition)
-                .unwrap();
+            assert!(BlobstoreDefinition::parse_for(&extra, provider).is_err());
             for origin in [
                 "cdn.example.com",
                 "https://cdn.example.com",
                 "http://localhost:9000/",
             ] {
                 definition["cdn_host"] = origin.into();
-                RequirementType::Blobstore
-                    .require_definition(&definition)
-                    .unwrap();
+                BlobstoreDefinition::parse_for(&definition, provider).unwrap();
             }
             for origin in [
                 serde_json::json!(null),
@@ -820,11 +707,7 @@ mod tests {
                 serde_json::json!("ftp://cdn.example.com"),
             ] {
                 definition["cdn_host"] = origin;
-                assert!(
-                    RequirementType::Blobstore
-                        .require_definition(&definition)
-                        .is_err()
-                );
+                assert!(BlobstoreDefinition::parse_for(&definition, provider).is_err());
             }
         }
     }
@@ -835,17 +718,10 @@ mod org_handle_tests {
     use super::*;
 
     #[test]
-    fn org_handles_round_trip_and_reserve_the_prefix() {
-        let handle = org_credential_handle(&"acme".parse().unwrap(), "erp_main").unwrap();
-        assert_eq!(handle, "org:acme:erp_main");
+    fn org_handle_parser_accepts_only_scoped_handles() {
         assert_eq!(
-            parse_org_credential_handle(&handle).unwrap(),
+            parse_org_credential_handle("org:acme:erp_main").unwrap(),
             ("acme".parse().unwrap(), "erp_main")
-        );
-        assert!(
-            RequirementType::Http
-                .require_credential_handle(&serde_json::json!({}), Some(&handle))
-                .is_err()
         );
         for bad in [
             "erp",

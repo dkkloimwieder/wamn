@@ -1,40 +1,9 @@
 //! Relation-owned field declarations inherited by overlay models.
 
-use std::fs;
-use std::path::Path;
-
-use anyhow::{Context as _, Result, ensure};
-
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
-
-/// Read the compiled manifests used for inherited model declarations.
-pub(crate) fn load_base_manifests(
-    output_root: &Path,
-    dependencies: &std::collections::BTreeMap<
-        wamn_package::manifest::source_name::SourceName,
-        wamn_package::manifest::BaseDependencyRequirement,
-    >,
-) -> Result<Vec<PackageManifest>> {
-    dependencies
-        .values()
-        .map(|dependency| {
-            let output = crate::build::package_output(output_root, &dependency.package);
-            let bytes = fs::read(output.join(crate::authoring::COMPILED_MANIFEST_NAME))
-                .with_context(|| format!("read the manifest of base {}", dependency.package))?;
-            let base = PackageManifest::from_slice(&bytes)?;
-            ensure!(
-                base.package.id == dependency.package && base.package.version == dependency.version,
-                "base {} build does not match version {}",
-                dependency.package,
-                dependency.version
-            );
-            Ok(base)
-        })
-        .collect()
-}
 
 /// Complete owner facts before validation and generation.
 pub(crate) fn inherit_model_fields(

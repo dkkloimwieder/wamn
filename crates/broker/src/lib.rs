@@ -1,7 +1,6 @@
 //! NATS connections, event streams, and shared memory buckets.
 
 pub mod events;
-pub mod kv_memory;
 pub mod nats;
 pub mod publisher;
 pub mod streams;

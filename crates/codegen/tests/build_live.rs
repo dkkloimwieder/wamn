@@ -9,7 +9,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sqlx::Row as _;
-use wamn_codegen::build::{BuildRequest, generate_package, package_output};
+use wamn_codegen::build::{BuildRequest, generate_prepared, package_output, prepare_source};
+use wamn_component_policy::PackageManifest;
+
+async fn generate(request: &BuildRequest<'_>) -> anyhow::Result<()> {
+    let source = prepare_source(&request.package_root)?;
+    generate_prepared(request, &source, &[], None).await?;
+    Ok(())
+}
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires: docker"]
@@ -58,11 +65,8 @@ async fn concurrent_builds_initialize_history_on_one_server() -> anyhow::Result<
         waiting??;
         Ok::<_, anyhow::Error>(())
     };
-    let (first_result, second_result, unlocked) = tokio::join!(
-        generate_package(&first_request),
-        generate_package(&second_request),
-        unlock,
-    );
+    let (first_result, second_result, unlocked) =
+        tokio::join!(generate(&first_request), generate(&second_request), unlock,);
     unlocked?;
     first_result?;
     second_result?;
@@ -140,7 +144,7 @@ fn copy_source(source: &Path, target: &Path) {
 
 /// Every file below `root`, by its path relative to `root`.
 async fn build(package: &Path, output_root: &Path, database: &str) -> anyhow::Result<Value> {
-    generate_package(&BuildRequest::refresh(package, output_root, database)).await?;
+    generate(&BuildRequest::refresh(package, output_root, database)).await?;
     let path = package_output(
         output_root,
         &wamn_fixture_package::PACKAGE_ID
@@ -284,7 +288,7 @@ const RECEIPT_FEED_VIEW: &str = "SELECT line.id, line.code, line.edit_version,
 
 async fn authored_feed_build(database: &url::Url, workspace: &Workspace) -> anyhow::Result<()> {
     let output_root = workspace.root.join("target/wamn");
-    generate_package(&BuildRequest::refresh(
+    generate(&BuildRequest::refresh(
         &workspace.package(),
         &output_root,
         database.as_str(),
@@ -440,7 +444,7 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
             fs::write(&path, sql.replace('!', "?")).unwrap();
         }
         let output_root = workspace.root.join("target/wamn");
-        generate_package(&BuildRequest::refresh(
+        generate(&BuildRequest::refresh(
             &workspace.package(),
             &output_root,
             database.as_str(),
@@ -474,7 +478,6 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
-    use wamn_codegen::build::generate_package;
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
@@ -494,7 +497,7 @@ async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
     )
     .unwrap();
     let output = workspace.root.join("selected-output");
-    generate_package(&BuildRequest::refresh(
+    generate(&BuildRequest::refresh(
         &workspace.package(),
         &output,
         database.as_str(),
@@ -502,7 +505,13 @@ async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
     .await
     .unwrap();
     let request = BuildRequest::refresh(&workspace.overlay(), &output, database.as_str());
-    generate_package(&request).await.unwrap();
+    let source = prepare_source(&request.package_root).unwrap();
+    let base = source.bases().values().next().expect("fixture base");
+    let base = package_output(&output, &base.package).join("wamn.json");
+    let base = PackageManifest::from_slice(&fs::read(base).unwrap()).unwrap();
+    generate_prepared(&request, &source, &[base], None)
+        .await
+        .unwrap();
     let manifest: Value = serde_json::from_slice(
         &fs::read(
             package_output(
@@ -549,7 +558,7 @@ async fn a_statement_takes_exactly_the_parameters_its_accessor_binds() {
             &workspace.root.join("output"),
             database.as_str(),
         );
-        assert!(generate_package(&request).await.is_err());
+        assert!(generate(&request).await.is_err());
     }
 }
 
@@ -564,7 +573,7 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
     let package = workspace.package();
     let output = workspace.root.join("target/wamn");
     let request = BuildRequest::refresh(&package, &output, database.as_str());
-    generate_package(&request).await?;
+    generate(&request).await?;
     let directory = package_output(
         &output,
         &wamn_fixture_package::PACKAGE_ID
@@ -572,7 +581,7 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
             .expect("valid fixture name"),
     );
     let original = sqlx::migrate::Migrator::new(directory.join("history")).await?;
-    generate_package(&request).await?;
+    generate(&request).await?;
     let repeated = sqlx::migrate::Migrator::new(directory.join("history")).await?;
     assert!(
         original
@@ -585,7 +594,7 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
     let previous = original.iter().last().unwrap().version;
     let duplicate = package.join(format!("migrations/{previous:04}_duplicate.sql"));
     fs::write(&duplicate, "SELECT 1;")?;
-    assert!(generate_package(&request).await.is_err());
+    assert!(generate(&request).await.is_err());
     fs::remove_file(duplicate)?;
 
     let authored_version = previous + 2;
@@ -593,11 +602,11 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
         package.join(format!("migrations/{authored_version:04}_append.sql")),
         "SELECT 1;",
     )?;
-    generate_package(&request).await?;
+    generate(&request).await?;
     fs::remove_dir_all(&output)?;
     let inserted = package.join(format!("migrations/{:04}_insert.sql", previous + 1));
     fs::write(&inserted, "SELECT 1;")?;
-    assert!(generate_package(&request).await.is_err());
+    assert!(generate(&request).await.is_err());
     fs::remove_file(inserted)?;
 
     let highest = wamn_postgres::package_migrations::migrator(&package)
@@ -613,7 +622,7 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
         path,
         source.replacen("retention = \"P30D\"", "retention = \"unlimited\"", 1),
     )?;
-    generate_package(&request).await?;
+    generate(&request).await?;
     let changed = sqlx::migrate::Migrator::new(directory.join("history")).await?;
     for released in original.iter() {
         assert!(

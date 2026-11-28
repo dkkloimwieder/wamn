@@ -528,7 +528,7 @@ mod tests {
             "connections": {}, "components": {"data": {}}
         })).unwrap();
         let manifest = crate::derive_manifest(&catalog, &authored, &[], &[]).unwrap();
-        let facts = StatementTransactionality::from_paths(BTreeMap::new());
+        let facts = StatementTransactionality::default();
         let package = generate(&GenerationInput::new(&catalog, &manifest, &[], &facts)).unwrap();
         let api: Value =
             serde_json::from_slice(package.file("generated/openapi.json").unwrap().bytes())

@@ -9,20 +9,6 @@ use std::{
 };
 /// Select a KCL binary instead of `kcl` on PATH.
 pub const KCL_ENV: &str = "WAMN_KCL";
-/// Compile a document with the schema owned by its caller.
-pub fn compile_file(file: &Path, name: &str, declaration: &str, source: &str) -> Result<Vec<u8>> {
-    let module = SchemaModule::write(name, declaration, source)?;
-    let directory = module.root.join("document");
-    fs::create_dir_all(&directory)?;
-    let copy = directory.join("document.k");
-    fs::copy(file, &copy)?;
-    run_kcl(&module, &directory, Path::new("document.k")).map_err(|error| {
-        anyhow::anyhow!(
-            "{}",
-            format!("{error:#}").replace(&copy.display().to_string(), &file.display().to_string())
-        )
-    })
-}
 /// Compile package authorship in place so relative imports keep their owner.
 pub(crate) fn compile_package(
     directory: &Path,

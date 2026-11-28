@@ -14,30 +14,6 @@ use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::context::ConsumerInfoErrorKind;
 use wamn_registry::Triple;
 
-/// Read the publication-order boundary from stream info without changing broker state.
-pub async fn last_published_sequence(
-    connection: &crate::nats::PlatformNats,
-    target: &Triple,
-) -> anyhow::Result<u64> {
-    let broker = async_nats::jetstream::new(
-        connection
-            .connect()
-            .await
-            .context("connect to the environment event broker")?,
-    );
-    let name = wamn_event::stream_name(&target.org, &target.project, &target.env);
-    let mut stream = broker
-        .get_stream(&name)
-        .await
-        .context("read the environment event stream")?;
-    Ok(stream
-        .info()
-        .await
-        .context("read the last published stream sequence")?
-        .state
-        .last_sequence)
-}
-
 /// Discard only the stopped environment's backlog, retaining its stream declarations.
 /// The caller excludes writers and waits for CDC publishers before this operation.
 pub async fn discard(context: &Context, target: &Triple) -> anyhow::Result<()> {

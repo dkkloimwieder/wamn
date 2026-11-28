@@ -569,7 +569,7 @@ fn internal_relations_are_not_models_and_their_vocabulary_is_closed() {
         &fixture::catalog_with_unread_table(),
         &bytes,
         &[],
-        &wamn_codegen::StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+        &wamn_codegen::StatementTransactionality::default(),
     ))
     .expect_err("model/internal relation overlap was accepted");
     assert_eq!(error.error_type(), GenerateErrorType::InvalidManifest);

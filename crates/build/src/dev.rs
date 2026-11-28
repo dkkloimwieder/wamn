@@ -2,7 +2,6 @@
 
 #[cfg(target_os = "linux")]
 pub mod development;
-pub mod edge_bundle;
 
 use std::path::{Path, PathBuf};
 

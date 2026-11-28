@@ -175,7 +175,7 @@ interface read {
         fs::remove_dir_all(&root).unwrap();
         let bytes = compiled.unwrap();
         let catalog = CatalogIr::new(Vec::new());
-        let transactions = StatementTransactionality::from_paths(std::collections::BTreeMap::new());
+        let transactions = StatementTransactionality::default();
         let package =
             generate(&GenerationInput::new(&catalog, &bytes, &[], &transactions)).unwrap();
         let result: CustomOperationResultDeclaration =

@@ -6,7 +6,6 @@ pub mod connection_authority;
 pub mod edge;
 mod effect_outcome;
 pub mod effect_span;
-pub mod kv_memory;
 mod portable_http_target;
 
 pub use effect_outcome::EffectOutcome;

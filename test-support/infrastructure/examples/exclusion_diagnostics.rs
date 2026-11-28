@@ -56,7 +56,7 @@ async fn generate_fixture(url: &str, package: &Path) -> anyhow::Result<()> {
         &catalog,
         &manifest_bytes,
         &authored,
-        &StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+        &StatementTransactionality::default(),
     ))?;
     for file in generated.files() {
         let path = package.join(file.path());

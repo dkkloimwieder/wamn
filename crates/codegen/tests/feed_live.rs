@@ -1,7 +1,7 @@
 use std::fs;
 
 use sqlx::Row as _;
-use wamn_codegen::build::{BuildRequest, generate_package, package_output};
+use wamn_codegen::build::{BuildRequest, generate_prepared, package_output, prepare_source};
 use wamn_test_infrastructure::containers::Postgres;
 
 async fn install_feed(
@@ -89,7 +89,9 @@ manifest.Package {{
 }".replace("KEY_TYPE", key_type),
     ).unwrap();
 
-    let manifest = generate_package(&BuildRequest::refresh(&root, &output, server.admin_url()))
+    let source = prepare_source(&root).unwrap();
+    let request = BuildRequest::refresh(&root, &output, server.admin_url());
+    let (manifest, _) = generate_prepared(&request, &source, &[], None)
         .await
         .unwrap();
     let built = package_output(&output, &manifest.package.id);
