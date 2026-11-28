@@ -9,11 +9,11 @@ use wamn_component_policy::{
     AdmittedComponentEffect, ComponentAdmission, ComponentAdmissionRequest, ComponentDescriptor,
     ComponentEffectProvenance, normalize_component_fact,
 };
+use wamn_engine::build_engine;
+use wamn_engine::operation::node_types;
 use wash_runtime::engine::Engine;
 use wash_runtime::wasmtime::component::Component;
 use wash_runtime::wasmtime::component::types::ComponentItem;
-
-use crate::operation::node_types;
 
 /// The async contract for generic nodes. Application operations also support async.
 pub const ASYNC_HANDLER_OPERATION: &str = "wamn:node/async-handler@0.2.0";
@@ -30,7 +30,7 @@ impl ComponentAdmission for EngineComponentAdmission {
         bytes: &[u8],
         request: ComponentAdmissionRequest,
     ) -> anyhow::Result<ComponentDescriptor> {
-        let engine = crate::build_engine(&[])?;
+        let engine = build_engine(&[])?;
         validate_component_admission(&engine, bytes, request).map_err(Into::into)
     }
 }
@@ -565,7 +565,7 @@ impl wamn_component_policy::ComponentAdmissionEngine for ReleaseComponentAdmissi
         bytes: &[u8],
         request: ComponentAdmissionRequest,
     ) -> anyhow::Result<ComponentDescriptor> {
-        let engine = crate::build_engine(&[]).context("build component admission engine")?;
+        let engine = build_engine(&[]).context("build component admission engine")?;
         validate_component_admission(&engine, bytes, request)
             .context("validate exact component bytes")
     }
@@ -628,7 +628,7 @@ mod tests {
         ),
         (
             "wamn-integration.wit",
-            include_str!("../../../wit/wamn-integration/package.wit"),
+            include_str!("../../../../wit/wamn-integration/package.wit"),
         ),
         (
             "wasi-clocks.wit",
@@ -706,7 +706,7 @@ mod tests {
         resolve
             .push_str(
                 "wamn-node.wit",
-                include_str!("../../../wit/wamn-node/package.wit"),
+                include_str!("../../../../wit/wamn-node/package.wit"),
             )
             .expect("the live node WIT parses");
         for (name, wit) in DEPENDENCY_WITS {
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn app_byte_admission_grants_modbus_but_refuses_private_binding() {
-        let engine = crate::build_engine(&[]).expect("engine");
+        let engine = build_engine(&[]).expect("engine");
         let bytes = component_bytes("import wamn:modbus/read@1.0.0;");
         let mut granted = request();
         granted
@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn declaration_and_byte_handler_export_sets_must_match_exactly() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let missing = wat::parse_str("(component)").expect("empty component encodes");
         let error = validate_component_admission(&engine, &missing, request())
             .expect_err("missing declared handler export refuses");
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn operation_export_must_have_the_live_handler_signature() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let wrong = wat::parse_str(format!(
             r#"(component
                 (instance $wrong)
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn malformed_component_bytes_refuse_before_facts_are_minted() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let error = validate_component_admission(&engine, b"not-wasm", request())
             .expect_err("malformed bytes must refuse");
         assert_eq!(
@@ -891,7 +891,7 @@ mod tests {
     /// the same one handler.run passes.
     #[test]
     fn an_async_lifted_run_on_async_handler_is_admitted() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let bytes = component_bytes_exporting(
             ASYNC_HANDLER_OPERATION,
             "",
@@ -934,7 +934,7 @@ mod tests {
     #[test]
     fn typed_async_operation_requires_owned_values() {
         const TYPED_OPERATION: &str = "platform-fixture:widget/record-batch@1.0.0";
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         for (input, output, context, refusal, expected) in [
             (
                 "list<item>",
@@ -960,7 +960,7 @@ mod tests {
             resolve
                 .push_str(
                     "node.wit",
-                    include_str!("../../../wit/wamn-node/package.wit"),
+                    include_str!("../../../../wit/wamn-node/package.wit"),
                 )
                 .unwrap();
             let package = resolve
@@ -1083,7 +1083,7 @@ mod tests {
 
     #[test]
     fn actual_unadmitted_component_import_refuses() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let bytes = component_bytes("import wasi:sockets/tcp@0.2.3;");
 
         let error = validate_component_admission(&engine, &bytes, request())
@@ -1097,7 +1097,7 @@ mod tests {
     /// Applications may import dynamic queries with the Postgres grant.
     #[test]
     fn an_app_component_importing_client_is_admitted() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let bytes = component_bytes(
             "import wamn:postgres/statements@0.4.0; import wamn:postgres/client@0.4.0;",
         );
@@ -1110,7 +1110,7 @@ mod tests {
 
     #[test]
     fn a_pinned_base_is_admitted_when_it_is_embedded() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let base = base_bytes();
         let bytes = composed(&component_bytes(""), &base);
 
@@ -1148,7 +1148,7 @@ mod tests {
     #[cfg(feature = "wasm_component_model_implements")]
     #[test]
     fn multi_export_admission_requires_global_union_and_preserves_attachment() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let base = base_bytes();
         let bytes = composed(
             &component_bytes_with_exports("", "export second: wamn:node/handler@0.2.0;"),
@@ -1175,7 +1175,7 @@ mod tests {
 
     #[test]
     fn an_unpinned_base_and_an_app_import_refuse() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let base = base_bytes();
 
         let unpinned = validate_component_admission(
@@ -1221,7 +1221,7 @@ mod tests {
     /// last two are recorded, grouped by package with their exact interfaces.
     #[test]
     fn effects_record_only_the_imports_that_leave_the_host() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let imports = [
             "wasi:clocks/monotonic-clock@0.2.12",
             "wamn:node/types@0.2.0",
@@ -1280,7 +1280,7 @@ mod tests {
     /// ambient import and an effect-free base keep the effect-free case path.
     #[test]
     fn a_composed_dependency_takes_its_effects_from_the_composed_imports() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let base = base_bytes();
         let bytes = composed(
             &component_bytes("import wasi:clocks/monotonic-clock@0.2.12;"),
@@ -1300,7 +1300,7 @@ mod tests {
     /// admission, not discovered when a delivery reaches the effect.
     #[test]
     fn connection_authority_without_a_declared_alias_refuses() {
-        let engine = crate::build_engine(&[]).expect("engine builds");
+        let engine = build_engine(&[]).expect("engine builds");
         let bytes = component_bytes("import wamn:connection/http@0.1.0;");
         let mut request = request();
         request.admitted_platform_packages = BTreeSet::from(["wamn:connection".to_string()]);

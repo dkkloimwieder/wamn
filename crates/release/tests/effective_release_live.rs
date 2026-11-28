@@ -9,8 +9,8 @@ use wamn_package::package_version::PackageVersion;
 
 use wamn_component_policy::{ComponentAdmissionRequest, ComponentPackageCoordinate};
 use wamn_digest::bytes_sha256;
-use wamn_engine::component_admission::validate_component_admission;
 
+use wamn_release::component_admission::validate_component_admission;
 use wamn_release::publish_release::{
     PublishReleaseManifest, ReleaseComponents, publish_release_with_package_manifests,
     resolve_route_methods,

@@ -154,7 +154,7 @@ pub(super) fn host_transaction_exports(
 /// identity and posture are governed on the same push: its imports pass the
 /// project allowlist and the platform import registry's posture
 /// (`wamn_component_policy::analyze_project`), and its declared exports are
-/// validated against the component bytes (`wamn_engine::component_admission`)
+/// validated against the component bytes ([`super::validate_component_admission`])
 /// before this function runs. This branch only
 /// declines to look for manifest operations that, by construction, it does
 /// not serve; it is not a bypass of admission.

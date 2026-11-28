@@ -77,7 +77,7 @@ fn build_bundle() -> PathBuf {
         .join(format!("edge-device-bundle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let release = LocalReleaseFiles {
-        engine: &wamn_engine::component_admission::ReleaseComponentAdmission,
+        engine: &wamn_release::component_admission::ReleaseComponentAdmission,
     };
     let org = ORG.parse().unwrap();
     let project = PROJECT.parse().unwrap();
