@@ -16,7 +16,7 @@ Package names use `[a-z][a-z0-9]*(_[a-z0-9]+)*`. The name `wamn` is reserved.
 WIT operation exports replace them with hyphens.
 
 Application names use the [registry coordinate syntax](#environment-names).
-The package directory uses the package name. For example, deploy `apps/wamn_receiving` as `wamn-receiving`.
+The package directory uses the package name. For example, deploy `apps/platform_fixture` as `platform-fixture`.
 
 Captured database events name their package in the `package_id` JSON field.
 Run records and trace fields also keep their published wire spelling.
@@ -53,7 +53,7 @@ One token names an operation's export, dispatch selection, and authorization:
 ```
 
 Source underscores become single hyphens in this external spelling.
-For `wamn_receiving`, `purchase_order.get` at `2.0.0` becomes `wamn-receiving:purchase-order/get@2.0.0`.
+For `platform_fixture`, `widget.get` at `2.1.3` becomes `platform-fixture:widget/get@2.1.3`.
 The package version is the only operation-version coordinate.
 It is authored once, in `wamn.k`, and an authored publication file names the token without it, as [operation references](data-access.md#operation-references) states.
 

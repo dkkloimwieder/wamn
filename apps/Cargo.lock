@@ -123,16 +123,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "client-acme-receiving"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "uuid",
- "wamn-guest",
- "wit-bindgen",
-]
-
-[[package]]
 name = "connection-http-standard"
 version = "0.1.0"
 dependencies = [
@@ -758,19 +748,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
-name = "receiving"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "uuid",
- "wamn-digest",
- "wamn-guest",
- "wamn-record-history",
- "wamn-scalar",
- "wit-bindgen",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1336,17 +1313,6 @@ dependencies = [
  "serde_json",
  "unicode-ident",
  "wasmparser",
-]
-
-[[package]]
-name = "wms"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "wamn-guest",
- "wamn-scalar",
- "wit-bindgen",
 ]
 
 [[package]]

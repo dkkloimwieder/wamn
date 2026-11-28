@@ -9,11 +9,6 @@
     "lint": "pnpm --workspace-root run wfe:build && tsc --project tsconfig.json",
     "test": "pnpm --workspace-root run wfe:build && vitest run"
   },
-  "wamn": {
-    "clients": [
-      "wamn_wms"
-    ]
-  },
   "dependencies": {
     "@wamn/web-runtime": "workspace:*",
     "@tanstack/db": "0.15.2",

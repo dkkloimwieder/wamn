@@ -241,38 +241,14 @@ pub struct App {
 impl App {
     /// Create an org and environment, and deploy `source` as application `app`.
     pub async fn prepare(source: &Path, app: &str) -> anyhow::Result<Self> {
-        let package = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("fixture directory name")?;
         let env = Org::create().await?.apply(app).await?;
         env.deploy(source, app).await?;
         let org = &env.org;
         let outputs = &org.cluster.outputs;
         let host = env.public_host()?;
         let mount = name::app_mount(&env.triple.project, &app.parse()?);
-        // The fixture routes accept a PAT only, and an API service cannot hold `admin`.
-        caller_role(&env, source, package, &env.app_api_url(app)?).await?;
-        let secret = env.scratch.path().join("caller.json");
-        let triple = &env.triple;
-        let mut command = org.command();
-        command
-            .args(["create-api-service", "--project", triple.project.as_str()])
-            .args(["--env", triple.env.as_str(), "--name", triple.env.as_str()])
-            .args(["--display-name", "Route fixture", "--role", CALLER_ROLE])
-            .args(["--lifetime-seconds", "900", "--emit-secret"])
-            .arg(&secret);
-        run(command).await?;
-        let mut service: Value = serde_json::from_slice(&std::fs::read(&secret)?)?;
-        std::fs::remove_file(&secret)?;
-        let bearer = match service["token"].take() {
-            Value::String(token) => token,
-            token => bail!("the API service secret has no token: {token}"),
-        };
-        let caller = service["principal_id"]
-            .as_str()
-            .context("the API service secret has no principal")?
-            .parse()?;
+        let (caller, bearer) =
+            prepare_caller(org, &env.triple, source, &env.app_api_url(app)?).await?;
         let routes = Routes {
             endpoint: format!("http://{}{mount}api", outputs.web_address),
             host,
@@ -294,14 +270,17 @@ impl App {
     }
 }
 
-/// Create the API caller's role on the application host, and grant it each operation that
-/// the fixture's build output serves, its bases' operations included.
-async fn caller_role(
-    env: &Env,
+/// Grant the fixture's operations to a role and create an API service that holds it.
+pub(super) async fn prepare_caller(
+    org: &Org,
+    triple: &Triple,
     source: &Path,
-    package: &str,
     host_url: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(PrincipalId, String)> {
+    let package = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("fixture directory name")?;
     // `wamn deploy` builds the package into `<workspace>/target/wamn/<package>`.
     let manifest = std::fs::read(
         source
@@ -334,19 +313,39 @@ async fn caller_role(
             operations.insert(reference(&base.package, &base.version, local)?);
         }
     }
-    let mut command = env.org.command();
+    let mut command = org.command();
     command
         .args(["create-role", "--host-url", host_url])
         .args(["--role", CALLER_ROLE]);
     run(command).await?;
     for operation in &operations {
-        let mut command = env.org.command();
+        let mut command = org.command();
         command
             .args(["grant-permission", "--host-url", host_url])
             .args(["--role", CALLER_ROLE, "--operation", operation]);
         run(command).await?;
     }
-    Ok(())
+    let scratch = ScratchRoot::create()?;
+    let secret = scratch.path().join("caller.json");
+    let mut command = org.command();
+    command
+        .args(["create-api-service", "--project", triple.project.as_str()])
+        .args(["--env", triple.env.as_str(), "--name", triple.env.as_str()])
+        .args(["--display-name", "Route fixture", "--role", CALLER_ROLE])
+        .args(["--lifetime-seconds", "900", "--emit-secret"])
+        .arg(&secret);
+    run(command).await?;
+    let mut service: Value = serde_json::from_slice(&std::fs::read(&secret)?)?;
+    std::fs::remove_file(&secret)?;
+    let bearer = match service["token"].take() {
+        Value::String(token) => token,
+        token => bail!("the API service secret has no token: {token}"),
+    };
+    let caller = service["principal_id"]
+        .as_str()
+        .context("the API service secret has no principal")?
+        .parse()?;
+    Ok((caller, bearer))
 }
 
 fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObject> {

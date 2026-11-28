@@ -4,12 +4,16 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     time::Duration,
 };
 
 use anyhow::{Context as _, ensure};
-use common::{Org, host::FIXTURE, request::OtherEnv, run, service_account_can};
+use common::{
+    Org,
+    host::{self, FIXTURE, FIXTURE_PACKAGE},
+    request::OtherEnv,
+    run, service_account_can,
+};
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use k8s_openapi::api::authorization::v1::{ResourceAttributes, SubjectAccessReview};
 use k8s_openapi::api::core::v1::{Pod, ServiceAccount};
@@ -27,27 +31,23 @@ use wamn_http_client::HttpClient;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::name;
 
-const APP: &str = "wamn-receiving";
-
 common::journey! {
     /// Serve the prod and preview app mounts and org control over trusted HTTPS.
     async fn the_owner_reaches_an_app_and_control_through_web() -> anyhow::Result<()> {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps")
-            .join("wamn_receiving");
-        let env = Org::create().await?.apply(APP).await?;
+        let source = host::fixture();
+        let env = Org::create().await?.apply(FIXTURE).await?;
         // Kind serves the route metadata without an object store.
-        common::host::reapply(&env, |file| {
-            file["projects"][0]["apps"][APP]["client"] = json!({
-                "package": "wamn_receiving",
+        host::reapply(&env, |file| {
+            file["projects"][0]["apps"][FIXTURE]["client"] = json!({
+                "package": FIXTURE_PACKAGE,
                 "web": format!("sha256:{:064x}", 1),
             });
         }).await?;
-        env.deploy(&source, APP).await?;
+        env.deploy(&source, FIXTURE).await?;
 
         let org = &env.org;
         let outputs = &org.cluster.outputs;
-        let preview_app = "receiving-preview";
+        let preview_app = "fixture-preview";
         let preview = OtherEnv::apply(org, "preview", preview_app).await?;
         let mut deploy = org.command();
         deploy.arg("deploy").arg(&source).args(["--app", preview_app, "--env"]).arg(&preview.file);
@@ -55,8 +55,17 @@ common::journey! {
 
         let prod_host = env.public_host()?;
         let preview_host = name::env_host(&org.name, &preview.triple.env, &outputs.base_domain.parse()?);
-        let prod_path = format!("{}api/location/list", name::app_mount(&env.triple.project, &APP.parse()?));
-        let preview_path = format!("{}api/location/list", name::app_mount(&preview.triple.project, &preview_app.parse()?));
+        let prod_mount = name::app_mount(&env.triple.project, &FIXTURE.parse()?);
+        let preview_mount = name::app_mount(&preview.triple.project, &preview_app.parse()?);
+        let (_, prod_token) = common::prepare_caller(org, &env.triple, &source, &env.app_api_url(FIXTURE)?).await?;
+        let (_, preview_token) = common::prepare_caller(
+            org,
+            &preview.triple,
+            &source,
+            &format!("http://{preview_host}{preview_mount}api"),
+        ).await?;
+        let prod_path = format!("{prod_mount}api/widget/list?selector=%7B%7D");
+        let preview_path = format!("{preview_mount}api/widget/list?selector=%7B%7D");
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
         let mut tls_address = outputs.web_address;
         tls_address.set_port(443);
@@ -67,11 +76,11 @@ common::journey! {
             .timeout(Duration::from_secs(60))
             .build()?;
         let control_path = "/wamn_control/control/mine";
-        for (host, path) in [
-            (&prod_host, prod_path.as_str()),
-            (&preview_host, preview_path.as_str()),
-            (&prod_host, control_path),
-            (&preview_host, control_path),
+        for (host, path, token) in [
+            (&prod_host, prod_path.as_str(), &prod_token),
+            (&preview_host, preview_path.as_str(), &preview_token),
+            (&prod_host, control_path, &org.token),
+            (&preview_host, control_path, &org.token),
         ] {
             let url = format!("https://{host}{path}");
             let refused = client.get(&url).send().await?;
@@ -83,27 +92,30 @@ common::journey! {
             );
             let answered = client
                 .get(&url)
-                .bearer_auth(&org.token)
+                .bearer_auth(token)
                 .send()
                 .await?;
             let status = answered.status();
             let text = answered.text().await?;
             ensure!(
                 status == hyper::StatusCode::OK,
-                "{host} at {url} with the owner token answered {status}: {text}"
+                "{host} at {url} with an authorized token answered {status}: {text}"
             );
             serde_json::from_str::<Value>(&text)
                 .with_context(|| format!("{host} at {url} answered no JSON: {text}"))?;
         }
-        for (host, path) in [(&prod_host, &preview_path), (&preview_host, &prod_path)] {
+        for (host, path, token) in [
+            (&prod_host, &preview_path, &prod_token),
+            (&preview_host, &prod_path, &preview_token),
+        ] {
             let status = client.get(format!("https://{host}{path}"))
-                .bearer_auth(&org.token)
+                .bearer_auth(token)
                 .send()
                 .await?
                 .status();
             ensure!(status == hyper::StatusCode::NOT_FOUND, "{host}{path} answered {status}");
         }
-        let choice = json!({"project": env.triple.project, "app": APP});
+        let choice = json!({"project": env.triple.project, "app": FIXTURE});
         let saved = client
             .put(format!("https://{prod_host}/wamn_control/app/default"))
             .bearer_auth(&org.token)
@@ -122,11 +134,11 @@ common::journey! {
         let listed: wamn_routes::host_wire::AppMineResult = serde_json::from_value(listed["value"].take())?;
         let default = listed.default.context("no default application")?;
         assert_eq!(default.project, env.triple.project.as_str());
-        assert_eq!(default.app, APP);
+        assert_eq!(default.app, FIXTURE);
         let app = listed.apps.iter()
             .find(|app| app.project == default.project && app.app == default.app && app.env == env.triple.env.as_str())
             .context("the default application is missing on prod")?;
-        let mount = name::app_mount(&env.triple.project, &APP.parse()?);
+        let mount = name::app_mount(&env.triple.project, &FIXTURE.parse()?);
         assert_eq!(app.url, format!("https://{prod_host}{mount}"));
         Ok(())
     }

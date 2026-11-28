@@ -309,15 +309,17 @@ mod tests {
             .join(name)
     }
 
-    /// The route of one package, assembled alone.
-    fn package_route(
-        root: &Path,
-        package_id: &wamn_package::PackageName,
-        component: &wamn_package::canonical_name::CanonicalName,
-        operation: &wamn_package::registered_operation::RegisteredOperation,
-    ) -> Result<wamn_edge_document::ServingRoute, super::PublishManifestError> {
-        let roots = BTreeMap::from([(package_id.to_owned(), root)]);
-        super::package_route(&roots, package_id, component, operation)
+    fn fixture_route(reference: &str) -> wamn_edge_document::ServingRoute {
+        let fixture = app("platform_fixture");
+        let roots = BTreeMap::from([("platform_fixture".parse().unwrap(), fixture.as_path())]);
+        let (package, _) = roots.first_key_value().unwrap();
+        super::package_route(
+            &roots,
+            package,
+            &"fixture".parse().unwrap(),
+            &sealed(reference),
+        )
+        .expect("the fixture operation has a contract")
     }
 
     fn relations(names: &[(&str, &str)]) -> BTreeSet<ServingRelation> {
@@ -334,89 +336,28 @@ mod tests {
     /// its `get`, from the generated contract that publish reads.
     #[test]
     fn a_read_route_carries_its_relations_and_a_get_its_revision() {
-        let wms = app("wamn_wms");
-        let get = package_route(
-            &wms,
-            &"wamn_wms".parse().unwrap(),
-            &"wms".parse().unwrap(),
-            &sealed("wamn-wms:packaging/get"),
-        )
-        .expect("the packaging get has a contract");
+        let get = fixture_route("platform-fixture:widget/get");
         assert_eq!(get.type_, OperationType::Get);
+        assert_eq!(get.revision.as_deref(), Some("edit_version"));
+        assert_eq!(get.reads, relations(&[("inventory", "widget")]));
 
-        assert_eq!(get.reads, relations(&[("wms", "packaging")]));
-
-        let query = package_route(
-            &wms,
-            &"wamn_wms".parse().unwrap(),
-            &"wms".parse().unwrap(),
-            &sealed("wamn-wms:packaging/query"),
-        )
-        .expect("the packaging query has a contract");
+        let query = fixture_route("platform-fixture:widget/query");
         assert_eq!((query.type_, query.revision), (OperationType::Query, None));
-        assert_eq!(query.reads, relations(&[("wms", "packaging")]));
+        assert_eq!(query.reads, relations(&[("inventory", "widget")]));
 
-        let aggregate = package_route(
-            &wms,
-            &"wamn_wms".parse().unwrap(),
-            &"wms".parse().unwrap(),
-            &sealed("wamn-wms:inventory/aggregate"),
-        )
-        .expect("the authored projection has a contract");
-        assert_eq!(
-            aggregate.reads,
-            relations(&[("wms", "packaging"), ("wms", "packaging_quantity")])
-        );
+        let projection = fixture_route("platform-fixture:widget/list");
+        assert_eq!(projection.reads, relations(&[("inventory", "widget")]));
 
-        let history = package_route(
-            &app("wamn_receiving"),
-            &"wamn_receiving".parse().unwrap(),
-            &"receiving".parse().unwrap(),
-            &sealed("wamn-receiving:receiving/load-purchase-order-history"),
-        )
-        .expect("the history projection has a contract");
-        assert_eq!(
-            history.reads,
-            relations(&[("receiving", "purchase_order")]),
-            "a history table stands for its model relation"
-        );
-
-        let write = package_route(
-            &wms,
-            &"wamn_wms".parse().unwrap(),
-            &"wms".parse().unwrap(),
-            &sealed("wamn-wms:inventory/move"),
-        )
-        .expect("the move command has a contract");
+        let write = fixture_route("platform-fixture:widget/hold");
         assert_eq!((write.reads, write.revision), (BTreeSet::new(), None));
     }
 
-    /// A write route names the input field of its idempotency key, from the
-    /// generated input contract. A read and a keyless write name none.
+    /// A read and a keyless write name no idempotency field.
     #[test]
     fn a_write_route_names_its_idempotency_field() {
-        let wms = app("wamn_wms");
-        let route = |operation: &wamn_package::registered_operation::RegisteredOperation| {
-            package_route(
-                &wms,
-                &"wamn_wms".parse().unwrap(),
-                &"wms".parse().unwrap(),
-                operation,
-            )
-            .expect("the operation has a contract")
-            .idempotency
-        };
-
-        assert_eq!(route(&sealed("wamn-wms:packaging/get")), None);
-        let archive = package_route(
-            &app("platform_fixture"),
-            &"platform_fixture".parse().unwrap(),
-            &"widget".parse().unwrap(),
-            &sealed("platform-fixture:widget/archive"),
-        );
-        assert_eq!(
-            archive.expect("the archive has a contract").idempotency,
-            None
-        );
+        let get = fixture_route("platform-fixture:widget/get");
+        assert_eq!(get.idempotency, None);
+        let archive = fixture_route("platform-fixture:widget/archive");
+        assert_eq!(archive.idempotency, None);
     }
 }

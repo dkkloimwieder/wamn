@@ -21,8 +21,6 @@ use super::{App, CALLER_ROLE, Env, Org, PROJECT, Routes, failure, run};
 
 /// How long a host pod takes to start again, and its workloads to be placed.
 pub const RESTART_DEADLINE: Duration = Duration::from_secs(300);
-pub const ACME_RECEIVING_APP: &str = "client-acme-receiving";
-pub const ACME_RECEIVING_PACKAGE: &str = "client_acme_receiving";
 
 /// Poll `check` once a second until it answers a value, or fail at `deadline`.
 pub async fn until<T, F, Fut>(deadline: Duration, what: &str, mut check: F) -> anyhow::Result<T>

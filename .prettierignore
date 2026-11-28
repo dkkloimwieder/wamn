@@ -4,8 +4,6 @@
 !/web/
 !/apps/
 /apps/*
-!/apps/wamn_wms/
-!/apps/wamn_receiving/
 /apps/*/*
 !/apps/*/web/
 !/apps/platform_ui/

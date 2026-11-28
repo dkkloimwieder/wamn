@@ -9,9 +9,7 @@ The build refuses Solid 1 modules and imports from the old UI packages.
 
 The shell core owns addresses, permission filtering, navigation, and query values.
 Its tests cover the shell, Control screens, and application administration through generated clients.
-Receiving uses this shell with generated wfe descriptions.
 The shell passes permitted route actions through `ScreenProps.actions`, with route parameters filled.
-Receiving renders those actions through the table `toolbarActions` binding.
 
 Session renewal and the cookie transport retain one owner in `web/runtime`.
 After sign-in, the host root opens the only available app or the saved default.

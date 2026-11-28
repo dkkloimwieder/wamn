@@ -7242,25 +7242,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wamn-receiving-tests"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "serde_json",
- "sqlx",
- "tokio",
- "url",
- "uuid",
- "wamn-component-policy",
- "wamn-env",
- "wamn-package",
- "wamn-postgres",
- "wamn-record-history",
- "wamn-test-infrastructure",
-]
-
-[[package]]
 name = "wamn-record-history"
 version = "0.1.0"
 dependencies = [
@@ -7439,14 +7420,6 @@ dependencies = [
  "wamn-kubernetes",
  "wamn-registry",
  "wash-runtime",
-]
-
-[[package]]
-name = "wamn-wms-tests"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde_json",
 ]
 
 [[package]]

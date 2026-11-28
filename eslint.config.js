@@ -17,7 +17,6 @@ export default tseslint.config(
       "apps/target/**",
       // The generated clients, which `wamn build` writes and Git ignores.
       "apps/platform_ui/src/generated/**",
-      "apps/wamn_receiving/web/src/generated/**",
       "web/sync-bench/src/generated/**",
     ],
   },

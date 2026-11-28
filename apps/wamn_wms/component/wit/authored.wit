@@ -1,6 +1,0 @@
-package wamn:wms-component@0.1.0;
-
-/// The WMS component: every generated operation, and the commands it authors.
-world wms {
-  include wamn-wms:generated/generated;
-}
