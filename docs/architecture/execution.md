@@ -54,7 +54,7 @@ Each top-level member is one parameter, and its value is the compact JSON text o
 The client encoder sorts parameter names and uses one escaping format so its requests share cache entries.
 The parser accepts any parameter order and valid escaping, and parses each value as JSON.
 The router refuses malformed JSON and targets longer than 8 KiB with HTTP 400 and `invalid-target`.
-The [CLI encoder](../../services/cli/src/read_query.rs) writes the query. The [HTTP parser](../../crates/catalog/src/read_query.rs) reads it.
+The [CLI encoder](../../services/cli/src/read_query.rs) writes the query. The [HTTP parser](../../crates/routes/src/read_query.rs) reads it.
 
 The host derives the `Cache-Control` value of each read route from its operation type and auth policy when it serves the route, and the router only writes it.
 A `get` sends `no-cache`, and a `query` or `projection` sends `max-age=10, stale-while-revalidate=60`.
@@ -180,7 +180,7 @@ The writes are the functions of [`wamn_authentication::administration`](../../cr
 `user_role.grant` and `user_role.revoke` refuse direct changes to `admin`. Control projects that role from org and project grants.
 `permission.grant` writes one permission row. A row the serving release does not serve grants nothing.
 An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
-The [application route contracts](../../crates/catalog/src/host_route/contracts) define the request and result schemas.
+The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
 The administration screens in the [platform UI](../../apps/platform_ui/README.md) call these routes through the TypeScript client and write no database directly.
 The role screen reads operations from `permission.list`, and the user screen reads roles from `user.list` and permissions from `permission.list`.
 The control lists `project.list`, `user.list`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
@@ -798,7 +798,7 @@ An envelope key protects that data key.
 `wamn-key` wraps data keys through regional Cloud KMS or with a key from a local file. [Key providers](../../crates/key/src/lib.rs)
 The host reads its provider from the `oauth_encryption` field in its settings file.
 Use `gcp` for Cloud KMS or `local` for a key file.
-[Deployment instructions](../operations/gcp.md#49-platform-install-inputs) describe that configuration.
+The [environment chart](../../deploy/charts/env/templates/host.yaml) writes that field to the host settings file.
 Each host retains at most 1024 unwrapped keys and evicts the least recently used key.
 The cache identity includes both `key_id` and `wrapped_key`.
 Debug output omits keys and plaintext.
@@ -1105,7 +1105,7 @@ The [key cache](../../crates/authentication/src/access_token.rs) and [key owner]
 
 ## Operator clients
 
-The [client fields](../../crates/codegen/src/client_fields.rs) describe the fields of each operation from compiled declarations.
+The [client fields](../../crates/package/src/client_fields.rs) describe the fields of each operation from compiled declarations.
 Operation types come from the manifest.
 Record links come from declared relations, keys, and compatible reads.
 The generator never guesses a record from a field name ending in `_id`.
@@ -1326,7 +1326,7 @@ Authored reads do not support feeds yet.
 The feed is the `query` operation with its feed part, `feed: { cursor, limit }`, on the same GET route, so it has the list's grant and no permission row of its own.
 Its value is `{ rows, next_cursor, complete }`. Each row carries `id`, `row_version` and `deleted`, and a row that is not deleted carries `data`.
 The page of such a `query` also carries `cursor`, which starts the feed at the page's snapshot.
-The cursor is opaque: the URL-safe base64 of the model name and a snapshot xmin, which [`feed.rs`](../../crates/data-access/src/feed.rs) encodes.
+The [guest library](../../apps/crates/guest/src/data_access/feed/id.rs) encodes the model name and a snapshot xmin in a URL-safe base64 cursor.
 The statement reads entries from the cursor transaction and uses one snapshot for xmin, xmax, and transaction visibility.
 It reads rows below xmin first, then fills remaining page space with visible rows below xmax.
 Rows follow transaction and id order, with one change per id.

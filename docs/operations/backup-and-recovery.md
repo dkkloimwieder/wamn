@@ -92,21 +92,21 @@ restored_db_uri="postgresql://${restored_userinfo}@127.0.0.1:15432/${project_dat
 
 Dump the selected table as the restored superuser to read all rows.
 Use `pg_restore` to extract its table data as SQL.
-This example uses `receiving.receipts`. [PostgreSQL pg_dump and row security](https://www.postgresql.org/docs/18/app-pgdump.html)
+This example uses `inventory.widget` from the platform fixture. [PostgreSQL pg_dump and row security](https://www.postgresql.org/docs/18/app-pgdump.html)
 
 ```bash
 pg_dump --dbname="$restored_db_uri" --format=custom --data-only \
-  --table=receiving.receipts --file=receipts.dump
-pg_restore --data-only --schema=receiving --table=receipts --file=receipts.sql receipts.dump
+  --table=inventory.widget --file=widget.dump
+pg_restore --data-only --schema=inventory --table=widget --file=widget.sql widget.dump
 ```
 
 Load the rows into a temporary table first. A direct data-only load adds rows and can hit duplicate keys.
-In `receipts.sql`, change the `COPY` target from `receiving.receipts` to `pg_temp.recovery_receipts`.
-Write the SQL that moves the wanted rows into `receiving.receipts` in `merge-receipts.sql`.
+In `widget.sql`, change the `COPY` target from `inventory.widget` to `pg_temp.recovery_widget`.
+Write the SQL that moves the wanted rows into `inventory.widget` in `merge-widget.sql`.
 Review that SQL for conflicts with existing rows and for trigger effects.
 Pause writes to the affected tables before you run the copy.
 
-If the table has audit triggers, start `merge-receipts.sql` with the statement below.
+If the table has audit triggers, start `merge-widget.sql` with the statement below.
 Use the operator's principal ID from the live `platform."user"` table.
 
 ```sql
@@ -120,11 +120,11 @@ Run the copy through the local PostgreSQL socket on the live primary as `postgre
 The temporary load and the merge run in one transaction. [CloudNativePG local authentication](https://cloudnative-pg.io/docs/1.28/bootstrap/)
 
 ```bash
-cat receipts.sql merge-receipts.sql |
+cat widget.sql merge-widget.sql |
   kubectl -n "$org" exec -i "svc/${cluster}-rw" -c postgres -- \
     psql -X --username=postgres --dbname="$project_database" --set=ON_ERROR_STOP=1 \
     --single-transaction \
-    --command='CREATE TEMP TABLE recovery_receipts AS SELECT * FROM receiving.receipts WITH NO DATA' \
+    --command='CREATE TEMP TABLE recovery_widget AS SELECT * FROM inventory.widget WITH NO DATA' \
     --file=-
 ```
 

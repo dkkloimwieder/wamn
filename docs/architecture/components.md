@@ -14,14 +14,15 @@ It stores 32 bytes. JSON and database text use `sha256:` followed by 64 lowercas
 Readers parse this form once at the input boundary. Internal calls carry `Digest`.
 OCI tags and object paths use its hex digits without the prefix.
 
-`wamn-catalog` owns `RegisteredOperation` and `PackageVersion`.
+`wamn-package` owns `RegisteredOperation` and `PackageVersion`.
 The first stores a versioned package-qualified export. The second stores the authored package version.
 Component facts carry these types. Their JSON fields stay strings.
 `wamn-oci-reference` owns `OciTag`, which registry readers and publishers carry after parsing.
 
 ## Grouping and publication
 
-`wamn-engine` checks component bytes. `wamn-release` checks admission against package contracts and publishes the package closure through `wamn-oci`.
+`wamn-release` uses `wamn-engine` to inspect component bytes during admission.
+It checks the bytes against package contracts and publishes the package closure through `wamn-oci`.
 A package tag points to the latest published digest. Each digest identifies immutable content.
 Dev publication keeps its first publication time.
 An edge bundle uses a separate serving manifest.
@@ -60,14 +61,9 @@ Transaction destruction closes unfinished connections without waiting for networ
 Explicit commit and rollback calls remain asynchronous and return clean connections to the pool.
 The [host service rules](platform-services.md) govern imported authority, and [naming](naming.md) defines exported operation tokens.
 
-The receipt operation uses typed WIT calls between Acme and Receiving.
-Receiving and Acme each expose a typed purchase-order update interface in their own package.
-The application model generates these WIT contracts, Rust bindings, and typed validation.
-Receipt and update share generation for envelope bounds, correlation tests, exact integer encoding, and declared error details.
+The compiler uses the application model to generate WIT contracts, Rust bindings, and typed validation.
 Update inputs distinguish an omitted field, explicit null, and a value.
 The application still decides whether a field accepts null.
-Receiving permits `supplier_id`; Acme permits `acme_inspection_required` and `acme_quality_status`.
-Each update uses its existing SQL and permissions. Acme's update does not call Receiving's update.
 Every application operation exports typed `run`. The host converts HTTP JSON using that export's WIT type.
 Admission refuses resource handles in this operation boundary because those handles belong to one store.
 

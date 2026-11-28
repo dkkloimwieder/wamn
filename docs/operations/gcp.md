@@ -173,7 +173,6 @@ The teardown keeps these resources for later cloud integration. The owner makes 
   In `wamn-dev`, the registry is `us-central1-docker.pkg.dev/wamn-dev/wamn`.
   The separate `wamn-kind` repository expires tags after seven days for local test artifacts.
   The repositories were set up with immutable tags. Replacing a package tag requires a registry that permits tag updates.
-  The project document declares this repository. [Project document](../../deploy/gcp/project.k)
 - The buckets `wamn-dev-web`, `wamn-dev-backups` and `wamn-dev-labels`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
 - The Cloud DNS zone `wamn-dev` and its records. `project.k` declares the zone. OpenTofu does not own the records.
