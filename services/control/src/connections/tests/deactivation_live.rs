@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use crate::connections::{
+    administration::{Outcome, Request, configure, prepare_write},
+    credentials::{StoreVersion, WriteCredentials},
+    project::Administration,
+};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
-use wamn_connection::administration::{
-    ConnectionError, Outcome, Request, configure, prepare_write,
-};
-use wamn_connection::connection_credentials::{StoreVersion, WriteCredentials};
-use wamn_connection::project_connections::Administration;
+use wamn_connection::administration::ConnectionError;
 use wamn_identity_protocol::PlatformComponent;
 use wamn_kubernetes_client::kubernetes::CredentialSecret;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
@@ -327,5 +328,61 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     assert!(is_active(&mut project, plain_id).await?);
     let (generation, credential) = generations(&mut project, plain_id).await?.pop().unwrap();
     assert!(generation > 1 && credential.is_none());
+    Ok(())
+}
+
+async fn insert_file(tx: &mut sqlx::PgConnection, store: Uuid) -> sqlx::Result<()> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO platform.file(id,app,connection_id,name,media_type,size,sha256,blob_key)
+         VALUES ($1,'probe',$2,'file','text/plain',0,$3,$4)",
+    )
+    .bind(id)
+    .bind(store)
+    .bind(wamn_digest::bytes_sha256(b"").to_string())
+    .bind(format!("_wamn_files/live/{id}"))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn deactivated_store_refuses_new_files() -> anyhow::Result<()> {
+    let database = database::project().await?;
+    let mut project = database.admin().await?;
+    let mut system = database.admin().await?;
+    let mut tx = provisioning_transaction(&mut project).await?;
+    let store_id = sqlx::query_scalar(
+        "WITH store AS (
+             INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id)
+             VALUES ('files','gcs','none',uuidv7(),1,uuidv7()) RETURNING id
+         )
+         INSERT INTO platform.connection_generation(connection_id,generation,parameters)
+         SELECT id,1,$1 FROM store RETURNING connection_id",
+    )
+    .bind(json!({"provider":"gcs","container":"wamn-test","prefix":"files"}))
+    .fetch_one(&mut *tx)
+    .await?;
+    insert_file(&mut tx, store_id).await?;
+    tx.commit().await?;
+
+    command(
+        &mut project,
+        &mut system,
+        &Secrets::default(),
+        "connection.deactivate",
+        &json!({"project":"billing","env":"dev","name":"files"}),
+    )
+    .await?;
+
+    let mut tx = provisioning_transaction(&mut project).await?;
+    let error = insert_file(&mut tx, store_id).await.unwrap_err();
+    assert!(
+        error
+            .as_database_error()
+            .is_some_and(sqlx::error::DatabaseError::is_check_violation)
+    );
+    tx.rollback().await?;
     Ok(())
 }

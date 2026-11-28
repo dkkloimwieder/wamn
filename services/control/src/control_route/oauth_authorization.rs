@@ -11,9 +11,12 @@ use wamn_app::MAX_HOST_CALL_DURATION;
 use zeroize::Zeroizing;
 
 use super::oauth_authorization_store as store;
-use wamn_connection::connection_credentials::KubernetesStore;
+use crate::connections::{
+    credentials::KubernetesStore,
+    project::{ConnectionRow, record_refusal},
+};
 use wamn_connection::project_connections::{
-    ConnectionEvent, ConnectionRow, EventOutcome, EventType, OAUTH_LEASE_POLL_INTERVAL, OAuthLease,
+    ConnectionEvent, EventOutcome, EventType, OAUTH_LEASE_POLL_INTERVAL, OAuthLease,
     lock_active_generation,
 };
 use wamn_envelope::encryption::{Encrypted, Envelope};
@@ -210,9 +213,7 @@ impl Authorization {
         let code = match code {
             Ok(code) => code,
             Err(error) => {
-                event
-                    .record_refusal(&mut database, EventOutcome::Refused)
-                    .await;
+                record_refusal(&event, &mut database, EventOutcome::Refused).await;
                 return Err(error);
             }
         };
@@ -418,7 +419,7 @@ async fn record_callback_failure(
                 .await
                 .map_err(|error| failed("callback lease release failed", error))?;
         } else {
-            event.record_refusal(&mut database, outcome).await;
+            record_refusal(event, &mut database, outcome).await;
         }
         Ok::<_, Error>(())
     };

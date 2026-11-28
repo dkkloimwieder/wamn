@@ -1,8 +1,8 @@
 //! Project records keep their external system references.
 
+use crate::connections::{administration::configure, project::Administration};
 use serde_json::json;
 use sqlx::Connection as _;
-use wamn_connection::{administration::configure, project_connections::Administration};
 
 #[tokio::test]
 #[ignore = "requires: docker"]

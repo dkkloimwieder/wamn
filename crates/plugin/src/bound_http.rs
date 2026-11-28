@@ -420,4 +420,4 @@ fn wit_error(error: ConnectionError) -> http::ConnectionError {
 }
 
 #[cfg(test)]
-mod deactivation;
+mod inactive;

@@ -2,10 +2,10 @@
 
 use wamn_registry::connections::CredentialReference;
 
-use crate::connection_credentials::WriteCredentials;
+use super::credentials::WriteCredentials;
 
 /// Collect retired values without changing their immutable credential metadata.
-pub async fn collect(store: &dyn WriteCredentials, credentials: Vec<CredentialReference>) {
+pub(crate) async fn collect(store: &dyn WriteCredentials, credentials: Vec<CredentialReference>) {
     for credential in credentials {
         if let Err(error) = store
             .destroy(&credential.reference, &credential.version)

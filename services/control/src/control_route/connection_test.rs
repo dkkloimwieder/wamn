@@ -1,14 +1,17 @@
 //! Read-only candidate testing under the connection writer's authority.
 
+use serde_json::{Value, json};
 use std::time::Duration;
+use wamn_connection::administration::validates;
+use wamn_identity_protocol::PrincipalId;
 use wamn_routes::HostAttachment;
 use wamn_routes::host_wire::ConnectionTest;
 
-use serde_json::{Value, json};
-use wamn_connection::administration;
-use wamn_connection::connection_credentials::KubernetesStore;
-use wamn_connection::project_connections::{Administration, required_connection_version};
-use wamn_identity_protocol::PrincipalId;
+use crate::connections::{
+    administration,
+    credentials::KubernetesStore,
+    project::{Administration, required_connection_version},
+};
 
 use super::{ControlRoutes, ProjectTarget, Refusal, parse};
 
@@ -178,7 +181,7 @@ impl ControlRoutes<'_> {
         };
         if let Some(value) = &credential {
             let value: Value = serde_json::from_str(value).map_err(|_| invalid("credential"))?;
-            if auth == "none" || !administration::validates(&value, &context["credential_schema"]) {
+            if auth == "none" || !validates(&value, &context["credential_schema"]) {
                 return Err(invalid("credential"));
             }
         } else if auth != "none" {

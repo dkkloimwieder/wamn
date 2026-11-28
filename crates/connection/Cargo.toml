@@ -1,6 +1,6 @@
 [package]
 name = "wamn-connection"
-description = "Connection facts, credentials, invocation context, and administration."
+description = "Connection facts, credentials, and invocation context."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,9 +25,6 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 wamn-authority = { workspace = true }
 wamn-digest.workspace = true
 wamn-registry = { workspace = true }
-
-[dev-dependencies]
-wamn-test-infrastructure.workspace = true
 
 [lints]
 workspace = true
