@@ -228,7 +228,7 @@ Expose generated `inventory.get` and `inventory.query` as deliberate primitive r
 
 **Result shapes** (`authored_wit.rs::read_result`):
 
-- A list read has a `row` type, and its result record holds exactly one field: `rows`. Paging is a `cursor` field on each row and an `after-cursor` input, as `receiving.load_purchase_order_history` does. Stable keyset paging, not offset.
+- A list read has a `row` type, and its result record holds exactly one field: `rows`. Paging is a `cursor` field on each row and an `after-cursor` input. Stable keyset paging, not offset.
 - `inventory.trace` returns one record with no `row` type: its identities, effects and edges as nested lists, and the `truncated` flag. Three nested lists in one result are not used on main yet; verify in A6.
 - Transaction detail bounds follow the write command's line limit.
 
@@ -282,7 +282,7 @@ The post-install script calls the create routes over HTTP with an access token, 
 
 ## 7. Acceptance tests
 
-**How the command rules are tested is deferred by the owner.** The fact to decide on: `tests/receiving-tests` runs the application's SQL files against PostgreSQL and does not run the component; a rule written in guest code runs only in a deployed host, and the host runs only on Kubernetes. The list below states what must hold, not the test level.
+**How the command rules are tested is deferred by the owner.** The fact to decide on: the former `tests/receiving-tests` ran an application's SQL files against PostgreSQL and did not run the component; a rule written in guest code runs only in a deployed host, and the host runs only on Kubernetes. The list below states what must hold, not the test level.
 
 1. Multiline open records distinct generated identities, revision 1, one header and all effects; invalidity on any line rolls back the posting. Exercise both `inventory` and `assembly` item types.
 2. Multiline adjust, move and status change post exactly one header per outer item, correct before/after states and effects, and reject invalid lines atomically. A mixed changed/no-op request returns only changed identities. All-no-op requests refuse without a header. An ineligible or stale no-op line refuses the entire request. Reject requests with more than one outer item.
@@ -360,14 +360,14 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 
 | Concern | Fact |
 |---|---|
-| Authoring | Custom input, result and errors are written in WIT; `wamn.k` holds metadata (`crates/codegen/kcl/manifest/manifest.k`, `apps/wamn_receiving/wamn.k`). |
+| Authoring | Custom input, result and errors are written in WIT; `wamn.k` holds metadata (`crates/codegen/kcl/manifest/manifest.k`, `apps/platform_fixture/wamn.k`). |
 | Operation names | A generated operation is `<model>.<action>` for `get`, `query`, `create`, `update`, `delete`. A custom operation may share a model's namespace (`widget.archive` in `apps/platform_fixture`). A repeated name refuses (`crates/package/src/manifest.rs::validate_operation_vocabulary`). |
 | Numbering | A numbered field is filled only by a generated insert; a command calls the sequence itself (`crates/codegen/src/generate/numbering.rs`). |
 | Record history | The application declares the stamp columns; the platform generates the stamp and log triggers into `apps/<app>/history/`, numbered after the application's migrations (`crates/codegen/src/history.rs::migrations`). |
 | Grants | The application login has full DML on every table of the schema by default (`crates/env/src/project_migration.rs`). Omitting an operation does not revoke database access. |
 | Column defaults | Admitted on main: `gen_random_uuid()`, `CURRENT_TIMESTAMP`, or a literal of the column's type (`crates/schema/src/ir.rs::postgres_default`). `uuidv7()` is added by §9.1b. |
 | Seed | No package seed mechanism. Migrations are plain SQL with no statement policy. |
-| Tests | `tests/receiving-tests` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised only by the journeys on kind (`tests/journeys`). |
+| Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised only by the journeys on kind (`tests/journeys`). |
 | Deployment | The CLI and `wamn dev` take the application source (`services/cli/src/app_verbs.rs`, `services/cli/src/dev/command.rs`). No application is selected by name. |
 | Build cost | The Dockerfile copies `apps/` into the native build stage, so any change under `apps/` re-runs that stage. |
 
@@ -382,4 +382,4 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 | Additional domains | Add the omitted catalog models and columns only as an actual application needs them. |
 | Retire old examples | Owner decision; do not remove other applications in this cut. |
 
-**Review notes:** v0.10 applies the owner rulings of 2026-11-27 and corrects v0.8 against main `03996f014`. Rulings: no schema cuts; uuid keys default to `uuidv7()`, on the platform's tables and existing applications as well; `row_version` on the four master models; one operation namespace with `inventory.open` and `inventory.status_change`; stamp columns keyed to `platform."user"`, audit tables not keyed; lookups and units seeded by the migration, facility, location, item and item revision created by tests or a post-install script; generated create and update on those four models; the `inventory_status.active` column keeps its name; the application starts after Epic 6; the test level is deferred. Corrections: no package seed mechanism exists; no manifest declaration of platform relations exists; `uuidv7()` is not an admitted column default on main; a generated update needs a revision field; `numeric` admits `NaN` and `Infinity`; list reads page by a cursor on each row; `tests/receiving-tests` does not run the component. Seed changes suggested elsewhere and not adopted (revision lifecycle vocabulary, additional location types, `on_hold`, effect-code renaming, KG) remain pending review. v0.11 adds the owner rulings of 2026-11-27 on the inventory status attributes (§2.2, §3, §7, §9.2) and names the containment overlay spec (§10).
+**Review notes:** v0.10 applies the owner rulings of 2026-11-27 and corrects v0.8 against main `03996f014`. Rulings: no schema cuts; uuid keys default to `uuidv7()`, on the platform's tables and existing applications as well; `row_version` on the four master models; one operation namespace with `inventory.open` and `inventory.status_change`; stamp columns keyed to `platform."user"`, audit tables not keyed; lookups and units seeded by the migration, facility, location, item and item revision created by tests or a post-install script; generated create and update on those four models; the `inventory_status.active` column keeps its name; the application starts after Epic 6; the test level is deferred. Corrections: no package seed mechanism exists; no manifest declaration of platform relations exists; `uuidv7()` is not an admitted column default on main; a generated update needs a revision field; `numeric` admits `NaN` and `Infinity`; list reads page by a cursor on each row; the former `tests/receiving-tests` did not run the component. Seed changes suggested elsewhere and not adopted (revision lifecycle vocabulary, additional location types, `on_hold`, effect-code renaming, KG) remain pending review. v0.11 adds the owner rulings of 2026-11-27 on the inventory status attributes (§2.2, §3, §7, §9.2) and names the containment overlay spec (§10).

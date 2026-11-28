@@ -21,8 +21,9 @@ Component facts carry these types. Their JSON fields stay strings.
 
 ## Grouping and publication
 
-`wamn-release` uses `wamn-engine` to inspect component bytes during admission.
-It checks the bytes against package contracts and publishes the package closure through `wamn-oci`.
+Component byte admission lives in [`wamn-component-admission`](../../crates/component-admission/).
+The crate uses `wamn-engine` and `wash-runtime` to inspect the bytes.
+`wamn-release` checks package contracts and component declarations. It publishes the package closure through `wamn-oci`.
 A package tag points to the latest published digest. Each digest identifies immutable content.
 Dev publication keeps its first publication time.
 An edge bundle uses a separate serving manifest.

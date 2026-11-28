@@ -1,7 +1,7 @@
 # WAMN — Inventory containment overlay
 
 **Status:** DRAFT v0.1 · 2026-11-27  
-**Base:** package `wamn_inventory`, spec [inventory-app](inventory-app.md) v0.11.  
+**Base:** package `wamn_inventory`, spec [inventory-app](inv-app.md) v0.11.  
 **Platform baseline:** wamn `main` at `03996f014`, read 2026-11-27. No builds or tests were run.  
 **Schedule:** not scheduled. It needs the inventory app and the platform change in §4 first.  
 **Intent:** The overlay follow-up of the example application. The overlay and its base make a new application, and this document is its spec. The base application and its spec do not change for the overlay.
@@ -101,5 +101,5 @@ The owner ruled on 2026-11-27 that an overlay's route replaces the same path of 
 | Same operation name | An overlay operation that bears a base operation's name imports that base operation to call it (`crates/codegen/src/generate/component.rs::emit_package_world`). No application on main does this yet. |
 | Writing a base column | The build checks that the columns in a command's SQL exist. It does not check which package owns them (`crates/codegen/src/generate/validation.rs`). The overlay's SQL can set `inventory.status_id`. |
 | Sequence | Two packages of one application that declare one sequence name with one pattern share one counter (`crates/env/src/env/stage/plan.rs::sequence_defaults`). The overlay declares `inv_trx` with the base's pattern. |
-| Rows in base lookups | Migrations are plain SQL with no statement policy. Base and overlay migrations run as one login: the migration of `apps/client_acme_receiving` alters a base table, which only the table owner can do. Inference: the overlay's inserts into base lookups work. No migration on main inserts a row yet. |
+| Rows in base lookups | Migrations are plain SQL with no statement policy. Base and overlay migrations run as one login: the migration of `apps/platform_fixture_overlay` alters a base table, which only the table owner can do. Inference: the overlay's inserts into base lookups work. No migration on main inserts a row yet. |
 | Column named `move` | Generated Rust spells a keyword with a trailing underscore: `move_` (`crates/package/src/manifest.rs::rust_identifier`). |

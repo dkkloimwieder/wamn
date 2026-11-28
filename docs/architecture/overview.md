@@ -35,7 +35,8 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/scalar` | `wamn-scalar`: scalar formats and SQL value types |
 | `crates/number-pattern` | `wamn-number-pattern`: document number pattern parsing |
 | `crates/registry` | `wamn-registry`: hierarchy coordinates, resource names, and registry values |
-| `crates/release` | `wamn-release`: release plans, component admission, publication contracts, and web artifact uploads |
+| `crates/release` | `wamn-release`: release plans, package and component declaration checks, publication contracts, and web artifact uploads |
+| `crates/component-admission` | `wamn-component-admission`: admission of component bytes |
 | `crates/oci` | `wamn-oci`: registry transport, artifact reads, and registry credentials |
 | `crates/env` | `wamn-env` owns environment lifecycle, application chart values, package apply, retention, and CDC reader lifecycle and recovery |
 | `crates/platform-install` | `wamn-platform-install`: chart installation and system and org database bootstrap |
