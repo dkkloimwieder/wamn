@@ -614,6 +614,68 @@ async fn command_status(
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let org = "connection-lock".parse::<OrgId>()?;
+    let (database, control_url, principal) = activity_test_org(&postgres, &org).await?;
+    let mut worker = wamn_postgres::connect(database.as_str()).await?;
+    let mut seed =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut worker).await?;
+    sqlx::query("INSERT INTO registry.project (org, id) VALUES ($1, 'alpha')")
+        .bind(org.as_str())
+        .execute(&mut *seed)
+        .await?;
+    sqlx::query("SELECT registry.provision_env($1, 'dev')")
+        .bind(org.as_str())
+        .execute(&mut *seed)
+        .await?;
+    sqlx::query(
+        "INSERT INTO registry.project_env (org, project, env, secret_name, instance_suffix)
+         VALUES ($1, 'alpha', 'dev', 'fixture-only', 'a1b2c3d4')",
+    )
+    .bind(org.as_str())
+    .execute(&mut *seed)
+    .await?;
+    sqlx::query("UPDATE registry.meta SET platform_domain = 'example.invalid'")
+        .execute(&mut *seed)
+        .await?;
+    seed.commit().await?;
+
+    let (authenticator, tokens) = control_sessions(&mut worker, &org, &[principal]).await?;
+    let [project, _] = mirror_databases(&postgres, principal).await?;
+    let target = Triple::new(org.clone(), "dev".parse()?, "alpha".parse()?);
+    let held: bool = sqlx::query_scalar(wamn_postgres::ENV_LOCK_SQL)
+        .bind(target.org.as_str())
+        .bind(target.env.as_str())
+        .fetch_one(&mut worker)
+        .await?;
+    anyhow::ensure!(
+        held,
+        "the fixture worker could not acquire the environment lock"
+    );
+    let (address, _server) = serve_control_http_with_projects(
+        control_url,
+        org,
+        authenticator,
+        HashMap::from([(target, project)]),
+    )
+    .await?;
+    let route = "POST /wamn_control/connection/write";
+    let input = r#"[{"request_id":"connection-lock","value":{
+        "project":"alpha","env":"dev","name":"upstream","integration_type":"http","auth_type":"none",
+        "parameters":{"primary-authority":"api.example.invalid","tls-verification":"verify-authority"}
+    }}]"#;
+    let (_, refused) = request(address, &tokens[0], route, input).await?;
+    assert_eq!(refused[0]["error"]["code"], "deployment_in_progress");
+
+    wamn_postgres::advisory_lock::unlock_all_advisory_locks(&mut worker).await?;
+    let (_, retried) = request(address, &tokens[0], route, input).await?;
+    assert_ne!(retried[0]["error"]["code"], "deployment_in_progress");
+    Ok(())
+}
+
 async fn assert_mirrors(
     databases: &mut [sqlx::PgConnection; 2],
     expected: [bool; 2],

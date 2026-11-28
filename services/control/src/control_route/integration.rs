@@ -44,11 +44,8 @@ impl ControlRoutes<'_> {
             return self.connection_test(attachment, caller, payload).await;
         }
         let mut writer = self.writer.lock().await?;
-        let result = self
-            .integration_administration_in(&mut writer, attachment, caller, payload)
-            .await;
-        wamn_postgres::advisory_lock::unlock_all_advisory_locks(&mut writer).await?;
-        result
+        self.integration_administration_in(&mut writer, attachment, caller, payload)
+            .await
     }
 
     async fn integration_administration_in(
@@ -84,8 +81,11 @@ impl ControlRoutes<'_> {
             detail: json!({"field":"env"}),
         })?;
         if !attachment.route.type_.is_read() {
-            let held =
-                wamn_postgres::advisory_lock::try_env_lock(&mut authorized, self.org, env).await?;
+            let held: bool = sqlx::query_scalar(wamn_postgres::ENV_TRANSACTION_LOCK_SQL)
+                .bind(self.org.as_str())
+                .bind(env.as_str())
+                .fetch_one(&mut *authorized)
+                .await?;
             if !held {
                 return Err(Refusal::Declared {
                     code: "deployment_in_progress",
