@@ -59,7 +59,7 @@ const SELECT_PROJECT_ROLES_SQL: &str = "SELECT role FROM identity.project_role \
 const GRANT_PROJECT_ENV_MEMBERSHIP_SQL: &str = "INSERT INTO identity.project_env_membership \
     (principal_id, org, project, env) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
-const SELECT_PROJECT_ENV_MEMBERSHIP_SQL: &str = "SELECT identity.has_project_access($1,$2,$4,$3)";
+
 const REVOKE_PROJECT_ENV_MEMBERSHIP_SQL: &str = "DELETE FROM identity.project_env_membership \
     WHERE principal_id = $1 AND org = $2 AND project = $3 AND env = $4";
 /// Create a passwordless user principal for an externally authenticated
@@ -170,19 +170,6 @@ pub async fn disable_principal(
     decode_principal(&row)
 }
 
-/// Assign one opaque role slug to a principal in a registered project.
-pub async fn assign_project_role(
-    client: &mut sqlx::PgConnection,
-    principal_id: &PrincipalId,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-    role: &str,
-) -> Result<(), IdentityError> {
-    org::active_member(client, principal_id, org).await?;
-    let role = role.parse::<RoleName>()?.to_string();
-    write_project_role(client, principal_id, org, project, &role).await
-}
-
 async fn write_project_role(
     client: &mut sqlx::PgConnection,
     principal_id: &PrincipalId,
@@ -254,27 +241,6 @@ pub async fn grant_project_env_membership(
     Ok(())
 }
 
-/// Read effective access to one project environment through membership or administration.
-/// An inactive org or project confers no access.
-pub async fn has_project_env_membership(
-    client: &mut sqlx::PgConnection,
-    principal_id: &PrincipalId,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-    env: &wamn_registry::EnvName,
-) -> Result<bool, IdentityError> {
-    sqlx::query(SELECT_PROJECT_ENV_MEMBERSHIP_SQL)
-        .bind(Uuid::from(*principal_id))
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .bind(env.as_str())
-        .fetch_one(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?
-        .try_get(0)
-        .map_err(|error| database_error(&error))
-}
-
 /// Revoke membership, returning whether an explicit grant was removed.
 pub async fn revoke_project_env_membership(
     client: &mut sqlx::PgConnection,
@@ -307,3 +273,8 @@ fn decode_principal(row: &Row) -> Result<Principal, IdentityError> {
     let active: bool = row.try_get(4).map_err(|error| database_error(&error))?;
     Principal::from_storage(id, &type_, subject, display_name, active)
 }
+
+#[cfg(test)]
+mod password_live;
+#[cfg(test)]
+mod password_login_live;

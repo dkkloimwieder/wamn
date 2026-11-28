@@ -7128,7 +7128,6 @@ dependencies = [
  "wamn-engine",
  "wamn-gcp-metadata",
  "wamn-oci-reference",
- "wamn-package",
  "wamn-registry",
  "wamn-test-infrastructure",
  "wash-runtime",

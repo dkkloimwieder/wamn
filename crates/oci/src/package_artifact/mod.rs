@@ -19,8 +19,6 @@ pub mod integration;
 pub mod registry_credentials;
 mod registry_pull;
 mod registry_source;
-#[cfg(test)]
-mod registry_transport;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -131,35 +129,6 @@ pub struct PackageRegistry {
     pub insecure_registry: bool,
     /// PEM CA bundles trusted for the registry.
     pub oci_ca_paths: Vec<PathBuf>,
-}
-
-/// The refusal of a package whose tag `<package_id>-<version>` the registry
-/// does not hold: it is unknown, or `push-package` never pushed it. Callers
-/// find it in the error chain to refuse with a typed answer instead of an
-/// internal error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoPackageArtifact {
-    pub package_id: wamn_package::PackageName,
-    pub version: wamn_package::package_version::PackageVersion,
-}
-
-impl std::fmt::Display for NoPackageArtifact {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "package {}@{} has no package artifact in the registry; run push-package",
-            self.package_id, self.version
-        )
-    }
-}
-
-impl std::error::Error for NoPackageArtifact {}
-
-impl NoPackageArtifact {
-    /// The refusal in the chain of `error`, if the chain holds one.
-    pub fn find(error: &anyhow::Error) -> Option<&Self> {
-        error.chain().find_map(|cause| cause.downcast_ref::<Self>())
-    }
 }
 
 /// One layer of a package artifact.
@@ -559,34 +528,6 @@ impl Repository {
     }
 }
 
-/// The manifest digest and the layers of the package artifact under the tag
-/// `<package_id>-<version>`.
-///
-/// # Errors
-///
-/// [`NoPackageArtifact`] when the registry holds no such tag, or an error when
-/// the artifact cannot be pulled.
-pub async fn pull_package(
-    registry: &PackageRegistry,
-    package_id: &wamn_package::PackageName,
-    version: &wamn_package::package_version::PackageVersion,
-) -> anyhow::Result<(wamn_digest::Digest, Vec<PackedLayer>)> {
-    Repository::open(
-        registry,
-        &format!("{package_id}-{version}").parse::<OciTag>()?,
-    )?
-    .pull()
-    .await?
-    .map(|package| (package.digest, package.layers))
-    .ok_or_else(|| {
-        NoPackageArtifact {
-            package_id: package_id.to_owned(),
-            version: version.clone(),
-        }
-        .into()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,17 +552,5 @@ mod tests {
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
         std::fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn the_refusal_is_found_through_context() {
-        let error = anyhow::Error::new(NoPackageArtifact {
-            package_id: "orders".parse().unwrap(),
-            version: "1.0.0".parse().unwrap(),
-        })
-        .context("open the package");
-        let found = NoPackageArtifact::find(&error).expect("the refusal is in the chain");
-        assert_eq!(found.package_id, "orders".parse().unwrap());
-        assert!(NoPackageArtifact::find(&anyhow::anyhow!("other")).is_none());
     }
 }

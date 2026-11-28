@@ -1,7 +1,5 @@
 //! Projects declared field presence, null values and nested shapes.
 
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -371,89 +369,6 @@ pub fn leaf_fields(fields: &[FieldIr]) -> Vec<&FieldIr> {
             }
         })
         .collect()
-}
-
-/// One typed error case.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ErrorCaseIr {
-    /// The wire literal a client branches on.
-    pub literal: String,
-    /// Declared origins of this outcome, including ambiguous infrastructure failures.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<String>,
-    /// Detail members always present.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detail_required: Vec<String>,
-    /// Detail members that may be present.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detail_optional: Vec<String>,
-    /// Authored text a screen shows in place of the code's words.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-pub fn errors_of(errors: Option<&Value>) -> Vec<ErrorCaseIr> {
-    let mut cases: Vec<ErrorCaseIr> = errors
-        .and_then(|errors| errors.get("cases"))
-        .and_then(Value::as_array)
-        .map_or_default(|cases| {
-            cases
-                .iter()
-                .filter_map(|case| {
-                    let detail = case.get("detail");
-                    Some(ErrorCaseIr {
-                        literal: case.get("literal")?.as_str()?.to_owned(),
-                        sources: case.get("from").and_then(Value::as_str).map_or_else(
-                            || string_list(case.get("from")),
-                            |source| vec![source.to_owned()],
-                        ),
-                        detail_required: string_list(detail.and_then(|d| d.get("required"))),
-                        detail_optional: string_list(detail.and_then(|d| d.get("optional"))),
-                        text: case.get("text").and_then(Value::as_str).map(str::to_owned),
-                    })
-                })
-                .collect()
-        });
-    cases.sort_by(|left, right| left.literal.cmp(&right.literal));
-    // One literal can name several constraints, and only some of them name a
-    // field. A key every case requires stays required, and a key that some
-    // case states is optional, so the order of the cases changes nothing.
-    cases.dedup_by(|case, kept| {
-        if case.literal != kept.literal {
-            return false;
-        }
-        let stated = [
-            &kept.detail_required,
-            &kept.detail_optional,
-            &case.detail_required,
-            &case.detail_optional,
-        ]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-        kept.detail_required
-            .retain(|key| case.detail_required.contains(key));
-        kept.detail_optional = stated
-            .into_iter()
-            .filter(|key| !kept.detail_required.contains(key))
-            .collect();
-        true
-    });
-    cases
-}
-
-fn string_list(value: Option<&Value>) -> Vec<String> {
-    let mut list: Vec<String> = value.and_then(Value::as_array).map_or_default(|values| {
-        values
-            .iter()
-            .filter_map(|entry| entry.as_str().map(str::to_owned))
-            .collect()
-    });
-    list.sort();
-    list.dedup();
-    list
 }
 
 #[cfg(test)]

@@ -25,9 +25,4 @@ impl TerminalizeResult {
             _ => None,
         }
     }
-
-    /// `FenceLost` is absolute: callers must stop without another store access.
-    pub fn permits_access(self) -> bool {
-        self != TerminalizeResult::FenceLost
-    }
 }

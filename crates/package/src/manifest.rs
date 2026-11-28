@@ -584,13 +584,6 @@ pub enum StaticSqlFetch {
 }
 
 impl<D> PackageManifest<D> {
-    /// Captured entities paired with the package that owns each relation.
-    pub fn entity_pairs(&self) -> impl Iterator<Item = (&crate::PackageName, &str)> {
-        self.models
-            .iter()
-            .map(|(entity, model)| (&model.owner, entity.as_str()))
-    }
-
     /// The local names of the operations whose request element transaction the host
     /// begins: generated writes, commands with explicit transactions, and SQL event handlers.
     pub fn host_transaction_operations(&self) -> Result<BTreeSet<LocalOperation>, ManifestError> {
@@ -779,20 +772,6 @@ impl<D> PackageManifest<D> {
         Ok(())
     }
 
-    /// Package-local operation identities, without repeating document checks.
-    pub fn operation_identities(&self) -> Result<BTreeSet<LocalOperation>, ManifestError> {
-        self.models
-            .iter()
-            .flat_map(|(name, model)| {
-                model.operations.keys().map(move |action| {
-                    LocalOperation::try_from(format!("{name}.{}", action.as_str()))
-                })
-            })
-            .chain(self.custom_operations.keys().cloned().map(Ok))
-            .collect::<Result<_, _>>()
-            .map_err(ManifestError::from)
-    }
-
     /// Resolve the host connections declared by one component.
     pub fn component_connections(
         &self,
@@ -855,18 +834,6 @@ impl<D> PackageManifest<D> {
                 operation.statements.is_empty()
                     && operation.idempotent_by == Some(CommandIdempotence::Stateless)
             })
-    }
-
-    /// Whether the package owns no table: it declares no SQL, or every model
-    /// it declares belongs to another package and it has no internal
-    /// relation. Such a package has no migration.
-    pub fn owns_no_table(&self) -> bool {
-        self.declares_no_sql()
-            || (self.internal_relations.is_empty()
-                && self
-                    .models
-                    .values()
-                    .all(|model| model.owner != self.package.id))
     }
 }
 
@@ -2206,71 +2173,7 @@ pub fn canonical_operation_identity(
         .map_err(|error| ManifestError::new(ManifestErrorType::InvalidIdentity, error.to_string()))
 }
 
-/// Construct the native extern-name prefix owned by one package.
-pub fn canonical_operation_prefix(package: &PackageIdentity) -> Result<String, ManifestError> {
-    Ok(format!("{}:", package.id.as_str().replace('_', "-")))
-}
-
 pub use crate::sealed_operation_reference;
-
-/// Resolve an authored operation reference, `<package>:<interface>/<operation>`,
-/// to its sealed operation id.
-///
-/// The version comes from `package.version` for an operation of the package,
-/// and from the base's entry in `base_dependencies` for an operation of a base.
-/// `wamn.json` is the one place the version is authored, so a reference that
-/// carries one refuses.
-pub fn resolve_operation_reference(
-    owners: &OperationOwners,
-    reference: &str,
-) -> Result<crate::registered_operation::RegisteredOperation, ManifestError> {
-    let refuse = |reason: &str| {
-        ManifestError::new(
-            ManifestErrorType::InvalidIdentity,
-            format!("operation reference {reference:?} {reason}"),
-        )
-    };
-    if reference.contains('@') {
-        return Err(refuse(
-            "must not carry a version; the version is authored once, as package.version in wamn.json",
-        ));
-    }
-    let (prefix, path) = reference
-        .split_once(':')
-        .ok_or_else(|| refuse("must be <package>:<interface>/<operation>"))?;
-    let (interface, operation) = path
-        .split_once('/')
-        .ok_or_else(|| refuse("must be <package>:<interface>/<operation>"))?;
-    let owner = std::iter::once((&owners.package.id, &owners.package.version))
-        .chain(
-            owners
-                .base_dependencies
-                .values()
-                .map(|base| (&base.package, &base.version)),
-        )
-        .find(|(package, _)| package.as_str().replace('_', "-") == prefix)
-        .ok_or_else(|| refuse("names neither this package nor one of its base_dependencies"))?;
-    let package = PackageIdentity {
-        id: owner.0.clone(),
-        version: owner.1.clone(),
-    };
-    let local = format!(
-        "{}.{}",
-        interface.replace('-', "_"),
-        operation.replace('-', "_")
-    );
-    let sealed = canonical_operation_identity(
-        &package,
-        &local
-            .parse()
-            .map_err(|_| refuse("must be <package>:<interface>/<operation>"))?,
-    )
-    .map_err(|_| refuse("must be <package>:<interface>/<operation>"))?;
-    if sealed.as_str() != format!("{reference}@{}", package.version) {
-        return Err(refuse("must be <package>:<interface>/<operation>"));
-    }
-    Ok(sealed)
-}
 
 fn validate_base_dependencies(manifest: &PackageManifest<impl Sized>) -> Result<(), ManifestError> {
     let mut packages = BTreeSet::new();
@@ -2480,16 +2383,6 @@ impl OperationOwners {
                 source,
             )
         })
-    }
-}
-
-impl<D> PackageManifest<D> {
-    /// The owners of the operation references of this package.
-    pub fn operation_owners(&self) -> OperationOwners {
-        OperationOwners {
-            package: self.package.clone(),
-            base_dependencies: self.base_dependencies.clone(),
-        }
     }
 }
 

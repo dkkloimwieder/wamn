@@ -480,6 +480,7 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Result<()> {
+    use wamn_identity::authentication_event::{ClientAddress, Event, EventType};
     use wamn_identity::identity::{issuer::Issuer, password};
     use wamn_identity::password::{Password, password_work};
     use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure};
@@ -501,20 +502,24 @@ async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Res
     };
     let provisioning = wamn_identity_protocol::PlatformComponent::Provisioning.principal_id();
     let invitation = password::issue_invitation(&mut admin, &provisioning, &principal).await?;
-    password::enroll_password(
-        &mut admin,
-        &work,
-        &principal,
-        invitation.secret(),
-        passphrase(),
-    )
-    .await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(grant_identity_issuer_surface_sql()))
         .execute(&mut admin)
         .await?;
     let mut issuer = wamn_postgres::connect(database.as_str()).await?;
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut issuer)
+        .await?;
+    Issuer(&mut issuer)
+        .enroll(
+            &work,
+            &principal,
+            invitation.secret(),
+            passphrase(),
+            &mut Event::new(
+                EventType::PasswordEnroll,
+                ClientAddress::Socket("192.0.2.12".parse()?),
+            ),
+        )
         .await?;
     let envelope = control_session_envelope()?;
     let audience = wamn_registry::name::org_audience(&org);

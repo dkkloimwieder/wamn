@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use wamn_codegen::package_manifest_path;
-use wamn_package::manifest::{OperationOwners, resolve_operation_reference};
+use wamn_package::manifest::OperationOwners;
 
 /// The manifest of one repository package, by its package id.
 fn owners(package_id: &wamn_package::PackageName) -> OperationOwners {
@@ -28,19 +28,20 @@ fn owners(package_id: &wamn_package::PackageName) -> OperationOwners {
 ///
 /// When the reference names no repository package, or does not resolve.
 pub fn sealed(reference: &str) -> wamn_package::registered_operation::RegisteredOperation {
-    let (prefix, _) = reference
+    let (prefix, path) = reference
         .split_once(':')
         .unwrap_or_else(|| panic!("{reference:?} is not an operation reference"));
-    resolve_operation_reference(
-        &owners(
-            &prefix
-                .replace('-', "_")
-                .parse()
-                .expect("valid operation package name"),
-        ),
-        reference,
-    )
-    .unwrap_or_else(|error| panic!("resolve {reference:?}: {error}"))
+    let package = prefix
+        .replace('-', "_")
+        .parse()
+        .expect("valid package name");
+    let local = path
+        .replace('-', "_")
+        .replace('/', ".")
+        .parse()
+        .expect("valid local operation");
+    wamn_package::operation_token(&package, &package_version(&package), &local)
+        .unwrap_or_else(|error| panic!("seal {reference:?}: {error}"))
 }
 
 /// The version of one repository package, from its `wamn.json`.

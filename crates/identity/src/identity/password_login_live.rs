@@ -1,10 +1,10 @@
 //! Renewal storage, revocation races and the targeted issuer on real PostgreSQL.
 
+use crate::identity::password_login as login;
+use crate::identity::{create_user, disable_principal};
+use crate::password_login::Renewal;
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
-use wamn_identity::identity::password_login as login;
-use wamn_identity::identity::{create_user, disable_principal};
-use wamn_identity::password_login::Renewal;
 use wamn_identity_protocol::PrincipalId;
 use wamn_platform_install::identity_role::grant_identity_issuer_surface_sql;
 
@@ -57,20 +57,20 @@ async fn rotate(client: &mut Client, secret: &str) -> Option<Renewal> {
     )
     .await
     .unwrap();
-    let result = login::rotate_login(&mut tx, ISSUER, AUDIENCE, secret)
+    let result = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, secret)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    result
+    result.ok()
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
+    use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
+    use crate::identity::{issuer::Issuer, org, session_keys};
+    use crate::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction};
     use std::io::Write as _;
-    use wamn_identity::authentication_event::{ClientAddress, Event, EventType, Outcome};
-    use wamn_identity::identity::{issuer::Issuer, org, session_keys};
-    use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction};
 
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -147,16 +147,16 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     .await
     .unwrap();
     assert!(
-        login::rotate_login(&mut tx, "https://other.invalid", AUDIENCE, first.secret())
+        login::rotate_login_decision(&mut tx, "https://other.invalid", AUDIENCE, first.secret())
             .await
             .unwrap()
-            .is_none()
+            .is_err()
     );
     assert!(
-        login::rotate_login(&mut tx, ISSUER, "other-instance", first.secret())
+        login::rotate_login_decision(&mut tx, ISSUER, "other-instance", first.secret())
             .await
             .unwrap()
-            .is_none()
+            .is_err()
     );
     tx.commit().await.unwrap();
     let mut tx = common::transaction(
@@ -166,7 +166,7 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     )
     .await
     .unwrap();
-    let rolled_back = login::rotate_login(&mut tx, ISSUER, AUDIENCE, first.secret())
+    let rolled_back = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, first.secret())
         .await
         .unwrap()
         .unwrap();
@@ -374,7 +374,7 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
     let user = user(&mut first).await;
     let issued = create(&mut first, &user).await;
     let mut tx = first.begin().await.unwrap();
-    let replacement = login::rotate_login(&mut tx, ISSUER, AUDIENCE, issued.secret())
+    let replacement = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, issued.secret())
         .await
         .unwrap()
         .unwrap();
@@ -397,7 +397,7 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
         .unwrap()
         .get(0);
     let mut tx = first.begin().await.unwrap();
-    let replacement = login::rotate_login(&mut tx, ISSUER, AUDIENCE, issued.secret())
+    let replacement = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, issued.secret())
         .await
         .unwrap()
         .unwrap();

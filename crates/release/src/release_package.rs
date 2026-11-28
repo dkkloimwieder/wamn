@@ -27,9 +27,8 @@ use wamn_component_policy::ComponentAdmissionEngine;
 use wamn_digest::bytes_sha256;
 use wamn_oci::package_artifact::{CREATED_ANNOTATION, PulledPackage, Repository, is_dev_tag};
 use wamn_oci::package_artifact::{
-    EMPTY_CONFIG, NoPackageArtifact, PACKAGE_ARTIFACT_TYPE, PACKAGE_MANIFEST_MEDIA_TYPE,
-    PACKAGE_TAR_MEDIA_TYPE, PackageRegistry, PackedLayer, artifact_layer, encode_artifact_manifest,
-    wasm_layer_matches,
+    EMPTY_CONFIG, PACKAGE_ARTIFACT_TYPE, PACKAGE_MANIFEST_MEDIA_TYPE, PACKAGE_TAR_MEDIA_TYPE,
+    PackageRegistry, PackedLayer, artifact_layer, encode_artifact_manifest, wasm_layer_matches,
 };
 
 const TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
@@ -684,29 +683,6 @@ impl Drop for OpenedPackage {
 
 static UNPACK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Open the package artifact of `package_id@version` from the registry.
-///
-/// # Errors
-///
-/// [`NoPackageArtifact`] when the registry holds no artifact for the package,
-/// or an error when the artifact cannot be fetched or does not unpack to its
-/// digest.
-pub async fn open_package(
-    registry: &PackageRegistry,
-    package_id: &wamn_package::PackageName,
-    version: &wamn_package::package_version::PackageVersion,
-) -> anyhow::Result<OpenedPackage> {
-    let tag = format!("{package_id}-{version}").parse::<OciTag>()?;
-    let pulled = Repository::open(registry, &tag)?
-        .pull()
-        .await?
-        .ok_or_else(|| NoPackageArtifact {
-            package_id: package_id.to_owned(),
-            version: version.clone(),
-        })?;
-    unpack_artifact(&tag, &pulled)
-}
-
 /// Open published package bytes by digest, independently of mutable tags.
 pub async fn open_package_digest(
     registry: &PackageRegistry,
@@ -871,15 +847,8 @@ mod tests {
             insecure_registry: true,
             oci_ca_paths: Vec::new(),
         };
-        let opened = open_package(&registry, &"orders".parse().unwrap(), &version.parse()?).await?;
-        assert_eq!(
-            (pack_package(opened.root())?.digest.to_string())
-                .parse::<wamn_digest::Digest>()
-                .unwrap(),
-            (packed.digest.to_string())
-                .parse::<wamn_digest::Digest>()
-                .unwrap()
-        );
+        let (opened, _) = open_package_digest(&registry, &packed.digest).await?;
+        assert_eq!(pack_package(opened.root())?.digest, packed.digest);
         Ok(())
     }
 

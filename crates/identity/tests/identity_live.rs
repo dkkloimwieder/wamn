@@ -4,8 +4,8 @@ use sqlx::Row as _;
 
 use wamn_authentication::identity_error::IdentityErrorType;
 use wamn_identity::identity::{
-    assign_project_role, create_user, disable_principal, grant_project_env_membership,
-    has_project_env_membership, project_roles, resolve_principal, revoke_project_env_membership,
+    create_user, disable_principal, grant_project_env_membership, org, resolve_principal,
+    revoke_project_env_membership,
 };
 use wamn_identity::principal::{Principal, PrincipalStatus, PrincipalType};
 use wamn_identity_protocol::PrincipalId;
@@ -54,13 +54,11 @@ async fn platform_identity_round_trip_on_postgres() {
     )
     .await
     .expect("create user principal");
-    wamn_identity::identity::org::activate_org_membership(
-        &mut client,
-        user.id(),
-        &"demo".parse().unwrap(),
-    )
-    .await
-    .expect("active org membership fixture");
+    let org = "demo".parse().unwrap();
+    let project = "widgets".parse().unwrap();
+    org::activate_org_membership(&mut client, user.id(), &org)
+        .await
+        .expect("active org membership fixture");
     assert_eq!(user.principal_type(), PrincipalType::User);
     assert_eq!(user.subject(), "author@example.com");
     assert_eq!(user.status(), PrincipalStatus::Active);
@@ -77,61 +75,27 @@ async fn platform_identity_round_trip_on_postgres() {
 
     one_address_admits_one_user(&mut client).await;
 
-    assign_project_role(
-        &mut client,
-        user.id(),
-        &"demo".parse().unwrap(),
-        &"widgets".parse().unwrap(),
-        "project-author",
+    org::grant_project_admin(&mut client, user.id(), &org, &project)
+        .await
+        .expect("grant project administration");
+    let stamped: bool = sqlx::query_scalar(
+        "SELECT p.created_by = $2 AND p.updated_by = $2
+             AND r.created_by = $2 AND r.updated_by = $2
+         FROM identity.principal p JOIN identity.project_role r ON r.principal_id = p.id
+         WHERE p.id = $1",
     )
-    .await
-    .expect("assign author role");
-    assign_project_role(
-        &mut client,
-        user.id(),
-        &"demo".parse().unwrap(),
-        &"widgets".parse().unwrap(),
-        "project-promoter",
-    )
-    .await
-    .expect("assign promoter role");
-    let roles = project_roles(
-        &mut client,
-        user.id(),
-        &"demo".parse().unwrap(),
-        &"widgets".parse().unwrap(),
-    )
-    .await
-    .expect("read project roles");
-    assert_eq!(
-        roles
-            .iter()
-            .map(wamn_role::RoleName::as_str)
-            .collect::<Vec<_>>(),
-        ["project-author", "project-promoter"]
-    );
-    let stamps = sqlx::query(
-        "SELECT count(*) FROM identity.principal p \
-             JOIN identity.project_role r ON r.principal_id = p.id \
-             WHERE p.id = $1::text::uuid \
-               AND p.created_by = $2::text::uuid AND p.updated_by = $2::text::uuid \
-               AND r.created_by = $2::text::uuid AND r.updated_by = $2::text::uuid",
-    )
-    .bind(user.id().to_string().as_str())
-    .bind(provisioning.to_string().as_str())
+    .bind(sqlx::types::Uuid::from(*user.id()))
+    .bind(sqlx::types::Uuid::from(provisioning))
     .fetch_one(&mut client)
     .await
     .expect("read principal and role stamps");
-    assert_eq!(
-        stamps.get::<i64, _>(0),
-        2,
-        "the principal and both roles stamp wamn:provisioning"
-    );
+    assert!(stamped, "the principal and role stamp wamn:provisioning");
+    project_delete_refuses_when_referenced(&mut client, project.as_str()).await;
+    org::revoke_project_admin(&mut client, user.id(), &org, &project)
+        .await
+        .expect("clear the administration grant before testing membership");
 
-    // Only project roles reference widgets before the env fixtures are installed.
-    project_delete_refuses_when_referenced(&mut client, "widgets").await;
     project_env_membership_round_trip(&mut client, &user).await;
-    // Inventory has deployments but no project roles.
     project_delete_refuses_when_referenced(&mut client, "inventory").await;
 
     let disabled = disable_principal(&mut client, user.id())
@@ -212,6 +176,22 @@ async fn project_delete_refuses_when_referenced(client: &mut sqlx::PgConnection,
     );
 }
 
+async fn has_project_access(
+    client: &mut sqlx::PgConnection,
+    principal: &PrincipalId,
+    org: &str,
+    project: &str,
+    env: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT identity.has_project_access($1, $2, $3, $4)")
+        .bind(sqlx::types::Uuid::from(*principal))
+        .bind(org)
+        .bind(env)
+        .bind(project)
+        .fetch_one(client)
+        .await
+}
+
 async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user: &Principal) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         ("INSERT INTO registry.org (id) \
@@ -248,16 +228,9 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
         .expect("active org membership fixture");
     }
     assert!(
-        !has_project_env_membership(
-            client,
-            user.id(),
-            &"demo".parse().unwrap(),
-            &"widgets".parse().unwrap(),
-            &"dev".parse().unwrap()
-        )
-        .await
-        .expect("read membership before grant"),
-        "project management roles cannot imply environment membership"
+        !has_project_access(client, user.id(), "demo", "widgets", "dev")
+            .await
+            .expect("read membership before grant")
     );
 
     for _ in 0..2 {
@@ -293,35 +266,11 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
         "the grant stamps the bound wamn:provisioning actor"
     );
     assert!(
-        has_project_env_membership(
-            client,
-            user.id(),
-            &"demo".parse().unwrap(),
-            &"widgets".parse().unwrap(),
-            &"dev".parse().unwrap()
-        )
-        .await
-        .expect("unprepared query observes new grant")
+        has_project_access(client, user.id(), "demo", "widgets", "dev")
+            .await
+            .expect("new grant confers project access")
     );
 
-    for (org, project, env) in [
-        ("other", "widgets", "dev"),
-        ("demo", "inventory", "dev"),
-        ("demo", "widgets", "prod"),
-    ] {
-        assert!(
-            !has_project_env_membership(
-                client,
-                user.id(),
-                &org.parse().unwrap(),
-                &project.parse().unwrap(),
-                &env.parse().unwrap()
-            )
-            .await
-            .unwrap(),
-            "the prepared PAT query accepted another environment"
-        );
-    }
     let other_memberships = [
         (&other_user, "demo", "widgets", "dev"),
         (user, "other", "widgets", "dev"),
@@ -330,15 +279,9 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     ];
     for (principal, org, project, env) in other_memberships {
         assert!(
-            !has_project_env_membership(
-                client,
-                principal.id(),
-                &org.parse().unwrap(),
-                &project.parse().unwrap(),
-                &env.parse().unwrap()
-            )
-            .await
-            .expect("read another principal or environment")
+            !has_project_access(client, principal.id(), org, project, env)
+                .await
+                .expect("read another principal or environment")
         );
     }
     assert_eq!(
@@ -378,16 +321,10 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
         .expect("revoke membership")
     );
     assert!(
-        !has_project_env_membership(
-            client,
-            user.id(),
-            &"demo".parse().unwrap(),
-            &"widgets".parse().unwrap(),
-            &"dev".parse().unwrap()
-        )
-        .await
-        .unwrap(),
-        "the prepared PAT query must observe membership revocation"
+        !has_project_access(client, user.id(), "demo", "widgets", "dev")
+            .await
+            .unwrap(),
+        "revocation removes project access"
     );
     assert!(
         !revoke_project_env_membership(
@@ -402,15 +339,9 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     );
     for (principal, org, project, env) in other_memberships {
         assert!(
-            has_project_env_membership(
-                client,
-                principal.id(),
-                &org.parse().unwrap(),
-                &project.parse().unwrap(),
-                &env.parse().unwrap()
-            )
-            .await
-            .expect("revocation preserves every other principal and environment")
+            has_project_access(client, principal.id(), org, project, env)
+                .await
+                .expect("revocation preserves every other principal and environment")
         );
     }
 
