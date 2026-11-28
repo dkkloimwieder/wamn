@@ -78,7 +78,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
 /// The manifest that publication would write, with placeholder registry digests.
 pub(crate) fn published_manifest(output: &Path) -> Result<PackageManifest> {
     let mut verified = wamn_release::release_package::verify_package(
-        &wamn_release::component_admission::ReleaseComponentAdmission,
+        &wamn_component_admission::ReleaseComponentAdmission,
         output,
     )?;
     let base_packages = verified

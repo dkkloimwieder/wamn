@@ -7,10 +7,12 @@ use wamn_package::OperationType;
 use wamn_package::PackageCoordinate;
 use wamn_package::package_version::PackageVersion;
 
-use wamn_component_policy::{ComponentAdmissionRequest, ComponentPackageCoordinate};
+use wamn_component_admission::ReleaseComponentAdmission;
+use wamn_component_policy::{
+    ComponentAdmissionEngine, ComponentAdmissionRequest, ComponentPackageCoordinate,
+};
 use wamn_digest::bytes_sha256;
 
-use wamn_release::component_admission::validate_component_admission;
 use wamn_release::publish_release::{
     PublishReleaseManifest, ReleaseComponents, publish_release_with_package_manifests,
     resolve_route_methods,
@@ -83,7 +85,7 @@ fn packages() -> [PackageInput; 2] {
 fn admit_components(
     inputs: &[PackageInput],
 ) -> (BTreeMap<String, wamn_digest::Digest>, ReleaseComponents) {
-    let engine = wamn_engine::build_engine(&[]).expect("build the production admission engine");
+    let engine = ReleaseComponentAdmission;
     let mut digests = BTreeMap::new();
     let mut release_components = ReleaseComponents::default();
     for input in inputs {
@@ -112,19 +114,21 @@ fn admit_components(
                 input.version
             );
         }
-        let facts = validate_component_admission(
-            &engine,
-            &bytes,
-            ComponentAdmissionRequest {
-                declaration,
-                admitted_platform_packages: BTreeSet::from([
-                    "wamn:node".to_owned(),
-                    "wamn:postgres".to_owned(),
-                ]),
-                base_digests: base_digests.values().copied().collect(),
-            },
-        )
-        .unwrap_or_else(|error| panic!("admit {}@{} component: {error}", input.id, input.version));
+        let facts = engine
+            .validate(
+                &bytes,
+                ComponentAdmissionRequest {
+                    declaration,
+                    admitted_platform_packages: BTreeSet::from([
+                        "wamn:node".to_owned(),
+                        "wamn:postgres".to_owned(),
+                    ]),
+                    base_digests: base_digests.values().copied().collect(),
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!("admit {}@{} component: {error}", input.id, input.version)
+            });
         assert!(
             facts.connections.is_empty(),
             "the POC application components declare no portable store aliases"

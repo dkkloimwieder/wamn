@@ -1,4 +1,4 @@
-//! Pure byte admission for project component-library entries.
+//! Validate component bytes for library admission and release publication.
 
 use anyhow::Context as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -628,7 +628,7 @@ mod tests {
         ),
         (
             "wamn-integration.wit",
-            include_str!("../../../../wit/wamn-integration/package.wit"),
+            include_str!("../../../wit/wamn-integration/package.wit"),
         ),
         (
             "wasi-clocks.wit",
@@ -706,7 +706,7 @@ mod tests {
         resolve
             .push_str(
                 "wamn-node.wit",
-                include_str!("../../../../wit/wamn-node/package.wit"),
+                include_str!("../../../wit/wamn-node/package.wit"),
             )
             .expect("the live node WIT parses");
         for (name, wit) in DEPENDENCY_WITS {
@@ -960,7 +960,7 @@ mod tests {
             resolve
                 .push_str(
                     "node.wit",
-                    include_str!("../../../../wit/wamn-node/package.wit"),
+                    include_str!("../../../wit/wamn-node/package.wit"),
                 )
                 .unwrap();
             let package = resolve

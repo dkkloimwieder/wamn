@@ -15,7 +15,8 @@ test = false
 
 [dependencies]
 # Admission parses components with the CLI's component model features.
-wamn-release = { workspace = true, features = ["wasm_component_model_implements"] }
+wamn-component-admission = { workspace = true, features = ["wasm_component_model_implements"] }
+wamn-release.workspace = true
 kube = { workspace = true, features = ["ws"] }
 k8s-openapi = { workspace = true }
 wamn-package.workspace = true

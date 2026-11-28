@@ -3,12 +3,7 @@
 //! Package admission validates local bytes against their package and declaration.
 //! `push-package` pushes each admitted component with stock `push_component`.
 
-mod bytes;
 pub(super) mod plan;
-pub use bytes::{
-    ASYNC_HANDLER_OPERATION, ComponentAdmissionError, ComponentAdmissionErrorType,
-    EngineComponentAdmission, ReleaseComponentAdmission, validate_component_admission,
-};
 pub use plan::portable_requirement;
 use plan::{
     bind_signed_file_results, ensure_component_package_matches, expected_operation_contracts,
