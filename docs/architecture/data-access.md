@@ -86,7 +86,6 @@ The native runtime refuses absent membership at the existing guest error boundar
 
 `wamn.k` declares application choices that another source cannot determine exactly.
 The generator supplies fixed protocol rules and rejects authored fields for them.
-Receiving, Acme, and WMS use the same declaration format.
 
 Every package under `apps/` authors its manifest in `wamn.k`, a KCL file, and `cargo xtask repo-lint` refuses a `wamn.json` at its root. Test fixtures outside `apps/` keep a hand-written `wamn.json`.
 `wamn build` compiles it to `wamn.json` in the package's build output, and every reader reads that compiled file.
@@ -95,7 +94,7 @@ The schema module fills authoring defaults, and generation adds each member that
 The schema module and generation refuse a derived member that `wamn.k` states.
 An optional key that the author does not write stays absent. To leave out a key that has a default, such as `connection`, the author sets it to `None`.
 
-The following map covers the Receiving manifest fields and their nested declarations.
+The following map covers the application manifest fields and their nested declarations.
 A schema fact describes the database. A permission or writable-field list selects authority over that database.
 The generator compares those choices with the schema and SQL. It does not replace them with broader inferred authority.
 
@@ -215,7 +214,7 @@ Package-local publication JSON is not an input.
 ### Operation references
 
 The package version is authored once, as `package.version` in `wamn.k`.
-A sealed operation id is `<package>:<interface>/<operation>@<version>`, for example `wamn-receiving:location/list@2.0.0`.
+A sealed operation id is `<package>:<interface>/<operation>@<version>`, for example `platform-fixture:widget/list@2.1.3`.
 WIT packages, component worlds, contracts, the files under `generated/`, the clients, grants and the statement sets of the host carry the sealed id.
 
 The compiler derives sealed identities from the package and base declarations.
@@ -227,7 +226,7 @@ A test reads sealed identities through `wamn_test_infrastructure::operations`.
 The manifest member `routes` sets how a generated route is published:
 
 - `auth_modes` is the authentication modes of each route. It defaults to `["pat", "session"]`.
-- `path_prefix` starts each path, such as `/acme`. It defaults to none.
+- `path_prefix` starts each path, such as `/overlay`. It defaults to none.
 - `id_prefix` starts each attachment id. It defaults to none, which gives `<model>-<action>-http`.
 
 A query that names an undeclared sort refuses with `invalid_input` on the field `sort`.
@@ -260,7 +259,7 @@ The compiler stores described statement facts in the compiled operation descript
 The generator default for a base package command is one SQL statement that validates and writes.
 Review authored commands against the same rule. SQL returns the outcome and its details, and the guest maps them without repeating database predicates.
 
-Two exceptions keep statements separate. A parent lock precedes a fresh read, as in Receiving `record_receipt`.
+Two exceptions keep statements separate. A parent lock precedes a fresh read.
 An operation that an overlay composes with a base operation also stays separate.
 A CTE is a named query within a statement.
 Under READ COMMITTED, a locking CTE retains the snapshot from before a lock wait. The next statement reads fresh data.
@@ -322,11 +321,6 @@ The host begins the item's transaction when the admitted operation declares one:
 A command without SQL of its own can declare `transaction = explicit_per_input`, so an overlay command that only calls a base command still runs in one host transaction.
 The base obtains its SQL handle through its own `operation-transaction()` import.
 
-Acme's `acme.record_receipt` calls Receiving's `record_receipt` and then records its inspection in the same host transaction, under the existing purchase-order lock.
-Acme claims the key under its own operation.
-No inspection requirement produces no inspection row. An approved requirement permits the write. An unmet requirement rolls back the entire item.
-Permitted direct Receiving calls retain base behavior.
-
 The host owns begin, commit, rollback, and connection cleanup.
 An error, trap, cancellation, or deadline destroys unfinished transaction state before another request can acquire the connection.
 Queue lease renewal keeps a connection guard from the start of its transaction through commit or rollback.
@@ -341,7 +335,7 @@ Serialization and deadlock errors reach the caller without an automatic transact
 `deploy/sql/app-schema.sql` installs it, so no application migration names it.
 It has no project column and no row policy, because the database is the project, and no record history: the rows the work writes carry the actor.
 `wamn_app` holds `INSERT`, `SELECT`, `UPDATE (result)` and `DELETE` on it.
-Its key is the claim operation without its `@version`, for example `wamn-wms:location/create`, and the idempotency key.
+Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.
 The key is the input field that the route's `idempotency` names: `idempotency_key` for a create, and `value.idempotency_key` for a command item.
 An update, a delete, and any other route without a key field key each item by its `request_id`.
 
@@ -381,7 +375,7 @@ A commit whose answer is lost also leaves its outcome unknown.
 A refused item leaves no row, so its key is free again, and a later different request under that key does its work.
 A retry that answers a stored result commits nothing, so no event publishes a second time.
 A new id comes from its insert's `RETURNING`, and nothing mints an id before the work.
-No application table implements or references the claim. The stored result names the rows that the work wrote, for example the `transaction_ids` of a WMS command.
+No application table implements or references the claim. The stored result names the rows that the work wrote.
 The result row stays stored, so each retry returns the original success answer in full.
 Record history pruning deletes claims older than 30 days, using `created_at`.
 Its expiry statement lives in `crates/env/src/audit_retention.rs` and runs from `crates/env/src/prune_record_history.rs`.
@@ -391,7 +385,7 @@ The write log provides idempotency protection, which prevents repeated work for 
 Record history carries the actor and provides the audit.
 
 The host also provides `wamn:operation/operation@0.1.0` for the separate route component.
-The route component calls this interface before it invokes a Receiving operation.
+The route component calls this interface before it invokes an application operation.
 The host binds its workload to a component in the loaded release before serving calls.
 Only the route component imports `wamn:operation`.
 The control-only entry links this interface without operation authority.
@@ -481,7 +475,7 @@ Unbounded JSON materialization is not a streaming or export interface.
 Arbitrary project SQL remains subject to runtime authority and execution limits.
 Compile-time validation for arbitrary project components remains enabled on demand.
 
-1. Mutating base-owned business state goes through the base's exports (`data-access.md:61-62`). Reading or locking base relations through a member's SQL is allowed; Acme already locks `purchase_order` for its overlay-owned fields.
+1. Mutating base-owned business state goes through the base's exports (`data-access.md:61-62`). A member can read or lock base relations through SQL.
 2. Exports test again their preconditions from the database. A sibling in the same store can forge any record it passes (separate memories, shared data), so typestate from a sibling is not proof.
 3. Authorization is the ACL row for the entry, on both sides: required = {entry}, held = the role's rows. The call graph never adds to or subtracts from either. What the entry reaches is the author's responsibility and the admin's information.
 
@@ -490,7 +484,10 @@ Two ways to do it wrong: define the linker per request instead of per digest; or
 Composition preserves ordinary operation calls. Each callee obtains its SQL handle from its own import.
 No transaction handle crosses a component boundary. Base-declared WIT imports remain ordinary dependencies.
 
-Idempotency (ruled 2026-10-12): a key identifies one request to one operation. Acme's `record_receipt` has SQL of its own (the inspection statement), so it claims under its own operation, `acme.record_receipt`, as an ordinary `idempotent_by = claim` command with `transaction = explicit_per_input`. It no longer inherits Receiving's claim: `idempotent_by = {inherited = …}` (wamn.k:55,104) existed for the participant-era SQL-free orchestrator, and dies with it (Cleanup). Consequences, all accepted: (1) a key recorded through `receiving.record_receipt` and resubmitted through `acme.record_receipt` is a second request to a second operation — it runs, Acme's rules apply, and Receiving's row rules decide whether a second receipt exists; the base write entry in a client application is therefore not a routed target (authoring rule; ACL after C). (2) Participant-era keys stored under `receiving.record_receipt` are not replayed by Acme's entry at all; a retry through Acme runs again. Receiving and Acme are portfolio applications on wamn-dev with no production data. The request hash covers the canonical item without its request ID and caller key. `write_log` stays keyed (operation, idempotency\_key), operation versionless (app-schema.sql:630-632), so a retry across a release of the same operation answers the stored result. Cached replay across two entry points with different business rules is exactly what own-operation claims rule out.
+A key identifies one request to one operation. Base and overlay entry points claim keys under their own operation names.
+An overlay that calls a base export routes callers to the overlay entry.
+The request hash covers the canonical item without its request ID or caller key.
+The write log stores the operation without its version, so a retry across releases of the same operation returns the stored result.
 
 The database is the project, so the log carries no `project_id` and no row policy. `wamn_app` gets `INSERT`, `SELECT` and `UPDATE (result)`, nothing else. No `user_id`: record history stamps the rows the work writes.
 
@@ -1153,7 +1150,6 @@ PATs, connections, connection generations, external systems, packages, connectio
 A history read is an ordinary public custom projection with its own operation token and grant.
 Its authored fields decide which prior data it shows.
 The log carries copied business values, so a grant of a history read is a new read surface.
-The `receiving.load_purchase_order_history` operation of [Receiving](../../apps/wamn_receiving/wamn.k) shows the pattern.
 
 The read is one flat `bounded_list` over the history table of one relation:
 
@@ -1172,7 +1168,6 @@ A history read on such a relation therefore shows only the columns that it decla
 - `wamn_history.timestamptz_image` spells each `timestamptz` column as `wamn_history.row_image` spells it. `record-history.sql` grants `EXECUTE` on it to `wamn_db_owner`, and `record-history-app-grants.sql` grants it to `wamn_app`.
 - The guest keeps only the declared columns of `before`, `after`, and the current row with `retain_columns` from `wamn-record-history`. Each kept member keeps its raw text, except a `timestamptz` column that the generated `TIMESTAMPTZ_COLUMNS` of the model names. That value takes the canonical spelling from either spelling.
 
-[Receiving](../../apps/wamn_receiving/query/load_purchase_order_history.sql) reads `purchase_order` this way, and its read shows no Acme column.
 An overlay history read uses the same rule with its own columns.
 
 The compiler uses `pg_query` to read PostgreSQL syntax.

@@ -246,8 +246,8 @@ The build creates and drops a verification database on the server.
 The server keeps the platform roles that the build creates.
 
 ```bash
-wamn build --refresh-describe apps/wamn_receiving apps/client_acme_receiving
-wamn build --check-describe apps/wamn_receiving apps/client_acme_receiving
+wamn build --refresh-describe apps/platform_fixture apps/platform_fixture_overlay
+wamn build --check-describe apps/platform_fixture apps/platform_fixture_overlay
 ```
 
 Commit the refreshed `.wamn/describe/` files and any new `history/` migrations.
@@ -285,7 +285,7 @@ If SQLx cannot tell whether a result column is nullable, add a SQL alias that en
 For example, use `AS "total!"` for a count.
 Use a SQL cast to set the type of a result expression.
 
-A consuming workspace package lists application clients in its `package.json` field `"wamn": { "clients": ["wamn_wms"] }`.
+A consuming workspace package lists application clients in its `package.json` field `"wamn": { "clients": ["platform_fixture"] }`.
 `wamn build` writes each named client as plain source under that consumer's `src/generated/<app>/`, without a `package.json`.
 If the build cannot produce a requested client, it fails and names the consuming package and application.
 
@@ -309,7 +309,7 @@ See [web clients](web-upload.md#build-and-push) for its output, metadata, and re
 
 ### Ejecting defaults
 
-`wamn eject action apps/wamn_receiving purchase_order.create` replaces the empty action implementation with an authored module.
+`wamn eject action apps/platform_fixture widget.create` replaces the empty action implementation with an authored module.
 The module contains the current default body.
 Its WIT, SQL and input validation stay generated.
 The command refuses an existing implementation or output file.

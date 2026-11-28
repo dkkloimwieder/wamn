@@ -575,10 +575,6 @@ The result leaves on port `main`, or on the selected port `items`.
 The graph can include `input-schema` and `output-schema` in the node's parameters.
 The node imports the `wasi:random` version that Rust std links, and the build preserves that import.
 
-The WMS workflow `movement_label` is the first example.
-A `packaging` update starts it when the event condition `old.location_id != new.location_id` holds, so only a move starts it.
-It stores one packaging label for each move, keyed by `{packaging_id}/{row_version}`, at the object path `wms/{key}`.
-
 ### Environment workflows
 
 Each authored workflow version is one row in `catalog.workflow`.
@@ -602,7 +598,7 @@ The run stores its workflow version, graph hash, execution principal and role.
 Before each node call, the host reads the current grants of the selected role.
 Removing an operation grant refuses the next call that needs it.
 
-A package ships no workflows and no triggers; a custom operation's `registration` leaves `wamn.k`, and the operation stays. The two shipped today (WMS label, NetSuite pull) become environment data authored in their environments.
+A package ships no workflows or triggers. The environment owns their declarations.
 
 Packages ship only their own components. The platform build owns palette guests. Test workflow examples live under the application test directories; environment authorship owns the running workflows.
 
@@ -631,7 +627,6 @@ No second error vocabulary replaces a public WIT or serialized application contr
 ## Caller authentication
 
 The route declares PAT authentication, session authentication, or both.
-Receiving and Acme publish both modes on their existing authenticated application routes.
 Both modes use the same operation permissions. Private event handlers remain private.
 A personal access token, or PAT, is an opaque bearer credential.
 The host uses its project platform login to check the token and the active service row.
@@ -918,7 +913,7 @@ For a PAT caller, current roles are read per request, so grant and revoke both t
 ## Password enrollment foundation
 
 The [password library](../../crates/identity/src/password.rs) defines password policy. The [identity storage module](../../crates/identity/src/identity/password.rs) authenticates users by password. It stores credentials and updates them during enrollment.
-The identity service exposes password HTTP endpoints. Receiving supports hidden terminal enrollment and password login.
+The identity service exposes password HTTP endpoints.
 
 The [login storage library](../../crates/identity/src/identity/password_login.rs) supplies database primitives for renewal and revocation.
 The HTTP service and terminal use these primitives for renewal and server-side logout.
@@ -1148,15 +1143,11 @@ A generated detail, a table, an edit cell, the record text in a table's referenc
 Each reads again only after a write that touches its relations. In bearer mode, a matching ETag saves the response body.
 A form's own record read does not read again, because the form sends the revision that it read when it opened.
 
-The [Receiving web application](../../apps/wamn_receiving/web/README.md) uses wfe descriptions for tables, details, forms, and deletes.
-Receiving binds those descriptions to requests, validation, reference selectors, and navigation.
-
 A request type declares writable members, because a caller builds a request and a form library writes into it. A result type keeps its own read only.
 Descriptions state no route or navigation. The application decides what to open.
 
 The [platform UI](../../apps/platform_ui/README.md) owns the shared Solid 2 shell.
 Its [package](../../apps/platform_ui/package.json) uses wfe components, forms, and generator descriptions.
-Receiving uses this shell with generated descriptions.
 
 The [shell](../../apps/platform_ui/src/shell.tsx) reuses `web/runtime` for the cookie session and transport.
 Each application supplies its route table, grouped into sections. The generator emits no navigation list.

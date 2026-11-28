@@ -8,8 +8,10 @@ mod common;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::request::{ACME_RECEIVING_APP as APP, ACME_RECEIVING_PACKAGE};
-use common::{Env, Org, active_project_cluster, host, request};
+use common::{
+    Env, Org, active_project_cluster,
+    host::{self, FIXTURE},
+};
 use futures_util::TryStreamExt as _;
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet},
@@ -29,7 +31,7 @@ const OBSERVE: Duration = Duration::from_secs(30);
 
 common::journey! {
     async fn commands_wait_for_their_resources() -> anyhow::Result<()> {
-        let source = request::fixture(ACME_RECEIVING_PACKAGE);
+        let source = host::fixture();
         ensure!(source.is_dir(), "missing fixture {}", source.display());
         let org = timeout(COMMAND, Org::create())
             .await
@@ -44,12 +46,12 @@ common::journey! {
             .await
             .context("start the rollout watches")??;
 
-        let env = timeout(COMMAND, org.apply_created(APP))
+        let env = timeout(COMMAND, org.apply_created(FIXTURE))
             .await
             .context("initial env apply")??;
         watches.check(&env, Stage::Apply).await?;
 
-        timeout(COMMAND, env.deploy(&source, APP))
+        timeout(COMMAND, env.deploy(&source, FIXTURE))
             .await
             .context("deploy the capture fixture")??;
         watches.check(&env, Stage::Deploy).await?;
@@ -352,10 +354,10 @@ impl Watches {
                 object
                     .annotations()
                     .get("wamn.app")
-                    .is_some_and(|name| name == APP)
+                    .is_some_and(|name| name == FIXTURE)
             })
             .peekable();
-        ensure!(app.peek().is_some(), "{APP} has no WorkloadDeployment");
+        ensure!(app.peek().is_some(), "{FIXTURE} has no WorkloadDeployment");
         for workload in app {
             let current = current_replica_set(workload).with_context(|| {
                 format!("{} has no current WorkloadReplicaSet", workload.name_any())

@@ -12,11 +12,12 @@ It does not build files or change edge routing.
 `wamn web build` builds one package's browser files with Vite through `pnpm run build`.
 First, run `wamn build` for that package to generate its contract and client bindings.
 Run `pnpm install` at the repository root before the web build.
-Then run these commands from the repository root:
+Set `PACKAGE_DIR` to the application source directory.
+Run these commands from the repository root.
 
 ```bash
-wamn web build --package apps/wamn_receiving
-wamn web push --package apps/wamn_receiving \
+wamn web build --package "$PACKAGE_DIR"
+wamn web push --package "$PACKAGE_DIR" \
   --artifact-base registry.example/wamn/packages \
   --registry-auth-file /path/to/dockerconfig.json
 ```

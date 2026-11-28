@@ -5,7 +5,7 @@ Selected public commands need tests through the real guest, host service, transa
 Private operations use their actual caller or ingress.
 See [database tests](database-tests.md) for state and authority observations.
 
-The [local saved-edit case](../operations/running-tests.md#local-saved-edit-acceptance) runs the existing Receiving developer command against owned services.
+Run the saved-edit case with the application under test. [Local saved-edit case](../operations/running-tests.md#local-saved-edit-acceptance)
 It keeps an authenticated mutation through code and SQL edits, and it observes the changed application response.
 Invalid SQL must refuse while the previous candidate remains usable.
 A schema edit must create a new disposable database with the edited schema and no retained business rows.
@@ -31,19 +31,17 @@ The installed-schema observer does not assert production schema-admission enforc
 
 Deliver a routable poison event that blocks its handler, followed by an independent valid event.
 The materializer acknowledges each event after it admits the run, so the poison retries happen in the workflow queue, not in the broker.
-Observe the blocked handler and the later inspection within the time bound.
+Observe the blocked handler and the result of the valid event within the time bound.
 Inspect the actual source, registration, consumer drainage, business state, and resource restoration.
 Payload recovery is limited by source retention.
 These outcomes require stated recovery assumptions and do not promise immediate progress or platform-wide exactly-once effects.
 
 ## Record history
 
-The Receiving tests observe stamps and the log through real routes and commands:
+The platform fixture journeys observe stamps and the log through deployed routes.
 
 - The [request path journey](../../tests/journeys/tests/request_path.rs) checks that each caller's identity reaches the row and history stamps.
 - The [application route journey](../../tests/journeys/tests/app_routes_kind.rs) checks that overlay inserts inherit actor stamps and that a role without the list permission cannot read the feed.
-- The [data access test](../../tests/receiving-tests/receiving_data_access.rs) installs the declared triggers with its own SQL and tests insert, update, and no-op stamps.
-- In the same test, an Acme overlay update logs a changed-column diff that folds to the effective base and overlay row. The Receiving history read returns only its base columns. An idempotent receipt replay appends no entry.
 
 See [database tests](database-tests.md#record-history) for the fixture rules and limits.
 
@@ -51,15 +49,12 @@ See [database tests](database-tests.md#record-history) for the fixture rules and
 
 The [web runtime tests](../../web/runtime/test/classification.test.ts) test response outcomes.
 
-The local component and PostgreSQL journey sends Acme receipts through the published route.
-It uses the backend fixture and its QC, rollback, and replay assertions.
-
 Retain these observations through generated and application-owned operator code:
 
 - Identical generation inputs produce byte-identical output.
 - Each callable operation has a screen, a not-exposed entry, or a requires-composition entry, and each declared error case has a rendering.
 - Missing compatible record-read or revision bindings block submission, and an unbound required read input blocks invocation.
-- Exercise all four combinations of required/omittable and nullable/non-null fields, including `purchase_order.update.supplier_id`.
+- Exercise all four combinations of required/omittable and nullable/non-null fields.
 - Inspect actual outgoing bytes for typed canonicalization and nested row bounds, plus opaque cursors that reset on filter or sort changes.
 - Unsupported input types block submission rather than becoming unrestricted text fields.
 - Pending submissions block a second submission, and allowed retries preserve the captured command body exactly while rebuilding authorization headers.
@@ -70,9 +65,6 @@ Retain these observations through generated and application-owned operator code:
 - Target replacement resets data-dependent state and blocks submissions even when generated contracts are unchanged.
 - An intact previous target remains usable after failed replacement, while an invalidated target remains unavailable until matching activation succeeds.
 - Old-session responses cannot enter a new session, and restarting a pending submission neither resubmits it nor reports server cancellation.
-- Receiving composition retains projection, line editing, location selection, and submission interaction parity.
-- WMS renders the label key from the served response contract.
-- WMS displays a committed movement with label failure only from served completion evidence, and otherwise displays an unknown outcome.
 
 State or revision calls do not promise the original result on replay.
 Do not add automatic mutation retries or infer route replay safety from operation names.

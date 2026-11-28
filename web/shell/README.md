@@ -15,11 +15,11 @@ Web replaces the marker with the mount so relative assets work on deep links.
 `workerBuild` writes the @wfe/sync worker as `sw.js` beside the pages, and `precacheManifest` gives the worker its file list.
 Each application keeps its entries, port, output directory, public assets and cache exclusions.
 
-[`bundle.ts`](bundle.ts), the entry `@wamn/vite/bundle`, holds the bundle make sure that the platform and Receiving bundle tests run.
+[`bundle.ts`](bundle.ts), the entry `@wamn/vite/bundle`, provides the bundle validation that the platform UI test uses.
 It builds an application and makes sure that Node parses every emitted script, the worker included.
 
 Each application declares the workspace packages that it imports, and imports each one through its package entry.
-The [platform browser test](../../apps/platform_ui/test/browser.mjs) and [Receiving browser test](../../apps/wamn_receiving/web/test/browser.mjs) use Playwright from this package.
+The platform UI browser test uses Playwright from this package. [Browser test](../../apps/platform_ui/test/browser.mjs)
 The [platform UI](../../apps/platform_ui/README.md) owns the shared application shell.
 
 Install dependencies with `pnpm install` at the repository root.

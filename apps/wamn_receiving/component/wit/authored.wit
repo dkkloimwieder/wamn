@@ -1,7 +1,0 @@
-package wamn:receiving-component@0.1.0;
-
-/// The Receiving component: every generated operation, and the custom
-/// operations it authors.
-world receiving {
-  include wamn-receiving:generated/generated;
-}

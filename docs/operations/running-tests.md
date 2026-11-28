@@ -287,15 +287,6 @@ Secret-redaction checks search for the actual supplied secret. Payload round tri
 
 ## Local application business tests
 
-Receiving and WMS keep their business assertions in `wamn-receiving-tests` and `wamn-wms-tests`.
-The Receiving data-access tests have the marker `requires: docker` and start their own PostgreSQL server.
-The WMS business scenarios need a product deployment fixture on a development cluster before they can run.
-No in-process application assembler supplies them.
-
-```bash
-cargo test -p wamn-receiving-tests -- --ignored
-```
-
 The edge tests in `wamn-edge` read `WAMN_INGRESS_COMPONENT` and `WAMN_EDGE_DEVICE_COMPONENT` from `prepare-tests`.
 Each test binary builds the release bundle of [`apps/edge_device`](../../apps/edge_device/README.md) once.
 The `ingress` guest must match its pin in `apps/guests/ingress/ingress.wasm.sha256`.
@@ -408,8 +399,7 @@ If a command runs zero cases, the smoke run is incomplete.
 
 ### Removed application cluster coverage
 
-The Receiving and WMS cluster suites are removed, with their installers.
-The RC runner and the separate identity and session cluster journey are also removed.
+The RC runner and the separate identity and session cluster journey are removed.
 No test replaces their combinations of command histories, delivery, materialization and host restart.
 Native application, identity, session and render tests remain at their own tiers.
 
@@ -560,15 +550,15 @@ cargo test --locked --bin wamn-host -p wamn-host generated_app_client_live -- --
 Browser sessions use the installed web, identity and control services.
 Use the [development loop](development-loop.md) to publish and deploy an application before you open its screens.
 
-### Shared Vite tooling and Receiving
+### Shared Vite tooling and platform UI
 
 `web/shell` keeps the shared Vite helper and the Playwright dependency for browser tests.
 The platform UI owns the application shell and its tests.
-To compile the helper and the Receiving web application, run:
+Use these commands to lint the helper and the platform UI.
 
 ```bash
 pnpm --dir web/shell lint
-pnpm --dir apps/wamn_receiving/web lint
+pnpm --dir apps/platform_ui lint
 ```
 
 ## Cleanup

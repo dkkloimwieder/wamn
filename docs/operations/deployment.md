@@ -219,18 +219,19 @@ Call an application route through web at `/<project>/<app>/api/<route path>` on 
 Web removes the app mount and the `/api` prefix before it forwards a route declared by the app.
 Find the route paths in `wamn.http.routes` in the application's HTTP WorkloadDeployment.
 This key is under `localResources.config` for the `ingress` component.
-The Receiving [manifest](../../apps/wamn_receiving/wamn.k) declares `/location/list` in `routes.operations`.
+The platform fixture declares `/widget/list` in `routes.operations`. [Platform fixture manifest](../../apps/platform_fixture/wamn.k)
 
-After you deploy Receiving, call its location list route without a token. This request returns HTTP 401.
+After you deploy the platform fixture, call its widget list route without a token. This request returns HTTP 401.
 
 ```bash
-curl -i http://dev.local.wamn.localhost/receiving/wamn-receiving/api/location/list
+curl -i 'http://dev.local.wamn.localhost/fixture/platform-fixture/api/widget/list?selector=%7B%7D'
 ```
 
-Set `WAMN_TOKEN` to an authorized token for the org. Send it as a bearer token to get HTTP 200.
+Set `WAMN_TOKEN` to a project API token with the widget list permission.
+Send it as a bearer token to get HTTP 200.
 
 ```bash
-curl -i -H "Authorization: Bearer $WAMN_TOKEN" http://dev.local.wamn.localhost/receiving/wamn-receiving/api/location/list
+curl -i -H "Authorization: Bearer $WAMN_TOKEN" 'http://dev.local.wamn.localhost/fixture/platform-fixture/api/widget/list?selector=%7B%7D'
 ```
 
 `GET /<project>/<app>/` serves the pinned web client for that application.
@@ -372,9 +373,9 @@ database:
   cpu: 200m
   memory: 256Mi
 projects:
-  - name: receiving
+  - name: fixture
     apps:
-      wamn-receiving: {}
+      platform-fixture: {}
 ```
 
 Helm installs, upgrades, and rollbacks use `--server-side=true`.
@@ -431,12 +432,12 @@ Run `wamn env apply env.yaml` before deploying the application.
 Use the source directory or set `RELEASE_DIGEST` to the full digest of a published release.
 
 ```bash
-wamn deploy apps/wamn_receiving --app wamn-receiving --env env.yaml
-wamn deploy --release "$RELEASE_DIGEST" --app wamn-receiving --env env.yaml
-wamn rollback wamn-receiving --env env.yaml
-wamn rollback wamn-receiving --revision 3 --env env.yaml
+wamn deploy apps/platform_fixture --app platform-fixture --env env.yaml
+wamn deploy --release "$RELEASE_DIGEST" --app platform-fixture --env env.yaml
+wamn rollback platform-fixture --env env.yaml
+wamn rollback platform-fixture --revision 3 --env env.yaml
 wamn status --env env.yaml
-wamn status wamn-receiving --env env.yaml
+wamn status platform-fixture --env env.yaml
 ```
 
 Status reports each project in the file. An application name selects its project.
@@ -478,11 +479,11 @@ Publish the package and save its digest for `wamn schema apply`.
 To use the reset example, pass `--disposable` the first time you apply the environment.
 
 ```bash
-wamn build apps/wamn_receiving
-PACKAGE_DIGEST=$(wamn publish apps/target/wamn/wamn_receiving)
-wamn schema diff wamn-receiving --env env.yaml
-wamn schema apply wamn-receiving --env env.yaml --release "$PACKAGE_DIGEST"
-wamn schema reset --project receiving --env env.yaml
+wamn build apps/platform_fixture
+PACKAGE_DIGEST=$(wamn publish apps/target/wamn/platform_fixture)
+wamn schema diff platform-fixture --env env.yaml
+wamn schema apply platform-fixture --env env.yaml --release "$PACKAGE_DIGEST"
+wamn schema reset --project fixture --env env.yaml
 ```
 
 Schema diff uses the live package digest unless you supply `--release`.
@@ -546,7 +547,7 @@ Set `WAMN_TOKEN` to a session token with project administrator authority.
 Create an integration request in `/private/integration.json`:
 
 ```json
-{"project":"wms","name":"orders-api","integration_type":"http","auth_type":"api_key"}
+{"project":"fixture","name":"orders-api","integration_type":"http","auth_type":"api_key"}
 ```
 
 Write the integration:
@@ -559,7 +560,7 @@ Create its environment request in `/private/connection.json`:
 
 ```json
 {
-  "project":"wms",
+  "project":"fixture",
   "env":"dev",
   "name":"orders-api",
   "parameters":{
@@ -612,7 +613,7 @@ wamn connection write --file /private/connection.json --credential-file /private
 For later credential changes, create `/private/target.json` with the project, `env`, and integration name:
 
 ```json
-{"project":"wms","env":"dev","name":"orders-api"}
+{"project":"fixture","env":"dev","name":"orders-api"}
 ```
 
 Set the replacement credential:
@@ -696,7 +697,7 @@ If a manifest is missing, the Job reports the image reference and stops.
 After SQL applies, the Job upgrades the application release.
 Platform deployment performs no application pass.
 
-The optional `client` field pins an application web artifact: `client = {package = "wamn_receiving", web = "<full web digest>"}`.
+The optional `client` field pins an application web artifact: `client = {package = "example", web = "<full web digest>"}`.
 The web digest is `sha256:` and 64 lowercase hexadecimal digits, as `wamn web push` prints it.
 Without `client`, the host serves no application web client, even when the release contains one client package.
 `wamn web upload --web` pulls the artifact by digest from the repository in `--artifact-base` and writes its files to the bucket.
@@ -706,7 +707,7 @@ The same immutable web artifact can serve more than one environment.
 Deploy a published release through control:
 
 ```bash
-wamn deploy --env env.yaml --app wamn-receiving --release "$RELEASE_DIGEST"
+wamn deploy --env env.yaml --app platform-fixture --release "$RELEASE_DIGEST"
 ```
 
 The operation worker holds the environment lock through SQL and the application rollout.
@@ -729,7 +730,7 @@ Read each command's current required arguments with `--help`.
 Run this command after building the package and its bases.
 
 ```bash
-wamn publish apps/target/wamn/wamn_receiving
+wamn publish apps/target/wamn/platform_fixture
 ```
 
 Set `WAMN_REGISTRY` to the org registry origin. Publication adds `/wamn/packages` and `/wamn/components` to this origin.
@@ -767,8 +768,6 @@ The digest uses `sha256:` and 64 lowercase hex digits. A missing or invalid web 
 The Rust web front generates `config.json` with `org`, `project`, `release` and `web` from the live release.
 Both fields contain full `sha256:` digests. The edge serves this file with `no-cache`.
 A web-only apply changes the bundle and `web`, while `release` stays the same.
-
-In kind, the Receiving edge case uses the command. [Cluster tests](cluster-tests.md) describes that case.
 
 - An application never learns a deployment fact at build time. The same static files serve every environment.
 

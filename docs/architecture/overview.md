@@ -13,7 +13,6 @@ Each workspace keeps its members below its own directory. Cargo owns membership,
 
 Applications live directly under `apps/<exact-package-id>/`.
 Each application keeps its manifest, migrations, authored SQL, component, and browser code together.
-The Receiving and WMS native tests live under `tests/`.
 `wamn_integration` is an application base package beside its consumers.
 Overlays declare exact base versions and digests.
 

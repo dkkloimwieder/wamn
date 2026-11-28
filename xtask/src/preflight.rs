@@ -54,7 +54,7 @@ const DEADLINE: Duration = Duration::from_secs(120);
 const RUN_DEADLINE: Duration = Duration::from_secs(300);
 const ORG: &str = "local";
 const OWNER: &str = "owner@example.com";
-const APP: &str = "apps/wamn_receiving";
+const APP: &str = "apps/platform_fixture";
 /// The kind example of docs/operations/deployment.md.
 const ENV: &str = "org: local
 env: dev
@@ -66,9 +66,9 @@ database:
   cpu: 200m
   memory: 256Mi
 projects:
-  - name: receiving
+  - name: fixture
     apps:
-      wamn-receiving: {}
+      platform-fixture: {}
 ";
 /// Stand-in for the suffix that env apply reserves.
 const STAND_IN_INSTANCE: &str = "00000000";
