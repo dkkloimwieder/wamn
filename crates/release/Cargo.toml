@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+wasm_component_model_implements = ["wamn-engine/wasm_component_model_implements"]
+
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
 wamn-codegen.workspace = true
@@ -20,23 +23,30 @@ wamn-component-policy.workspace = true
 wamn-connection-type.workspace = true
 wamn-digest.workspace = true
 wamn-edge-document.workspace = true
+wamn-engine.workspace = true
 wamn-oci-reference.workspace = true
 wamn-package.workspace = true
 wamn-record-history.workspace = true
 wamn-registry.workspace = true
 wamn-routes.workspace = true
 wamn-storage.workspace = true
+wash-runtime.workspace = true
+wasmparser.workspace = true
 wit-component.workspace = true
+wit-parser.workspace = true
+
+[build-dependencies]
+wit-component = { workspace = true, features = ["dummy-module"] }
 wit-parser.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
 futures-util.workspace = true
 wamn-build.workspace = true
-wamn-engine.workspace = true
 wamn-fixture-package.workspace = true
 http.workspace = true
 wamn-test-infrastructure.workspace = true
+wat = "=1.254.2"
 wit-component = { workspace = true, features = ["dummy-module"] }
 
 [lints]

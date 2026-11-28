@@ -32,7 +32,6 @@ wasm-encoder = { workspace = true, features = ["wasmparser"] }
 rustix.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
 [dev-dependencies]
-wamn-engine.workspace = true
 wat = "=1.254.2"
 [lints]
 workspace = true

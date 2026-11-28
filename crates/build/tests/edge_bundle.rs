@@ -30,7 +30,7 @@ fn the_bundle_pins_the_separate_route_component() {
     let _ = std::fs::remove_dir_all(&out);
     write_package(
         &wamn_release::release_source::LocalReleaseFiles {
-            engine: &wamn_engine::component_admission::ReleaseComponentAdmission,
+            engine: &wamn_release::component_admission::ReleaseComponentAdmission,
         },
         &repository().join("apps/edge_device"),
         &"device".parse().unwrap(),

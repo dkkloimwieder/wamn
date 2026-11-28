@@ -14,7 +14,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-wamn-release.workspace = true
+# Admission parses components with the CLI's component model features.
+wamn-release = { workspace = true, features = ["wasm_component_model_implements"] }
 kube = { workspace = true, features = ["ws"] }
 k8s-openapi = { workspace = true }
 tar = { workspace = true }
@@ -45,8 +46,6 @@ tempfile.workspace = true
 wamn-digest.workspace = true
 wamn-codegen.workspace = true
 wamn-platform-install.workspace = true
-# Admission parses components with the CLI's component model features.
-wamn-engine = { workspace = true, features = ["wasm_component_model_implements"] }
 wamn-oci.workspace = true
 wamn-http.workspace = true
 wamn-http-client = { workspace = true, features = ["tls12"] }

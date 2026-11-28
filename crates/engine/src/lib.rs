@@ -13,7 +13,6 @@
 //!   implements it over its own store.
 //! - [`expected_router`]: the native HTTP router that refuses an unbound
 //!   release hostname as unavailable.
-//! - [`component_admission`]: pure byte admission for project components.
 //! - [`invocation_trace`]: restores host-captured tracing context when native
 //!   dispatch polls host callbacks.
 //! - [`component_imports`]: a compiled component's ordered world imports.
@@ -36,7 +35,6 @@
 //! test ignores what is reached only through wash-runtime and pins that list.
 
 pub mod app;
-pub mod component_admission;
 pub mod engine;
 pub mod entry_operation;
 pub mod expected_router;

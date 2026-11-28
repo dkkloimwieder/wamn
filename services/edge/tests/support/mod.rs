@@ -72,7 +72,7 @@ fn build_bundle() -> PathBuf {
     let _ = std::fs::remove_dir_all(&out);
     write_package(
         &wamn_release::release_source::LocalReleaseFiles {
-            engine: &wamn_engine::component_admission::ReleaseComponentAdmission,
+            engine: &wamn_release::component_admission::ReleaseComponentAdmission,
         },
         &package,
         &"device".parse().unwrap(),
