@@ -255,7 +255,7 @@ Re-scoped on 2026-11-22 to the ports-and-adapters rule. The issue list follows D
 
 The current crate roles and dependency rules are in [Crate structure](../structure.md).
 
-[Epic 1](epic-1-cleanup.md) replaced the ports-and-adapters rule. It moved domain SQL to its owners, kept shared database mechanics in the Postgres kernel, and separated runtime crates from deployment crates.
+Epic 1 replaced the ports-and-adapters rule. It moved domain SQL to its owners, kept shared database mechanics in the Postgres kernel, and separated runtime crates from deployment crates.
 
 Order: the five epics run one after another, because each one changes the root `Cargo.toml`, `Cargo.lock` and `xtask/src/tasks.rs`. Each issue is its own commit, and each standing fix is its own commit.
 
