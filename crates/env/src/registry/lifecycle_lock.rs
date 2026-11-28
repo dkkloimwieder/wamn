@@ -1,5 +1,4 @@
-//! Locks for environment lifecycle operations and application rollouts.
-//! Application rollouts use distinct advisory keys, so other applications can proceed.
+//! Locks for environment lifecycle operations.
 
 use anyhow::{Context as _, bail};
 use sqlx::PgConnection as Client;
@@ -8,14 +7,10 @@ use std::{sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
 use wamn_postgres::ENV_LOCK_SQL;
-use wamn_registry::{AppName, EnvName, OrgId, Triple};
+use wamn_registry::{EnvName, OrgId, Triple};
 
 /// The refusal when another operation holds the lock.
 pub const DEPLOYMENT_IN_PROGRESS: &str = "deployment in progress";
-
-/// Independent applications and SQL Jobs exclude shared database replacement.
-const ENV_SHARED_LOCK_SQL: &str =
-    "SELECT pg_try_advisory_lock_shared(hashtextextended('wamn-env/' || $1 || '/' || $2, 0))";
 
 /// A database connection for a lifecycle operation. A held lock uses a
 /// one-second heartbeat so PostgreSQL does not expire its idle session.
@@ -72,43 +67,6 @@ impl LifecycleLock {
             .try_acquire(ENV_LOCK_SQL, &[triple.org.as_str(), triple.env.as_str()])
             .await?
         {}
-        Ok(lock)
-    }
-
-    /// Serialize operations on one application without blocking another application's rollout.
-    pub async fn acquire_app(
-        client: Client,
-        triple: &Triple,
-        app: &AppName,
-    ) -> anyhow::Result<Self> {
-        // Fixed order: environment exclusion, then the application key.
-        let lock = Self::acquire_shared(client, triple).await?;
-        let key = serde_json::to_string(&(&triple.org, &triple.project, &triple.env, app))?;
-        let held = lock
-            .try_acquire(
-                "SELECT pg_try_advisory_lock(hashtextextended('wamn-app/' || $1, 0))",
-                &[&key],
-            )
-            .await?;
-        if !held {
-            bail!("{DEPLOYMENT_IN_PROGRESS}: application {app} in {triple}");
-        }
-        Ok(lock)
-    }
-
-    /// Exclude database replacement while allowing independent application operations.
-    /// SQL Jobs hold this guard in their own process, even after their caller exits.
-    pub async fn acquire_shared(client: Client, triple: &Triple) -> anyhow::Result<Self> {
-        let lock = Self::start(client).await?;
-        let held = lock
-            .try_acquire(
-                ENV_SHARED_LOCK_SQL,
-                &[triple.org.as_str(), triple.env.as_str()],
-            )
-            .await?;
-        if !held {
-            bail!("{DEPLOYMENT_IN_PROGRESS}: environment {triple}");
-        }
         Ok(lock)
     }
 

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::{Connection as _, PgConnection};
 use wamn_identity_protocol::PrincipalId;
-use wamn_platform_install::provision_org::{OrgLogin, create_env_worker_login};
+use wamn_platform_install::provision_org::{create_env_worker_login, create_org_control_login};
 use wamn_test_infrastructure::database::{self, PASSWORD, System};
 
 /// Log in as `login`, then check its catalog-derived refusals.
@@ -113,7 +113,7 @@ async fn identity_issuer_login_refusals() -> anyhow::Result<()> {
 #[ignore = "requires: docker, bin:helm"]
 async fn control_login_refusals() -> anyhow::Result<()> {
     let system = database::system().await?;
-    let org = system.org_login(wamn_role::CONTROL_ROLE)?;
+    let org = &system.control_login;
     common::assert_no_grant_options(&mut system.admin().await?, org.login.as_str()).await?;
     let checked = login_refusals(&system, org.login.as_str(), &org.password).await?;
     println!("{}: {checked} refused actions", org.login);
@@ -122,12 +122,14 @@ async fn control_login_refusals() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn apply_login_refusals() -> anyhow::Result<()> {
+async fn env_worker_login_refusals() -> anyhow::Result<()> {
     let system = database::system().await?;
-    let org = system.org_login(wamn_role::APPLY_ROLE)?;
-    common::assert_no_grant_options(&mut system.admin().await?, org.login.as_str()).await?;
-    let checked = login_refusals(&system, org.login.as_str(), &org.password).await?;
-    println!("{}: {checked} refused actions", org.login);
+    let mut admin = system.admin().await?;
+    let worker =
+        create_env_worker_login(&mut admin, &"acme".parse()?, &ENV.parse()?, false, None).await?;
+    common::assert_no_grant_options(&mut admin, worker.login.as_str()).await?;
+    let checked = login_refusals(&system, worker.login.as_str(), &worker.password).await?;
+    println!("{}: {checked} refused actions", worker.login);
     Ok(())
 }
 
@@ -162,15 +164,12 @@ async fn pooler_auth_login_refusals() -> anyhow::Result<()> {
     )
     .await?;
     let lookup = "SELECT count(*) FROM wamn_pooler.lookup_login($1, $2)";
-    let control = system.org_login(wamn_role::CONTROL_ROLE)?.login.as_str();
-    let apply = system.org_login(wamn_role::APPLY_ROLE)?.login.as_str();
+    let control = system.control_login.login.as_str();
     let migration = system.declared_login(wamn_role::SYSTEM_ROLE)?;
     for (candidate, group, found) in [
         (control, wamn_role::CONTROL_ROLE, 1),
-        (apply, wamn_role::APPLY_ROLE, 1),
         (worker.login.as_str(), wamn_role::APPLY_ROLE, 1),
         (worker.login.as_str(), wamn_role::CONTROL_ROLE, 0),
-        (apply, wamn_role::CONTROL_ROLE, 0),
         (migration, wamn_role::SYSTEM_ROLE, 0),
     ] {
         let rows: i64 = sqlx::query_scalar(lookup)
@@ -588,15 +587,15 @@ fn org_call(function: &str, org: &Org<'_>) -> Option<(String, Refusal)> {
     })
 }
 
-async fn actor(system: &System, login: &OrgLogin) -> Result<Actor> {
-    let url = system.login_url(login.login.as_str(), &login.password)?;
+async fn actor(system: &System, login: &wamn_role::LoginName, password: &str) -> Result<Actor> {
+    let url = system.login_url(login.as_str(), password)?;
     Ok(Actor {
-        login: login.login.as_str().to_owned(),
+        login: login.as_str().to_owned(),
         connection: common::log_in(&url).await?,
     })
 }
 
-/// Each org login of the installed org reads, writes and calls nothing of another org:
+/// The control login and env worker read, write and call nothing of another org:
 /// the `login_org` policies, the functions that read the login's org, and the membership
 /// trigger. Each probe has a positive control.
 #[tokio::test]
@@ -607,12 +606,12 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
     let home_name: String = sqlx::query_scalar("SELECT id FROM registry.org")
         .fetch_one(&mut admin)
         .await?;
-    let other_logins = wamn_platform_install::provision_org::create_org_logins(
-        &mut admin,
-        &OTHER_ORG.parse()?,
-        &system.database,
-    )
-    .await?;
+    let home_org = home_name.parse()?;
+    let other_org = OTHER_ORG.parse()?;
+    let env = ENV.parse()?;
+    let other_control = create_org_control_login(&mut admin, &other_org, &system.database).await?;
+    let home_worker = create_env_worker_login(&mut admin, &home_org, &env, false, None).await?;
+    let other_worker = create_env_worker_login(&mut admin, &other_org, &env, false, None).await?;
     let home = Org {
         name: &home_name,
         principal: HOME_PRINCIPAL.parse()?,
@@ -622,20 +621,28 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
         principal: OTHER_PRINCIPAL.parse()?,
     };
     let mut pairs = Vec::new();
-    for home_login in &system.orgs {
+    for (home_login, home_password, other_login, other_password) in [
+        (
+            &system.control_login.login,
+            &system.control_login.password,
+            &other_control.login,
+            &other_control.password,
+        ),
+        (
+            &home_worker.login,
+            &home_worker.password,
+            &other_worker.login,
+            &other_worker.password,
+        ),
+    ] {
         let limit: i32 = sqlx::query_scalar("SELECT rolconnlimit FROM pg_roles WHERE rolname=$1")
-            .bind(home_login.login.as_str())
+            .bind(home_login.as_str())
             .fetch_one(&mut admin)
             .await?;
-        assert_eq!(limit, -1, "{}", home_login.login);
-        let (group, _) = home_login
-            .login
-            .as_str()
-            .rsplit_once('_')
-            .context("an org login ends in its identity hash")?;
+        assert_eq!(limit, -1, "{home_login}");
         pairs.push(Pair {
-            home: actor(&system, home_login).await?,
-            other: actor(&system, database::org_login(&other_logins, group)?).await?,
+            home: actor(&system, home_login, home_password).await?,
+            other: actor(&system, other_login, other_password).await?,
         });
     }
 

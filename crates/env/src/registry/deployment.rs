@@ -184,18 +184,6 @@ pub async fn deactivate(
     Ok(())
 }
 
-/// Serialize changes to an organization's initial administrator.
-pub async fn lock_org(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org: &wamn_registry::OrgId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT id FROM registry.org WHERE id=$1 FOR UPDATE")
-        .bind(org.as_str())
-        .fetch_one(&mut **transaction)
-        .await?;
-    Ok(())
-}
-
 /// Upsert a project row into `registry.project` (idempotent). Params: `$1` org,
 /// `$2` id. `ON CONFLICT (org, id) DO NOTHING` — a project carries no mutable
 /// placement of its own (placement is per-env), so re-provisioning is a no-op.

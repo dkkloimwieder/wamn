@@ -5,9 +5,7 @@ use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 
 use wamn_http_client::HttpClient;
-use wamn_identity_protocol::workload_role::{
-    WorkloadRoleFamily, WorkloadRoleIdentity, workload_login,
-};
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 
 pub const CALLER: &str = "a0000000-0000-4000-8000-0000000000c4";
 pub const CONNECTION: &str = "a0000000-0000-4000-8000-000000000041";
@@ -59,11 +57,7 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
     let mut observer = connect(database.as_str()).await?;
     let mut logins = Vec::new();
     for family in [WorkloadRoleFamily::Platform, WorkloadRoleFamily::App] {
-        let target = WorkloadRoleIdentity::ProjectEnvKey {
-            project_env_key: &"files--dev--project".parse().unwrap(),
-            database: name,
-        };
-        let role = workload_login(family, target)?;
+        let role = family.login_name().parse()?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(crate::common::login_sql(
             family,
             name,

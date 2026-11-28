@@ -1,7 +1,5 @@
 //! Closed provisioning vocabulary for identity-bound workload logins.
 
-use std::fmt;
-
 use crate::AuthorityClass;
 
 /// Project database login families.
@@ -61,24 +59,6 @@ impl WorkloadRoleFamily {
         }
     }
 
-    /// Whether `provision-project-env` creates this family. An org-identity-bound
-    /// family belongs to `provision-org` instead.
-    pub const fn is_project_env_provisioned(self) -> bool {
-        !matches!(self.identity_type(), WorkloadRoleIdentityType::Org)
-    }
-
-    /// The families `provision-project-env` creates, in declaration order.
-    pub fn project_env_families() -> impl Iterator<Item = Self> {
-        Self::ALL
-            .into_iter()
-            .filter(|family| family.is_project_env_provisioned())
-    }
-
-    /// Whether this family inherits the platform group.
-    pub const fn is_platform_grain(self) -> bool {
-        matches!(self, Self::Platform | Self::Migration)
-    }
-
     /// The family's operator-facing name, in the hyphenated convention.
     ///
     /// DERIVED from the stable ACL role, not tabulated beside it: the two are
@@ -121,100 +101,4 @@ pub enum WorkloadRoleIdentityType {
     Control,
     /// One org on the control database.
     Org,
-}
-
-impl WorkloadRoleIdentityType {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::ProjectEnvKey => "project_env_key",
-            Self::ProjectEnv => "project-env",
-            Self::Control => "control",
-            Self::Org => "org",
-        }
-    }
-}
-
-/// Exact identity inputs for one workload login.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkloadRoleIdentity<'a> {
-    ProjectEnvKey {
-        project_env_key: &'a wamn_registry::ProjectEnvKey,
-        database: &'a str,
-    },
-    ProjectEnv {
-        org: &'a wamn_registry::OrgId,
-        project: &'a wamn_registry::ProjectId,
-        env: &'a wamn_registry::EnvName,
-        database: &'a str,
-    },
-    Control {
-        org: &'a wamn_registry::OrgId,
-        project: &'a wamn_registry::ProjectId,
-        env: &'a wamn_registry::EnvName,
-        database: &'a str,
-    },
-    Org {
-        org: &'a wamn_registry::OrgId,
-        database: &'a str,
-    },
-}
-
-impl<'a> WorkloadRoleIdentity<'a> {
-    /// Database receiving this login's sole direct CONNECT grant.
-    pub const fn database(self) -> &'a str {
-        match self {
-            Self::ProjectEnvKey { database, .. }
-            | Self::ProjectEnv { database, .. }
-            | Self::Control { database, .. }
-            | Self::Org { database, .. } => database,
-        }
-    }
-
-    const fn identity_type(self) -> WorkloadRoleIdentityType {
-        match self {
-            Self::ProjectEnvKey { .. } => WorkloadRoleIdentityType::ProjectEnvKey,
-            Self::ProjectEnv { .. } => WorkloadRoleIdentityType::ProjectEnv,
-            Self::Control { .. } => WorkloadRoleIdentityType::Control,
-            Self::Org { .. } => WorkloadRoleIdentityType::Org,
-        }
-    }
-}
-
-/// A family was paired with the wrong identity grain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkloadRoleIdentityError {
-    family: WorkloadRoleFamily,
-    expected: WorkloadRoleIdentityType,
-    actual: WorkloadRoleIdentityType,
-}
-
-impl fmt::Display for WorkloadRoleIdentityError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "workload role family {:?} requires {} identity, not {} identity",
-            self.family,
-            self.expected.as_str(),
-            self.actual.as_str(),
-        )
-    }
-}
-
-impl std::error::Error for WorkloadRoleIdentityError {}
-
-/// Select the fixed login for a project fixture.
-pub fn workload_login(
-    family: WorkloadRoleFamily,
-    identity: WorkloadRoleIdentity<'_>,
-) -> Result<wamn_role::LoginName, WorkloadRoleIdentityError> {
-    let actual = identity.identity_type();
-    let expected = family.identity_type();
-    if actual != expected {
-        return Err(WorkloadRoleIdentityError {
-            family,
-            expected,
-            actual,
-        });
-    }
-    Ok(family.login_name().parse().expect("fixed project login"))
 }

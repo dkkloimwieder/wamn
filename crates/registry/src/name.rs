@@ -272,10 +272,6 @@ pub fn event_subject(
 ) -> String {
     format!("{}{tail}", event_prefix(org, project, env))
 }
-/// The host group for the local development loop.
-pub fn dev_host_group(key: &crate::ProjectEnvKey) -> String {
-    format!("wamn-dev-{key}")
-}
 /// The ServiceAccount used for environment-wide Jobs.
 pub const ENV_WORKER_ACCOUNT: &str = "wamn-env";
 
@@ -355,15 +351,6 @@ pub fn host_status(org: &crate::OrgId, project: &crate::ProjectId, env: &crate::
 pub fn resource_suffix(resource: &str, purpose: &str) -> String {
     format!("{resource}-{purpose}")
 }
-/// A service resource derived from its project deployment.
-pub fn service_resource(
-    stem: &str,
-    org: &crate::OrgId,
-    project: &crate::ProjectId,
-    env: &crate::EnvName,
-) -> String {
-    format!("{stem}-{}", project_env_key(org, project, env))
-}
 /// A login name derived from its credential identity.
 ///
 /// # Panics
@@ -373,16 +360,6 @@ pub fn credential_login(prefix: &str, identity_hash: &str) -> wamn_role::LoginNa
         .parse()
         .expect("derived login fits PostgreSQL identifiers")
 }
-/// The audience of one project database instance.
-pub fn project_audience(
-    org: &crate::OrgId,
-    project: &crate::ProjectId,
-    env: &crate::EnvName,
-    instance: &InstanceSuffix,
-) -> String {
-    format!("urn:wamn:project-env:{org}:{env}:{project}:{instance}")
-}
-
 /// The prefix of every org audience.
 pub const ORG_AUDIENCE_PREFIX: &str = "urn:wamn:org:";
 
@@ -390,24 +367,9 @@ pub const ORG_AUDIENCE_PREFIX: &str = "urn:wamn:org:";
 pub fn org_audience(org: &crate::OrgId) -> String {
     format!("{ORG_AUDIENCE_PREFIX}{org}")
 }
-/// The release discovery filter for a validated environment slug.
-pub fn app_release_filter(env: &crate::EnvName) -> String {
-    let slug: String = env.as_str().chars().take(SLUG_LEN).collect();
-    format!("^r-{slug}-")
-}
-/// The memory key of one connection's current facts.
-pub fn connection_key(project: &crate::ProjectEnvKey, id: impl std::fmt::Display) -> String {
-    format!("{project}.connection.{id}")
-}
-
 /// Select the host pods belonging to one group.
 pub fn host_selector(group: &str) -> String {
     format!("wasmcloud.com/hostgroup={group}")
-}
-
-/// The temporary template used to copy a local project database.
-pub fn database_template(database: &str) -> String {
-    format!("{database}--template")
 }
 
 /// The control host release and group of one org.

@@ -54,9 +54,6 @@ pub const IDENTITY_READER_RELATIONS: [&str; 4] = [
 pub const IDENTITY_READER_COLUMNS: [(&str, &[&str]); 1] =
     [("org_membership", &["principal_id", "org", "active"])];
 
-/// Non-secret connection functions available to the control host.
-pub const CONTROL_CONNECTION_FUNCTIONS: &[&str] = &["configure_integration_type(text,text,jsonb)"];
-
 /// The privileges the control host holds on a relation that it writes.
 const CONTROL_WRITE: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE"];
 
@@ -87,19 +84,3 @@ pub const CONTROL_SURFACE: [(&str, &str, &[&str]); 19] = [
     ("registry", "env", &["SELECT"]),
     ("registry", "project", &["SELECT", "INSERT"]),
 ];
-
-/// The columns on which the control host holds an additional privilege.
-pub const CONTROL_COLUMN_SURFACE: [(&str, &str, &str, &[&str]); 4] = [
-    ("registry", "org", "SELECT", &["id", "active"]),
-    ("registry", "project", "UPDATE", &["active"]),
-    ("registry", "env", "UPDATE", &["active"]),
-    (
-        "provisioning",
-        "platform_event",
-        "SELECT",
-        &["command_id", "outcome"],
-    ),
-];
-
-/// The schemas of [`CONTROL_SURFACE`], in which the control role holds `USAGE`.
-pub const CONTROL_SCHEMAS: [&str; 3] = ["identity", "provisioning", "registry"];

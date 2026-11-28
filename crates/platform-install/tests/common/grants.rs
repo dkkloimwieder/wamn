@@ -1,10 +1,7 @@
 //! Shared installation of a login fixture for the definer tests.
 
 use postgres_protocol::escape::escape_identifier;
-use wamn_identity_protocol::workload_role::WorkloadRoleIdentityType;
-use wamn_identity_protocol::workload_role::{
-    WorkloadRoleFamily, WorkloadRoleIdentity, workload_login,
-};
+use wamn_identity_protocol::workload_role::{WorkloadRoleFamily, WorkloadRoleIdentityType};
 use wamn_postgres::migration_scope::MigrationDatabase;
 
 #[derive(Debug)]
@@ -56,29 +53,7 @@ pub async fn prepare(url: url::Url, family: WorkloadRoleFamily) -> Fixture {
             }
         }
     }
-    let target = match family.identity_type() {
-        WorkloadRoleIdentityType::ProjectEnvKey => WorkloadRoleIdentity::ProjectEnvKey {
-            project_env_key: &"t1--dev--project".parse().unwrap(),
-            database,
-        },
-        WorkloadRoleIdentityType::ProjectEnv => WorkloadRoleIdentity::ProjectEnv {
-            org: &"acme".parse().unwrap(),
-            project: &"billing".parse().unwrap(),
-            env: &"dev".parse().unwrap(),
-            database,
-        },
-        WorkloadRoleIdentityType::Control => WorkloadRoleIdentity::Control {
-            org: &"acme".parse().unwrap(),
-            project: &"billing".parse().unwrap(),
-            env: &"dev".parse().unwrap(),
-            database,
-        },
-        WorkloadRoleIdentityType::Org => WorkloadRoleIdentity::Org {
-            org: &"acme".parse().unwrap(),
-            database,
-        },
-    };
-    let login = workload_login(family, target).unwrap();
+    let login = family.login_name().parse().unwrap();
     execute(
         &mut admin,
         &super::database::login_sql(family, database, &login, "grants-test"),

@@ -86,11 +86,6 @@ impl EnvFile {
         Ok(file)
     }
 
-    /// Write the authored environment in YAML format.
-    pub fn to_yaml(&self) -> anyhow::Result<String> {
-        serde_saphyr::to_string(self).context("encode environment YAML")
-    }
-
     /// Check cross-project and connection constraints before any provisioning.
     pub fn require_valid(&self) -> anyhow::Result<()> {
         ensure!(!self.projects.is_empty(), "environment has no projects");

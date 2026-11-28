@@ -345,7 +345,7 @@ pub struct System {
     pub database: String,
     /// The CloudNativePG roles of the rendered system Cluster.
     pub roles: Vec<ManagedRole>,
-    pub orgs: Vec<OrgLogin>,
+    pub control_login: OrgLogin,
     /// The extensions that the rendered Database resources declare.
     pub extensions: Vec<String>,
 }
@@ -367,25 +367,6 @@ impl System {
             .map(|role| role.name.as_str())
             .with_context(|| format!("the system Cluster declares no login in {group}"))
     }
-
-    /// The org login of `group` and its password.
-    pub fn org_login(&self, group: &str) -> Result<&OrgLogin> {
-        org_login(&self.orgs, group)
-    }
-}
-
-/// The login of `group` among the org logins that provisioning returned.
-pub fn org_login<'a>(logins: &'a [OrgLogin], group: &str) -> Result<&'a OrgLogin> {
-    logins
-        .iter()
-        .find(|login| {
-            login
-                .login
-                .as_str()
-                .strip_prefix(group)
-                .is_some_and(|rest| rest.starts_with('_'))
-        })
-        .with_context(|| format!("no org login in {group}"))
 }
 
 /// The extension names of the Database resources in `documents`.
@@ -436,7 +417,7 @@ pub async fn system() -> Result<System> {
         ),
     )
     .await?;
-    let orgs = wamn_platform_install::provision_org::create_org_logins(
+    let control_login = wamn_platform_install::provision_org::create_org_control_login(
         &mut admin,
         &"acme".parse()?,
         &database,
@@ -446,7 +427,7 @@ pub async fn system() -> Result<System> {
         postgres,
         database,
         roles,
-        orgs,
+        control_login,
         extensions: declared_extensions(documents),
     })
 }

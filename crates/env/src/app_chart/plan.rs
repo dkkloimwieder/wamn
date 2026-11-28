@@ -520,19 +520,6 @@ pub struct ValuesInput<'a> {
     pub route: Role,
 }
 
-/// The host samples traces at their start and exports to the cluster's collector.
-/// The sampler keeps sampled parents and 10% of new traces (R5, R6).
-/// These variables are not application facts. The chart sets them on every host.
-pub const TELEMETRY_VARIABLES: [(&str, &str); 4] = [
-    (
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "http://otel-collector.platform.svc.cluster.local:4317",
-    ),
-    ("OTEL_SERVICE_NAME", "wamn-host"),
-    ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
-    ("OTEL_TRACES_SAMPLER_ARG", "0.1"),
-];
-
 #[cfg(test)]
 mod tests {
     use super::{

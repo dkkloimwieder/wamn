@@ -138,10 +138,6 @@ pub fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
 
 use wamn_role::APP_ROLE;
 
-pub fn role_posture_sql() -> String {
-    ensure_project_roles_sql().to_owned()
-}
-
 /// Keep database CONNECT privileges on individual logins. Shared ACL roles cannot connect.
 pub fn privilege_sql(database: &str) -> String {
     let db = escape_identifier(database);

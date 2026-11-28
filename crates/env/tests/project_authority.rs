@@ -19,12 +19,9 @@
 
 use std::fmt::Write as _;
 
-use wamn_identity_protocol::workload_role::{
-    WorkloadRoleFamily, WorkloadRoleIdentity, workload_login,
-};
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 
-/// The project every probe runs under, and the user its seeded rows belong to.
-const PROJECT_ENV_KEY: &str = "t1--dev--project";
+/// The user the seeded rows belong to.
 const U1: &str = "11111111-1111-1111-1111-111111111111";
 /// An unused user id for the refused inserts.
 const U2: &str = "22222222-2222-2222-2222-222222222222";
@@ -75,14 +72,7 @@ fn current_database(url: &str) -> String {
 /// Returns the generation name for the probes' `current_user`.
 fn prelude(url: &str) -> (wamn_role::LoginName, String) {
     let database = current_database(url);
-    let app_generation = workload_login(
-        WorkloadRoleFamily::App,
-        WorkloadRoleIdentity::ProjectEnvKey {
-            project_env_key: &PROJECT_ENV_KEY.parse().unwrap(),
-            database: &database,
-        },
-    )
-    .expect("App accepts project target");
+    let app_generation = WorkloadRoleFamily::App.login_name().parse().unwrap();
     let mut script = app_login_sql(&database, &app_generation);
     script.push_str("\nDROP SCHEMA IF EXISTS platform CASCADE;\n");
     script.push_str(&app_schema_sql());
