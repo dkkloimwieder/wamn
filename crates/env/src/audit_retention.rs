@@ -17,13 +17,6 @@
 pub const AUDIT_RETENTION_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('wamn.audit-retention', 0))";
 
-/// The history table columns that pruning reads and returns.
-pub const AUDIT_RETENTION_READ_COLUMNS: [&str; 4] =
-    ["row_key", "position", "changed_at", "transaction_id"];
-
-/// Read only the age and completion state when pruning idempotency records.
-pub const WRITE_LOG_RETENTION_READ_COLUMNS: [&str; 2] = ["created_at", "result"];
-
 /// Expire every claim after 30 days, far beyond the 30-second call boundary.
 pub const WRITE_LOG_RETENTION_SQL: &str = "DELETE FROM platform.write_log \
     WHERE created_at < transaction_timestamp() - interval '30 days'";

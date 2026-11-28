@@ -3,23 +3,18 @@
 use super::super::{
     Platform, analyse,
     document::{DeclaredRelease, EnvDocument, SchemaMode},
-    stage,
 };
 use crate::env_sql_effects;
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_package::package_schema::{AppliedPackage, PackageDirectory};
-use wamn_release::{
-    package_source::{PackageRoot, migration_root, read_package_root},
-    release_package::OpenedPackage,
-};
+use wamn_release::package_source::{PackageRoot, migration_root, read_package_root};
 
 #[derive(Debug)]
 pub struct Candidate {
     pub root: PackageRoot,
     pub directory: PackageDirectory,
-    _artifact: Option<OpenedPackage>,
     migration_root: std::path::PathBuf,
 }
 impl Candidate {
@@ -28,7 +23,6 @@ impl Candidate {
             directory: read_package_root(&root)?,
             migration_root: migration_root(&root.path),
             root,
-            _artifact: None,
         })
     }
 }
@@ -194,123 +188,4 @@ pub async fn plan(
         missing_reset_sources,
         unknowns: state.unknowns.clone(),
     })
-}
-
-pub async fn reset_candidates(
-    platform: &Platform,
-    diff: &Diff,
-    mut selected: Vec<Candidate>,
-) -> anyhow::Result<Vec<Candidate>> {
-    ensure!(
-        diff.missing_reset_sources.is_empty(),
-        "reset is missing schema sources: {:?}",
-        diff.missing_reset_sources
-    );
-    let retained = diff
-        .reset_sources
-        .iter()
-        .filter(|(id, _)| !diff.packages.contains_key(*id))
-        .map(|(id, source)| (id.clone(), source.artifact));
-    for (id, artifact, manifest) in stage::open(platform, retained).await? {
-        let version = &diff.reset_sources[&id].version;
-        ensure!(
-            &manifest.package.version == version,
-            "package artifact does not declare {id}@{version}"
-        );
-        let candidate = Candidate::source(artifact.package_root())?;
-        selected.push(Candidate {
-            _artifact: Some(artifact),
-            ..candidate
-        });
-    }
-    Ok(selected)
-}
-
-/// Validate all replacement inputs before stopping users.
-pub fn validate_candidates(
-    candidates: &[Candidate],
-    sources: &BTreeMap<wamn_package::PackageName, SchemaSource>,
-) -> anyhow::Result<(Vec<wamn_component_policy::PackageManifest>, Vec<usize>)> {
-    let mut packages = Vec::new();
-    let mut found = BTreeSet::new();
-    let mut objects = BTreeSet::new();
-    for candidate in candidates {
-        let manifest = wamn_component_policy::PackageManifest::from_slice(
-            &candidate.directory.manifest_bytes,
-        )?;
-        let id = &manifest.package.id;
-        ensure!(found.insert(id.clone()), "duplicate reset package {id}");
-        let source = sources
-            .get(id)
-            .with_context(|| format!("unexpected reset package {id}"))?;
-        ensure!(
-            source.version == manifest.package.version
-                && source.artifact == candidate.root.artifact_digest,
-            "reset package {id} differs from selected source"
-        );
-        for dependency in manifest.base_dependencies.values() {
-            ensure!(
-                sources.contains_key(&dependency.package),
-                "reset package {id} is missing dependency {}",
-                dependency.package
-            );
-        }
-        for model in manifest.models.values().filter(|model| model.owner == *id) {
-            ensure!(
-                objects.insert((model.schema.clone(), model.table.clone())),
-                "conflicting reset definitions for {}.{}",
-                model.schema,
-                model.table
-            );
-        }
-        packages.push(manifest);
-    }
-    ensure!(
-        found.len() == sources.len(),
-        "incomplete reset package inputs"
-    );
-    let order = stage::apply_order(
-        &packages
-            .iter()
-            .map(|p| {
-                (
-                    &p.package.id,
-                    p.base_dependencies.values().map(|d| &d.package).collect(),
-                )
-            })
-            .collect::<Vec<_>>(),
-    )?;
-    Ok((packages, order))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reset_validates_selected_sources_without_document_membership() -> anyhow::Result<()> {
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
-        let manifest = wamn_test_infrastructure::publish::source_manifest();
-        std::fs::create_dir_all(scratch.path().join("generated"))?;
-        std::fs::write(
-            scratch.path().join("generated/wamn.json"),
-            serde_json::to_vec(&manifest)?,
-        )?;
-        let candidate = Candidate::source(PackageRoot {
-            path: scratch.path().to_owned(),
-            artifact_digest: None,
-        })?;
-        let mut sources = BTreeMap::from([(
-            manifest.package.id.clone(),
-            SchemaSource {
-                version: manifest.package.version,
-                artifact: None,
-            },
-        )]);
-        validate_candidates(std::slice::from_ref(&candidate), &sources)?;
-        let source = sources.values_mut().next().unwrap();
-        source.version = format!("{}-different", source.version).parse().unwrap();
-        assert!(validate_candidates(&[candidate], &sources).is_err());
-        Ok(())
-    }
 }

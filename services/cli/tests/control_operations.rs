@@ -66,12 +66,18 @@ fn command(root: &Path, url: &str, arguments: &[&str]) -> anyhow::Result<Command
     // A declared application stays a published selection even when its name is a directory.
     std::fs::create_dir_all(root.join("a"))?;
     let file = root.join("env.yaml");
-    let document: wamn_env::env::document::EnvFile = serde_json::from_value(json!({
-        "org":"acme", "env":"dev", "target":"cloud", "revocation_seconds":60,
-        "database":{"instances":1,"storage":"2Gi","cpu":"200m","memory":"256Mi"},
-        "projects":[{"name":"apps","apps":{"a":{}}}]
-    }))?;
-    std::fs::write(&file, document.to_yaml()?)?;
+    std::fs::write(
+        &file,
+        "org: acme
+env: dev
+target: cloud
+revocation_seconds: 60
+database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 256Mi}
+projects:
+  - name: apps
+    apps: {a: {}}
+",
+    )?;
     let mut command = control_command(root, url);
     command.args(arguments).arg("--env").arg(file);
     Ok(command)

@@ -1,6 +1,5 @@
-use anyhow::Context as _;
 use wamn_identity_protocol::PlatformComponent;
-use wamn_platform_install::provision_org::{APPLY_SECRET, CONTROL_SECRET, create_org_logins};
+use wamn_platform_install::provision_org::{create_env_worker_login, create_org_control_login};
 use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 use wamn_test_infrastructure::containers::start_postgres;
 
@@ -20,16 +19,14 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
         .execute(&mut admin)
         .await?;
     let org = "journal".parse()?;
-    let logins = create_org_logins(&mut admin, &org, SYSTEM_DATABASE).await?;
-    let login_url = |secret| {
-        let login = logins
-            .iter()
-            .find(|login| login.secret == secret)
-            .context("org login")?;
-        postgres.database_url(SYSTEM_DATABASE, login.login.as_str(), &login.password)
-    };
-    let mut control = wamn_postgres::connect(login_url(CONTROL_SECRET)?.as_str()).await?;
-    let mut worker = wamn_postgres::connect(login_url(APPLY_SECRET)?.as_str()).await?;
+    let control = create_org_control_login(&mut admin, &org, SYSTEM_DATABASE).await?;
+    let worker = create_env_worker_login(&mut admin, &org, &"dev".parse()?, false, None).await?;
+    let control_url =
+        postgres.database_url(SYSTEM_DATABASE, control.login.as_str(), &control.password)?;
+    let worker_url =
+        postgres.database_url(SYSTEM_DATABASE, worker.login.as_str(), &worker.password)?;
+    let mut control = wamn_postgres::connect(control_url.as_str()).await?;
+    let mut worker = wamn_postgres::connect(worker_url.as_str()).await?;
     let actor = PlatformComponent::Provisioning.principal_id();
     let command = command("env.configure", actor, r#"{"env":"dev","project":"stock"}"#)
         .expect("environment configure is journaled");

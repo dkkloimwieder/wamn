@@ -74,7 +74,7 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
     let system = wamn_test_infrastructure::database::system().await?;
     let mut admin = system.admin().await?;
     let org: wamn_registry::OrgId = "acme".parse()?;
-    let login = system.org_login(wamn_role::CONTROL_ROLE)?;
+    let login = &system.control_login;
     let database = system
         .login_url(login.login.as_str(), &login.password)?
         .to_string();
@@ -187,7 +187,7 @@ async fn landing_lists_browser_apps_with_project_access_and_refuses_other_defaul
     let system = wamn_test_infrastructure::database::system().await?;
     let mut admin = system.admin().await?;
     let org: OrgId = "acme".parse()?;
-    let login = system.org_login(wamn_role::CONTROL_ROLE)?;
+    let login = &system.control_login;
     let database = system
         .login_url(login.login.as_str(), &login.password)?
         .to_string();
@@ -279,7 +279,7 @@ async fn landing_lists_browser_apps_with_project_access_and_refuses_other_defaul
 async fn generated_org_client_live() -> anyhow::Result<()> {
     use wamn_identity::identity::{create_or_reuse_user, org::invite_member};
     use wamn_identity_protocol::records::MemberGrants;
-    use wamn_platform_install::provision_org::{control_login, create_org_logins};
+    use wamn_platform_install::provision_org::create_org_control_login;
     use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
@@ -291,12 +291,7 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
     let url = wamn_test_infrastructure::identity::system(&postgres).await;
     let mut admin = wamn_postgres::connect(url.as_str()).await?;
     let org: wamn_registry::OrgId = "acme".parse()?;
-    let logins = create_org_logins(&mut admin, &org, SYSTEM_DATABASE).await?;
-    let control = control_login(&org, SYSTEM_DATABASE);
-    let login = logins
-        .iter()
-        .find(|login| login.login == control)
-        .context("provisioned control login")?;
+    let login = create_org_control_login(&mut admin, &org, SYSTEM_DATABASE).await?;
     let database = postgres.database_url(SYSTEM_DATABASE, login.login.as_str(), &login.password)?;
 
     let mut seed =
@@ -375,7 +370,7 @@ async fn activity_test_org(
 ) -> anyhow::Result<(url::Url, String, PrincipalId)> {
     use wamn_identity::identity::{create_user, org::invite_member};
     use wamn_identity_protocol::records::MemberGrants;
-    use wamn_platform_install::provision_org::{control_login, create_org_logins};
+    use wamn_platform_install::provision_org::create_org_control_login;
     use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 
     let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
@@ -384,12 +379,7 @@ async fn activity_test_org(
         .await?;
     let database = wamn_test_infrastructure::identity::system(postgres).await;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    let logins = create_org_logins(&mut admin, org, SYSTEM_DATABASE).await?;
-    let control = control_login(org, SYSTEM_DATABASE);
-    let login = logins
-        .iter()
-        .find(|login| login.login == control)
-        .context("control login")?;
+    let login = create_org_control_login(&mut admin, org, SYSTEM_DATABASE).await?;
     let control_url =
         postgres.database_url(SYSTEM_DATABASE, login.login.as_str(), &login.password)?;
     let mut seed =

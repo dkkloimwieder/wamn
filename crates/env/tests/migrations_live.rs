@@ -27,7 +27,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let database = postgres.create_database("project").await?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(wamn_env::sql::ensure_app_acl_role_sql()))
+    sqlx::raw_sql(wamn_env::project_setup::ensure_project_roles_sql())
         .execute(&mut admin)
         .await?;
     sqlx::raw_sql(wamn_env::project_setup::CATALOG_SCHEMA_SQL)

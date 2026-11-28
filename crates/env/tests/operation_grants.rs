@@ -28,7 +28,7 @@ async fn admin_write(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
 async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let mut connection = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(wamn_env::sql::ensure_app_acl_role_sql()))
+    sqlx::raw_sql(wamn_env::project_setup::ensure_project_roles_sql())
         .execute(&mut connection)
         .await?;
     sqlx::raw_sql(include_str!("../../../deploy/sql/record-history.sql"))

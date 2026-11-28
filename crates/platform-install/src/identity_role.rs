@@ -7,8 +7,6 @@ use wamn_role::IDENTITY_ISSUER_ROLE;
 
 use crate::provision_system::SYSTEM_DATABASE;
 
-/// Tables that allow full row mutations by the signing authority.
-pub const IDENTITY_ISSUER_TABLES: [&str; 2] = ["session_key", "session_signing_state"];
 /// Reads for the identity issuer.
 pub const IDENTITY_ISSUER_READ_COLUMNS: [(&str, &str, &[&str]); 9] = [
     (

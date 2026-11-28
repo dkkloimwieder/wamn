@@ -5,12 +5,6 @@ use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::Row as _;
 use std::fmt::Write as _;
 
-/// Whether the CDC publication `$1` exists: one row when it does. Run
-/// connected to the project-env database, the database the publication is
-/// bound to. `apply` judges its CDC ensure by this observation
-/// (docs/architecture/overview.md#environment-lifecycle).
-pub const PUBLICATION_PROBE_SQL: &str = "SELECT 1 FROM pg_publication WHERE pubname = $1";
-
 /// Idempotently create the **failover-enabled** logical capture position via
 /// the SQL-function form: `pg_create_logical_replication_slot(<name>,
 /// 'pgoutput', temporary => false, twophase => false, failover => true)`

@@ -5,10 +5,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use wamn_env::sql;
-use wamn_identity_protocol::workload_role::{
-    WorkloadRoleFamily, WorkloadRoleIdentity, workload_login,
-};
+use wamn_env::project_setup::ensure_project_roles_sql;
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 
 const APP_GENERATION_PASSWORD: &str = "test-owned-app-generation-password";
 const OTHER_APP_PASSWORD: &str = "other-test-app-password";
@@ -58,20 +56,6 @@ fn current_database(url: &str) -> String {
     database.to_owned()
 }
 
-fn app_generation(
-    database: &str,
-    project_env_key: &wamn_registry::ProjectEnvKey,
-) -> wamn_role::LoginName {
-    workload_login(
-        WorkloadRoleFamily::App,
-        WorkloadRoleIdentity::ProjectEnvKey {
-            project_env_key,
-            database,
-        },
-    )
-    .expect("App accepts project target")
-}
-
 /// Create an App login as CNPG would, with the grants that provisioning adds.
 fn app_login_sql(database: &str, login: &wamn_role::LoginName, password: &str) -> String {
     let family = WorkloadRoleFamily::App;
@@ -114,8 +98,6 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     const U1: &str = "11111111-1111-1111-1111-111111111111";
     const U2: &str = "22222222-2222-2222-2222-222222222222";
     const U3: &str = "33333333-3333-3333-3333-333333333333";
-    const PROJECT_ENV_KEY_1: &str = "t1--dev--project";
-    const PROJECT_ENV_KEY_2: &str = "t2--dev--project";
 
     let case_server = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -124,29 +106,26 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     let url = test_database.as_str();
 
     let database = current_database(url);
-    let project_env_key_1_app = app_generation(&database, &PROJECT_ENV_KEY_1.parse().unwrap());
+    let app_login = WorkloadRoleFamily::App.login_name().parse().unwrap();
 
     let other_server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let other = other_server.create_database("fixture_extra").await.unwrap();
     let other_database = current_database(other.as_str());
-    let project_env_key_2_app =
-        app_generation(&other_database, &PROJECT_ENV_KEY_2.parse().unwrap());
-    let mut other_script =
-        app_login_sql(&other_database, &project_env_key_2_app, OTHER_APP_PASSWORD);
+    let mut other_script = app_login_sql(&other_database, &app_login, OTHER_APP_PASSWORD);
     other_script.push_str(wamn_platform_install::sql::revoke_public_connect_base_grants_sql());
     other_script.push_str(&record_history_sql());
     other_script.push_str(&record_history_app_grants_sql());
     other_script.push_str(&app_schema_sql());
-    writeln!(other_script, "SET ROLE {project_env_key_2_app}; DO $$ BEGIN
+    writeln!(other_script, "SET ROLE {app_login}; DO $$ BEGIN
         ASSERT (SELECT count(*) FROM platform.role)=0, 'another environment sees none of the first environment roles';
         END $$; RESET ROLE;").unwrap();
     run(other.as_str(), &other_script);
 
     // Production preparation hardens the stable ACL carrier to passwordless
     // NOLOGIN/NOINHERIT and makes each project generation the only LOGIN.
-    let mut script = app_login_sql(&database, &project_env_key_1_app, APP_GENERATION_PASSWORD);
+    let mut script = app_login_sql(&database, &app_login, APP_GENERATION_PASSWORD);
     script.push('\n');
 
     script.push_str(
@@ -179,9 +158,9 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     writeln!(
         script,
         "BEGIN;\n\
-         SET LOCAL ROLE {project_env_key_1_app};\n\
+         SET LOCAL ROLE {app_login};\n\
          DO $$ BEGIN\n\
-           ASSERT current_user='{project_env_key_1_app}', 'project authority is the prepared project-1 generation';\n\
+           ASSERT current_user='{app_login}', 'project authority is the prepared project-1 generation';\n\
            ASSERT (SELECT count(*) FROM platform.\"user\" WHERE id IN ('{U1}', '{U2}', '{U3}'))=3, 'the app sees the seeded accounts';\n\
            ASSERT (SELECT count(*) FROM platform.role)=2, 't1 sees its roles';\n\
            ASSERT (SELECT count(*) FROM platform.user_role)=1, 't1 sees its grant';\n\
@@ -278,9 +257,7 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     run(url, &script);
 
     let mut wrong_credential = test_database;
-    wrong_credential
-        .set_username(project_env_key_2_app.as_str())
-        .unwrap();
+    wrong_credential.set_username(app_login.as_str()).unwrap();
     wrong_credential
         .set_password(Some(OTHER_APP_PASSWORD))
         .unwrap();
@@ -423,7 +400,7 @@ async fn platform_relations_log_every_row_change_on_postgres() {
         .unwrap();
     let test_database = postgres.create_database("history").await.unwrap();
     let url = test_database.as_str();
-    let mut script = sql::ensure_app_acl_role_sql();
+    let mut script = ensure_project_roles_sql().to_owned();
     script.push_str("\nDROP SCHEMA IF EXISTS platform CASCADE;\n");
     script.push_str(&record_history_sql());
     script.push_str(&record_history_app_grants_sql());
@@ -540,7 +517,7 @@ async fn row_image_spells_timestamptz_as_the_platform_canonicalizer_on_postgres(
         .unwrap()
         .to_string();
 
-    let mut script = sql::ensure_app_acl_role_sql();
+    let mut script = ensure_project_roles_sql().to_owned();
     script.push('\n');
     script.push_str(&record_history_sql());
     // One line per timestamptz value: the microseconds since the epoch that
@@ -590,7 +567,7 @@ async fn timestamptz_image_spells_timestamptz_as_the_platform_canonicalizer_on_p
         .unwrap()
         .to_string();
 
-    let mut script = sql::ensure_app_acl_role_sql();
+    let mut script = ensure_project_roles_sql().to_owned();
     script.push('\n');
     script.push_str(&record_history_sql());
     // One line per value: the microseconds since the epoch that PostgreSQL
@@ -661,7 +638,7 @@ const HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000a";
 const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 
 fn install_history_probe(url: &str) {
-    let mut script = sql::ensure_app_acl_role_sql();
+    let mut script = ensure_project_roles_sql().to_owned();
     script.push_str(wamn_env::project_setup::CATALOG_SCHEMA_SQL);
     script.push_str(wamn_env::project_setup::APP_SCHEMA_SQL);
     write!(

@@ -1,9 +1,8 @@
 use std::cell::Cell;
 
-use anyhow::Context as _;
 use wamn_authentication::administration::AppTarget;
 use wamn_identity::identity::{create_user, org};
-use wamn_platform_install::provision_org::{CONTROL_SECRET, create_org_logins};
+use wamn_platform_install::provision_org::create_org_control_login;
 use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 use wamn_test_infrastructure::identity as common;
 
@@ -21,11 +20,7 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let org = "fill".parse()?;
     let project = "fixture".parse()?;
     let prod = "prod".parse()?;
-    let control = create_org_logins(&mut authority, &org, SYSTEM_DATABASE)
-        .await?
-        .into_iter()
-        .find(|login| login.secret == CONTROL_SECRET)
-        .context("org control login")?;
+    let control = create_org_control_login(&mut authority, &org, SYSTEM_DATABASE).await?;
     let control =
         postgres.database_url(SYSTEM_DATABASE, control.login.as_str(), &control.password)?;
     let control = wamn_postgres::pool(control.as_str(), 1).await?;

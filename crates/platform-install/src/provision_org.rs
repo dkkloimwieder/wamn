@@ -33,14 +33,6 @@ pub fn control_login(org: &OrgId, database: &str) -> LoginName {
     )
 }
 
-/// The org-wide apply login used by isolated SQL fixtures.
-pub fn apply_login(org: &OrgId, database: &str) -> LoginName {
-    wamn_registry::name::credential_login(
-        wamn_role::APPLY_ROLE,
-        &wamn_registry::apply_identity_hash(org, database),
-    )
-}
-
 /// Provision the org's credentials and record the Job's start and result.
 ///
 /// # Errors
@@ -127,24 +119,21 @@ async fn provision(
 ) -> anyhow::Result<()> {
     let control = control_login(org, database);
     crate::platform_database::lock_org_login(connection, &control).await?;
-    for login in create_org_login_set(connection, org, database, None).await? {
-        secrets
-            .patch_namespaced_secret_data(
-                org.as_str(),
-                login.secret,
-                "password",
-                login.password.as_bytes(),
-            )
-            .await?;
-    }
+    let login = create_org_control_login(connection, org, database).await?;
+    secrets
+        .patch_namespaced_secret_data(
+            org.as_str(),
+            CONTROL_SECRET,
+            "password",
+            login.password.as_bytes(),
+        )
+        .await?;
     Ok(())
 }
 
-/// One org login and the password that provisioning gave it.
+/// An org control login and its password.
 pub struct OrgLogin {
     pub login: LoginName,
-    /// The org Secret that carries the password.
-    pub secret: &'static str,
     pub password: String,
 }
 
@@ -154,52 +143,29 @@ impl fmt::Debug for OrgLogin {
         formatter
             .debug_struct("OrgLogin")
             .field("login", &self.login)
-            .field("secret", &self.secret)
             .finish_non_exhaustive()
     }
 }
 
-/// Set up the control and org-level apply logins for noncluster SQL fixtures.
-pub async fn create_org_logins(
+/// Create or rotate the org control login and record the org in one transaction.
+pub async fn create_org_control_login(
     connection: &mut sqlx::PgConnection,
     org: &OrgId,
     database: &str,
-) -> anyhow::Result<Vec<OrgLogin>> {
-    create_org_login_set(connection, org, database, Some(apply_login(org, database))).await
-}
-
-async fn create_org_login_set(
-    connection: &mut sqlx::PgConnection,
-    org: &OrgId,
-    database: &str,
-    fixture_apply: Option<LoginName>,
-) -> anyhow::Result<Vec<OrgLogin>> {
-    let control = (
-        control_login(org, database),
-        wamn_role::CONTROL_ROLE,
-        CONTROL_SECRET,
-    );
-    let apply = fixture_apply.map(|login| (login, wamn_role::APPLY_ROLE, APPLY_SECRET));
-    let mut passwords = Vec::with_capacity(1 + usize::from(apply.is_some()));
+) -> anyhow::Result<OrgLogin> {
+    let login = control_login(org, database);
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(connection).await?;
-    for (login, group, secret) in std::iter::once(control).chain(apply) {
-        let password = login_password()?;
-        // -1: the Poolers cap total server connections, not each login (E5.6).
-        write_login(&mut tx, &login, &password, group, -1).await?;
-        passwords.push(OrgLogin {
-            login,
-            secret,
-            password,
-        });
-    }
+    let password = login_password()?;
+    // The Poolers limit total connections, so the login has no individual limit.
+    write_login(&mut tx, &login, &password, wamn_role::CONTROL_ROLE, -1).await?;
     sqlx::query("INSERT INTO registry.org (id) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(org.as_str())
         .execute(&mut *tx)
         .await
         .context("record the org in registry.org")?;
     tx.commit().await.context("commit org provisioning")?;
-    Ok(passwords)
+    Ok(OrgLogin { login, password })
 }
 
 /// Credentials for an environment's system database worker.

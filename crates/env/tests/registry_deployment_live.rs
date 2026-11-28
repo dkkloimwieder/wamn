@@ -1,7 +1,10 @@
 use wamn_env::registry::deployment;
-use wamn_platform_install::provision_system::install_control_store;
+use wamn_platform_install::{
+    provision_org::create_env_worker_login, provision_system::install_control_store,
+};
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::{Triple, deployment::Registration};
+use wamn_test_infrastructure::database::System;
 
 async fn provision_fixture_env(
     admin: &mut sqlx::PgConnection,
@@ -15,6 +18,22 @@ async fn provision_fixture_env(
         .await?;
     transaction.commit().await?;
     Ok(())
+}
+
+async fn connect_env_worker(
+    system: &System,
+    triple: &Triple,
+) -> anyhow::Result<sqlx::PgConnection> {
+    let worker = create_env_worker_login(
+        &mut system.admin().await?,
+        &triple.org,
+        &triple.env,
+        false,
+        None,
+    )
+    .await?;
+    let url = system.login_url(worker.login.as_str(), &worker.password)?;
+    wamn_postgres::connect(url.as_str()).await
 }
 
 #[tokio::test]
@@ -104,11 +123,9 @@ async fn system_schema_enforces_project_roots_and_app_slugs() -> anyhow::Result<
 #[ignore = "requires: docker, bin:helm"]
 async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Result<()> {
     let system = wamn_test_infrastructure::database::system().await?;
-    let login = system.org_login(wamn_role::APPLY_ROLE)?;
-    let url = system.login_url(login.login.as_str(), &login.password)?;
-    let mut client = wamn_postgres::connect(url.as_str()).await?;
+    let mut admin = system.admin().await?;
     let triple = Triple::new("acme".parse()?, "dev".parse()?, "inventory".parse()?);
-    let mut transaction = provisioning_transaction(&mut client).await?;
+    let mut transaction = provisioning_transaction(&mut admin).await?;
     assert!(
         wamn_env::env_registry::record_project_env(
             &mut transaction,
@@ -126,15 +143,14 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
         sqlx::query_scalar("SELECT EXISTS (SELECT FROM registry.project WHERE org=$1 AND id=$2)")
             .bind(triple.org.as_str())
             .bind(triple.project.as_str())
-            .fetch_one(&mut client)
+            .fetch_one(&mut admin)
             .await?;
     assert!(
         !created,
         "refused reservations leave no project declaration"
     );
-    let mut admin = system.admin().await?;
-    provision_fixture_env(&mut admin, &triple).await?;
-    let mut transaction = provisioning_transaction(&mut client).await?;
+    let mut worker = connect_env_worker(&system, &triple).await?;
+    let mut transaction = provisioning_transaction(&mut worker).await?;
     let candidate = "abcd1234".parse()?;
     let reserved = wamn_env::env_registry::record_project_env(
         &mut transaction,
@@ -308,16 +324,13 @@ async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()>
     use wamn_env::{env::document::EnvDocument, registry::configuration};
 
     let system = wamn_test_infrastructure::database::system().await?;
-    let login = system.org_login(wamn_role::APPLY_ROLE)?;
-    let url = system.login_url(login.login.as_str(), &login.password)?;
-    let mut client = wamn_postgres::connect(url.as_str()).await?;
     let document = EnvDocument::from_json(
         br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
              "readiness_budget_seconds":123,"drain_bound_seconds":234,"revocation_seconds":45,
              "apps":{}}"#,
     )?;
     let triple = document.triple();
-    provision_fixture_env(&mut system.admin().await?, &triple).await?;
+    let mut client = connect_env_worker(&system, &triple).await?;
     let mut transaction = provisioning_transaction(&mut client).await?;
     wamn_env::env_registry::record_project_env(
         &mut transaction,
@@ -367,16 +380,13 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     };
     let system = wamn_test_infrastructure::database::system().await?;
     let mut admin = system.admin().await?;
-    let login = system.org_login(wamn_role::APPLY_ROLE)?;
-    let url = system.login_url(login.login.as_str(), &login.password)?;
-    let mut apply = wamn_postgres::connect(url.as_str()).await?;
     let document = EnvDocument::from_json(
         br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
              "revocation_seconds":60,"integrations":{"shared-erp":{"version":1}},
              "apps":{"inventory":{"connections":{"erp":"shared-erp"}}}}"#,
     )?;
     let triple = document.triple();
-    provision_fixture_env(&mut admin, &triple).await?;
+    let mut apply = connect_env_worker(&system, &triple).await?;
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
     let original = "abcd1234".parse()?;
     let candidate = "efgh5678".parse()?;
@@ -503,13 +513,10 @@ projects:
         .pop_first()
         .expect("the file declares one app");
     let triple = omitted.triple(&omitted.projects[0].name);
-    let omitted = omitted.to_yaml()?;
+    let omitted = serde_saphyr::to_string(&omitted)?;
 
     let system = database::system().await?;
-    let login = system.org_login(wamn_role::APPLY_ROLE)?;
-    let url = system.login_url(login.login.as_str(), &login.password)?;
-    let mut client = wamn_postgres::connect(url.as_str()).await?;
-    provision_fixture_env(&mut system.admin().await?, &triple).await?;
+    let mut client = connect_env_worker(&system, &triple).await?;
     let mut transaction = provisioning_transaction(&mut client).await?;
     wamn_env::env_registry::record_project_env(
         &mut transaction,
