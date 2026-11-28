@@ -1203,7 +1203,7 @@ async fn cluster(
     for name in &installed {
         let deleted = async {
             definitions.delete(name, &DeleteParams::default()).await?;
-            wamn_kubernetes::client::wait_named(&definitions, name, DEADLINE, |object| {
+            wamn_kubernetes_client::client::wait_named(&definitions, name, DEADLINE, |object| {
                 Ok(object.is_none().then_some(()))
             })
             .await
@@ -1255,7 +1255,7 @@ async fn install_crds(
     }
     for name in installed.iter() {
         let established =
-            wamn_kubernetes::client::wait_named(definitions, name, DEADLINE, |object| {
+            wamn_kubernetes_client::client::wait_named(definitions, name, DEADLINE, |object| {
                 Ok(object
                     .and_then(|definition| definition.status)
                     .and_then(|status| status.conditions)

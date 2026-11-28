@@ -10,7 +10,7 @@ use kube::{
     api::{DynamicObject, ListParams},
 };
 use wamn_env::status::{self, HostDeployment, HostRollout, Workload};
-use wamn_kubernetes::client::{KubernetesApi, workloads};
+use wamn_kubernetes_client::client::{KubernetesApi, workloads};
 use wamn_routes::host_wire::EnvStatusResult;
 
 /// Read runtime status through the control pod's Kubernetes ServiceAccount.
@@ -24,21 +24,24 @@ pub(crate) async fn read(
     let params = ListParams::default();
     let deployments = Api::<Deployment>::namespaced(api.client(), namespace);
     let deployments = tokio::time::timeout(
-        wamn_kubernetes::client::REQUEST_TIMEOUT,
+        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
         deployments.list(&params),
     )
     .await??;
     let workload_api = workloads(api.client(), namespace);
     let workload_list = tokio::time::timeout(
-        wamn_kubernetes::client::REQUEST_TIMEOUT,
+        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
         workload_api.list(&params),
     )
     .await??;
     // Keep the Pod permission check in the status read.
     let pods = Api::<Pod>::namespaced(api.client(), namespace);
     drop(
-        tokio::time::timeout(wamn_kubernetes::client::REQUEST_TIMEOUT, pods.list(&params))
-            .await??,
+        tokio::time::timeout(
+            wamn_kubernetes_client::client::REQUEST_TIMEOUT,
+            pods.list(&params),
+        )
+        .await??,
     );
 
     let deployments = deployments.items.iter().map(|deployment| {

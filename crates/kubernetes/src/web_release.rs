@@ -21,7 +21,7 @@ use wamn_registry::{
     platform_domain::PlatformDomain,
 };
 
-use crate::client::{KubernetesApi, REQUEST_TIMEOUT};
+use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 
 /// The chart-owned Service annotation with the route and its pinned browser assets.
 pub const WEB_RELEASE_ANNOTATION: &str = "wamn.dev/web-release";

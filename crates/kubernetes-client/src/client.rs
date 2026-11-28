@@ -1,6 +1,6 @@
 //! Kubernetes client configuration and shared resource access.
 
-use crate::{Error, ErrorType, Target, failure};
+use crate::{Error, ErrorType, failure};
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -14,11 +14,9 @@ use kube::{
     Api, Client, Config, Resource,
     api::{ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams, PostParams},
     client::{Body, ClientBuilder, DynBody},
-    config::{KubeConfigOptions, Kubeconfig},
 };
 use serde::de::DeserializeOwned;
 use std::{
-    path::PathBuf,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -54,10 +52,14 @@ pub struct ServiceAccountIdentity {
 
 impl KubernetesApi {
     pub fn from_config(config: Config) -> Result<Self, Error> {
-        Self::configured(config, BODY_LIMIT)
+        Self::from_config_with_body_limit(config, BODY_LIMIT)
     }
 
-    fn configured(mut config: Config, body_limit: usize) -> Result<Self, Error> {
+    /// Configure the client with a response body limit in bytes.
+    pub fn from_config_with_body_limit(
+        mut config: Config,
+        body_limit: usize,
+    ) -> Result<Self, Error> {
         config.default_retry = false;
         let namespace = config.default_namespace.trim().to_owned();
         let client = ClientBuilder::try_from(config)
@@ -71,7 +73,12 @@ impl KubernetesApi {
     }
 
     pub fn in_cluster() -> Result<Self, Error> {
-        Self::from_config(cluster_config()?)
+        Self::in_cluster_with_body_limit(BODY_LIMIT)
+    }
+
+    /// Use the in-cluster configuration with a response body limit in bytes.
+    pub fn in_cluster_with_body_limit(body_limit: usize) -> Result<Self, Error> {
+        Self::from_config_with_body_limit(cluster_config()?, body_limit)
     }
 
     pub(crate) fn host_credential_secrets() -> anyhow::Result<Api<Secret>> {
@@ -301,46 +308,6 @@ where
 
 fn limited_body(body: Box<DynBody>, limit: usize) -> UnsyncBoxBody<Bytes, BoxError> {
     Limited::new(body, limit).boxed_unsync()
-}
-
-impl Target {
-    pub fn in_cluster(
-        kubeconfig: PathBuf,
-        context: &str,
-        namespace: String,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            kubeconfig,
-            context: context.to_owned(),
-            namespace,
-            client: KubernetesApi::configured(cluster_config()?, usize::MAX)?,
-        })
-    }
-
-    pub async fn developer(namespace: &str) -> anyhow::Result<Self> {
-        let kubeconfig = Kubeconfig::read().context("read kubeconfig")?;
-        let context = kubeconfig
-            .current_context
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .context("kubeconfig has no current context")?
-            .to_owned();
-        let config = Config::from_custom_kubeconfig(
-            kubeconfig,
-            &KubeConfigOptions {
-                context: Some(context.clone()),
-                ..KubeConfigOptions::default()
-            },
-        )
-        .await
-        .with_context(|| format!("load Kubernetes context {context}"))?;
-        Ok(Self {
-            kubeconfig: PathBuf::new(),
-            context,
-            namespace: namespace.to_owned(),
-            client: KubernetesApi::configured(config, usize::MAX)?,
-        })
-    }
 }
 
 pub fn status_matches(error: &kube::Error, code: u16, reason: &str) -> bool {

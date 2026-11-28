@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use moka::sync::Cache;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use wamn_kubernetes::{
+use wamn_kubernetes_client::{
     ErrorType,
     kubernetes::{CredentialSecret, CredentialSecrets, KubernetesCredentials},
 };
@@ -45,7 +45,7 @@ impl<'a> KubernetesStore<'a> {
         }
     }
 
-    fn credentials(&self) -> Result<CredentialSecrets, wamn_kubernetes::Error> {
+    fn credentials(&self) -> Result<CredentialSecrets, wamn_kubernetes_client::Error> {
         match self.namespace {
             Some(namespace) => CredentialSecrets::in_namespace(namespace),
             None => CredentialSecrets::in_cluster(),

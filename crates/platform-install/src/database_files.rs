@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt as _;
 use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, credential_directory};
 
-use wamn_kubernetes::client::{KubernetesApi, secret_entry};
+use wamn_kubernetes_client::client::{KubernetesApi, secret_entry};
 
 /// A worker's Kubernetes access to the database files it stages in its pod.
 #[derive(Debug)]

@@ -131,8 +131,8 @@ async fn main() -> anyhow::Result<()> {
             let database = wamn_postgres::read_connection_config(&database)
                 .await?
                 .to_json()?;
-            let setup =
-                wamn_kubernetes::client::KubernetesApi::in_cluster().map_err(anyhow::Error::from);
+            let setup = wamn_kubernetes_client::client::KubernetesApi::in_cluster()
+                .map_err(anyhow::Error::from);
             wamn_platform_install::provision_org::provision_org(&database, &org, setup).await
         }
         Command::ProvisionEnv(args) => args.run(EnvSqlStep::Record).await,

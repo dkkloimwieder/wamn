@@ -170,7 +170,7 @@ pub(crate) struct ControlRoutes<'a> {
     pub(crate) registry_token_metadata: bool,
     pub(crate) execution: Option<&'a crate::execution::Execution>,
     pub(crate) worker: Option<&'a wamn_kubernetes::job::Worker>,
-    pub(crate) operation_jobs: Option<&'a wamn_kubernetes::kubernetes_api::KubernetesApi>,
+    pub(crate) operation_jobs: Option<&'a wamn_kubernetes_client::kubernetes_api::KubernetesApi>,
     pub(crate) org: &'a wamn_registry::OrgId,
     pub(crate) oauth: Option<&'a oauth_authorization::Authorization>,
     pub(crate) connection_health: Option<&'a wamn_http::connection_health::ConnectionHealth>,

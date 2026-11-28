@@ -3,8 +3,8 @@
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, path::PathBuf, time::Duration};
-use wamn_kubernetes::client::{ready, resource, wait_named};
 use wamn_kubernetes::{Target, helm, job, org_resources};
+use wamn_kubernetes_client::client::{ready, resource, wait_named};
 use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR};
 use wamn_registry::{EnvName, OrgId, name};
 

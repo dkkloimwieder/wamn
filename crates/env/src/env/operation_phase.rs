@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
-use wamn_kubernetes::{client::KubernetesApi, job};
+use wamn_kubernetes::job;
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::Triple;
 

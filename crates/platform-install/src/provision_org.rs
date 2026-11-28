@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use std::fmt;
-use wamn_kubernetes::client::KubernetesApi;
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_principal::PlatformComponent;
 use wamn_registry::{EnvName, OrgId};
 use wamn_role::LoginName;

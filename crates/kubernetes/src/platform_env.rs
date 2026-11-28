@@ -30,7 +30,7 @@ pub async fn wait_database_applied(
     database: &str,
     timeout: Duration,
 ) -> anyhow::Result<()> {
-    use crate::client::{resource, wait_named};
+    use wamn_kubernetes_client::client::{resource, wait_named};
     let databases = resource(
         target.client.client(),
         &target.namespace,

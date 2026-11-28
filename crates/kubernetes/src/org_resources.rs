@@ -17,13 +17,10 @@ use kube::{
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
+use wamn_kubernetes_client::client::{APPLY_MANAGER, wait_named};
 use wamn_registry::{OrgId, name::REGISTRY_PULL};
 
-use crate::{
-    Target,
-    client::{APPLY_MANAGER, wait_named},
-    job,
-};
+use crate::{Target, job};
 
 const CREDENTIAL_JOB: &str = "wamn.dev/control-credential-job";
 const REVISION: &str = "deployment.kubernetes.io/revision";
@@ -209,8 +206,11 @@ pub async fn config_map(target: &Target, namespace: &str, name: &str) -> anyhow:
 /// Returns an error if the Kubernetes request fails.
 pub async fn webhook_configured(target: &Target, name: &str) -> anyhow::Result<bool> {
     let webhooks = Api::<ValidatingWebhookConfiguration>::all(target.client.client());
-    let webhook =
-        tokio::time::timeout(crate::client::REQUEST_TIMEOUT, webhooks.get_opt(name)).await??;
+    let webhook = tokio::time::timeout(
+        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
+        webhooks.get_opt(name),
+    )
+    .await??;
     Ok(has_webhook_ca(webhook))
 }
 

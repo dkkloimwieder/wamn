@@ -8,7 +8,7 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId};
 
 use crate::connection_credentials::{StoreVersion, WriteCredentials};
-use wamn_kubernetes::kubernetes::CredentialSecret;
+use wamn_kubernetes_client::kubernetes::CredentialSecret;
 
 use crate::project_connections::{
     Administration, ConnectionRow, ConnectionState, CopySource, EventRow, EventType, Lookup,

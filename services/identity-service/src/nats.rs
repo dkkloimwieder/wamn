@@ -15,7 +15,7 @@ use wamn_identity::workload_identity;
 use wamn_identity_protocol::nats::{
     Account, EnsureAccount, RefreshAccount, SignHostUser, SignUser, SignedUser, UserPurpose,
 };
-use wamn_kubernetes::client::{KubernetesApi, ServiceAccountIdentity};
+use wamn_kubernetes_client::client::{KubernetesApi, ServiceAccountIdentity};
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{IdentityServiceError, Inner, response, unavailable};
@@ -430,7 +430,7 @@ async fn job_expiry(
     api: &KubernetesApi,
     account: &ServiceAccountIdentity,
     request: &SignUser,
-) -> Result<Option<Option<i64>>, wamn_kubernetes::Error> {
+) -> Result<Option<Option<i64>>, wamn_kubernetes_client::Error> {
     let expiry = match &request.purpose {
         UserPurpose::Recovery { project } => {
             let coordinate = name::project_env_resource_name(&request.org, project, &request.env);

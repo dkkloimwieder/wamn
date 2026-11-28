@@ -12,6 +12,7 @@ sha2.workspace = true
 url.workspace = true
 sqlx = { workspace = true, features = ["migrate", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
 wamn-kubernetes.workspace = true
+wamn-kubernetes-client.workspace = true
 tempfile.workspace = true
 wamn-oci.workspace = true
 wamn-role.workspace = true

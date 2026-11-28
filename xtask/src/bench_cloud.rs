@@ -9,10 +9,8 @@ use kube::{
     api::{AttachParams, ListParams, Patch, PatchParams},
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeekExt as _, AsyncWrite, AsyncWriteExt as _};
-use wamn_kubernetes::{
-    Target,
-    client::{APPLY_MANAGER, delete_named, wait_named},
-};
+use wamn_kubernetes::Target;
+use wamn_kubernetes_client::client::{APPLY_MANAGER, delete_named, wait_named};
 
 use crate::{bench_data as data, process};
 use anyhow::{Context as _, ensure};

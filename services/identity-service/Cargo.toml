@@ -17,6 +17,7 @@ wamn-key.workspace = true
 async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
 wamn-identity-client.workspace = true
 wamn-kubernetes.workspace = true
+wamn-kubernetes-client.workspace = true
 wamn-postgres.workspace = true
 wamn-identity.workspace = true
 wamn-authentication.workspace = true

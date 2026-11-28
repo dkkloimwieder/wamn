@@ -4,9 +4,9 @@ use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wamn_env::env::worker::{self, Task};
-use wamn_kubernetes::client::KubernetesApi;
 use wamn_kubernetes::helm::UpgradeRolledBack;
 use wamn_kubernetes::job::{ObservationError, ObservationErrorType, observe};
+use wamn_kubernetes_client::client::KubernetesApi;
 
 use crate::{
     Configuration,

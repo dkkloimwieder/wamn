@@ -12,7 +12,7 @@ use wamn_connection::administration::{
 use wamn_connection::connection_credentials::{StoreVersion, WriteCredentials};
 use wamn_connection::project_connections::Administration;
 use wamn_identity_protocol::PlatformComponent;
-use wamn_kubernetes::kubernetes::CredentialSecret;
+use wamn_kubernetes_client::kubernetes::CredentialSecret;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::OrgId;
 use wamn_test_infrastructure::database;

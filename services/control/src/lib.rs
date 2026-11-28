@@ -212,7 +212,7 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
     // These four SQLx clients share the control transaction Pooler's backends.
     let pool = wamn_postgres::pool(&database, 3).await?;
     let logins = Arc::new(project_login::ProjectLogins::new(
-        wamn_kubernetes::client::KubernetesApi::in_cluster()?,
+        wamn_kubernetes_client::client::KubernetesApi::in_cluster()?,
         pool.clone(),
         config.org.clone(),
     ));
@@ -263,7 +263,7 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
             registry_token_metadata: config.registry_token_metadata,
         })
         .with_worker(worker)
-        .with_operation_jobs(wamn_kubernetes::kubernetes_api::KubernetesApi::in_cluster()?)
+        .with_operation_jobs(wamn_kubernetes_client::kubernetes_api::KubernetesApi::in_cluster()?)
         .with_registry_token_metadata(config.registry_token_metadata)
         .with_connection_health(Arc::new(
             wamn_http::connection_health::ConnectionHealth::new(transport),

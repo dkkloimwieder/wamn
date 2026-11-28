@@ -550,7 +550,7 @@ pub(crate) mod tests {
         config.default_namespace = "platform".into();
         config.auth_info.token = Some("fixture-reviewer".into());
         state.kubernetes =
-            Some(wamn_kubernetes::client::KubernetesApi::from_config(config).unwrap());
+            Some(wamn_kubernetes_client::client::KubernetesApi::from_config(config).unwrap());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = review_listener.accept().await {
                 let handler = service_fn(|_: Request<Incoming>| async {

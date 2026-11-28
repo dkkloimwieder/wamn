@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use serde_json::{Value, json};
 pub(crate) use wamn_env::env::worker::{Operation, Request};
 use wamn_identity_protocol::PrincipalId;
-use wamn_kubernetes::client::KubernetesApi;
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_routes::HostAttachment;
 
 use super::{ControlRoutes, Refusal};
@@ -223,7 +223,7 @@ fn manifest(
             .as_u64()
             .expect("Job deadline");
         job["spec"]["activeDeadlineSeconds"] =
-            (deadline + wamn_kubernetes::client::REQUEST_TIMEOUT.as_secs() * 4).into();
+            (deadline + wamn_kubernetes_client::client::REQUEST_TIMEOUT.as_secs() * 4).into();
     }
     if matches!(operation, Some(Operation::Recover)) {
         wamn_kubernetes::worker_mounts::mount_broker_ca(&mut job);

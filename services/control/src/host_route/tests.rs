@@ -888,9 +888,9 @@ async fn control_delivery(
     logins: HashMap<Triple, PgConnectOptions>,
 ) -> anyhow::Result<HostRouteDelivery> {
     let control = wamn_postgres::pool(&database, 3).await?;
-    let kubernetes = wamn_kubernetes::client::KubernetesApi::from_config(kube::Config::new(
-        "http://127.0.0.1:1".parse()?,
-    ))?;
+    let kubernetes = wamn_kubernetes_client::client::KubernetesApi::from_config(
+        kube::Config::new("http://127.0.0.1:1".parse()?),
+    )?;
     let mut project_logins =
         crate::project_login::ProjectLogins::new(kubernetes, control.clone(), org.clone());
     project_logins.test_logins = logins;

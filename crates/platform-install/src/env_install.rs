@@ -5,7 +5,8 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io::ErrorKind, path::Path};
-use wamn_kubernetes::{Target, client::KubernetesApi, env_resources, helm, job, org_resources};
+use wamn_kubernetes::{Target, env_resources, helm, job, org_resources};
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{

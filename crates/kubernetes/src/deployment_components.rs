@@ -16,11 +16,12 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, timeout_at};
+use wamn_kubernetes_client::client::{
+    APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, delete_named, ready, resource, wait_named,
+    workloads,
+};
 use wamn_registry::{AppName, Triple, name};
 
-use crate::client::{
-    APPLY_MANAGER, KubernetesApi, delete_named, ready, resource, wait_named, workloads,
-};
 use crate::{Target, helm};
 
 /// Wait for reader pods, including pods left by an interrupted Deployment delete.
@@ -449,9 +450,9 @@ async fn workload_annotations(
         &triple.env,
         app,
     );
-    let workloads = crate::client::workloads(target.client.client(), &target.namespace);
+    let workloads = workloads(target.client.client(), &target.namespace);
     let workload = tokio::time::timeout(
-        crate::client::REQUEST_TIMEOUT,
+        REQUEST_TIMEOUT,
         workloads.get_opt(&format!("{release}-http")),
     )
     .await??;
@@ -496,7 +497,7 @@ pub async fn copy_server_ca(
     Api::<ConfigMap>::namespaced(target.client.client(), &target.namespace)
         .patch(
             &name,
-            &PatchParams::apply(crate::client::APPLY_MANAGER),
+            &PatchParams::apply(APPLY_MANAGER),
             &Patch::Apply(copy),
         )
         .await

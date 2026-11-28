@@ -134,7 +134,7 @@ async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result
     use serde_json::json;
     use std::convert::Infallible;
     use wamn_http::body::json_response;
-    use wamn_kubernetes::client::KubernetesApi;
+    use wamn_kubernetes_client::client::KubernetesApi;
     use wamn_platform_install::provision_org::provision_org;
 
     let postgres = start_postgres().await?;

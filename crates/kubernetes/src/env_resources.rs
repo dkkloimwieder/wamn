@@ -10,9 +10,9 @@ use kube::{
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
-use crate::{
-    Target,
-    client::{APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, resource, status_matches},
+use crate::Target;
+use wamn_kubernetes_client::client::{
+    APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, resource, status_matches,
 };
 
 /// Apply a namespaced env provisioning object.

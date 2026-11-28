@@ -4,10 +4,6 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use crate::{
-    Target,
-    client::{KubernetesApi, REQUEST_TIMEOUT, status_matches, wait_named},
-};
 use futures_util::{AsyncReadExt as _, TryStreamExt as _};
 use k8s_openapi::api::{
     batch::v1::Job,
@@ -20,6 +16,13 @@ use kube::{
         WatchEvent, WatchParams,
     },
 };
+use wamn_kubernetes_client::{
+    Error,
+    client::{KubernetesApi, REQUEST_TIMEOUT, ServiceAccountIdentity, status_matches, wait_named},
+    failure,
+};
+
+use crate::Target;
 
 // Bound execution even if the caller exits. Kubernetes never retries these Jobs.
 const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
@@ -27,18 +30,18 @@ const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
 /// Return the deadline of the running operation Job bound to the reviewed token.
 pub async fn credential_expiry(
     api: &KubernetesApi,
-    account: &crate::client::ServiceAccountIdentity,
+    account: &ServiceAccountIdentity,
     operation: &str,
     coordinate: Option<&str>,
-) -> Result<Option<i64>, crate::Error> {
+) -> Result<Option<i64>, Error> {
     let (Some(pod_name), Some(pod_uid)) = (&account.pod_name, &account.pod_uid) else {
         return Ok(None);
     };
     let pods = Api::<Pod>::namespaced(api.client(), &account.namespace);
     let Some(pod) = tokio::time::timeout(REQUEST_TIMEOUT, pods.get_opt(pod_name))
         .await
-        .map_err(|error| crate::failure("read credential pod", pod_name, error))?
-        .map_err(|error| crate::failure("read credential pod", pod_name, error))?
+        .map_err(|error| failure("read credential pod", pod_name, error))?
+        .map_err(|error| failure("read credential pod", pod_name, error))?
     else {
         return Ok(None);
     };
@@ -67,8 +70,8 @@ pub async fn credential_expiry(
     let jobs = Api::<Job>::namespaced(api.client(), &account.namespace);
     let Some(job) = tokio::time::timeout(REQUEST_TIMEOUT, jobs.get_opt(&owner.name))
         .await
-        .map_err(|error| crate::failure("read credential Job", &owner.name, error))?
-        .map_err(|error| crate::failure("read credential Job", &owner.name, error))?
+        .map_err(|error| failure("read credential Job", &owner.name, error))?
+        .map_err(|error| failure("read credential Job", &owner.name, error))?
     else {
         return Ok(None);
     };

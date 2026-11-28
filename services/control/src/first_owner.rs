@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use hyper::{Method, Request, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use wamn_kubernetes::client::KubernetesApi;
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_platform_install::provision_org::{
     CONTROL_AUDIENCE, CONTROL_TOKEN_PATH, FIRST_OWNER_PATH, INVITATION_ACCOUNT,
 };

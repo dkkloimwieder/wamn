@@ -59,7 +59,7 @@ impl fmt::Debug for HostRouteHandlers {
 /// Serves the native Control route set.
 pub struct HostRouteDelivery {
     registry_token_metadata: bool,
-    operation_jobs: Option<wamn_kubernetes::kubernetes_api::KubernetesApi>,
+    operation_jobs: Option<wamn_kubernetes_client::kubernetes_api::KubernetesApi>,
     worker: Option<wamn_kubernetes::job::Worker>,
     execution: Option<Execution>,
     handlers: HostRouteHandlers,
@@ -141,7 +141,7 @@ impl HostRouteDelivery {
     /// Use the process-owned Kubernetes client for operation Jobs.
     pub fn with_operation_jobs(
         mut self,
-        api: wamn_kubernetes::kubernetes_api::KubernetesApi,
+        api: wamn_kubernetes_client::kubernetes_api::KubernetesApi,
     ) -> Self {
         self.operation_jobs = Some(api);
         self

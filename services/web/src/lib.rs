@@ -25,10 +25,8 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tower_service::Service;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
-use wamn_kubernetes::{
-    client::KubernetesApi,
-    web_release::{LiveRelease, Releases, RouteLookup},
-};
+use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{name::valid_resource_segment, platform_domain::PlatformDomain};
 
 const LISTEN_PORT: u16 = 8080;

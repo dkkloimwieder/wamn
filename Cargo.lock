@@ -6478,7 +6478,7 @@ dependencies = [
  "wamn-digest",
  "wamn-envelope",
  "wamn-identity-protocol",
- "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
@@ -6532,6 +6532,7 @@ dependencies = [
  "wamn-identity-protocol",
  "wamn-key",
  "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-package",
  "wamn-platform-install",
  "wamn-postgres",
@@ -6673,6 +6674,7 @@ dependencies = [
  "wamn-identity",
  "wamn-identity-protocol",
  "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-oci-reference",
  "wamn-package",
  "wamn-platform-install",
@@ -6809,7 +6811,7 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-key",
- "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-package",
  "wamn-plugin",
  "wamn-postgres",
@@ -6993,6 +6995,7 @@ dependencies = [
  "wamn-identity-protocol",
  "wamn-key",
  "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
@@ -7069,7 +7072,6 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "hyper",
- "hyper-util",
  "k8s-openapi",
  "kube",
  "serde",
@@ -7080,8 +7082,29 @@ dependencies = [
  "tracing",
  "uuid",
  "wamn-digest",
+ "wamn-kubernetes-client",
  "wamn-package",
  "wamn-registry",
+]
+
+[[package]]
+name = "wamn-kubernetes-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "k8s-openapi",
+ "kube",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -7158,6 +7181,7 @@ dependencies = [
  "wamn-env",
  "wamn-identity-protocol",
  "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-oci",
  "wamn-postgres",
  "wamn-principal",
@@ -7437,6 +7461,7 @@ dependencies = [
  "wamn-engine",
  "wamn-http-client",
  "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-registry",
  "wash-runtime",
 ]
@@ -8914,6 +8939,7 @@ dependencies = [
  "wamn-http",
  "wamn-http-client",
  "wamn-kubernetes",
+ "wamn-kubernetes-client",
  "wamn-oci",
  "wamn-package",
  "wamn-platform-install",
