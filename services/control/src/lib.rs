@@ -1,5 +1,7 @@
 //! Authenticated org administration without a guest runtime.
 
+mod body;
+mod connection_health;
 mod connections;
 mod control_route;
 mod control_sql;
@@ -7,6 +9,7 @@ pub mod env_status;
 mod execution;
 pub mod first_owner;
 mod host_route;
+mod paging;
 pub mod platform;
 mod platform_event;
 mod project_login;
@@ -266,9 +269,9 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
         .with_worker(worker)
         .with_operation_jobs(wamn_kubernetes_client::kubernetes_api::KubernetesApi::in_cluster()?)
         .with_registry_token_metadata(config.registry_token_metadata)
-        .with_connection_health(Arc::new(
-            wamn_http::connection_health::ConnectionHealth::new(transport),
-        ))
+        .with_connection_health(Arc::new(connection_health::ConnectionHealth::new(
+            transport,
+        )))
         .with_oauth(oauth.as_ref().map(Arc::clone)),
     );
     let listener =
@@ -318,7 +321,7 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
                         let oauth = oauth.as_ref().map(Arc::clone);
                         let logins = Arc::clone(&logins);
                         async move {
-                            let request = wamn_http::body::incoming(request);
+                            let request = body::incoming(request);
                             let response = if request.uri().path() == "/oauth/callback" && let Some(oauth) = oauth {
                                 control_route::oauth_callback::response(&oauth, &logins, request).await
                             } else { handlers.http(request).await };

@@ -4,10 +4,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wamn_authentication::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
 use wamn_digest::canonical_json_bytes;
-
-use crate::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
 use wamn_identity_protocol::PrincipalId;
+
+#[cfg(test)]
+mod tests;
 
 /// The fixed comparison order of a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

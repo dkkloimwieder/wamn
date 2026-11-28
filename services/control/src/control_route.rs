@@ -57,7 +57,6 @@ use serde_json::{Value, json};
 use wamn_app::native_routes::{DeliveryError, PermissionDenial};
 use wamn_authentication::administration::{AppTarget, require_platform_rows, write_env_status};
 use wamn_authentication::identity_error::{IdentityError, IdentityRefusal};
-use wamn_authentication::paging::{ListPage, Order};
 use wamn_env::env_org::{create_project, org_project_envs, set_env_status, status_envs};
 use wamn_env::status;
 use wamn_identity::control_admission;
@@ -75,6 +74,7 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_postgres::ConnectionInput;
 
 use crate::Writer;
+use crate::paging::{ListPage, Order};
 
 /// Why an org route did not answer.
 #[derive(Debug)]
@@ -173,7 +173,7 @@ pub(crate) struct ControlRoutes<'a> {
     pub(crate) operation_jobs: Option<&'a wamn_kubernetes_client::kubernetes_api::KubernetesApi>,
     pub(crate) org: &'a wamn_registry::OrgId,
     pub(crate) oauth: Option<&'a oauth_authorization::Authorization>,
-    pub(crate) connection_health: Option<&'a wamn_http::connection_health::ConnectionHealth>,
+    pub(crate) connection_health: Option<&'a crate::connection_health::ConnectionHealth>,
 }
 
 /// The project that a project route names, read before its own request.

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::transport::HttpTransport;
+use wamn_http::transport::HttpTransport;
 
 /// Checks a candidate connection with the process HTTP transport.
 pub struct ConnectionHealth {
@@ -36,7 +36,7 @@ impl ConnectionHealth {
     {
         match runtime {
             "host" => match integration_type {
-                "http" => crate::health(&self.transport, parameters, auth_type, credential)
+                "http" => wamn_http::health(&self.transport, parameters, auth_type, credential)
                     .await
                     .map_err(|error| {
                         if matches!(error.parse::<u16>(), Ok(401 | 403 | 500..=599)) {

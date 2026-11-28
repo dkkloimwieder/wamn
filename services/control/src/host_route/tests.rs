@@ -865,7 +865,7 @@ async fn serve_control_http_with_projects(
             let (stream, _) = listener.accept().await?;
             let service = hyper::service::service_fn(|incoming| async {
                 Ok::<_, std::convert::Infallible>(
-                    delivery.http(wamn_http::body::incoming(incoming)).await,
+                    delivery.http(crate::body::incoming(incoming)).await,
                 )
             });
             hyper::server::conn::http1::Builder::new()

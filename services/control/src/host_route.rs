@@ -19,12 +19,12 @@ use wamn_app::native_routes::{
     DeliveryError, DeliveryOutcome, DeliveryReport, DeliveryRequest, Source,
     resolve_authorized_host_route,
 };
-use wamn_authentication::paging::Order;
 use wamn_identity_client::users::UserClient;
 
 use crate::Writer;
 use crate::control_route::{ControlRoutes, Refusal, control_page, oauth_authorization, parse};
 use crate::execution::Execution;
+use crate::paging::Order;
 
 mod landing;
 
@@ -63,7 +63,7 @@ pub struct HostRouteDelivery {
     worker: Option<wamn_kubernetes::job::Worker>,
     execution: Option<Execution>,
     handlers: HostRouteHandlers,
-    connection_health: Option<Arc<wamn_http::connection_health::ConnectionHealth>>,
+    connection_health: Option<Arc<crate::connection_health::ConnectionHealth>>,
     oauth: Option<Arc<oauth_authorization::Authorization>>,
     control_authenticator:
         Option<Arc<wamn_authentication::route_authentication::ControlRouteAuthenticator>>,
@@ -103,9 +103,9 @@ impl HostRouteDelivery {
     }
 
     /// Use the process-owned artifact and transport resources for candidate tests.
-    pub fn with_connection_health(
+    pub(crate) fn with_connection_health(
         mut self,
-        health: Arc<wamn_http::connection_health::ConnectionHealth>,
+        health: Arc<crate::connection_health::ConnectionHealth>,
     ) -> Self {
         self.connection_health = Some(health);
         self
@@ -354,11 +354,11 @@ impl HostRouteDelivery {
 
 impl HostRouteDelivery {
     /// Serve a platform endpoint through native ingress.
-    pub async fn http(
+    pub(crate) async fn http(
         &self,
-        request: hyper::Request<wamn_http::body::HttpBody>,
-    ) -> hyper::Response<wamn_http::body::HttpBody> {
-        use wamn_http::body::{ReadError, empty_response, json_response, read_limited};
+        request: hyper::Request<crate::body::HttpBody>,
+    ) -> hyper::Response<crate::body::HttpBody> {
+        use crate::body::{ReadError, empty_response, json_response, read_limited};
 
         if request.uri().path() == wamn_platform_install::provision_org::FIRST_OWNER_PATH {
             let status =
@@ -391,7 +391,7 @@ impl HostRouteDelivery {
             .unwrap_or(1024 * 1024);
         let bytes = match read_limited(request.into_body(), maximum).await {
             Ok(bytes) => bytes,
-            Err(ReadError::Invalid(_)) => {
+            Err(ReadError::Invalid(_error)) => {
                 return json_response(400, &json!({"error":{"code":"invalid-body"}}));
             }
             Err(ReadError::TooLarge) => {

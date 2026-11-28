@@ -17,10 +17,13 @@ wamn-key.workspace = true
 wamn-digest.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "json"] }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 clap = { workspace = true, features = ["derive"] }
+http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["http1", "tokio"] }
 serde = { workspace = true, features = ["derive"] }

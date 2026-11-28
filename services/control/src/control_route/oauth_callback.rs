@@ -1,7 +1,7 @@
 //! Public control callback pages. The pending state supplies all authority.
 
+use crate::body::{HttpBody, oauth_callback_page as page};
 use sqlx::Connection as _;
-use wamn_http::body::{HttpBody, oauth_callback_page as page};
 
 use super::oauth_authorization::{Authorization, callback_target};
 
