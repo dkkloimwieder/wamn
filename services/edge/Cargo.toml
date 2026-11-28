@@ -58,6 +58,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
+wamn-component-admission.workspace = true
 wamn-release.workspace = true
 wat = "=1.254.2"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }

@@ -34,7 +34,8 @@ rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 # implemented by the catalog model; the writer never re-derives that hash.
 # `wamn build` calls the two-pass package build.
 # The control operations that the verbs call.
-wamn-release = { workspace = true, features = ["wasm_component_model_implements"] }
+wamn-release.workspace = true
+wamn-component-admission = { workspace = true, features = ["wasm_component_model_implements"] }
 wamn-env = { workspace = true }
 wamn-kubernetes.workspace = true
 wamn-platform-install.workspace = true

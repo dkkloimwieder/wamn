@@ -8,9 +8,9 @@ use serde_json::Value;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use wamn_build::GuestTarget;
+use wamn_component_admission::EngineComponentAdmission;
 use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
-use wamn_release::component_admission::EngineComponentAdmission;
 
 pub(crate) const BUILDER: &str = "wamn-platform";
 pub(crate) const IMAGES: [&str; 5] = ["host", "control", "ctl", "identity", "edge-web"];

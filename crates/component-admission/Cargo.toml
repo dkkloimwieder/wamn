@@ -1,0 +1,31 @@
+[package]
+name = "wamn-component-admission"
+description = "Native validation of exact component bytes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+wasm_component_model_implements = ["wamn-engine/wasm_component_model_implements"]
+
+[dependencies]
+anyhow.workspace = true
+wamn-component-policy.workspace = true
+wamn-digest.workspace = true
+wamn-engine.workspace = true
+wamn-package.workspace = true
+wash-runtime.workspace = true
+wasmparser.workspace = true
+
+[build-dependencies]
+wit-component = { workspace = true, features = ["dummy-module"] }
+wit-parser.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+wat = "=1.254.2"
+wit-component = { workspace = true, features = ["dummy-module"] }
+wit-parser.workspace = true
+
+[lints]
+workspace = true
