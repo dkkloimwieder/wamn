@@ -38,29 +38,6 @@ pub fn source_stream_config(
     }
 }
 
-/// Declare one application source consumer, shared by its serving hosts.
-pub fn app_consumer(
-    target: &Triple,
-    app: &wamn_registry::AppName,
-    package: &wamn_package::PackageName,
-    entity: &str,
-) -> anyhow::Result<pull::Config> {
-    anyhow::ensure!(
-        [
-            target.org.as_str(),
-            target.project.as_str(),
-            target.env.as_str(),
-            entity
-        ]
-        .into_iter()
-        .all(wamn_event::valid_subject_token),
-        "event coordinates and source must be nonempty broker tokens"
-    );
-    let durable = wamn_registry::resource_names::app_event_consumer(app, package, entity);
-    let filter = wamn_event::entity_filter(&target.org, &target.project, &target.env, entity);
-    Ok(app_consumer_config(&durable, &filter))
-}
-
 /// The native application's delivery policy, used for declaration and validation.
 pub(crate) fn app_consumer_config(durable: &str, filter: &str) -> pull::Config {
     pull::Config {
@@ -236,17 +213,13 @@ mod tests {
     use async_nats::jetstream::stream::{DiscardPolicy, Republish, Source, SubjectTransform};
 
     #[test]
-    fn app_consumers_accept_app_names_and_refuse_invalid_source_tokens() {
+    fn native_application_consumers_require_the_declared_delivery_policy() {
         let target = Triple::new(
             "acme".parse().unwrap(),
             "dev".parse().unwrap(),
             "widgets".parse().unwrap(),
         );
-        let app = "sales-eu".parse().unwrap();
-        let package = "orders".parse().unwrap();
-        let config = app_consumer(&target, &app, &package, "order").unwrap();
-        let durable = config.durable_name.as_deref().unwrap();
-        assert!(wamn_event::valid_subject_token(durable));
+        let config = app_consumer_config("app_sales_eu_order", "evt.acme.dev.widgets.order.>");
         crate::streams::validate_inputs(
             &target,
             1,
@@ -254,15 +227,6 @@ mod tests {
             std::slice::from_ref(&config),
         )
         .unwrap();
-        assert_ne!(
-            config.durable_name,
-            app_consumer(&target, &"saleseu".parse().unwrap(), &package, "order")
-                .unwrap()
-                .durable_name
-        );
-        for invalid in ["", "orders.eu", "*", "bad name"] {
-            assert!(app_consumer(&target, &app, &package, invalid).is_err());
-        }
         for changed in [
             pull::Config {
                 ack_wait: Duration::ZERO,

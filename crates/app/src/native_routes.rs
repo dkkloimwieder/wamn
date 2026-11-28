@@ -8,7 +8,6 @@ use wamn_routes::{HostAttachment, HostRouteSet};
 pub const OPERATION_METRICS_ID: &str = "wamn-operation";
 pub const PERMISSION_DENIED: &str = "permission-denied";
 pub const EXECUTION_FAILED: &str = "execution-failed";
-pub const FRESH_CREDENTIAL_REQUIRED: &str = "fresh-credential-required";
 
 #[derive(Debug, Clone)]
 pub enum Source {

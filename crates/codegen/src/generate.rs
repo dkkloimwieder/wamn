@@ -70,40 +70,10 @@ impl<'a> AuthoredSql<'a> {
     }
 }
 
-/// PostgreSQL's verdict on which statements need a transaction, keyed by the
-/// statement's corpus path.
-///
-/// A statement NEEDS A TRANSACTION when its generic plan carries a
-/// `ModifyTable` node (it writes -- data-modifying CTEs included) or a
-/// `LockRows` node (it takes a row lock, which autocommit would drop the
-/// instant the statement returned). The verdict is the server's, taken at
-/// generation time against the already-migrated database; nothing here reads
-/// SQL text.
-///
-/// SQL is emitted once. Build describes and classifies that corpus before
-/// any consumer reads these facts.
-#[derive(Debug, Clone)]
+/// PostgreSQL statement descriptions keyed by corpus path.
+#[derive(Debug, Clone, Default)]
 pub struct StatementTransactionality {
-    paths: BTreeMap<String, bool>,
     pub(crate) described: BTreeMap<String, crate::describe::DescribedStatement>,
-}
-
-impl StatementTransactionality {
-    /// Build from the server's verdicts, keyed by corpus path.
-    #[must_use]
-    pub const fn from_paths(paths: BTreeMap<String, bool>) -> Self {
-        Self {
-            paths,
-            described: BTreeMap::new(),
-        }
-    }
-
-    /// The effect of one statement. Pure callers may supply their own facts;
-    /// the package build supplies a verdict for every corpus member.
-    #[must_use]
-    pub fn needs_transaction(&self, path: &str) -> bool {
-        self.paths.get(path).copied().unwrap_or(false)
-    }
 }
 
 /// Complete pure input to [`generate`].
@@ -1215,7 +1185,7 @@ mod tests {
             &catalog,
             &bytes,
             &[],
-            &super::StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+            &super::StatementTransactionality::default(),
         ))
         .unwrap();
         assert_eq!(

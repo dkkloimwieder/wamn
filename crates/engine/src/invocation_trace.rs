@@ -4,7 +4,7 @@
 //! identify existing host invocations; a trace supplies no authorization.
 
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
-use wamn_app::ingress::{AuthenticatedCaller, CredentialType, Header};
+use wamn_app::ingress::Header;
 use wash_runtime::engine::ctx::ActiveCtx;
 
 /// Capture incoming HTTP trace fields at the authentication import boundary.
@@ -28,73 +28,6 @@ pub fn request_trace(headers: &[Header]) -> InvocationTrace {
     let span = tracing::info_span!("wamn.operation.http");
     let _ = span.set_parent(parent);
     span.in_scope(InvocationTrace::capture)
-}
-
-/// The coordinates of one `wamn.component.invoke` span.
-///
-/// A route has no graph position, so it names the empty graph, version 0
-/// and the empty node, the same as its effect spans.
-#[derive(Debug)]
-pub struct InvocationSite<'a> {
-    pub project_env_key: &'a wamn_registry::ProjectEnvKey,
-    pub project: &'a wamn_registry::ProjectId,
-    pub env: &'a wamn_registry::EnvName,
-    pub graph_id: &'a str,
-    pub graph_version: u32,
-    pub node_id: &'a str,
-    pub input_port: Option<&'a str>,
-    pub operation: &'a str,
-    pub component_digest: &'a wamn_digest::Digest,
-    pub caller: Option<&'a AuthenticatedCaller>,
-}
-
-/// Open one `wamn.component.invoke` span, under `remote_parent` when given.
-#[must_use]
-pub fn invocation_span(
-    site: &InvocationSite<'_>,
-    remote_parent: Option<&opentelemetry::Context>,
-) -> tracing::Span {
-    let span = tracing::info_span!(
-        target: "wamn::router",
-        "wamn.component.invoke",
-        wamn.project_env_key = %site.project_env_key,
-        wamn.project = %site.project,
-        wamn.env = %site.env,
-        wamn.graph_id = %site.graph_id,
-        wamn.graph_version = site.graph_version,
-        wamn.component_digest = %site.component_digest,
-        wamn.node_id = %site.node_id,
-        wamn.operation = %site.operation,
-        wamn.caller_principal_id = tracing::field::Empty,
-        wamn.caller_credential_type = tracing::field::Empty,
-        wamn.input_port = tracing::field::Empty,
-        wamn.attachment_id = tracing::field::Empty,
-    );
-    if let Some(caller) = site.caller {
-        span.record(
-            "wamn.caller_principal_id",
-            tracing::field::display(caller.principal_id()),
-        );
-        span.record(
-            "wamn.caller_credential_type",
-            match caller.credential_type() {
-                CredentialType::Pat => "pat",
-                CredentialType::Session => "session",
-                CredentialType::QueuedService => "queued-service",
-                CredentialType::Connection => "connection",
-            },
-        );
-    }
-    if let Some(input_port) = site.input_port {
-        span.record("wamn.input_port", input_port);
-    }
-    if let Some(parent) = remote_parent {
-        // A tracing subscriber without the OTel layer is the supported
-        // no-export mode. `set_parent` may then refuse; the span still records
-        // locally and no invocation is affected.
-        let _ = tracing_opentelemetry::OpenTelemetrySpanExt::set_parent(&span, parent.clone());
-    }
-    span
 }
 
 /// One invocation's tracing span and the subscriber that owns it.

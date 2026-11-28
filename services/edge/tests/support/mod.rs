@@ -3,22 +3,28 @@
 //! Each test binary builds the bundle once. `cargo xtask prepare-tests`
 //! builds both inputs and prints their variables: `WAMN_EDGE_DEVICE_COMPONENT`
 //! is the built `edge_device` component, and `WAMN_INGRESS_COMPONENT` is the
-//! route guest, which must match its pin. `write_package` admits the
-//! component and writes the bundle.
+//! route guest, which must match its pin.
+//! The fixture uses the release assembler and writes the pinned bundle files.
 
 #![allow(
     dead_code,
     reason = "each test binary uses part of the shared fixtures"
 )]
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
-
-use wamn_build::dev::edge_bundle::{EdgeTarget, write_package};
 use wamn_digest::bytes_sha256;
 use wamn_edge::config::{EdgeConfig, HttpConfig, ReleaseConfig, StoreConfig, TargetConfig};
 use wamn_edge::serve::{EdgeHost, serve};
+use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
+use wamn_edge_document::edge_bundle::{
+    BUNDLE_FILE_NAME, BUNDLE_FORMAT, COMPONENTS_FILE_NAME, EdgeBundle, EdgeGrants,
+    GRANTS_FILE_NAME, INGRESS_FILE_NAME, local_component_path,
+};
+use wamn_package::PackageCoordinate;
+use wamn_release::publish_release::PublishReleaseRequest;
+use wamn_release::release_source::LocalReleaseFiles;
 
 pub const PACKAGE: &str = "edge_device";
 /// A registered export is keyed by its permission identity.
@@ -57,11 +63,11 @@ pub fn bundle(test: &str) -> (PathBuf, wamn_digest::Digest) {
 fn build_bundle() -> PathBuf {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let package = repository.join("apps/edge_device");
-    let ingress = prepared("WAMN_INGRESS_COMPONENT");
+    let ingress = fs::read(prepared("WAMN_INGRESS_COMPONENT")).expect("read the route guest");
     let device = prepared("WAMN_EDGE_DEVICE_COMPONENT");
     let pin = std::fs::read_to_string(repository.join("apps/guests/ingress/ingress.wasm.sha256"))
         .expect("read the ingress pin");
-    let ingress_digest = bytes_sha256(&std::fs::read(&ingress).expect("read the route guest"));
+    let ingress_digest = bytes_sha256(&ingress);
     assert_eq!(
         Some(ingress_digest.hex().as_str()),
         pin.split_whitespace().next(),
@@ -70,22 +76,85 @@ fn build_bundle() -> PathBuf {
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("edge-device-bundle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
-    write_package(
-        &wamn_release::release_source::LocalReleaseFiles {
-            engine: &wamn_engine::component_admission::ReleaseComponentAdmission,
-        },
-        &package,
-        &"device".parse().unwrap(),
+    let release = LocalReleaseFiles {
+        engine: &wamn_engine::component_admission::ReleaseComponentAdmission,
+    };
+    let org = ORG.parse().unwrap();
+    let project = PROJECT.parse().unwrap();
+    let env = ENV.parse().unwrap();
+    let admission = release
+        .admit(
+            &package,
+            &"device".parse().unwrap(),
+            &device,
+            &wamn_registry::project_env_key(&org, &project, &env),
+            &["wamn:node", "wamn:postgres"],
+        )
+        .expect("admit edge_device");
+    let request = PublishReleaseRequest {
+        org,
+        project,
+        env,
+        packages: vec![
+            PackageCoordinate::new(
+                admission.package_id().to_owned(),
+                admission.package_version().to_owned(),
+            )
+            .expect("edge_device coordinate"),
+        ],
+    };
+    let assembled = release
+        .assemble(&request, &package, &admission)
+        .expect("assemble edge_device");
+    let manifest = &assembled.published.canonical_bytes;
+    let components = serde_json::to_vec(&assembled.components).expect("encode component facts");
+    let permissions = assembled
+        .published
+        .manifest
+        .attachments
+        .values()
+        .filter_map(|attachment| {
+            assembled
+                .published
+                .manifest
+                .components
+                .iter()
+                .find(|component| {
+                    component.package_id == attachment.package_id
+                        && component.descriptor.component == attachment.component
+                })
+                .and_then(|component| component.descriptor.operations.get(&attachment.operation))
+                .expect("attachment names a released operation")
+                .registered_operation
+                .as_ref()
+                .map(ToString::to_string)
+        })
+        .collect();
+    let grants = EdgeGrants {
+        roles: [(ROLE.to_owned(), permissions)].into(),
+    };
+    let grants = serde_json::to_vec(&grants).expect("encode grants");
+    let device = fs::read(device).expect("read edge_device");
+    assert_eq!(&bytes_sha256(&device), admission.component_digest());
+    fs::create_dir(&out).expect("create the bundle directory");
+    fs::write(out.join(RELEASE_MANIFEST_FILE_NAME), manifest).expect("write manifest");
+    fs::write(out.join(COMPONENTS_FILE_NAME), &components).expect("write component facts");
+    fs::write(out.join(GRANTS_FILE_NAME), &grants).expect("write grants");
+    fs::write(out.join(INGRESS_FILE_NAME), &ingress).expect("write the route guest");
+    fs::write(
+        local_component_path(&out, admission.component_digest()),
         &device,
-        &ingress,
-        &EdgeTarget {
-            org: &ORG.parse().unwrap(),
-            project: &PROJECT.parse().unwrap(),
-            env: &ENV.parse().unwrap(),
-        },
-        &out,
     )
-    .expect("write the edge_device bundle");
+    .expect("write edge_device");
+    let bundle = serde_json::to_vec(&EdgeBundle {
+        format: BUNDLE_FORMAT,
+        manifest: bytes_sha256(manifest),
+        components: bytes_sha256(&components),
+        grants: bytes_sha256(&grants),
+        ingress: bytes_sha256(&ingress),
+    })
+    .expect("encode the bundle");
+    fs::write(out.join(BUNDLE_FILE_NAME), bundle).expect("write the bundle");
     out
 }
 

@@ -275,7 +275,7 @@ pub(super) fn run_with_bases(
         catalog,
         &bytes,
         sources,
-        &StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+        &StatementTransactionality::default(),
     ))
 }
 

@@ -69,7 +69,7 @@ pub(crate) fn try_generate_with_sql(
         catalog,
         &manifest,
         &sources,
-        &StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+        &StatementTransactionality::default(),
     ))
 }
 

@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use wamn_package::manifest::CursorDirection;
@@ -28,7 +26,7 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
         catalog,
         &compiled,
         &[],
-        &wamn_codegen::StatementTransactionality::from_paths(BTreeMap::new()),
+        &wamn_codegen::StatementTransactionality::default(),
     ))
     .unwrap();
     String::from_utf8(package.file(&path).unwrap().bytes().to_vec()).unwrap()

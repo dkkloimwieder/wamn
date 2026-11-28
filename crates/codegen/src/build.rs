@@ -177,14 +177,6 @@ pub fn package_output(output_root: &Path, package: &wamn_package::PackageName) -
     output_root.join(package.as_str())
 }
 
-/// Generate package output without compiling its components.
-pub async fn generate_package(request: &BuildRequest<'_>) -> Result<PackageManifest> {
-    let source = prepare_source(&request.package_root)?;
-    let bases = crate::inheritance::load_base_manifests(&request.output_root, source.bases())?;
-    let (manifest, _) = generate_prepared(request, &source, &bases, None).await?;
-    Ok(manifest)
-}
-
 /// Generate artifacts from the same authored document that selected the build inputs.
 pub async fn generate_prepared(
     request: &BuildRequest<'_>,
@@ -540,7 +532,7 @@ async fn generate_from_evidence(
             }
         }
     }
-    let mut verdicts = crate::StatementTransactionality::from_paths(BTreeMap::new());
+    let mut verdicts = crate::StatementTransactionality::default();
     let input = crate::GenerationInput::new(catalog, &canonical, &authored_sql, &verdicts);
     let corpus = crate::generate::sql_corpus(&input, &manifest)?;
     if let Some(url) = live {

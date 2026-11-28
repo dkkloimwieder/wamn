@@ -33,7 +33,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
         &catalog,
         &manifest,
         &sources,
-        &StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+        &StatementTransactionality::default(),
     ))?;
     let sql = |action| -> anyhow::Result<&str> {
         Ok(std::str::from_utf8(

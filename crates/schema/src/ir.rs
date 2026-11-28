@@ -378,7 +378,6 @@ impl Column {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ColumnDefault {
-    GenRandomUuid,
     Uuidv7,
     CurrentTimestamp,
     Text {
@@ -832,11 +831,6 @@ pub fn postgres_type(postgres_name: &str) -> Result<SqlValueType, IrError> {
 
 /// Exact typed server expressions shared by defaults and staged expression tests.
 pub(crate) const POSTGRES_SERVER_EXPRESSIONS: &[(SqlValueType, &str, ColumnDefault)] = &[
-    (
-        SqlValueType::Uuid,
-        "gen_random_uuid()",
-        ColumnDefault::GenRandomUuid,
-    ),
     (SqlValueType::Uuid, "uuidv7()", ColumnDefault::Uuidv7),
     (
         SqlValueType::Timestamptz,

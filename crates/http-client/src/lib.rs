@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::Context as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::{Body, Incoming};
@@ -23,7 +22,7 @@ use hyper_util::client::legacy::{
     },
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::time::{Instant, timeout_at};
 use tower_service::Service;
 use url::Url;
@@ -147,18 +146,14 @@ impl fmt::Debug for HttpClientBuilder {
 
 /// The platform verifier shared by trusted endpoints and pinned connection calls.
 pub fn platform_tls() -> anyhow::Result<rustls::ClientConfig> {
-    tls_with_extra_roots(Vec::new())
-}
-
-fn tls_with_extra_roots(
-    roots: Vec<CertificateDer<'static>>,
-) -> anyhow::Result<rustls::ClientConfig> {
     let provider = rustls::crypto::CryptoProvider::get_default().map_or_else(
         || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         Arc::clone,
     );
-    let verifier =
-        rustls_platform_verifier::Verifier::new_with_extra_roots(roots, Arc::clone(&provider))?;
+    let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+        Vec::new(),
+        Arc::clone(&provider),
+    )?;
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
@@ -209,12 +204,6 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Add a PEM trust bundle to the platform roots.
-    pub fn extra_roots(mut self, pem: &[u8]) -> anyhow::Result<Self> {
-        self.tls = Some(tls_with_extra_roots(certificates(pem)?)?);
-        Ok(self)
-    }
-
     /// Replace ambient trust with a nonempty PEM bundle.
     pub fn roots(mut self, pem: &[u8]) -> anyhow::Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
@@ -231,18 +220,6 @@ impl HttpClientBuilder {
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
-        Ok(self)
-    }
-
-    /// Use the certificate chain and private key in a PEM bundle for mutual TLS.
-    pub fn identity_pem(mut self, pem: &[u8]) -> anyhow::Result<Self> {
-        let chain = certificates(pem)?;
-        let key = PrivateKeyDer::from_pem_slice(pem).context("read HTTPS client private key")?;
-        let mut tls = self.tls.take().map_or_else(platform_tls, Ok)?;
-        tls.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(
-            rustls::sign::CertifiedKey::from_der(chain, key, tls.crypto_provider())?,
-        ));
-        self.tls = Some(tls);
         Ok(self)
     }
 
@@ -292,22 +269,6 @@ impl HttpClient {
         HttpClientBuilder::default()
     }
 
-    /// Add registry trust roots to the platform roots through the shared transport.
-    pub fn with_extra_roots(bundles: &[Vec<u8>]) -> anyhow::Result<Self> {
-        if bundles.is_empty() {
-            return Self::shared();
-        }
-        let roots = bundles
-            .iter()
-            .map(|pem| certificates(pem))
-            .collect::<Result<Vec<_>, _>>()?;
-        let builder = HttpClientBuilder {
-            tls: Some(tls_with_extra_roots(roots.into_iter().flatten().collect())?),
-            ..Self::platform_builder()
-        };
-        builder.build()
-    }
-
     /// Reuse the process client for platform endpoints and metadata requests.
     pub fn shared() -> anyhow::Result<Self> {
         static CLIENT: OnceLock<HttpClient> = OnceLock::new();
@@ -318,12 +279,6 @@ impl HttpClient {
         Ok(CLIENT.get_or_init(|| client).clone())
     }
 
-    /// Trust only this nonempty PEM bundle, without ambient certificate roots.
-    pub fn with_roots(pem: &[u8]) -> anyhow::Result<Self> {
-        Self::platform_builder().roots(pem)?.build()
-    }
-
-    /// Send once and collect a bounded body within the complete request deadline.
     pub async fn send(
         &self,
         request: Request<Bytes>,
@@ -611,18 +566,6 @@ impl HttpResponse {
             .parse()
             .ok()
     }
-    /// Refuse an unsuccessful HTTP status without retaining the URL or body.
-    pub fn error_for_status(self) -> Result<Self, HttpError> {
-        if self.status().is_client_error() || self.status().is_server_error() {
-            Err(HttpError {
-                type_: ErrorType::Status,
-                source: None,
-                status: Some(self.status()),
-            })
-        } else {
-            Ok(self)
-        }
-    }
     /// Read the next data frame within the original deadline.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
         loop {
@@ -669,7 +612,6 @@ impl HttpResponse {
         serde_json::from_slice(&self.bytes().await?).map_err(|_| HttpError {
             type_: ErrorType::Body,
             source: None,
-            status: None,
         })
     }
 }
@@ -681,7 +623,6 @@ enum ErrorType {
     Transport,
     Timeout,
     Body,
-    Status,
     Redirect,
 }
 
@@ -690,7 +631,6 @@ enum ErrorType {
 pub struct HttpError {
     type_: ErrorType,
     source: Option<BoxError>,
-    status: Option<StatusCode>,
 }
 
 impl HttpError {
@@ -698,14 +638,12 @@ impl HttpError {
         Self {
             type_,
             source: Some(source.into()),
-            status: None,
         }
     }
     fn input() -> Self {
         Self {
             type_: ErrorType::Input,
             source: None,
-            status: None,
         }
     }
     /// Whether no HTTP connection was established.
@@ -715,14 +653,6 @@ impl HttpError {
     /// Whether the request deadline elapsed.
     pub fn is_timeout(&self) -> bool {
         matches!(self.type_, ErrorType::Timeout)
-    }
-    /// Whether reading or decoding the response body failed.
-    pub fn is_body(&self) -> bool {
-        matches!(self.type_, ErrorType::Body)
-    }
-    /// The unsuccessful response status, if this is a status failure.
-    pub fn status(&self) -> Option<StatusCode> {
-        self.status
     }
 }
 

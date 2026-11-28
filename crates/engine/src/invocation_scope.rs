@@ -57,10 +57,6 @@ impl InvocationExecution {
         self.deadline
     }
 
-    pub fn is_active(&self) -> bool {
-        !*self.cancelled.borrow() && Instant::now() < self.deadline
-    }
-
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
@@ -256,19 +252,6 @@ impl InvocationScopes {
             .authorities
             .values()
             .find_map(|authority| authority.routes())
-    }
-
-    /// Record the execution span once native initialization completes.
-    pub fn set_trace(&self, scope: &str, trace: InvocationTrace) -> anyhow::Result<()> {
-        let mut records = self
-            .records
-            .write()
-            .expect("invocation scopes lock poisoned");
-        let record = records
-            .get_mut(scope)
-            .ok_or_else(|| anyhow::anyhow!("invocation scope was revoked"))?;
-        record.trace = trace;
-        Ok(())
     }
 
     pub fn trace(&self, scope: &str) -> Option<InvocationTrace> {

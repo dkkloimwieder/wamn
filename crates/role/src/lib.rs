@@ -34,7 +34,5 @@ pub const IDENTITY_ISSUER_ROLE: &str = "wamn_identity_issuer";
 pub const CONTROL_ROLE: &str = "wamn_control";
 /// System migration login prefix.
 pub const SYSTEM_MIGRATION_ROLE: &str = "wamn_platform_sql";
-/// PostgreSQL administrator.
-pub const POSTGRES_ROLE: &str = "postgres";
 /// PostgreSQL checkpoint privilege used by CDC.
 pub const CHECKPOINT_ROLE: &str = "pg_checkpoint";

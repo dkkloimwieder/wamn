@@ -84,13 +84,7 @@ fn complete_ir(reverse_collections: bool) -> CatalogIr {
     ];
 
     let mut line_columns = vec![
-        Column::new(
-            "id",
-            SqlValueType::Uuid,
-            false,
-            Some(ColumnDefault::GenRandomUuid),
-            None,
-        ),
+        Column::new("id", SqlValueType::Uuid, false, None, None),
         Column::new("widget_id", SqlValueType::Uuid, false, None, None),
     ];
     let mut line_constraints = vec![
@@ -166,7 +160,7 @@ fn canonical_bytes_freeze_the_complete_ir() {
         r#""indexes":[{"name":"widget_created_at_idx","columns":[{"name":"created_at","direction":"desc"}]},"#,
         r#"{"name":"widget_status_idx","columns":[{"name":"status","direction":"asc"}]}]},"#,
         r#"{"schema":"inventory","name":"widget_line","columns":["#,
-        r#"{"name":"id","type":"uuid","nullable":false,"default":{"type":"gen_random_uuid"},"generation":null},"#,
+        r#"{"name":"id","type":"uuid","nullable":false,"default":null,"generation":null},"#,
         r#"{"name":"widget_id","type":"uuid","nullable":false,"default":null,"generation":null}],"#,
         r#""constraints":[{"name":"widget_line_id_pkey","type":"primary_key","columns":["id"]},"#,
         r#"{"name":"widget_line_widget_id_fkey","type":"foreign_key","columns":[{"column":"widget_id","referenced_column":"id"}],"referenced_schema":"inventory","referenced_table":"widget","on_update":"no_action","on_delete":"cascade"}],"#,
@@ -225,10 +219,6 @@ fn frozen_types_and_closed_defaults_refuse_unsupported_input() {
         ColumnDefault::text("open")
     );
 
-    assert_eq!(
-        postgres_default(SqlValueType::Uuid, "gen_random_uuid()").unwrap(),
-        ColumnDefault::GenRandomUuid
-    );
     assert_eq!(
         postgres_default(SqlValueType::Uuid, "uuidv7()").unwrap(),
         ColumnDefault::Uuidv7
@@ -316,8 +306,8 @@ fn frozen_types_and_closed_defaults_refuse_unsupported_input() {
         (SqlValueType::Numeric, "'1.2.3'"),
         // a bare identifier
         (SqlValueType::Text, "open"),
+        (SqlValueType::Uuid, "gen_random_uuid()"),
         // A UUID function on a non-UUID column.
-        (SqlValueType::Text, "gen_random_uuid()"),
         (SqlValueType::Text, "uuidv7()"),
         // a type with no literal default form yet
         (SqlValueType::Json, "'{}'::json"),

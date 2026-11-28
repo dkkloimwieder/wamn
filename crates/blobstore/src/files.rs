@@ -2,16 +2,10 @@
 //!
 //! The native caller authorizes the application binding before opening this store.
 //! Upload to `<env>/_wamn_files/staging/<id>`, commit metadata, then call `finish`.
-//! The collector repairs committed staging and removes aged staging with no metadata row.
 //! Public copies use `<env>/public/_wamn_files/live/<id>` beneath the binding prefix.
 
-use std::{
-    error::Error,
-    fmt,
-    time::{Duration, SystemTime},
-};
+use std::{error::Error, fmt, time::Duration};
 
-use futures_util::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use uuid::Uuid;
 use wamn_storage::store::{self, ObjectError, ObjectPath, ObjectSigner, ObjectStream};
@@ -75,24 +69,6 @@ pub struct StagedFile {
 
 /// The file namespace beneath the environment segment.
 pub const FILE_PREFIX: &str = "_wamn_files/";
-/// Wait one minute beyond the longest invocation before removing uncommitted staging.
-pub const MIN_STAGING_AGE: Duration =
-    wamn_app::MAX_HOST_CALL_DURATION.saturating_add(Duration::from_mins(1));
-
-/// One canonical live or staged object returned by the confined collector listing.
-#[derive(Debug)]
-pub struct FileObject {
-    path: ObjectPath,
-    pub blob_key: String,
-    pub last_modified: SystemTime,
-}
-
-impl FileObject {
-    /// The exact bucket key, including the binding prefix and public namespace.
-    pub fn object_key(&self) -> &str {
-        self.path.as_ref()
-    }
-}
 
 /// Refuse raw changes to either private or public file objects.
 pub(super) fn permit_raw_mutation(key: &str) -> Result<(), StoreError> {
@@ -159,125 +135,6 @@ fn public_key(blob_key: &str) -> String {
 }
 
 impl StoredFiles {
-    /// Stream canonical live, public and staged objects beneath this generation's prefix.
-    /// Malformed keys are logged and skipped. Listing never buffers the whole bucket.
-    /// Maintenance uses each client's request limit without a deadline over the whole scan.
-    pub async fn live_objects(
-        &self,
-    ) -> Result<BoxStream<'_, Result<FileObject, FileStorageError>>, FileStorageError> {
-        self.permit("collect", true).await?;
-        let private = self.path(&format!("{}/{FILE_PREFIX}live", self.env))?;
-        let public = self.path(&format!("{}/public/{FILE_PREFIX}live", self.env))?;
-        let staged = self.path(&format!("{}/{FILE_PREFIX}staging", self.env))?;
-        Ok(futures_util::stream::iter([private, public, staged])
-            .flat_map(move |prefix| {
-                let directory = format!("{}/", prefix.as_ref());
-                self.bound
-                    .store
-                    .list(Some(&prefix))
-                    .map_err(|error| backend("list files", error))
-                    .try_filter_map(move |meta| {
-                        let key = meta.location.as_ref();
-                        let parsed = key.strip_prefix(&directory).and_then(|suffix| {
-                            suffix
-                                .parse::<Uuid>()
-                                .ok()
-                                .filter(|id| id.to_string() == suffix)
-                        });
-                        let object = if let Some(id) = parsed {
-                            Some(FileObject {
-                                path: meta.location.into(),
-                                blob_key: live_key(&self.env, id),
-                                last_modified: meta.last_modified.into(),
-                            })
-                        } else {
-                            tracing::warn!(
-                                object_key = key,
-                                "file collector skipped an unparseable key"
-                            );
-                            None
-                        };
-                        std::future::ready(Ok(object))
-                    })
-            })
-            .boxed())
-    }
-
-    /// Delete only a listed canonical object in this store, after the caller reads its row.
-    /// Re-read its age so a replacement since listing remains protected.
-    pub async fn delete_collected(
-        &self,
-        object: &FileObject,
-        cutoff: SystemTime,
-    ) -> Result<bool, FileStorageError> {
-        self.permit("collect", true).await?;
-        self.collected_is_staged(object)?;
-        let meta = match self.bound.store.head(&object.path).await {
-            Ok(meta) => meta,
-            Err(error) if error.is_not_found() => return Ok(false),
-            Err(error) => return Err(backend("head orphan", error)),
-        };
-        if SystemTime::from(meta.last_modified) >= cutoff {
-            return Ok(false);
-        }
-        match self.bound.store.delete(&object.path).await {
-            Ok(()) => Ok(true),
-            Err(error) if error.is_not_found() => Ok(false),
-            Err(error) => Err(backend("delete orphan", error)),
-        }
-    }
-
-    fn collected_is_staged(&self, object: &FileObject) -> Result<bool, FileStorageError> {
-        let staged = self.path(&staging_key(&object.blob_key))?;
-        if !object
-            .blob_key
-            .starts_with(&format!("{}/{FILE_PREFIX}live/", self.env))
-            || (object.path != self.path(&object.blob_key)?
-                && object.path != self.path(&public_key(&object.blob_key))?
-                && object.path != staged)
-        {
-            return Err(FileStorageError::new(
-                FileStorageErrorType::Refused,
-                "collect",
-                "listed object belongs to another prefix",
-            ));
-        }
-        Ok(object.path == staged)
-    }
-
-    /// Reconcile one listed object after an exact catalog lookup in this physical store.
-    /// A row keeps live bytes and promotes staging. Absence permits only aged deletion.
-    /// `now` and `live_cutoff` come from the collector's clock at the start of its pass.
-    pub async fn reconcile_collected(
-        &self,
-        object: &FileObject,
-        row_blob_key: Option<&str>,
-        live_cutoff: SystemTime,
-        now: SystemTime,
-    ) -> Result<bool, FileStorageError> {
-        self.permit("collect", true).await?;
-        let staged = self.collected_is_staged(object)?;
-        if let Some(key) = row_blob_key {
-            if key != object.blob_key {
-                return Err(FileStorageError::new(
-                    FileStorageErrorType::Refused,
-                    "collect",
-                    "catalog row belongs to another object",
-                ));
-            }
-            if staged {
-                self.repair(key).await?;
-            }
-            return Ok(false);
-        }
-        let cutoff = if staged {
-            now - MIN_STAGING_AGE
-        } else {
-            live_cutoff
-        };
-        self.delete_collected(object, cutoff).await
-    }
-
     pub(super) fn new(
         bound: BoundContainer,
         signer: ObjectSigner,
@@ -574,6 +431,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use futures_util::TryStreamExt as _;
     use object_store::{
         ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions,
         memory::InMemory,
@@ -685,154 +543,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collection_deletes_uncommitted_staging_only_after_the_safety_window() {
-        let (files, backend) = store(false, None);
-        let staged = files.stage(Uuid::new_v4(), &b"orphan"[..]).await.unwrap();
-        let object = files
-            .live_objects()
-            .await
-            .unwrap()
-            .try_next()
-            .await
-            .unwrap()
-            .unwrap();
-        let old_enough = object.last_modified + MIN_STAGING_AGE;
-        assert!(
-            !files
-                .reconcile_collected(
-                    &object,
-                    None,
-                    object.last_modified,
-                    old_enough - Duration::from_millis(1),
-                )
-                .await
-                .unwrap()
-        );
-        assert!(backend.head(&object.path).await.is_ok());
-        assert!(
-            files
-                .reconcile_collected(
-                    &object,
-                    None,
-                    object.last_modified,
-                    old_enough + Duration::from_millis(1),
-                )
-                .await
-                .unwrap()
-        );
-        assert!(matches!(
-            backend.head(&object.path).await,
-            Err(object_store::Error::NotFound { .. })
-        ));
-        assert!(matches!(
-            backend.head(&files.path(&staged.blob_key).unwrap()).await,
-            Err(object_store::Error::NotFound { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn collection_promotes_staging_with_a_catalog_row_and_removes_staging() {
-        let (files, backend) = store(false, None);
-        let bytes = b"committed before the host stopped";
-        let row = files.stage(Uuid::new_v4(), bytes.as_slice()).await.unwrap();
-        let object = files
-            .live_objects()
-            .await
-            .unwrap()
-            .try_next()
-            .await
-            .unwrap()
-            .unwrap();
-        // The catalog lookup returns the canonical live key, even while bytes remain staged.
-        assert!(
-            !files
-                .reconcile_collected(
-                    &object,
-                    Some(&row.blob_key),
-                    object.last_modified,
-                    object.last_modified,
-                )
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            backend
-                .get(&files.path(&row.blob_key).unwrap())
-                .await
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap()
-                .as_ref(),
-            bytes
-        );
-        assert!(matches!(
-            backend.head(&object.path).await,
-            Err(object_store::Error::NotFound { .. })
-        ));
-        files
-            .reconcile_collected(
-                &object,
-                Some(&row.blob_key),
-                object.last_modified,
-                object.last_modified,
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn collection_refuses_objects_from_another_env_on_the_same_store() {
-        let (files, backend) = store(false, None);
-        let other = StoredFiles {
-            env: "prod".parse().unwrap(),
-            ..files.clone()
-        };
-        let id = Uuid::new_v4();
-        files.stage(id, &b"dev"[..]).await.unwrap();
-        files.finish(id).await.unwrap();
-        other.stage(id, &b"prod"[..]).await.unwrap();
-        other.finish(id).await.unwrap();
-        let objects = other
-            .live_objects()
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(objects.len(), 1);
-        assert_eq!(objects[0].blob_key, format!("prod/_wamn_files/live/{id}"));
-        assert_eq!(
-            files
-                .delete_collected(&objects[0], SystemTime::now() + Duration::from_secs(1))
-                .await
-                .unwrap_err()
-                .type_,
-            FileStorageErrorType::Refused
-        );
-        assert_eq!(
-            files
-                .live_objects()
-                .await
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            backend
-                .list(None)
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[tokio::test]
     async fn empty_and_multi_part_uploads_hash_the_transferred_bytes() {
         let (files, _) = store(false, None);
         for data in [Vec::new(), vec![42; 11 * 1024 * 1024]] {
@@ -900,40 +610,6 @@ mod tests {
                     .is_empty()
             );
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn collection_reaches_staging_after_the_invocation_time_limit() {
-        use object_store::throttle::{ThrottleConfig, ThrottledStore};
-
-        let (mut files, backend) = store(false, None);
-        let row = files
-            .stage(Uuid::new_v4(), &b"committed"[..])
-            .await
-            .unwrap();
-        files.bound.store = Objects::new(Arc::new(ThrottledStore::new(
-            Arc::clone(&backend),
-            ThrottleConfig {
-                wait_list_per_call: Duration::from_secs(11),
-                ..Default::default()
-            },
-        )));
-        let mut objects = files.live_objects().await.unwrap();
-        let object = objects.try_next().await.unwrap().unwrap();
-        assert!(tokio::time::Instant::now() > files.deadline);
-        let now = SystemTime::now();
-        files
-            .reconcile_collected(&object, Some(&row.blob_key), now, now)
-            .await
-            .unwrap();
-        assert!(backend.head(&object.path).await.is_err());
-        assert!(
-            backend
-                .head(&files.path(&row.blob_key).unwrap())
-                .await
-                .is_ok()
-        );
-        files.delete_collected(&object, now).await.unwrap();
     }
 
     struct BrokenBody;
@@ -1359,7 +1035,6 @@ mod tests {
 
     #[tokio::test]
     async fn public_exposure_requires_a_cdn_origin_before_copying() {
-        use futures_util::TryStreamExt as _;
         let (files, backend) = store(false, None);
         assert_eq!(
             files

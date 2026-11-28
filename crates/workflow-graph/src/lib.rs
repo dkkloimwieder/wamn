@@ -14,9 +14,6 @@ pub const GRAPH_FORMAT_VERSION: &str = "0.3";
 /// Default node output port.
 pub const MAIN_PORT: &str = "main";
 
-/// Node output port for failures.
-pub const ERROR_PORT: &str = "error";
-
 /// The trigger declared by a workflow's entry node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

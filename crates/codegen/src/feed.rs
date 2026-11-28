@@ -884,7 +884,7 @@ mod tests {
             &catalog,
             &derived,
             &sql,
-            &crate::StatementTransactionality::from_paths(std::collections::BTreeMap::new()),
+            &crate::StatementTransactionality::default(),
         ))
         .unwrap();
         for file in output.files() {

@@ -103,8 +103,12 @@ common::journey! {
                 "application/vnd.oci.image.manifest.v1+json",
             )
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        ensure!(
+            !tagged.status().is_client_error() && !tagged.status().is_server_error(),
+            "package tag request failed with status {}",
+            tagged.status()
+        );
         assert_eq!(
             tagged
                 .headers()
