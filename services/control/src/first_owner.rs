@@ -21,7 +21,7 @@ struct Invitation<'a> {
 pub(crate) async fn respond(
     handlers: &HostRouteHandlers,
     api: Option<&KubernetesApi>,
-    request: Request<wamn_http::body::HttpBody>,
+    request: Request<crate::body::HttpBody>,
 ) -> StatusCode {
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED;
@@ -48,7 +48,7 @@ pub(crate) async fn respond(
         }
     }
 
-    let Ok(body) = wamn_http::body::read_limited(request.into_body(), 4096).await else {
+    let Ok(body) = crate::body::read_limited(request.into_body(), 4096).await else {
         return StatusCode::BAD_REQUEST;
     };
     let Ok(invitation) = serde_json::from_slice::<Invitation<'_>>(&body) else {

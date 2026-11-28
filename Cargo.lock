@@ -6194,7 +6194,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
  "hmac 0.13.0",
  "jsonwebtoken 11.1.0",
  "moka",
@@ -6476,8 +6475,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "boon",
+ "bytes",
  "clap",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "k8s-openapi",

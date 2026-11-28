@@ -12,8 +12,6 @@ use wamn_connection::connection_facts::ConnectionFacts;
 
 pub mod access_token;
 mod authentication;
-pub mod body;
-pub mod connection_health;
 mod dns;
 mod jwt;
 mod network_policy;

@@ -126,11 +126,11 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result<()> {
+    use crate::body::json_response;
     use hyper::{Method, service::service_fn};
     use hyper_util::rt::TokioIo;
     use serde_json::json;
     use std::convert::Infallible;
-    use wamn_http::body::json_response;
     use wamn_kubernetes_client::client::KubernetesApi;
     use wamn_platform_install::provision_org::provision_org;
 
