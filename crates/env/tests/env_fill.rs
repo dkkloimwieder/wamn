@@ -1,9 +1,11 @@
 //! Identity provisioning fills the rows that application foreign keys reference.
 
 use wamn_authentication::administration::{
-    AdministrationRefusal, AppTarget, GrantAuthority, GrantChange, app_users, mutate_grant,
+    AdministrationRefusal, AppTarget, GrantAuthority, GrantChange, app_users, create_role,
+    mutate_grant, write_env_status,
 };
 use wamn_env::env_fill::fill;
+use wamn_registry::EnvStatus;
 
 use wamn_test_infrastructure::identity as common;
 
@@ -17,6 +19,70 @@ fn seed_org_project_env_sql() -> String {
          SELECT registry.provision_env('fill','dev'); \
          INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix) VALUES ('fill','fixture','dev','s1','aaaaaaa1');"
     )
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = common::system(&postgres).await;
+    let mut authority_connection = wamn_postgres::connect(system.as_str()).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seed_org_project_env_sql()))
+        .execute(&mut authority_connection)
+        .await?;
+    let target = AppTarget {
+        org: &"fill".parse()?,
+        project: &"fixture".parse()?,
+        env: &"dev".parse()?,
+    };
+    let provisioner = wamn_principal::PlatformComponent::Provisioning.principal_id();
+    let mut authority =
+        common::transaction(&mut authority_connection, &provisioner, "admin:env-fill").await?;
+    let admin = *wamn_identity::identity::create_user(
+        &mut authority,
+        "admin@example.invalid",
+        "admin@example.invalid",
+        "Admin",
+    )
+    .await?
+    .id();
+    wamn_identity::identity::org::activate_org_membership(&mut authority, &admin, target.org)
+        .await?;
+    wamn_identity::identity::org::grant_org_admin(&mut authority, &admin, target.org).await?;
+    sqlx::query("UPDATE registry.project SET active = false WHERE org = $1 AND id = $2")
+        .bind(target.org.as_str())
+        .bind(target.project.as_str())
+        .execute(&mut *authority)
+        .await?;
+    authority.commit().await?;
+
+    let project = common::project(&postgres, "fixture_inactive").await;
+    let mut client = wamn_postgres::connect(project.as_str()).await?;
+    let mut mirror = common::transaction(&mut client, &provisioner, "admin:env-fill").await?;
+    write_env_status(&mut mirror, EnvStatus::Inactive).await?;
+    mirror.commit().await?;
+    fill(
+        &mut authority_connection,
+        &mut client,
+        "https://identity.example.invalid",
+        target,
+    )
+    .await?;
+
+    let mut write = common::transaction(&mut client, &admin, "admin:env-fill-write").await?;
+    create_role(&mut write, "editor").await?;
+    write.commit().await?;
+
+    let admin_id = sqlx::types::Uuid::from(admin);
+    let state: (bool, sqlx::types::Uuid) = sqlx::query_as(
+        r#"SELECT u.active, r.created_by FROM platform."user" u CROSS JOIN platform.role r
+           WHERE u.id = $1 AND r.name = 'editor'"#,
+    )
+    .bind(admin_id)
+    .fetch_one(&mut client)
+    .await?;
+    assert_eq!(state, (true, admin_id));
+    Ok(())
 }
 
 #[tokio::test]
