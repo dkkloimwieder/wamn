@@ -1,13 +1,17 @@
 //! Connection administration against one selected project database.
 
 use super::{ControlRoutes, ProjectTarget, Refusal, parse};
+use crate::connections::{
+    administration::{self, ConnectionDetails, Outcome},
+    credentials::{KubernetesStore, destroy_credentials},
+    project::{
+        Administration, ConnectionRow, configure_integration_type, copy_source, record_refusal,
+    },
+};
 use serde_json::{Value, json};
 use sqlx::Connection as _;
-use wamn_connection::administration::{self, ConnectionDetails, ConnectionError, Outcome};
-use wamn_connection::connection_credentials::{KubernetesStore, destroy_credentials};
-use wamn_connection::project_connections::{
-    Administration, ConnectionEvent, ConnectionRow, EventOutcome, EventType, copy_source,
-};
+use wamn_connection::administration::ConnectionError;
+use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, ProjectId};
 use wamn_routes::HostAttachment;
@@ -66,13 +70,8 @@ impl ControlRoutes<'_> {
             .begin_in(writer, attachment, caller, Some(&target.project))
             .await?;
         if operation == "integration_type.list" {
-            let result = wamn_connection::project_connections::configure_integration_type(
-                &mut authorized,
-                self.org,
-                operation,
-                &request,
-            )
-            .await?;
+            let result =
+                configure_integration_type(&mut authorized, self.org, operation, &request).await?;
             authorized.commit().await?;
             return Ok(result);
         }
@@ -288,7 +287,7 @@ impl ControlRoutes<'_> {
                 Refusal::Declared { .. } => EventOutcome::Refused,
                 _ => EventOutcome::Failed,
             };
-            event.record_refusal(&mut client, outcome).await;
+            record_refusal(&event, &mut client, outcome).await;
         }
         result
     }

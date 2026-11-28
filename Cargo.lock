@@ -6455,7 +6455,6 @@ dependencies = [
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
- "wamn-test-infrastructure",
 ]
 
 [[package]]
@@ -6476,6 +6475,7 @@ name = "wamn-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "boon",
  "clap",
  "hyper",

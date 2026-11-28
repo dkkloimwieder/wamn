@@ -1,5 +1,6 @@
 //! Authenticated org administration without a guest runtime.
 
+mod connections;
 mod control_route;
 mod control_sql;
 pub mod env_status;

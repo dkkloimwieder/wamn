@@ -1,8 +1,8 @@
 //! Connection parameter validation with the system bootstrap's auth schemas.
 
+use crate::connections::administration::validate_connection_parameters;
 use anyhow::Context as _;
 use serde_json::{Value, json};
-use wamn_connection::administration::validate_connection_parameters;
 use wamn_test_infrastructure::{containers::start_postgres, identity};
 
 #[tokio::test]

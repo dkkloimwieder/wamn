@@ -1,5 +1,8 @@
 //! Periodic maintenance of the org's project databases.
 
+use crate::connections::{
+    credential_cleanup::collect, credentials::KubernetesStore, project::retired_credentials,
+};
 use sqlx::Connection as _;
 use sqlx::postgres::PgConnectOptions;
 use std::time::Duration;
@@ -18,14 +21,9 @@ async fn prune_identities(
 ) -> anyhow::Result<()> {
     let mut transaction = connection.begin().await?;
     crate::control_sql::prune_transaction_identities(&mut transaction).await?;
-    let retired =
-        wamn_connection::project_connections::retired_credentials(&mut transaction).await?;
+    let retired = retired_credentials(&mut transaction).await?;
     transaction.commit().await?;
-    wamn_connection::credential_cleanup::collect(
-        &wamn_connection::connection_credentials::KubernetesStore::in_namespace(namespace),
-        retired,
-    )
-    .await;
+    collect(&KubernetesStore::in_namespace(namespace), retired).await;
     Ok(())
 }
 

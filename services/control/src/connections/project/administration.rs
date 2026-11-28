@@ -2,16 +2,16 @@
 
 use std::pin::Pin;
 
-use crate::administration::StoredCredential;
-use crate::administration::{ConnectionError, refuse};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{Connection as _, PgConnection, Postgres, Row as _, Transaction};
 use uuid::Uuid;
+use wamn_connection::administration::{ConnectionError, refuse};
+use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::OrgId;
 
-use super::{ConnectionEvent, EventOutcome, EventType};
+use crate::connections::administration::StoredCredential;
 
 /// Whether administration needs to hold the row until transaction end.
 #[derive(Debug, Clone, Copy)]
@@ -23,13 +23,13 @@ pub(crate) enum Lookup {
 /// Data for a new connection before its first generation is written.
 #[derive(Debug)]
 pub(crate) struct NewConnection {
-    pub id: Uuid,
-    pub integration: String,
-    pub auth: String,
-    pub external: Option<Uuid>,
-    pub target: Uuid,
-    pub resource: Option<String>,
-    pub authority: Option<String>,
+    pub(crate) id: Uuid,
+    pub(crate) integration: String,
+    pub(crate) auth: String,
+    pub(crate) external: Option<Uuid>,
+    pub(crate) target: Uuid,
+    pub(crate) resource: Option<String>,
+    pub(crate) authority: Option<String>,
 }
 
 /// How a credential or parameter change affects the current token.
@@ -42,7 +42,7 @@ pub(crate) enum TokenChange {
 
 /// Parameters and immutable coordinates read from the copy source.
 #[derive(Debug)]
-pub struct CopySource {
+pub(crate) struct CopySource {
     pub(crate) integration_type: String,
     pub(crate) auth_type: String,
     pub(crate) parameters: Value,
@@ -51,40 +51,40 @@ pub struct CopySource {
 
 /// Connection data projected from the project database for the control wire adapter.
 #[derive(Debug)]
-pub struct ConnectionRow {
-    pub id: Uuid,
-    pub name: String,
-    pub integration_type: String,
-    pub auth_type: String,
-    pub external_system_id: Option<Uuid>,
-    pub target_id: Uuid,
-    pub resource_key: Option<String>,
-    pub authority: Option<String>,
-    pub active_generation: i64,
-    pub service_principal_id: Uuid,
-    pub active: bool,
-    pub parameters: Value,
-    pub credential_created_at: Option<String>,
-    pub credential_created_by: Option<Uuid>,
-    pub refresh_status: Option<String>,
-    pub expires_at: Option<String>,
+pub(crate) struct ConnectionRow {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) integration_type: String,
+    pub(crate) auth_type: String,
+    pub(crate) external_system_id: Option<Uuid>,
+    pub(crate) target_id: Uuid,
+    pub(crate) resource_key: Option<String>,
+    pub(crate) authority: Option<String>,
+    pub(crate) active_generation: i64,
+    pub(crate) service_principal_id: Uuid,
+    pub(crate) active: bool,
+    pub(crate) parameters: Value,
+    pub(crate) credential_created_at: Option<String>,
+    pub(crate) credential_created_by: Option<Uuid>,
+    pub(crate) refresh_status: Option<String>,
+    pub(crate) expires_at: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ConnectionState {
-    pub id: Uuid,
-    pub generation: i64,
-    pub active: bool,
+    pub(crate) id: Uuid,
+    pub(crate) generation: i64,
+    pub(crate) active: bool,
 }
 
 #[derive(Debug)]
 pub(crate) struct WriteContext {
-    pub state: ConnectionState,
-    pub integration_type: String,
-    pub auth_type: String,
-    pub authority: Option<String>,
-    pub external_system_id: Option<Uuid>,
-    pub service_principal_id: Uuid,
+    pub(crate) state: ConnectionState,
+    pub(crate) integration_type: String,
+    pub(crate) auth_type: String,
+    pub(crate) authority: Option<String>,
+    pub(crate) external_system_id: Option<Uuid>,
+    pub(crate) service_principal_id: Uuid,
 }
 
 type WriteService = for<'a, 'session> fn(
@@ -98,7 +98,7 @@ type WriteService = for<'a, 'session> fn(
 
 /// The authorized project and system sessions for one administration request.
 #[derive(Debug)]
-pub struct Administration<'a, 'session> {
+pub(crate) struct Administration<'a, 'session> {
     project: &'a mut Transaction<'session, Postgres>,
     system: &'a mut PgConnection,
     write_service: Option<WriteService>,
@@ -106,7 +106,7 @@ pub struct Administration<'a, 'session> {
 
 impl<'a, 'session> Administration<'a, 'session> {
     /// Borrow the request's project transaction and system session and its existing service writer.
-    pub fn new(
+    pub(crate) fn new(
         project: &'a mut Transaction<'session, Postgres>,
         system: &'a mut PgConnection,
         write_service: Option<WriteService>,
@@ -560,7 +560,7 @@ impl<'a, 'session> Administration<'a, 'session> {
 }
 
 /// Read the source generation in the caller's authorized source transaction.
-pub async fn copy_source(
+pub(crate) async fn copy_source(
     source: &mut PgConnection,
     name: &str,
 ) -> Result<Option<CopySource>, ConnectionError> {
@@ -607,7 +607,7 @@ async fn bind_actor(
 }
 
 /// Read the environment's version for a named connection.
-pub async fn required_connection_version(
+pub(crate) async fn required_connection_version(
     system: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     env: &wamn_registry::EnvName,
@@ -628,7 +628,7 @@ pub async fn required_connection_version(
 ///
 /// # Errors
 /// Returns an error if the registry operation fails.
-pub async fn configure_integration_type(
+pub(crate) async fn configure_integration_type(
     connection: &mut PgConnection,
     org: &OrgId,
     operation: &str,

@@ -2,6 +2,7 @@
 
 mod event;
 mod oauth;
+mod store;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use wamn_postgres::{ConnectionGuard, ExecutorOpenError, WamnPostgres, open_execu
 
 use self::store::ConnectionStore;
 
-pub use event::{ConnectionEvent, EventOutcome, EventRow, EventType};
+pub use event::{ConnectionEvent, EventOutcome, EventType};
 pub use oauth::{OAUTH_LEASE_POLL_INTERVAL, OAuthLease, lock_active_generation};
 
 struct ProjectDatabase<'a> {
@@ -130,15 +131,3 @@ pub(crate) async fn oauth_token(
     )
     .await
 }
-
-mod administration;
-mod credential_cleanup;
-mod references;
-mod store;
-
-pub use administration::{
-    Administration, ConnectionRow, CopySource, configure_integration_type, copy_source,
-    required_connection_version,
-};
-pub(crate) use administration::{ConnectionState, Lookup, NewConnection, TokenChange};
-pub use credential_cleanup::retired_credentials;

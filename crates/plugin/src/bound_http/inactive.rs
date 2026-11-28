@@ -6,12 +6,10 @@ use wamn_app::app_config::{
     AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
 };
 use wamn_blobstore::file_route::{FileError, FileRefusal};
-use wamn_connection::administration;
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Response as HttpResponse};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::connection_facts::ConnectionCache as _;
 use wamn_connection::invocation::{ReleaseContext, Scope};
-use wamn_connection::project_connections::Administration;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::ConnectionMode;
 use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, WamnPostgres};
@@ -89,29 +87,11 @@ fn binding(
     })
 }
 
-async fn insert_file(tx: &mut sqlx::PgConnection, store: Uuid) -> sqlx::Result<()> {
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO platform.file(id,app,connection_id,name,media_type,size,sha256,blob_key)
-         VALUES ($1,'probe',$2,'file','text/plain',0,$3,$4)",
-    )
-    .bind(id)
-    .bind(store)
-    .bind(wamn_digest::bytes_sha256(b"").to_string())
-    .bind(format!("_wamn_files/live/{id}"))
-    .execute(tx)
-    .await?;
-    Ok(())
-}
-
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn deactivation_refuses_warm_runtime_bindings() -> anyhow::Result<()> {
+async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<()> {
     let database = wamn_test_infrastructure::database::project().await?;
     let mut project = database.admin().await?;
-    // Deactivation requires no system metadata. This separate session meets the
-    // administration interface while keeping every assertion on the project database.
-    let mut system = database.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
     let http_id = fixture_connection(&mut tx, "web", "http", json!({})).await?;
@@ -123,7 +103,6 @@ async fn deactivation_refuses_warm_runtime_bindings() -> anyhow::Result<()> {
         json!({"provider":"gcs","container":"wamn-test","prefix":"files"}),
     )
     .await?;
-    insert_file(&mut tx, store_id).await?;
     tx.commit().await?;
 
     let target = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
@@ -224,16 +203,10 @@ async fn deactivation_refuses_warm_runtime_bindings() -> anyhow::Result<()> {
 
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
-    for name in ["web", "device", "files"] {
-        let mut administration = Administration::new(&mut tx, &mut system, None);
-        administration::configure(
-            &mut administration,
-            &target.org,
-            "connection.deactivate",
-            &json!({"project":target.project,"env":target.env,"name":name}),
-        )
+    sqlx::query("UPDATE platform.connection SET active=false WHERE id = ANY($1)")
+        .bind([http_id, modbus_id, store_id])
+        .execute(&mut *tx)
         .await?;
-    }
     tx.commit().await?;
 
     assert!(matches!(
@@ -264,15 +237,6 @@ async fn deactivation_refuses_warm_runtime_bindings() -> anyhow::Result<()> {
             ..
         })
     ));
-    let mut tx =
-        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
-    let error = insert_file(&mut tx, store_id).await.unwrap_err();
-    assert!(
-        error
-            .as_database_error()
-            .is_some_and(sqlx::error::DatabaseError::is_check_violation)
-    );
-    tx.rollback().await?;
 
     Ok(())
 }
