@@ -6,14 +6,14 @@ import manifest
 _schema = "receiving"
 
 manifest.Package {
-    package = {id = "client_acme_receiving", version = "4.2.4"}
+    package = {id = "client_acme_receiving", version = "4.2.5"}
     # The pin is the contract with the base: its version and the digest of its
     # built component. Nothing here imports the base's wamn.k.
     base_dependencies = {
         base_receiving = {
             package = "wamn_receiving"
-            version = "2.2.11"
-            digest = "sha256:64de75d6b246a7924b0df49783765411149ab534ad3012d0ca21a61d94700448"
+            version = "2.2.12"
+            digest = "sha256:5295871476fbc5547c1122dfb5b935976c290e8d5437e401cff2344405f1a213"
             operations = ["item.create", "location.create", "purchase_order.create", "purchase_order_line.create", "receiving.record_receipt", "supplier.create"]
         }
     }

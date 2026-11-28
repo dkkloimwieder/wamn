@@ -16,27 +16,15 @@ use wamn_release::publish_release::{
     resolve_route_methods,
 };
 use wamn_release::release_source::{read_package_attachments, read_package_manifests};
+use wamn_test_infrastructure::operations::package_version;
 
 const PROJECT_ENV_KEY: &str = "effective-release-poc--dev--fixture";
 const ENV: &str = "dev";
 const BASE_WASM_ENV: &str = "WAMN_EFFECTIVE_RELEASE_BASE_COMPONENT_WASM";
 const OVERLAY_WASM_ENV: &str = "WAMN_EFFECTIVE_RELEASE_OVERLAY_COMPONENT_WASM";
-/// The fixture version, read from the compiled manifest that authors it. The
-/// base and the overlay move together, so the overlay carries the same one.
-fn package_version() -> &'static PackageVersion {
-    static VERSION: std::sync::LazyLock<PackageVersion> = std::sync::LazyLock::new(|| {
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&wamn_fixture_package::manifest_bytes())
-                .expect("the compiled fixture manifest is JSON");
-        serde_json::from_value(manifest["package"]["version"].take())
-            .expect("the compiled fixture manifest declares a canonical version")
-    });
-    &VERSION
-}
-
 struct PackageInput {
     id: &'static str,
-    version: &'static PackageVersion,
+    version: PackageVersion,
     root: PathBuf,
     component: &'static str,
     component_bytes: PathBuf,
@@ -47,8 +35,8 @@ struct PackageInput {
 ///
 /// wamn-10yt.50: this test used to restate the same `sha256:` literal the
 /// overlay manifest pins, which is a third copy of a value that must be one.
-fn base_component_digest() -> wamn_digest::Digest {
-    let base = format!("{}@{}", wamn_fixture_package::PACKAGE_ID, package_version());
+fn base_component_digest(version: &PackageVersion) -> wamn_digest::Digest {
+    let base = format!("{}@{version}", wamn_fixture_package::PACKAGE_ID);
     wamn_release::component_declaration::authored_base_digests(&wamn_fixture_package::overlay_root())
         .expect("the overlay manifest authors its base digest")[base.as_str()]
 }
@@ -56,20 +44,30 @@ fn base_component_digest() -> wamn_digest::Digest {
 fn packages() -> [PackageInput; 2] {
     let base = wamn_fixture_package::package_root();
     let overlay = wamn_fixture_package::overlay_root();
+    let base_version = package_version(
+        &wamn_fixture_package::PACKAGE_ID
+            .parse()
+            .expect("valid fixture package name"),
+    );
+    let base_digest = base_component_digest(&base_version);
     [
         PackageInput {
             id: wamn_fixture_package::PACKAGE_ID,
-            version: package_version(),
+            version: base_version,
             component: "fixture",
             root: base,
             component_bytes: std::env::var_os(BASE_WASM_ENV)
                 .map(PathBuf::from)
                 .expect("WAMN_EFFECTIVE_RELEASE_BASE_COMPONENT_WASM names the built base component"),
-            expected_component_digest: Some(base_component_digest()),
+            expected_component_digest: Some(base_digest),
         },
         PackageInput {
             id: wamn_fixture_package::OVERLAY_PACKAGE_ID,
-            version: package_version(),
+            version: package_version(
+                &wamn_fixture_package::OVERLAY_PACKAGE_ID
+                    .parse()
+                    .expect("valid fixture overlay package name"),
+            ),
             component: "fixture_overlay",
             root: overlay,
             component_bytes: std::env::var_os(OVERLAY_WASM_ENV)
@@ -235,21 +233,21 @@ fn base_and_overlay_project_admitted_routes() {
     assert_eq!(
         type_of(&format!(
             "platform-fixture-overlay:widget/get@{}",
-            package_version()
+            inputs[1].version
         )),
         Some(OperationType::Get)
     );
     assert_eq!(
         type_of(&format!(
             "platform-fixture:widget/query@{}",
-            package_version()
+            inputs[0].version
         )),
         Some(OperationType::Query)
     );
     assert_eq!(
         type_of(&format!(
             "platform-fixture:widget/record-batch@{}",
-            package_version()
+            inputs[0].version
         )),
         Some(OperationType::Command)
     );

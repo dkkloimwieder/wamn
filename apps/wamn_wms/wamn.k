@@ -6,7 +6,7 @@ import manifest
 _schema = "wms"
 
 manifest.Package {
-    package = {id = "wamn_wms", version = "2.1.7"}
+    package = {id = "wamn_wms", version = "2.1.8"}
     client_package = {name = "@wamn/wms-client"}
     required_platform_policy_contract = {id = "wms_data_access", state = "satisfied"}
     models = {

@@ -28,7 +28,7 @@ The public operations are declared in the manifest:
 | `receiving.load_purchase_order_history` | Read one page of the change log of a purchase order. |
 
 Each public operation has its own operation grant. The built-in role `admin` holds every grant, and an authored role holds the stable reference of each grant selected for it.
-The history read has the grant `wamn-receiving:receiving/load-purchase-order-history@2.2.6`, and its stable reference is `wamn-receiving:receiving/load-purchase-order-history`.
+The history read has the grant `wamn-receiving:receiving/load-purchase-order-history@2.2.12`, and its stable reference is `wamn-receiving:receiving/load-purchase-order-history`.
 
 The receipt screen reads `receiving.receipt_screen_line`, with one row per line, ordered by line number and line id.
 An order with no lines has no row in this view.

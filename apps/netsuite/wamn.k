@@ -12,8 +12,8 @@ manifest.Package {
         }
         consumer = {
             package = "rest_consumer_fixture"
-            version = "0.1.1"
-            digest = "sha256:54604f355645fd4635ae9a52167d986efd3c33be7cf6dc6c2bf09871b2f850b5"
+            version = "0.1.2"
+            digest = "sha256:1b636acaea2128d2cda5d3c1022bc9e0a1d9bf9fee5951f2296c0a568974d282"
             operations = ["item.record"]
         }
     }

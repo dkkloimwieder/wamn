@@ -6,7 +6,7 @@ import manifest
 _schema = "receiving"
 
 manifest.Package {
-    package = {id = "wamn_receiving", version = "2.2.11"}
+    package = {id = "wamn_receiving", version = "2.2.12"}
     client_package = {name = "@wamn/receiving-client"}
     required_platform_policy_contract = {id = "receiving_data_access", state = "satisfied"}
     sequences = {purchase_order = {pattern = "PO-{seq:po,width=6}"}}

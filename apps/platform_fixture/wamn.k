@@ -5,7 +5,7 @@ import manifest
 _schema = "inventory"
 
 manifest.Package {
-    package = {id = "platform_fixture", version = "2.1.1"}
+    package = {id = "platform_fixture", version = "2.1.3"}
     required_platform_policy_contract = {id = "platform_fixture_data_access", state = "satisfied"}
     sequences = {
         label = {pattern = "L-{seq:n}"}

@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use wamn_test_infrastructure::scratch::ScratchRoot;
 
-const LIST: &str = "platform-fixture:widget/list@2.1.1";
-const ISSUE: &str = "platform-fixture:number/issue@2.1.1";
+const LIST: &str = "platform-fixture:widget/list@2.1.3";
+const ISSUE: &str = "platform-fixture:number/issue@2.1.3";
 /// A schedule each minute admits its first run within two minutes.
 const SCHEDULE_DEADLINE: Duration = Duration::from_secs(150);
 const RUN_DEADLINE: Duration = Duration::from_secs(120);

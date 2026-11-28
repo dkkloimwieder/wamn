@@ -5,7 +5,7 @@ import manifest
 _schema = "edge_samples"
 
 manifest.Package {
-    package = {id = "edge_samples", version = "2.1.1"}
+    package = {id = "edge_samples", version = "2.1.2"}
     required_platform_policy_contract = {id = "edge_samples_data_access", state = "satisfied"}
     models = {
         sample = manifest.Model("sample", _schema) {

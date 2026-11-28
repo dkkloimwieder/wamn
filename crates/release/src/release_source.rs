@@ -412,7 +412,7 @@ mod tests {
             &app("platform_fixture"),
             &"platform_fixture".parse().unwrap(),
             &"widget".parse().unwrap(),
-            &"platform-fixture:widget/archive@2.1.1".parse().unwrap(),
+            &sealed("platform-fixture:widget/archive"),
         );
         assert_eq!(
             archive.expect("the archive has a contract").idempotency,
