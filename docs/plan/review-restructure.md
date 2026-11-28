@@ -38,9 +38,9 @@ This document is the work list for wamn, from the crate cleanup to the workflow 
 | 4 | Org boundary on kind: T3, T9, T12, and the kind pin and refusal tests of T13. | 1. Can run beside 2 and 3. | Yes: the host's 503 on a failed signing-key fetch (`wamn-authentication`) and the Job security context (`wamn-kubernetes`). The stock host pod already runs as UID 65532, so no `USER` line is added (owner ruling 2026-11-26). |
 | 5 | Environment boundary: T1, T2, T4, T5, T10, and the T16 items on connections, connection events and locking. | 4 | Yes, once, at E5.14 after the owner's go: the host's namespace check and `--environment` argument (`services/host/src/host.rs`), and the host crates that E5.1, E5.11 and E5.13 change. |
 | 6 | Public addresses: T11, and client base paths. | 5 | Yes, once, at E6.8 after the owner's go, with `edge-web`, `control`, the browser bundles, and `identity` if E6.7 needs it (owner ruling 2026-11-27). The host links `wamn-routes`, `wamn-kubernetes` and `wamn-registry`, and T11 changes how the workload binds its host (correction 7). |
-| Inventory app | The example application: text primary keys in the generator, then the `wamn_inventory` package. Spec: [inv-app](inv-app.md). | 6, and the stamp column keys and `uuidv7()` defaults on main. | No (I): the text-key change is in `crates/codegen` and `apps/crates/guest`, which the host does not link. |
+| Cleanup | Deletion, then crate split (owner ruling 2026-11-28, `wamn-guge0`): the issues C1 to C8 of the cleanup epic. They delete the public items with no product caller, the chart render tests, the measurement tools, the finished documents and the three demo apps. They split `wamn-kubernetes-client` out of `wamn-kubernetes`, move connection administration to `services/control`, and move component admission to `wamn-release`. | 6, and the stamp column keys and `uuidv7()` defaults on main. | Yes, once. |
+| Inventory app | The example application: text primary keys in the generator, then the `wamn_inventory` package. The new app restores a Data change journey. Spec: [inv-app](inv-app.md). | Cleanup. | No (I): the text-key change is in `crates/codegen` and `apps/crates/guest`, which the host does not link. |
 | 7 | Cloud and production: T6, T7, T8, the GKE cluster of T13, and the rest of T16. | A GKE cluster, created only with explicit authorization. | Mostly no (I). |
-| Cleanup | Removes what Epics 3 to 5 added that the product does not need. The owner rules each item. Not started. | 5 | Not known until the owner rules the items. |
 | 8 and later | Workflow design: W1 to W12. | Every epic above. | Yes. |
 
 - Each item is done when its own check, stated in its section, and its refusal tests pass.
@@ -51,7 +51,7 @@ This document is the work list for wamn, from the crate cleanup to the workflow 
 - Epic 2 sets no target for crate count, file size or test count, and adds no second installed-state model, schema language or universal serializer.
 - Epic 3 adds no pending queue, general reconciler, or resolver that looks in several repositories.
 - Nothing in the workflow design is built before Epic 8.
-- The inventory app starts as soon as Epic 6 is done (owner ruling 2026-11-27). It is not scoped into issues until then.
+- The inventory app starts after Cleanup (owner ruling 2026-11-28). It is not scoped into issues until then.
 
 The owner ruled the 16 questions of epic-5-scoping on 2026-11-26. The rulings and the 16 corrections of epic-5-scoping are written into R6, L8, T1, T2, T4, T5, T10, T16 and sections 5, 7, 8 and 9.
 
@@ -131,7 +131,7 @@ The two live client tests (`apps/platform_ui/test/control-client.live.test.ts`, 
 - Helm execution policy is split between `crates/kubernetes/src/helm.rs` (`upgrade`, `recover_pending`) and `crates/kubernetes/src/deployment_components.rs` (the explicit rollback). Upgrade waits until the Job deadline, explicit rollback uses `600s`, and recovery rollback passes no timeout. Common command, context, wait and deadline policy moves to `crates/kubernetes/src/helm.rs`. Rollback target selection stays in `crates/environment/src/environment/operation/rollback.rs`.
 - `xtask/src/preflight.rs` copies private production code instead of calling it (F): `org_create_objects` copies the shapes of `crates/platform-install/src/org.rs::create` and `org_install.rs::org_job`; `api_destinations` copies `org_install.rs::api_destinations`; and it copies `platform_install.rs::registry_egress`, `crates/environment/src/environment/ensure.rs::host_values`, `lifecycle.rs::reader_values` and `operation.rs::use_pod_registry`. Preflight calls the production builders instead, made public where needed. `registry_egress` is already public. `host_values` reads the system database and the image, and `reader_values` reads the image, so each splits into its reads and a builder with no I/O, which preflight calls. The preflight checks stay.
 
-**Check.** For a pure extraction, compile the callers and keep the existing chart render checks. If output changes, compare only meaningful rendered fields: namespace, service account, image and arguments, mounts, policy scope and artifact references. A render shows object shape, not admission, scheduling or rollback.
+**Check.** For a pure extraction, compile the callers. If output changes, compare only meaningful rendered fields: namespace, service account, image and arguments, mounts, policy scope and artifact references. A render shows object shape, not admission, scheduling or rollback.
 
 ### R5. Architecture documents describe the current code
 
@@ -903,7 +903,6 @@ Open items in Part 1 that Epic 1 made stale (F, at `31703d9bb`):
 | Number sequences | `cargo test -p wamn-environment --lib environment::stage::tests::sequence_defaults_use_map_names_and_refuse_conflicting_declarations -- --exact` | Default resolution and conflicts. |
 | Native API | `cargo xtask platform-ui-openapi`; `pnpm --filter @wamn/platform-ui lint`; `pnpm --filter @wamn/platform-ui test` | Generated documents and consumer compatibility. |
 | Client transport | `pnpm --filter @wamn/web-runtime test`; `pnpm --filter @wamn/web-runtime lint` | Response classification, request identity, cancellation, credentials and session. |
-| Chart render | `crates/environment/tests/release_chart_render.rs` | Chart object properties. Needs Helm. |
 | Platform egress | `the_platform_handler_checks_egress_addresses` in `services/host/src/host/platform_http.rs` | The address check reaches the ingress. |
 
 Structural selection: `cargo tree --locked -e normal -p <consumer>`, and `cargo xtask test-changes --base <commit>` (it prints commands and runs none).
