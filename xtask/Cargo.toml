@@ -17,7 +17,6 @@ test = false
 wamn-release.workspace = true
 kube = { workspace = true, features = ["ws"] }
 k8s-openapi = { workspace = true }
-tar = { workspace = true }
 wamn-package.workspace = true
 wamn-routes.workspace = true
 wamn-registry.workspace = true
@@ -31,10 +30,8 @@ futures-util.workspace = true
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 cargo_metadata = "0.23"
-csv = "1"
 flate2 = "1.1.10"
 base64.workspace = true
-url.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -49,13 +46,10 @@ wamn-platform-install.workspace = true
 wamn-engine = { workspace = true, features = ["wasm_component_model_implements"] }
 wamn-oci.workspace = true
 wamn-http.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
 wash-runtime = { workspace = true, features = ["oci"] }
 oci-client.workspace = true
 docker_credential = "=1.4.0"
-hyper.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "process", "io-util", "signal", "net"] }
-uuid = { workspace = true, features = ["v7"] }
 rustix = { workspace = true, features = ["process"] }
 
 [lints]

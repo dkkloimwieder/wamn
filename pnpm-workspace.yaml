@@ -3,7 +3,6 @@
 packages:
   - web/runtime
   - web/shell
-  - web/sync-bench
   - apps/platform_ui
   # wfe, the UI library, is the git submodule web/wfe pinned by commit (docs/plan/platform-ui-app.md D3).
   - web/wfe/packages/components

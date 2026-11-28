@@ -27,7 +27,6 @@ spec:
     - {{ $service }}.{{ $namespace }}.svc.cluster.local
     {{- end }}
   ipAddresses:
-    # The benchmark runner reaches the server through a local port forward.
     - 127.0.0.1
   usages: [digital signature, key encipherment, server auth]
   issuerRef:

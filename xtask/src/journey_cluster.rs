@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const REGISTRY: &str = "localhost:5001";
-pub(super) const CONTEXT: &str = "kind-wamn-local";
+const CONTEXT: &str = "kind-wamn-local";
 const PLATFORM: &str = "platform";
 /// The namespaces that the infrastructure and platform charts fill.
 const PLATFORM_NAMESPACES: [&str; 3] = ["platform", "hosts", "cert-manager"];

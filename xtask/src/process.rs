@@ -209,7 +209,7 @@ pub async fn execute_labeled(command: &mut Command, label: &str) -> anyhow::Resu
     execute_checked(command, None, Some(label)).await
 }
 
-pub async fn execute_before(command: &mut Command, deadline: Instant) -> anyhow::Result<String> {
+async fn execute_before(command: &mut Command, deadline: Instant) -> anyhow::Result<String> {
     execute_checked(command, Some(deadline), None).await
 }
 

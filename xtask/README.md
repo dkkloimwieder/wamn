@@ -15,21 +15,13 @@ Run `cargo xtask --help` from the repository root. The `justfile` calls these co
 | `kind-cluster-delete` | `cargo xtask kind-cluster-delete` |
 | `lane-start` | `cargo xtask lane-start` |
 | `cargo-cranelift` | `cargo xtask cranelift` |
-| `wamn-bench` | `cargo xtask bench` |
-| `bench/tier.sh` | `cargo xtask bench-tier` |
-| `bench/pg-minimum/gcp.sh` | `cargo xtask bench-pg-minimum` |
 | Package builds | `cargo xtask build-package`, `cargo xtask install-kcl`, `cargo xtask guest-rustflags` |
-| Benchmark result scripts | `cargo xtask bench-result`, `bench-pg-result`, `bench-app-result`, `bench-database-delta`, `bench-profile-summary`, `bench-name-guests` |
 | Installers for Helm, OpenTofu, wash, and cargo-deny | `mise install` |
 
 BuildKit imports and exports the image caches. The build command no longer hashes input files, copies old image tags, scans processes, or submits Cloud Build jobs.
 A failed publication stops at that step. Earlier successful pushes remain published.
 The package builder owns both role component builds. The HTTP role then uses the existing control-entry composer.
-
-Benchmark commands retain their workloads and result fields. Run output defaults to a temporary directory.
-The local benchmark keeps the caller's Cargo target directory. It uses the component builder for its guests.
-Use task commands to check their external behavior. Live benchmarks and publication need their external resources.
-The [Pooler capacity command](../docs/operations/running-tests.md#system-pooler-capacity-on-kind) has unit tests for its latency calculations.
+Use task commands to check their external behavior. Publication needs external resources.
 
 The `wamn-build` library under `xtask/build` owns guest compilation and package orchestration.
 The CLI and dev loop call that library. The compiler returns generated artifacts and build facts.

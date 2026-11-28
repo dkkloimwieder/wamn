@@ -30,9 +30,6 @@ lane-start *args:
 cranelift *args:
     cargo xtask cranelift -- "$@"
 
-bench *args:
-    cargo xtask bench "$@"
-
 submodule-pins *args:
     cargo xtask submodule-pins "$@"
 
