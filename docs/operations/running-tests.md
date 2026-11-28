@@ -17,7 +17,7 @@ cargo test --workspace --exclude wamn-journey-tests -- --ignored
 Both test commands use `--workspace`, because a bare `cargo test` runs only the default members of the root workspace.
 On an idle machine, the plain run takes about 60 s after the build. It is slower under load.
 Run the third command on a machine with Docker.
-The ignored run leaves out `wamn-journey-tests`, because its only test target needs a cluster.
+The ignored run leaves out `wamn-journey-tests`, because all of its test targets need a cluster.
 [Development on kind](#development-on-kind) gives the cluster run.
 
 `cargo xtask prepare-tests` builds the test inputs once, before the run.
@@ -104,7 +104,7 @@ The command prints one line for each selected package. The fields are separated 
 5. the same command with `-- --ignored`
 
 A package whose test targets are all `_kind.rs` files gets no fifth field.
-That package scope keeps the journey and cluster targets out of the ignored run.
+Use the separate [kind procedure](#development-on-kind) for `wamn-journey-tests`.
 Run `prepare-tests` before the printed commands.
 
 ## Test-database isolation
@@ -300,6 +300,7 @@ The `wamn dev` tests in `services/cli/tests/dev_command.rs` check only that the 
 ## Development on kind
 
 The journey tests in `wamn-journey-tests` run on a local kind cluster through product commands.
+The `smoke` and `waits` targets deploy the platform fixture.
 Each test has the marker `requires: cluster, bin:helm`.
 SQL only observes results, through a read-only login and a port-forward.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
@@ -372,7 +373,8 @@ If a command runs zero cases, the smoke run is incomplete.
 
 The RC runner and the separate identity and session cluster journey are removed.
 No test replaces their combinations of command histories, delivery, materialization and host restart.
-Native application, identity, session and render tests remain at their own tiers.
+No journey covers a declared application Data change handler. The workflow journey covers a Data change workflow.
+Native application, identity, and session tests run at their own tiers.
 
 ## Capture a run
 

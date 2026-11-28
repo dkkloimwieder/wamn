@@ -70,7 +70,7 @@ Reference names remain valid. This pattern test cannot identify every arbitrary 
 The platform supplies the complete connection semantics.
 Publication and activation refuse absent or incompatible bindings before executing effects.
 
-Connection administration writes the connection and its generations in the [project database transaction](../../crates/connection/src/project_connections/administration.rs).
+Control writes the connection and its generations in a [project database transaction](../../services/control/src/connections/project/administration.rs).
 The active generation holds the parameters and a reference to private credentials.
 The system database holds a separate [public integration catalogue](../../deploy/sql/system-schema.sql) shared by all organizations.
 
@@ -399,7 +399,7 @@ The artifact crate also owns the shared registry client configuration, trust roo
 Platform endpoint calls share its Hyper client. They use explicit trust, bounded bodies and request deadlines, without proxies or redirects.
 The upstream transports inside `oci-client` and `object_store` stay with those libraries.
 
-The host image also carries [`docker-credential-wamn`](../../crates/component-artifact/src/bin/docker-credential-wamn.rs), a Docker credential helper for wash-runtime's own pulls.
+The host image also carries [`docker-credential-wamn`](../../crates/oci/src/bin/docker-credential-wamn.rs), a Docker credential helper for wash-runtime's own pulls.
 It answers `get` with the same token function, and supports no other command.
 A `config.json` that names it under `credHelpers` holds no credential.
 

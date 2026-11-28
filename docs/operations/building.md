@@ -20,7 +20,7 @@ eval "$(cargo xtask lane-start "$PWD")"
 
 The command initializes submodules and prints two exports.
 Build the artifacts required by the selected command.
-For tests, [the selection file](../../tests/selection.toml) binds preparation to its consuming targets and suites.
+For tests, see [running tests](running-tests.md#run-the-tests) for the required inputs.
 `CARGO_TARGET_DIR` is `$HOME/.cache/wamn-target/<key>`, and `WAMN_CHECKOUT_KEY` is the key.
 Cargo writes its output to `CARGO_TARGET_DIR`, so commands in this repository use `$CARGO_TARGET_DIR` and not `target/` or `apps/target`.
 `wamn build` still writes package output to `apps/target/wamn`.
@@ -226,7 +226,7 @@ The compiler runs KCL and never installs tools.
 The environment JSON Schema lives in `crates/env/env.schema.json`.
 Run `cargo xtask env-schema` after editing the Rust types.
 Run `cargo xtask env-schema --check` to check the committed schema.
-The catalog owns the authored model in `crates/catalog/src/manifest.rs`. The code generator checks document rules once and derives inherited model fields once. Catalog readers decode compiled facts without repeating document checks.
+`wamn-package` owns the authored model in `crates/package/src/manifest.rs`. The code generator checks document rules once and derives inherited model fields once. Catalog readers decode compiled facts without repeating document checks.
 
 The schema module that `wamn.k` imports as `manifest` is [`crates/codegen/kcl/manifest`](../../crates/codegen/kcl/manifest/manifest.k).
 

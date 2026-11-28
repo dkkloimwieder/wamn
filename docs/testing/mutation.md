@@ -24,7 +24,6 @@ Use fixture values that an incorrect default or guessed constant cannot accident
 
 When another real constraint still protects the invariant, record the surviving mutant.
 Do not weaken that constraint to demand unsafe application behavior.
-For Receiving, this matters when removing one lock still leaves line locks and quantity constraints active.
 
 Report the failed property and relevant reproduction inputs with the [test result](evidence.md).
 Restore the exact original source and fixture after the controlled change.

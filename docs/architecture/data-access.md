@@ -681,7 +681,7 @@ A 30-day log with no stamp columns:
 }
 ```
 
-The [manifest validation](../../crates/catalog/src/manifest.rs) refuses a missing key, a key on an overlay model, and a repeated name.
+The [manifest validation](../../crates/package/src/manifest.rs) refuses a missing key, a key on an overlay model, and a repeated name.
 It also refuses an actor without its time: `created_by` requires `created_at`, and `updated_by` requires `updated_at`.
 It refuses every other retention, including `P0D`, weeks, months, years, time parts, fractions, and signs.
 The [retention task](#retention-task) removes expired entries.
@@ -1045,7 +1045,7 @@ The host replaces that file ID with a signed URL after the operation returns. Th
 The roles that hold the operation can read the private file through that result.
 The optional `lifetime_seconds` accepts 1 through 900 and defaults to 900. Signed URLs last at most 15 minutes.
 GCS uses IAM `signBlob` with the pod identity and stores no signing key.
-S3 reads its credential through `wamn_kubernetes::Store`. Kubernetes Secrets hold the values. Each write names the environment coordinate. The database accepts only `k8s` references.
+The host reads the S3 credential through the `wamn-connection` reader. The reader uses `wamn-kubernetes-client` to read the value from a project Secret. Each write names the environment coordinate. The database accepts only `k8s` references.
 Reads and deletes use the bucket and prefix of the recorded generation.
 
 Public exposure requires the optional `cdn_host` store parameter, without a descriptor version change.

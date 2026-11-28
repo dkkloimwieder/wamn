@@ -35,11 +35,12 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/scalar` | `wamn-scalar`: scalar formats and SQL value types |
 | `crates/number-pattern` | `wamn-number-pattern`: document number pattern parsing |
 | `crates/registry` | `wamn-registry`: hierarchy coordinates, resource names, and registry values |
-| `crates/release` | `wamn-release`: release plans, admitted components, publication contracts, and web artifact uploads |
+| `crates/release` | `wamn-release`: release plans, component admission, publication contracts, and web artifact uploads |
 | `crates/oci` | `wamn-oci`: registry transport, artifact reads, and registry credentials |
 | `crates/env` | `wamn-env` owns environment lifecycle, application chart values, package apply, retention, and CDC reader lifecycle and recovery |
 | `crates/platform-install` | `wamn-platform-install`: chart installation and system and org database bootstrap |
-| `crates/kubernetes` | `wamn-kubernetes`: Kubernetes transport, Secrets, and Job execution |
+| `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client and credential Secret storage |
+| `crates/kubernetes` | `wamn-kubernetes`: deployment resources, Helm releases, and Job execution |
 | `crates/broker` | `wamn-broker`: NATS connections, streams, and shared memory buckets |
 | `crates/event` | `wamn-event`: event records, source identity, and CDC reader configuration |
 | `crates/component-policy` | `wamn-component-policy`: import admission and platform import declarations |
@@ -53,7 +54,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/envelope` | `wamn-envelope` owns envelope encryption and the wrapping key interface |
 | `crates/gcp-metadata` | `wamn-gcp-metadata` reads access tokens and account email from the Google Cloud metadata server |
 | `crates/key` | `wamn-key` wraps data keys with a local key or through Cloud KMS |
-| `crates/connection` | `wamn-connection`: connection facts, credentials, resource leases, invocation context, and bound Wasm import dispatch |
+| `crates/connection` | `wamn-connection`: connection facts, credential reads, OAuth token refresh, resource leases, invocation context, and bound Wasm import dispatch |
 | `crates/blobstore` | `wamn-blobstore`: connection-authorized file and object storage |
 | `crates/storage` | `wamn-storage`: S3 and Google Cloud Storage transport |
 | `crates/authentication` | `wamn-authentication`: token verification, route authentication, authorization reads, and project administration |
@@ -72,7 +73,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `apps/guests/modbus` | Bound Modbus register operations |
 | `apps/guests/transform` | Palette node that transforms its input |
 | `services/host` | `wamn-host`: shared environment host for HTTP, workflow lifecycle and workflow dispatch |
-| `services/control` | `wamn-control`: authenticated org control service |
+| `services/control` | `wamn-control`: authenticated org control service and connection administration |
 | `services/identity-service` | `wamn-identity-service` (binary `wamn-identity`): session issuer, passwords, user management, and public verification keys |
 | `services/web` | `wamn-web`: browser files, runtime configuration, and password proxy |
 | `services/edge` | `wamn-edge`: local application host and device loop |
@@ -96,7 +97,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `deploy/kind` | Local cluster deployment inputs |
 | `web` | Browser runtime, wfe packages, and shared browser tooling |
 
-Callers pass registry resource names and coordinate values to `wamn-kubernetes`.
+The host and `wamn-connection` use `wamn-kubernetes-client` for Kubernetes access.
 The control service selects the resources for environment status and the registry credentials for operation Jobs.
 
 ## Release identity
@@ -161,7 +162,7 @@ A component digest shares code only. It grants no access to another project or e
 The hierarchy is org, environment, project, application.
 `wamn-registry` defines the values that registry readers return.
 `wamn-env` owns SQL for deployment records, applied configuration, and lifecycle locks.
-`wamn-platform-install` owns SQL for system and org setup. `wamn-connection` holds the project connection store.
+`wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` reads them for the host.
 `registry.env` stores each environment's active flag, disposable setting, target, readiness budget, drain bound, and project fact cache lifetime.
 `registry.project` holds org-level project definitions.
 `registry.project_env` records whether a project deployment is active, along with its database Secret and instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.
