@@ -41,6 +41,5 @@ scratchpad/
 .beads/interactions.jsonl
 
 # Generated clients inside their consuming package
-/web/sync-bench/src/generated/
 /apps/wamn_receiving/web/src/generated/
 /apps/platform_ui/src/generated/

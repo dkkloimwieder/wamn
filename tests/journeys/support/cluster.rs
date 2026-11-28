@@ -1,4 +1,4 @@
-//! Shared journey-cluster access for the journeys and the kind capacity command.
+//! Shared cluster access for journeys and the cluster setup command.
 #![allow(dead_code, reason = "each target uses a part of the shared harness")]
 
 use std::net::{Ipv4Addr, SocketAddr};

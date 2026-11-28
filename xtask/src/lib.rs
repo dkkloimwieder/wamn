@@ -1,18 +1,13 @@
-//! Repository tasks, platform publication, and benchmark commands.
+//! Repository tasks and platform publication.
 
-mod bench;
-mod bench_cloud;
-mod bench_data;
 mod helm_size;
 mod journey_cluster;
 #[path = "../../tests/journeys/support/cluster.rs"]
 mod journey_support;
 mod kind;
 mod machete;
-mod measure_tx_identity;
 mod netsuite;
 mod platform;
-mod pooler_capacity;
 mod preflight;
 mod prepare_tests;
 mod process;
@@ -74,43 +69,6 @@ enum Task {
     BuildPlatform(platform::Args),
     /// Write the two platform UI OpenAPI documents.
     PlatformUiOpenapi,
-    /// Run the deployed application benchmark.
-    Bench(bench::Args),
-    /// Measure the deployed benchmark tier.
-    BenchTier(bench_cloud::TierArgs),
-    /// Measure PostgreSQL replays on the selected cloud deployment.
-    BenchPgMinimum(bench_cloud::PgArgs),
-    /// Measure read transaction COMMIT latency on a private PostgreSQL 18 server.
-    MeasureTxIdentity(measure_tx_identity::Args),
-    /// Measure system Pooler wait times on the journey kind cluster.
-    PoolerCapacity(pooler_capacity::Args),
-    /// Summarize retained benchmark results.
-    BenchResult {
-        work: PathBuf,
-        output: PathBuf,
-        concurrency: usize,
-    },
-    /// Summarize PostgreSQL replay results.
-    BenchPgResult {
-        work: PathBuf,
-        output: PathBuf,
-        concurrency: usize,
-    },
-    /// Subtract PostgreSQL samples from one measured interval.
-    BenchDatabaseDelta { work: PathBuf, call: String },
-    /// Summarize perf call stacks.
-    BenchProfileSummary { source: PathBuf, output: PathBuf },
-    /// Restore complete names in guest call stacks.
-    BenchNameGuests { artifacts: PathBuf, stacks: PathBuf },
-    /// Summarize sampled application traces.
-    BenchAppResult {
-        work: PathBuf,
-        output: PathBuf,
-        http: String,
-        #[arg(action = clap::ArgAction::Set)]
-        edge: bool,
-        scale: usize,
-    },
     /// Require a passing, nonempty libtest result.
     RequireTestResult(process::TestArgs),
     /// Print Cargo test commands for packages affected by a Git diff.
@@ -208,35 +166,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         Task::BuildPlatform(args) => platform::run(args).await,
         Task::PlatformUiOpenapi => platform::write_ui_openapi(&root),
-        Task::Bench(args) => bench::run(args).await,
-        Task::BenchTier(args) => bench_cloud::tier(&root, &args).await,
-        Task::BenchPgMinimum(args) => bench_cloud::pg(&root, &args).await,
-        Task::MeasureTxIdentity(args) => measure_tx_identity::run(&args).await,
-        Task::PoolerCapacity(args) => pooler_capacity::run(&root, args).await,
-        Task::BenchResult {
-            work,
-            output,
-            concurrency,
-        } => bench_data::result(&work, &output, concurrency),
-        Task::BenchPgResult {
-            work,
-            output,
-            concurrency,
-        } => bench_data::pg_result(&work, &output, concurrency),
-        Task::BenchDatabaseDelta { work, call } => bench_data::database_delta(&work, &call),
-        Task::BenchProfileSummary { source, output } => {
-            bench_data::profile_summary(&source, &output)
-        }
-        Task::BenchNameGuests { artifacts, stacks } => {
-            bench_data::name_guests(&root, &artifacts, &stacks).await
-        }
-        Task::BenchAppResult {
-            work,
-            output,
-            http,
-            edge,
-            scale,
-        } => bench_data::app_result(&work, &output, &http, edge, scale),
         Task::RequireTestResult(args) => process::require(&std::env::current_dir()?, &args).await,
         Task::TestChanges { base } => test_changes::run(&root, &base),
         Task::RepoLint(args) => tasks::lint(&root, args.mode).await,
