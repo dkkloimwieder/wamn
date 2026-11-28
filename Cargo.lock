@@ -6598,7 +6598,6 @@ dependencies = [
  "url",
  "wamn-app",
  "wamn-component-policy",
- "wamn-digest",
  "wamn-package",
  "wamn-registry",
  "wamn-routes",
@@ -7055,7 +7054,6 @@ dependencies = [
  "uuid",
  "wamn-digest",
  "wamn-kubernetes-client",
- "wamn-package",
  "wamn-registry",
 ]
 

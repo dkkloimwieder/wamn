@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[package.metadata.cargo-machete]
+# Pooler::login uses wamn-platform-install in support/pooler.rs, outside tests/.
+ignored = ["wamn-platform-install"]
+
 [dev-dependencies]
 wamn-package.workspace = true
 url.workspace = true

@@ -13,7 +13,6 @@ wamn-app.workspace = true
 wamn-package.workspace = true
 wamn-routes.workspace = true
 wamn-registry.workspace = true
-wamn-digest.workspace = true
 wash-runtime.workspace = true
 wasmtime = { workspace = true }
 wamn-component-policy = { workspace = true }
