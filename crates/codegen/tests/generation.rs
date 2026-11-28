@@ -5,9 +5,7 @@ use std::process::Command;
 use wamn_codegen::{AuthoredSql, GeneratedPackage};
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
-use wamn_package::manifest::{
-    CrudAction, resolve_operation_reference, validate_operation_vocabulary,
-};
+use wamn_package::manifest::{CrudAction, validate_operation_vocabulary};
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{CatalogIr, Column, ColumnDefault, Constraint, ConstraintType, Table};
 
@@ -1096,32 +1094,6 @@ fn all_stamps_manifest() -> Value {
         &json!(["created_at", "created_by", "updated_at", "updated_by"]),
         "none",
     )
-}
-
-/// An authored reference takes the version of the package that owns it, from
-/// `wamn.json`, and a reference that carries a version refuses (wamn-uqs5.1).
-#[test]
-fn an_operation_reference_takes_its_version_from_the_manifest() {
-    let mut overlay = overlay_manifest();
-    overlay["package"]["version"] = json!("2.0.0");
-    let manifest = parsed_manifest(&overlay).operation_owners();
-    assert_eq!(
-        resolve_operation_reference(&manifest, "acme-inventory:gadget/assemble").unwrap(),
-        "acme-inventory:gadget/assemble@2.0.0".parse().unwrap()
-    );
-    assert_eq!(
-        resolve_operation_reference(&manifest, "platform-gadget:gadget/get").unwrap(),
-        "platform-gadget:gadget/get@1.0.0".parse().unwrap()
-    );
-    for reference in [
-        "acme-inventory:gadget/assemble@2.0.0",
-        "other-package:gadget/get",
-        "acme-inventory:gadget",
-        "acme-inventory:gadget/as_semble",
-    ] {
-        let error = resolve_operation_reference(&manifest, reference).unwrap_err();
-        assert_eq!(error.error_type(), GenerateErrorType::InvalidIdentity);
-    }
 }
 
 /// A package that overlays the `platform_gadget` purchase order.

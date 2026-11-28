@@ -419,20 +419,6 @@ pub async fn push_archive(
     })
 }
 
-/// Pull a pinned web artifact and read its canonical metadata without taking ownership.
-///
-/// # Errors
-///
-/// Refuses an absent artifact, a digest mismatch, or invalid web metadata.
-pub async fn pull_web_artifact(
-    registry: &PackageRegistry,
-    digest: &wamn_digest::Digest,
-) -> Result<WebManifest, WebArtifactError> {
-    pull_web(registry, digest)
-        .await
-        .map(|(metadata, _)| metadata)
-}
-
 async fn pull_web(
     registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
@@ -536,8 +522,8 @@ mod tests {
     use wamn_test_infrastructure::scratch::ScratchRoot;
 
     use super::{
-        WEB_MANIFEST_FILE, WebPushDisposition, build_web_artifact, pack_web_artifact,
-        pull_web_artifact, push_web_artifact, read_web_manifest,
+        RegistryWebArtifacts, WEB_MANIFEST_FILE, WebArtifactReader as _, WebPushDisposition,
+        build_web_artifact, pack_web_artifact, push_web_artifact, read_web_manifest,
     };
 
     use super::Sink;
@@ -757,8 +743,9 @@ fs.copyFileSync('index.html', dist + '/index.html');
         ])
         .await;
         let registry = fixture_registry(&scratch, &server);
-        let first = pull_web_artifact(&registry, &packed.digest).await.unwrap();
-        let second = pull_web_artifact(&registry, &packed.digest).await.unwrap();
+        let artifacts = RegistryWebArtifacts(&registry);
+        let (first, _) = artifacts.read_web(&packed.digest).await.unwrap();
+        let (second, _) = artifacts.read_web(&packed.digest).await.unwrap();
         assert_eq!(first, second);
 
         assert_eq!(server.requests(), 4);
@@ -783,7 +770,8 @@ fs.copyFileSync('index.html', dist + '/index.html');
             ),
         ] {
             let server = Server::start(responses).await;
-            let _error = pull_web_artifact(&fixture_registry(&scratch, &server), &digest)
+            let _error = RegistryWebArtifacts(&fixture_registry(&scratch, &server))
+                .read_web(&digest)
                 .await
                 .unwrap_err()
                 .to_string();

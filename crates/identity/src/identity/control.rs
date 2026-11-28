@@ -27,16 +27,6 @@ const ORG_ADMIN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM identity.org_role r \
 
 const PROJECT_ADMIN_SQL: &str = "SELECT identity.is_project_admin($1,$2,$3) AND $4='project-admin'";
 
-/// The active projects of an active org that the user administers.
-/// Org administrators can administer all active projects.
-pub async fn control_projects(
-    client: &mut sqlx::PgConnection,
-    principal_id: &PrincipalId,
-    org: &wamn_registry::OrgId,
-) -> Result<Vec<wamn_registry::ProjectId>, IdentityError> {
-    control_projects_page(client, principal_id, org, None, None).await
-}
-
 /// Read a keyset page, or all rows when the limit is absent.
 pub async fn control_projects_page(
     client: &mut sqlx::PgConnection,
@@ -98,14 +88,6 @@ pub async fn is_project_admin(
         .map_err(|error| database_error(&error))?
         .try_get(0)
         .map_err(|error| database_error(&error))
-}
-
-/// Every project of `org`, which an `org-admin` administers.
-pub async fn org_projects(
-    client: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-) -> Result<Vec<ProjectSummary>, IdentityError> {
-    org_projects_page(client, org, None, None).await
 }
 
 /// Read a keyset page, or all rows when the limit is absent.

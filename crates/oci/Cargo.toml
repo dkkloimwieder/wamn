@@ -13,7 +13,6 @@ test = false
 [dependencies]
 wamn-oci-reference.workspace = true
 wamn-gcp-metadata.workspace = true
-wamn-package.workspace = true
 wamn-digest = { workspace = true }
 oci-client = { workspace = true }
 serde_json = { workspace = true }

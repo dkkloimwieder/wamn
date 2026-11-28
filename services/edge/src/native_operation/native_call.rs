@@ -299,12 +299,4 @@ pub async fn invoke_raw(
     .context("native node enclosing deadline elapsed")?
 }
 
-/// Invoke the JSON adapter at an HTTP or dynamic routing boundary.
-pub async fn invoke_native(
-    target: &DispatchTarget,
-    request: NativeInvocation,
-) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
-    invoke_owned(target, request).await?.into_json()
-}
-
 use wamn_engine::operation::native_call::context_value;

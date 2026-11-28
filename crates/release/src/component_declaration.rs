@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 const COMPONENT_DECLARATION_PLACEHOLDER: &str = "__PROJECT_ENV_KEY__";
-/// File name of the package manifest at a package root.
-pub const PACKAGE_MANIFEST: &str = "wamn.json";
 
 /// Stable category of a component declaration failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -223,34 +221,6 @@ pub fn render_palette_declaration(
     let document: Value = serde_json::from_slice(&bytes)
         .map_err(|source| ComponentDeclarationError::parse(template, source))?;
     plan::render_palette_declaration(template, document, target, store_alias)
-}
-
-/// The platform packages a rendered declaration states it imports: the WIT
-/// package of each operation interface, and the import package of each
-/// connection type. Admission grants exactly these (wamn-hw3n).
-pub fn declared_platform_packages(
-    template: &Path,
-    document: &Value,
-) -> Result<Vec<String>, ComponentDeclarationError> {
-    let declaration: wamn_package::ComponentDeclaration<
-        wamn_component_policy::ComponentPackageCoordinate,
-    > = serde_json::from_value(document.clone())
-        .map_err(|source| ComponentDeclarationError::parse(template, source))?;
-    let mut packages = std::collections::BTreeSet::new();
-    for operation in declaration.operations.keys() {
-        let (package, _) = operation.as_str().split_once('/').ok_or_else(|| {
-            ComponentDeclarationError::invalid(
-                ComponentDeclarationErrorType::TemplateInvalid,
-                template,
-                format!("names operation {operation}, which is not a WIT interface"),
-            )
-        })?;
-        packages.insert(package.to_owned());
-    }
-    for connection in &declaration.connections {
-        packages.insert(connection.requirement_type.import_package().to_owned());
-    }
-    Ok(packages.into_iter().collect())
 }
 
 #[cfg(test)]

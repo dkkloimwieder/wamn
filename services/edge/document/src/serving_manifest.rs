@@ -431,52 +431,6 @@ impl ServingManifest {
         self.attachments.get(id).map(AttachmentRef::Route)
     }
 
-    /// The members of the composed entry, in member order. Empty without an
-    /// entry.
-    pub fn entry_members(&self) -> Vec<&ServingComponent> {
-        let Some(entry) = &self.composed_entry else {
-            return Vec::new();
-        };
-        entry
-            .members
-            .iter()
-            .filter_map(|member| {
-                self.components.iter().find(|component| {
-                    component.package_id == member.package_id
-                        && component.descriptor.component == member.component
-                        && component.descriptor.component_digest == member.digest
-                })
-            })
-            .collect()
-    }
-
-    /// The explicitly named application member of the composed entry.
-    pub fn composing_member(&self) -> Option<&ServingComponent> {
-        let app = &self.composed_entry.as_ref()?.app;
-        self.components.iter().find(|component| {
-            component.package_id == app.package_id
-                && component.descriptor.component == app.component
-                && component.descriptor.component_digest == app.digest
-        })
-    }
-
-    /// The package id of the application that runs `component`: the
-    /// composing member's package when `component` is a member of the composed
-    /// entry, and `component`'s own package otherwise. One application is one
-    /// composed workload, so a base operation reached through the entry runs
-    /// as the composing application.
-    pub fn composing_app<'a>(
-        &'a self,
-        component: &'a ServingComponent,
-    ) -> &'a wamn_package::PackageName {
-        if self.entry_members().contains(&component)
-            && let Some(composing) = self.composing_member()
-        {
-            return &composing.package_id;
-        }
-        &component.package_id
-    }
-
     /// The route that calls `operation` of `component` in package `package_id`.
     pub fn route(
         &self,
@@ -491,13 +445,6 @@ impl ServingManifest {
         })
     }
 
-    /// Every route attachment of the release, in id order.
-    pub fn every_attachment(&self) -> impl Iterator<Item = (&CanonicalName, AttachmentRef<'_>)> {
-        self.attachments
-            .iter()
-            .map(|(id, attachment)| (id, AttachmentRef::Route(attachment)))
-    }
-
     /// One host route of a set this release serves, by attachment id.
     pub fn host_attachment(&self, id: &CanonicalName) -> Option<&'static HostAttachment> {
         self.host_routes.iter().find_map(|set| set.attachment(id))
@@ -509,21 +456,6 @@ impl ServingManifest {
         self.attachment(id)
             .map(ServedAttachment::Authored)
             .or_else(|| self.host_attachment(id).map(ServedAttachment::Host))
-    }
-
-    /// Every attachment this release serves: the authored attachments, then
-    /// the host routes of its sets.
-    pub fn every_served_attachment(
-        &self,
-    ) -> impl Iterator<Item = (&CanonicalName, ServedAttachment<'_>)> {
-        let authored = self
-            .every_attachment()
-            .map(|(id, attachment)| (id, ServedAttachment::Authored(attachment)));
-        let host = self.host_routes.iter().flat_map(|set| {
-            set.attachments()
-                .map(|(id, attachment)| (id, ServedAttachment::Host(attachment)))
-        });
-        authored.chain(host)
     }
 
     /// The RFC 8785 canonical bytes mounted by serving processes.
@@ -1098,69 +1030,6 @@ mod tests {
                 .parse::<wamn_digest::Digest>()
                 .unwrap();
         assert_ne!(manifest.digest(), reference_digest);
-    }
-
-    fn component_of(
-        manifest: &ServingManifest,
-        package_id: &wamn_package::PackageName,
-    ) -> ServingComponent {
-        manifest
-            .components
-            .iter()
-            .find(|component| &component.package_id == package_id)
-            .expect("the fixture names the package")
-            .clone()
-    }
-
-    #[test]
-    fn a_base_operation_reached_through_the_composed_entry_runs_as_the_composing_app() {
-        let mut manifest = manifest();
-        // Without an entry, each component is its own application.
-        assert_eq!(
-            manifest.composing_app(&component_of(&manifest, &"base".parse().unwrap())),
-            &"base".parse().unwrap()
-        );
-        manifest.composed_entry = Some(entry_for(&manifest));
-        assert_eq!(
-            manifest
-                .composing_member()
-                .map(|component| component.package_id.as_str()),
-            Some("overlay")
-        );
-        for package_id in ["base", "overlay"] {
-            assert_eq!(
-                manifest.composing_app(&component_of(&manifest, &package_id.parse().unwrap())),
-                &"overlay".parse().unwrap(),
-                "{package_id} runs as the composing application"
-            );
-        }
-        // Naming base changes the composing application.
-        let entry = manifest.composed_entry.as_mut().unwrap();
-        entry.app = entry
-            .members
-            .iter()
-            .find(|member| member.package_id == "base".parse().unwrap())
-            .unwrap()
-            .clone();
-        assert_eq!(
-            manifest.composing_member().unwrap().package_id,
-            "base".parse().unwrap()
-        );
-        // A component outside the entry stays its own application.
-        manifest
-            .composed_entry
-            .as_mut()
-            .unwrap()
-            .members
-            .retain(|member| member.package_id == "base".parse().unwrap());
-        assert_eq!(
-            manifest.composing_app(&component_of(&manifest, &"overlay".parse().unwrap())),
-            &"overlay".parse().unwrap()
-        );
-        assert_eq!(
-            manifest.composing_app(&component_of(&manifest, &"base".parse().unwrap())),
-            &"base".parse().unwrap()
-        );
     }
 
     #[test]

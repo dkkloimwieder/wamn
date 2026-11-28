@@ -362,8 +362,7 @@ async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()>
 async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Result<()> {
     use wamn_env::{env::document::EnvDocument, registry::configuration};
     use wamn_identity::identity::{
-        create_user, grant_project_env_membership, has_project_env_membership,
-        org::activate_org_membership,
+        create_user, grant_project_env_membership, org::activate_org_membership,
     };
     let system = wamn_test_infrastructure::database::system().await?;
     let mut admin = system.admin().await?;
@@ -421,9 +420,16 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
             .bind(project.as_str())
             .bind(env.as_str())
     };
+    let access = || {
+        sqlx::query_scalar::<_, bool>("SELECT identity.has_project_access($1, $2, $3, $4)")
+            .bind(sqlx::types::Uuid::from(*member.id()))
+            .bind(org.as_str())
+            .bind(env.as_str())
+            .bind(project.as_str())
+    };
     assert!(configuration::read(&mut apply, &triple).await?.is_some());
     assert!(reader().fetch_optional(&mut apply).await?.is_some());
-    assert!(has_project_env_membership(&mut admin, member.id(), org, project, env).await?);
+    assert!(access().fetch_one(&mut admin).await?);
 
     let mut tx = provisioning_transaction(&mut apply).await?;
     deployment::deactivate(&mut tx, &triple).await?;
@@ -469,7 +475,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
         reader().fetch_optional(&mut apply).await?.is_none(),
         "re-add discards the old reader registration"
     );
-    assert!(!has_project_env_membership(&mut admin, member.id(), org, project, env).await?);
+    assert!(!access().fetch_one(&mut admin).await?);
     Ok(())
 }
 

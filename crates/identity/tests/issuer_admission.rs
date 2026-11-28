@@ -87,16 +87,6 @@ async fn password_exchange_requires_current_org_membership() {
     let invitation = password::issue_invitation(&mut admin, &owner, principal.id())
         .await
         .unwrap();
-    password::enroll_password(
-        &mut admin,
-        &work,
-        principal.id(),
-        invitation.secret(),
-        passphrase(),
-    )
-    .await
-    .unwrap();
-
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
     ))
@@ -106,6 +96,19 @@ async fn password_exchange_requires_current_org_membership() {
     let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut client)
+        .await
+        .unwrap();
+    Issuer(&mut client)
+        .enroll(
+            &work,
+            principal.id(),
+            invitation.secret(),
+            passphrase(),
+            &mut Event::new(
+                EventType::PasswordEnroll,
+                ClientAddress::Socket("192.0.2.12".parse().unwrap()),
+            ),
+        )
         .await
         .unwrap();
     let mut key = tempfile::NamedTempFile::new().unwrap();

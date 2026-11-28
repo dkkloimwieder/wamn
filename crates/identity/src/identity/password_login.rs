@@ -213,20 +213,8 @@ pub(crate) async fn authenticate_renewal(
 
 /// Consume a credential once and create its replacement in the same transaction.
 ///
-/// `None` refuses authentication. Commit that outcome to retain replay revocation.
+/// Commit a refusal to retain replay revocation.
 /// On success, authorize current environment access and sign before committing.
-pub async fn rotate_login(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    issuer: &str,
-    audience: &str,
-    secret: &str,
-) -> Result<Option<Renewal>, IdentityError> {
-    match rotate_login_decision(tx, issuer, audience, secret).await? {
-        Ok(renewal) => Ok(Some(renewal)),
-        Err(_) => Ok(None),
-    }
-}
-
 pub(crate) async fn rotate_login_decision(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     issuer: &str,

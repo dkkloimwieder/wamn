@@ -416,14 +416,6 @@ pub async fn revoke_org_admin(
     Ok(())
 }
 
-/// The active and inactive members of `org`, by email.
-pub async fn org_users(
-    client: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-) -> Result<Vec<OrgUser>, IdentityError> {
-    org_users_page(client, org, None, None, None).await
-}
-
 /// Read a keyset page, or all rows when the limit is absent.
 pub async fn org_users_page(
     client: &mut sqlx::PgConnection,
@@ -464,38 +456,6 @@ pub async fn org_users_page(
             })
         })
         .collect()
-}
-
-const USER_CONTACT_SQL: &str = "SELECT email, display_name FROM identity.principal \
-    WHERE id = $1 AND type = 'user'";
-
-/// The email and display name of a user principal, which its application
-/// rows carry.
-pub async fn user_contact(
-    client: &mut sqlx::PgConnection,
-    principal_id: &PrincipalId,
-) -> Result<(String, String), IdentityError> {
-    let row = sqlx::query(USER_CONTACT_SQL)
-        .bind(Uuid::from(*principal_id))
-        .fetch_optional(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?
-        .ok_or_else(|| {
-            IdentityError::refused(
-                IdentityErrorType::NotFound,
-                IdentityRefusal::UserNotFound,
-                format!("principal {principal_id} is not a user"),
-            )
-        })?;
-    let email: Option<String> = row.get(0);
-    let email = email.ok_or_else(|| {
-        IdentityError::refused(
-            IdentityErrorType::NotFound,
-            IdentityRefusal::UserNotFound,
-            format!("user principal {principal_id} has no email"),
-        )
-    })?;
-    Ok((email, row.get(1)))
 }
 
 const PROJECT_ENVS_SQL: &str = crate::identity_sql::PROJECT_ENVS_SQL;
@@ -546,15 +506,6 @@ pub async fn project_envs_page(
 /// administrative grants that cover the project. An environment `$8` keeps
 /// only its members and only its name in `envs`.
 const PROJECT_MEMBERS_SQL: &str = crate::identity_sql::PROJECT_MEMBERS_SQL;
-
-/// The users of one project of `org`, by email.
-pub async fn project_members(
-    client: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-) -> Result<Vec<ProjectMember>, IdentityError> {
-    project_members_page(client, org, project, None, None, None, None).await
-}
 
 /// Read a keyset page, or all rows when the limit is absent. An environment
 /// keeps only its members.

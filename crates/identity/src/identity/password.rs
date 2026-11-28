@@ -172,50 +172,6 @@ async fn usable_token(
     })
 }
 
-/// Establish a user's first password using a correctly bound invitation.
-///
-/// Expensive hashing precedes the principal lock. The transaction tests again
-/// the invitation and active, unenrolled principal after acquiring that lock.
-pub async fn enroll_password(
-    client: &mut Client,
-    work: &PasswordWork,
-    principal: &PrincipalId,
-    secret: &str,
-    password: Password,
-) -> Result<(), PasswordError> {
-    establish_password(
-        client,
-        work,
-        principal,
-        secret,
-        password,
-        INVITATION_PURPOSE,
-        None,
-    )
-    .await
-}
-
-/// Replace a password, consume all email credentials, and revoke renewal families atomically.
-/// The caller sends notification after success and requires ordinary login.
-pub async fn reset_password(
-    client: &mut Client,
-    work: &PasswordWork,
-    principal: &PrincipalId,
-    secret: &str,
-    password: Password,
-) -> Result<(), PasswordError> {
-    establish_password(
-        client,
-        work,
-        principal,
-        secret,
-        password,
-        RESET_PURPOSE,
-        None,
-    )
-    .await
-}
-
 pub(crate) async fn establish_password(
     client: &mut Client,
     work: &PasswordWork,
@@ -330,16 +286,6 @@ async fn password_candidate(
         active: row.get(4),
         principal: decode_principal(&row),
     }))
-}
-
-/// Authenticate with the caller's password budget and active user records.
-pub async fn authenticate_password(
-    client: &mut Client,
-    work: &PasswordWork,
-    email: &str,
-    password: Password,
-) -> Result<Option<AuthenticatedPrincipal>, PasswordError> {
-    authenticate_password_with_event(client, work, email, password, None).await
 }
 
 pub(crate) async fn authenticate_password_with_event(
