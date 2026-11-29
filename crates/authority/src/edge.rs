@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
 
 use anyhow::Context as _;
 use wamn_app::ingress::AuthenticatedCaller;
@@ -32,19 +31,16 @@ impl EdgeAuthority {
             .clear();
     }
 
-    /// Require a live deadline and a released operation the caller may invoke.
+    /// Require a released operation that the caller can invoke.
     ///
     /// # Errors
-    /// Returns a refusal when the deadline, binding, export, or grant check fails.
+    /// Returns a refusal when the binding, export, or grant check fails.
     pub fn authorize(
         &self,
         component_id: &str,
         operation: &str,
         caller: Option<&AuthenticatedCaller>,
-        now: Instant,
-        deadline: Instant,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(now < deadline, "native-node-deadline-exceeded");
         let bindings = self
             .bindings
             .read()

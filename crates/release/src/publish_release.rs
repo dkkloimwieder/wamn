@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use anyhow::{Context as _, ensure};
 
 use wamn_component_policy::AdmittedComponentOperation;
-use wamn_edge_document::{ServingRelation, ServingRoute};
+use wamn_edge_document::ServingRelation;
 use wamn_package::{OperationType, PackageCoordinate, ServingAttachment};
 use wamn_routes::exposure::{
     HttpRoute as AuthoredHttpRoute, canonical_http_route_template, normalize_http_route,
 };
+use wamn_routes::http_route_data::route_definition;
 
 mod attachments;
 mod package_sources;
@@ -135,6 +136,7 @@ pub fn deployment_routes(
     contracts: &RouteContracts,
     app: &wamn_registry::AppName,
     digest: &wamn_digest::Digest,
+    operation_deadline_ms: u64,
 ) -> anyhow::Result<Vec<wamn_routes::http_route_data::RouteDefinition>> {
     let documents = packages
         .values()
@@ -183,33 +185,29 @@ pub fn deployment_routes(
         let contract = contracts
             .get(&(attachment.package_id.clone(), operation.clone()))
             .with_context(|| format!("attachment {id} names no compiled operation contract"))?;
-        let signs_files = export.output_ports.iter().any(|port| {
-            port.schema
-                .schema
-                .get(wamn_package::SIGNED_FILE_READS)
-                .is_some()
-        });
+        let signs_files = wamn_component_policy::signed_file_reads(export)
+            .with_context(|| format!("attachment {id} has invalid signed file results"))?
+            .is_some();
         ensure!(
             contract.type_ != OperationType::EventHandler,
             "attachment {id} names an event handler"
         );
-        let route = ServingRoute {
-            package_id: attachment.package_id,
-            component: component.clone(),
-            operation: operation.clone(),
-            type_: contract.type_,
-            reads: contract.reads().clone(),
-            revision: contract.revision().map(str::to_owned),
-            idempotency: contract.idempotency.clone(),
-        };
         routes.push(
-            wamn_edge_document::http_routes::route_definition(
+            route_definition(
                 &id,
                 &attachment.definition,
                 &attachment.auth_policy,
-                &route,
+                operation,
+                contract.type_,
+                contract
+                    .reads()
+                    .iter()
+                    .map(|relation| (relation.schema.as_str(), relation.relation.as_str())),
+                contract.revision(),
+                contract.idempotency.as_deref(),
                 signs_files,
                 digest,
+                operation_deadline_ms,
             )
             .with_context(|| format!("attachment {id} has an invalid route definition"))?,
         );
