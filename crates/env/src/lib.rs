@@ -7,14 +7,11 @@ pub mod capture_sql;
 pub mod configuration;
 pub mod env;
 pub mod env_fill;
-pub mod env_names;
 pub mod env_org;
 pub mod env_registry;
 pub mod env_sql;
 mod env_sql_effects;
-pub mod error;
 pub mod migrations;
-pub mod name;
 mod package_catalog;
 mod platform_database;
 pub mod platform_env;
@@ -31,5 +28,3 @@ pub mod status;
 
 #[cfg(test)]
 mod web_artifact_tests;
-
-pub mod release_chart;

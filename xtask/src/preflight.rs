@@ -507,7 +507,7 @@ async fn render(
         template(
             directory,
             "app",
-            &wamn_env::release_chart::release_name(org_id, project, env, &app)?,
+            &wamn_registry::resource_names::app_release_name(org_id, project, env, &app),
             &charts.join("app"),
             &helm_namespace,
             &[&app_file],

@@ -32,7 +32,7 @@ impl Execution {
         input.remove("project");
         input.remove("env");
         let input = Value::Object(input);
-        wamn_env::name::validate_project_env(&self.org, &target.project, &target.env)?;
+        wamn_platform_install::env::validate_project_env(&self.org, &target.project, &target.env)?;
         let mut system =
             wamn_identity::identity::transaction::read_pool(&self.control, caller).await?;
         let triple = Triple::new(self.org.clone(), target.env, target.project);

@@ -2,7 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, ensure};
 use serde_yaml::{Mapping, Value};
+use wamn_app::app_config::{
+    AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
+};
 use wamn_component_policy::{ComponentDescriptor, PackageManifest};
+use wamn_oci_reference::{ComponentArtifactBase, ComponentArtifactReferenceError};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_package::{OperationType, PackageName};
@@ -11,7 +15,9 @@ use wamn_routes::http_route_data::RouteDefinition;
 
 use super::binding::Binding;
 
+const INGRESS_BINDING: &str = "ingress";
 const WORKFLOW_BINDING: &str = "workflow";
+const NATS_VERSION: &str = "0.1.3";
 
 /// The Helm release name of an application: `r-<slug>-<hash>`.
 ///
@@ -66,155 +72,32 @@ pub fn roles(
     bindings: &[Binding],
     integration_repository: &str,
 ) -> anyhow::Result<Role> {
-    use wamn_app::app_config::{
-        AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
-    };
     let mut components = Vec::new();
-    let mut declared_connections = std::collections::BTreeMap::new();
-    let mut integrations = std::collections::BTreeMap::new();
-    let mut connection_ports = BTreeSet::new();
+    let mut connection_plan = ConnectionPlan::default();
+    let bindings = bindings.iter().filter(|binding| &binding.app == app);
+    let integration_repository =
+        wamn_oci_reference::parse_component_artifact_base(integration_repository);
     let component_names: BTreeSet<_> = published_components(package_manifests)
         .map(|(package, component)| component_name(package, &component.descriptor.component))
-        .chain(std::iter::once("ingress".to_owned()))
+        .chain(std::iter::once(INGRESS_BINDING.to_owned()))
         .collect();
-    let stream = wamn_registry::name::stream_name(org, project, env);
     let mut typed_operations = BTreeSet::new();
     for (package_id, component) in published_components(package_manifests) {
         let name = component_name(package_id, &component.descriptor.component);
-        let mut connections = Vec::new();
-        for binding in bindings.iter().filter(|binding| &binding.app == app) {
-            let alias = binding.alias.parse()?;
-            let selector = component.descriptor.connections.iter().find(|connection| {
-                connection.store_alias.accepts(&alias)
-                    && binding.interface.starts_with(&format!(
-                        "{}/",
-                        connection.requirement_type.import_package()
-                    ))
-                    && match &connection.mode {
-                        wamn_package::ConnectionMode::ByBinding(packages) => packages
-                            .values()
-                            .any(|aliases| aliases.contains_key(&alias)),
-                        _ => true,
-                    }
-            });
-            let (selector, mode) = if binding.components.contains(&name) {
-                (
-                    wamn_package::ComponentConnectionAlias::Name(alias.clone()),
-                    match binding.mode {
-                        wamn_package::manifest::ConnectionMode::Read => {
-                            wamn_package::ConnectionMode::Read
-                        }
-                        wamn_package::manifest::ConnectionMode::Write => {
-                            wamn_package::ConnectionMode::Write
-                        }
-                    },
-                )
-            } else if let Some(connection) = selector {
-                (connection.store_alias.clone(), connection.mode.clone())
-            } else {
-                continue;
-            };
-            ensure!(
-                !component_names.contains(&binding.alias),
-                "declared connection {} conflicts with a component name",
-                binding.alias
-            );
-            if let Some(previous) =
-                declared_connections.insert(&binding.alias, &binding.connection_id)
-            {
-                ensure!(
-                    previous == &binding.connection_id,
-                    "declared name {} is bound to two connections in one workload",
-                    binding.alias
-                );
-            }
-            let integration = if binding.runtime_type == wamn_connection_type::RuntimeType::Wasm {
-                let base =
-                    wamn_oci_reference::parse_component_artifact_base(integration_repository)?;
-                Some(format!(
-                    "{}/{}@{}",
-                    base.registry(),
-                    base.repository(),
-                    binding
-                        .digest
-                        .as_ref()
-                        .context("wasm integration has no digest")?
-                ))
-            } else {
-                None
-            };
-            if let Some(image) = &integration {
-                let authority = binding
-                    .authority
-                    .as_deref()
-                    .context("wasm connection has no fixed authority")?;
-                let port = wamn_http::wasm_authority::wasm_authority_port(authority)
-                    .with_context(|| format!("wasm connection {}", binding.alias))?;
-                integrations.entry(&binding.alias).or_insert_with(|| {
-                    serde_json::json!({
-                        "name": binding.alias,
-                        "image": image,
-                        "authority": authority,
-                        "egressPort": port,
-                        "connection": binding.connection_id,
-                    })
-                });
-            }
-            if let Some(resolved) = binding.resolved.as_ref().filter(|resolved| {
-                resolved.requirement_type == wamn_connection_type::RequirementType::Http
-            }) {
-                connection_ports.extend(
-                    http_connection_ports(&resolved.definition)
-                        .with_context(|| format!("http connection {}", binding.alias))?
-                        .into_iter()
-                        .flatten(),
-                );
-            }
-            connections.push(AppConnection {
-                name: alias,
-                selector,
-                connection_id: binding.connection_id.clone(),
-                mode,
-                interface: if binding.interface.starts_with("wasmcloud:blobstore/") {
-                    "wasmcloud:blobstore".into()
-                } else {
-                    binding.interface.clone()
-                },
-                integration_type: binding.integration_type.clone(),
-                runtime_type: binding.runtime_type,
-                target_type: binding.target_type.clone(),
-            });
-        }
-        let mut operations = std::collections::BTreeMap::new();
-        let published_operations = publication.operations.get(package_id);
-        for (operation_name, operation) in &component.descriptor.operations {
-            let route = published_operations
-                .and_then(|operations| operations.get(operation_name))
-                .filter(|route| route.type_ != OperationType::EventHandler);
-            let type_ = route.and_then(|route| AppOperationType::from_operation(route.type_));
-            if type_.is_some() {
-                ensure!(
-                    typed_operations.insert(operation_name),
-                    "operation {operation_name} is declared by two components"
-                );
-            }
-            operations.insert(
-                operation_name.clone(),
-                AppOperation {
-                    component: name.clone(),
-                    public: operation.registered_operation.is_some(),
-                    host_transaction: operation.host_transaction,
-                    type_,
-                    idempotency_key: route.filter(|route| !route.type_.is_read()).map(|route| {
-                        route
-                            .idempotency
-                            .clone()
-                            .unwrap_or_else(|| "request_id".to_owned())
-                    }),
-                    signed_result: wamn_component_policy::signed_file_reads(operation)?,
-                },
-            );
-        }
+        let connections = component_connections(
+            &component.descriptor,
+            &name,
+            bindings.clone(),
+            &component_names,
+            &integration_repository,
+            &mut connection_plan,
+        )?;
+        let operations = component_operations(
+            &component.descriptor,
+            &name,
+            publication.operations.get(package_id),
+            &mut typed_operations,
+        )?;
         components.push(AppComponent {
             name,
             package: package_id.clone(),
@@ -257,21 +140,179 @@ pub fn roles(
     );
     let descriptors =
         published_components(package_manifests).map(|(_, component)| &component.descriptor);
-    let mut host_interfaces = host_interfaces(descriptors, !integrations.is_empty())?;
-    let subjects = wamn_registry::name::stream_subjects(org, project, env);
-    host_interfaces.push(serde_json::json!({
-        "namespace": "wasmcloud",
-        "package": "nats",
-        "version": "0.1.3",
-        "name": WORKFLOW_BINDING,
-        "interfaces": ["jetstream"],
-        "config": {"stream-allow": stream, "subject-allow": subjects},
-    }));
+    let mut host_interfaces =
+        host_interfaces(descriptors, !connection_plan.integrations.is_empty())?;
+    host_interfaces.push(nats_interfaces(org, project, env));
     Ok(Role {
         config,
         host_interfaces,
-        integration_components: integrations.into_values().collect(),
-        connection_ports,
+        integration_components: connection_plan.integrations.into_values().collect(),
+        connection_ports: connection_plan.ports,
+    })
+}
+
+#[derive(Default)]
+struct ConnectionPlan<'a> {
+    declared: BTreeMap<&'a str, &'a str>,
+    integrations: BTreeMap<&'a str, serde_json::Value>,
+    ports: BTreeSet<u16>,
+}
+
+fn component_connections<'a>(
+    component: &ComponentDescriptor,
+    name: &str,
+    bindings: impl Iterator<Item = &'a Binding>,
+    component_names: &BTreeSet<String>,
+    integration_repository: &Result<ComponentArtifactBase, ComponentArtifactReferenceError>,
+    plan: &mut ConnectionPlan<'a>,
+) -> anyhow::Result<Vec<AppConnection>> {
+    let mut connections = Vec::new();
+    for binding in bindings {
+        let alias = binding.alias.parse()?;
+        let selector = component.connections.iter().find(|connection| {
+            connection.store_alias.accepts(&alias)
+                && binding.interface.starts_with(&format!(
+                    "{}/",
+                    connection.requirement_type.import_package()
+                ))
+                && match &connection.mode {
+                    wamn_package::ConnectionMode::ByBinding(packages) => packages
+                        .values()
+                        .any(|aliases| aliases.contains_key(&alias)),
+                    _ => true,
+                }
+        });
+        let (selector, mode) = if binding.components.contains(name) {
+            (
+                wamn_package::ComponentConnectionAlias::Name(alias.clone()),
+                match binding.mode {
+                    wamn_package::manifest::ConnectionMode::Read => {
+                        wamn_package::ConnectionMode::Read
+                    }
+                    wamn_package::manifest::ConnectionMode::Write => {
+                        wamn_package::ConnectionMode::Write
+                    }
+                },
+            )
+        } else if let Some(connection) = selector {
+            (connection.store_alias.clone(), connection.mode.clone())
+        } else {
+            continue;
+        };
+        ensure!(
+            !component_names.contains(&binding.alias),
+            "declared connection {} conflicts with a component name",
+            binding.alias
+        );
+        if let Some(previous) = plan.declared.insert(&binding.alias, &binding.connection_id) {
+            ensure!(
+                previous == binding.connection_id,
+                "declared name {} is bound to two connections in one workload",
+                binding.alias
+            );
+        }
+        if binding.runtime_type == wamn_connection_type::RuntimeType::Wasm {
+            let base = integration_repository.as_ref().map_err(Clone::clone)?;
+            let digest = binding
+                .digest
+                .as_ref()
+                .context("wasm integration has no digest")?;
+            let authority = binding
+                .authority
+                .as_deref()
+                .context("wasm connection has no fixed authority")?;
+            let port = wamn_http::wasm_authority::wasm_authority_port(authority)
+                .with_context(|| format!("wasm connection {}", binding.alias))?;
+            plan.integrations.entry(&binding.alias).or_insert_with(|| {
+                let image = format!("{}/{}@{digest}", base.registry(), base.repository());
+                serde_json::json!({
+                    "name": binding.alias,
+                    "image": image,
+                    "authority": authority,
+                    "egressPort": port,
+                    "connection": binding.connection_id,
+                })
+            });
+        }
+        if let Some(resolved) = binding.resolved.as_ref().filter(|resolved| {
+            resolved.requirement_type == wamn_connection_type::RequirementType::Http
+        }) {
+            plan.ports.extend(
+                http_connection_ports(&resolved.definition)
+                    .with_context(|| format!("http connection {}", binding.alias))?
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        connections.push(AppConnection {
+            name: alias,
+            selector,
+            connection_id: binding.connection_id.clone(),
+            mode,
+            interface: if binding.interface.starts_with("wasmcloud:blobstore/") {
+                "wasmcloud:blobstore".into()
+            } else {
+                binding.interface.clone()
+            },
+            integration_type: binding.integration_type.clone(),
+            runtime_type: binding.runtime_type,
+            target_type: binding.target_type.clone(),
+        });
+    }
+    Ok(connections)
+}
+
+fn component_operations<'a>(
+    component: &'a ComponentDescriptor,
+    name: &str,
+    published_operations: Option<&BTreeMap<CanonicalName, PublishedOperation>>,
+    typed_operations: &mut BTreeSet<&'a CanonicalName>,
+) -> anyhow::Result<BTreeMap<CanonicalName, AppOperation>> {
+    let mut operations = BTreeMap::new();
+    for (operation_name, operation) in &component.operations {
+        let route = published_operations
+            .and_then(|operations| operations.get(operation_name))
+            .filter(|route| route.type_ != OperationType::EventHandler);
+        let type_ = route.and_then(|route| AppOperationType::from_operation(route.type_));
+        if type_.is_some() {
+            ensure!(
+                typed_operations.insert(operation_name),
+                "operation {operation_name} is declared by two components"
+            );
+        }
+        operations.insert(
+            operation_name.clone(),
+            AppOperation {
+                component: name.to_owned(),
+                public: operation.registered_operation.is_some(),
+                host_transaction: operation.host_transaction,
+                type_,
+                idempotency_key: route.filter(|route| !route.type_.is_read()).map(|route| {
+                    route
+                        .idempotency
+                        .clone()
+                        .unwrap_or_else(|| "request_id".to_owned())
+                }),
+                signed_result: wamn_component_policy::signed_file_reads(operation)?,
+            },
+        );
+    }
+    Ok(operations)
+}
+
+fn nats_interfaces(
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+) -> serde_json::Value {
+    let subjects = wamn_registry::name::stream_subjects(org, project, env);
+    serde_json::json!({
+        "namespace": "wasmcloud",
+        "package": "nats",
+        "version": NATS_VERSION,
+        "name": WORKFLOW_BINDING,
+        "interfaces": ["jetstream"],
+        "config": {"stream-allow": wamn_registry::name::stream_name(org, project, env), "subject-allow": subjects},
     })
 }
 

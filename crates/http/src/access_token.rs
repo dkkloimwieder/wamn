@@ -137,16 +137,18 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::fmt::writer::MakeWriterExt as _;
-    use wamn_app::ingress::{Header as RequestHeader, RoutePolicy, authenticate_policy};
+    use wamn_app::ingress::{AuthenticationRequest, Header as RequestHeader, RouteAuthenticator};
 
     use wamn_authentication::authorization::Authorization;
     use wamn_authentication::route_authentication::{
         ControlRouteAuthenticator, PlatformRouteAuthenticator,
     };
+    use wamn_package::AttachmentAuthPolicy;
     use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 
     const ISSUER: &str = "https://identity.example";
     const AUDIENCE: &str = "urn:wamn:org:acme";
+    const SUBJECT: &str = "11111111-1111-4111-8111-111111111111";
 
     /// One Ed25519 signing key and its public JWK.
     struct SigningKey {
@@ -269,7 +271,7 @@ mod tests {
 
     fn claims() -> serde_json::Value {
         serde_json::json!({
-            "iss": ISSUER, "sub": "subject", "aud": AUDIENCE, "exp": now() + 900,
+            "iss": ISSUER, "sub": SUBJECT, "aud": AUDIENCE, "exp": now() + 900,
             "iat": now() - 60, "jti": "token", "client_id": "web",
         })
     }
@@ -288,8 +290,7 @@ mod tests {
     #[tokio::test]
     async fn control_distinguishes_unavailable_keys_from_an_invalid_signature() {
         let key = signing_key("current");
-        let mut claims = claims();
-        claims["sub"] = serde_json::json!("11111111-1111-4111-8111-111111111111");
+        let claims = claims();
         let attachment = "control-http".parse().unwrap();
         let bearer = |jwt| {
             [RequestHeader {
@@ -332,26 +333,24 @@ mod tests {
         let unknown = token(&other, &header(other.kid), &claims);
         let target = "acme--dev--billing".parse().unwrap();
         let attachment = "session-http".parse().unwrap();
-        let policy = serde_json::json!({"modes": ["session"]});
         let postgres = Arc::new(WamnPostgres::with_provider(Arc::new(
             StaticCredentialProvider::default(),
         )));
         let authorization = Arc::new(Authorization::new(postgres));
         let reject = async |authenticator: &PlatformRouteAuthenticator, jwt: &str| {
-            let rejection = authenticate_policy(
-                None,
-                Some(authenticator),
-                &target,
-                &attachment,
-                RoutePolicy { policy: &policy },
-                &[RequestHeader {
-                    name: "authorization".to_owned(),
-                    value: format!("Bearer {jwt}"),
-                }],
-                &[],
-            )
-            .await
-            .expect_err("the session must be refused");
+            let rejection = authenticator
+                .authenticate(AuthenticationRequest {
+                    target: &target,
+                    attachment_id: &attachment,
+                    policy: AttachmentAuthPolicy::Session,
+                    headers: &[RequestHeader {
+                        name: "authorization".to_owned(),
+                        value: format!("Bearer {jwt}"),
+                    }],
+                    body: &[],
+                })
+                .await
+                .expect_err("the session must be refused");
             (rejection.status, rejection.code)
         };
 
@@ -408,7 +407,7 @@ mod tests {
             .verify(&token(&key, &header(key.kid), &claims()))
             .await
             .unwrap();
-        assert_eq!((admitted.issuer(), admitted.subject()), (ISSUER, "subject"));
+        assert_eq!((admitted.issuer(), admitted.subject()), (ISSUER, SUBJECT));
         // 30 seconds of clock tolerance for exp and iat.
         for (claim, offset) in [("exp", -20), ("iat", 20)] {
             let mut tolerated = claims();
@@ -431,10 +430,11 @@ mod tests {
             changed[claim] = value;
             refused.push((claim, token(&key, &header(key.kid), &changed)));
         }
-        for claim in ["iss", "sub", "aud", "exp", "iat", "jti", "client_id"] {
+        let complete = claims();
+        for claim in complete.as_object().unwrap().keys() {
             let mut missing = claims();
             missing.as_object_mut().unwrap().remove(claim);
-            refused.push((claim, token(&key, &header(key.kid), &missing)));
+            refused.push((claim.as_str(), token(&key, &header(key.kid), &missing)));
         }
         let mut untyped = header(key.kid);
         untyped.typ = Some("JWT".to_owned());

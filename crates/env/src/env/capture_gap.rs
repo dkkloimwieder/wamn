@@ -1,9 +1,11 @@
 //! Stop capture for recovery and retry reader restart after resynchronization.
 use super::Platform;
 use super::{
-    database::{DatabaseConnection, LifecycleLock},
+    database::DatabaseConnection,
     operation_phase::{Phase, Step},
 };
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 pub use recovery::{
     CloseCaptureGapRequest, ClosedCaptureGap, RecoverCaptureGapRequest, RecoveredCaptureGap,
@@ -11,7 +13,6 @@ pub use recovery::{
 use serde_json::json;
 use wamn_registry::Triple;
 
-mod plan;
 mod recovery;
 
 pub(super) async fn set_paused(
@@ -46,7 +47,7 @@ pub(super) async fn recover(
         DatabaseConnection::EnvPhase(&args.system_transaction_url),
         &triple,
         async |lock| {
-            let instance = lock.capture_instance(&triple).await?;
+            let instance = env_sql_effects::capture_instance(lock, &triple).await?;
             let owner = wamn_postgres::database::connection_for(
                 &triple,
                 &instance,
@@ -88,7 +89,7 @@ pub(super) async fn close(
         DatabaseConnection::EnvPhase(&args.system_transaction_url),
         &triple,
         async |lock| {
-            let closed = lock.close_capture_gap(&triple).await?;
+            let closed = env_sql_effects::close_capture_gap(lock, &triple).await?;
             phase.request(Step::SyncCapture).await?;
             Ok(closed)
         },

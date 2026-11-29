@@ -1,11 +1,11 @@
 //! Application selection and workload lookups.
 
-use crate::env_sql_effects::PostgresSession;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, ensure};
-use serde_json::Value;
 
 use super::Platform;
 use super::document::EnvDocument;
@@ -55,24 +55,28 @@ pub fn select_app(
 /// Derive app release names from active declarations and observed workloads.
 pub(crate) async fn app_releases(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     triple: &wamn_registry::Triple,
 ) -> anyhow::Result<BTreeMap<wamn_registry::AppName, String>> {
-    let mut apps = system.app_names(triple).await?;
+    let mut apps = env_sql_effects::app_names(system, triple).await?;
     apps.extend(platform.cluster.apps(triple).await?);
-    apps.into_iter()
+    if !apps.is_empty() {
+        wamn_platform_install::env::validate_project_env(
+            &triple.org,
+            &triple.project,
+            &triple.env,
+        )?;
+    }
+    Ok(apps
+        .into_iter()
         .map(|app| {
-            let release = crate::release_chart::release_name(
+            let release = wamn_registry::resource_names::app_release_name(
                 &triple.org,
                 &triple.project,
                 &triple.env,
                 &app,
-            )?;
-            Ok((app, release))
+            );
+            (app, release)
         })
-        .collect()
-}
-
-pub(crate) async fn read_pods(platform: &Platform, release_name: &str) -> anyhow::Result<Value> {
-    platform.cluster.host_pods(release_name).await
+        .collect())
 }

@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use wamn_identity_protocol::records::AccessTokenClaims;
+use wamn_identity_protocol::records::{AccessTokenClaims, WEB_CLIENT_ID};
 
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType};
 
@@ -58,7 +58,7 @@ pub fn validate_claims(claims: &AccessTokenClaims) -> Result<(), IdentityError> 
     if claims.iss.trim().is_empty()
         || claims.aud.is_empty()
         || claims.jti.is_empty()
-        || claims.client_id != "wamn-web"
+        || claims.client_id != WEB_CLIENT_ID
     {
         return Err(refused());
     }

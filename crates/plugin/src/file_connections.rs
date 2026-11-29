@@ -2,9 +2,20 @@
 
 use std::{fmt, sync::Arc};
 
+use serde_json::Value;
 use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
-use wamn_blobstore::file_route::{FileConnection, FileError, FileRefusal, failed, refused};
+
+use crate::blobstore::file_route::{FileError, FileRefusal, failed, refused};
+
+/// Active generation selected by the registry reader.
+#[derive(Debug, Clone)]
+pub(crate) struct FileConnection {
+    pub(crate) id: String,
+    pub(crate) generation: i64,
+    pub(crate) definition: Value,
+    pub(crate) read_only: bool,
+}
 
 /// Login-targeted registry lookup of active store generations.
 /// Existing files use their connection identity without a binding.

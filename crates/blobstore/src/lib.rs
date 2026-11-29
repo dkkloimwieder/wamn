@@ -30,7 +30,6 @@
 pub mod binding;
 pub mod client;
 pub mod confinement;
-pub mod file_route;
 pub mod files;
 pub mod intake;
 pub mod store;

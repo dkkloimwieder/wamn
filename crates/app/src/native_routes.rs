@@ -1,10 +1,9 @@
 //! Native host-route requests and operation authorization.
-use crate::MAX_HOST_CALL_DURATION;
+use crate::MAX_HOST_CALL_MS;
 use crate::ingress::AuthenticatedCaller;
 use std::fmt;
 use wamn_routes::{HostAttachment, HostRouteSet};
 
-pub const OPERATION_METRICS_ID: &str = "wamn-operation";
 pub const PERMISSION_DENIED: &str = "permission-denied";
 pub const EXECUTION_FAILED: &str = "execution-failed";
 
@@ -110,15 +109,9 @@ pub fn authorize_registered_operation(
         })
 }
 
-/// The host call ceiling in milliseconds. The constant is well under an hour,
-/// so it fits every width this bound converts to.
-fn max_host_call_ms() -> u64 {
-    u64::try_from(MAX_HOST_CALL_DURATION.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// A node deadline bounded to the host call ceiling.
 pub fn bounded_node_deadline_ms(deadline_ms: Option<u64>) -> u64 {
     deadline_ms
-        .unwrap_or(max_host_call_ms())
-        .clamp(1, max_host_call_ms())
+        .unwrap_or(MAX_HOST_CALL_MS)
+        .clamp(1, MAX_HOST_CALL_MS)
 }

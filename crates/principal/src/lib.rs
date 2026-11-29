@@ -6,8 +6,7 @@ use uuid::Uuid;
 
 mod platform;
 pub use platform::{
-    PLATFORM_PRINCIPAL_PREFIX, PlatformComponent, WAMN_NAMESPACE, WORKFLOW_USER_NAME,
-    workflow_user_id,
+    PLATFORM_PRINCIPAL_PREFIX, PlatformComponent, WORKFLOW_USER_NAME, workflow_user_id,
 };
 
 /// A principal UUID in lowercase hyphenated wire form.
