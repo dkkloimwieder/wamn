@@ -23,7 +23,10 @@ impl ControlHost {
         let token = token
             .map_or_else(|| std::env::var("WAMN_TOKEN"), Ok)
             .context("set WAMN_TOKEN for the control host")?;
-        ensure!(!token.trim().is_empty(), "WAMN_TOKEN is empty");
+        ensure!(
+            !token.trim().is_empty(),
+            "the selected session token is empty"
+        );
         Ok(Self { url, token })
     }
 
