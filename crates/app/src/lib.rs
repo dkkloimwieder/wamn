@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 pub mod app_config;
 pub mod database;
 pub mod ingress;
-pub mod invocation_authority;
 pub mod native_routes;
 pub mod result_signing;
 pub mod session_identity;

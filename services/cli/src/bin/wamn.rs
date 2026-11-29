@@ -249,24 +249,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod platform_tests {
-    use super::*;
-
-    #[test]
-    fn platform_schema_refuses_a_system_env() {
-        for action in ["diff", "apply"] {
-            assert!(
-                Cli::try_parse_from([
-                    "wamn", "platform", "schema", action, "--target", "system", "--env", "env.yaml"
-                ])
-                .is_err()
-            );
-            assert!(
-                Cli::try_parse_from(["wamn", "platform", "schema", action, "--target", "project"])
-                    .is_err()
-            );
-        }
-    }
-}

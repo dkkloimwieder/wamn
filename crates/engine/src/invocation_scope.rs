@@ -13,22 +13,16 @@ use wash_runtime::wit::WitWorld;
 use crate::invocation_trace::InvocationTrace;
 use wamn_app::MAX_HOST_CALL_DURATION;
 use wamn_app::ingress::RouteProvider;
-use wamn_app::invocation_authority::InvocationAuthority;
 
 pub const INVOCATION_SCOPES_ID: &str = "wamn:invocation-scopes";
 
 #[derive(Default)]
 struct RoutingScope(Option<Arc<dyn RouteProvider>>);
-impl InvocationAuthority for RoutingScope {
-    fn routes(&self) -> Option<Arc<dyn RouteProvider>> {
-        self.0.as_ref().map(Arc::clone)
-    }
-}
 
 struct Record {
     workload: Option<Box<str>>,
     trace: InvocationTrace,
-    authorities: HashMap<TypeId, Box<dyn InvocationAuthority>>,
+    authorities: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     execution: InvocationExecution,
 }
 
@@ -110,11 +104,10 @@ impl InvocationScopes {
             .read()
             .expect("invocation scopes lock poisoned");
         Some(read(
-            (records
+            records
                 .get(scope)?
                 .authorities
                 .get(&TypeId::of::<T>())?
-                .as_ref() as &dyn Any)
                 .downcast_ref()?,
         ))
     }
@@ -129,13 +122,13 @@ impl InvocationScopes {
                 record
                     .authorities
                     .get(&TypeId::of::<T>())
-                    .and_then(|authority| (authority.as_ref() as &dyn Any).downcast_ref::<T>())
+                    .and_then(|authority| authority.downcast_ref::<T>())
                     .is_some_and(&predicate)
             })
     }
 
     /// Populate host-owned workload facts before execution.
-    pub fn update<T: Default + InvocationAuthority, R>(
+    pub fn update<T: Default + Any + Send + Sync, R>(
         &self,
         scope: &str,
         update: impl FnOnce(&mut T) -> R,
@@ -151,11 +144,10 @@ impl InvocationScopes {
             execution: InvocationExecution::default(),
         });
         update(
-            (record
+            record
                 .authorities
                 .entry(TypeId::of::<T>())
                 .or_insert_with(|| Box::<T>::default())
-                .as_mut() as &mut dyn Any)
                 .downcast_mut()
                 .expect("scope authority type differs"),
         )
@@ -171,11 +163,10 @@ impl InvocationScopes {
             .write()
             .expect("invocation scopes lock poisoned");
         Some(update(
-            (records
+            records
                 .get_mut(scope)?
                 .authorities
                 .get_mut(&TypeId::of::<T>())?
-                .as_mut() as &mut dyn Any)
                 .downcast_mut()?,
         ))
     }
@@ -184,7 +175,7 @@ impl InvocationScopes {
     pub fn enter(
         self: &Arc<Self>,
         scope: String,
-        authorities: impl IntoIterator<Item = Box<dyn InvocationAuthority>>,
+        authorities: impl IntoIterator<Item = Box<dyn Any + Send + Sync>>,
         trace: InvocationTrace,
     ) -> anyhow::Result<ScopeLifetime> {
         let mut records = self
@@ -202,7 +193,7 @@ impl InvocationScopes {
                 trace,
                 authorities: authorities
                     .into_iter()
-                    .map(|authority| ((authority.as_ref() as &dyn Any).type_id(), authority))
+                    .map(|authority| (authority.as_ref().type_id(), authority))
                     .collect(),
                 execution: InvocationExecution::default(),
             },
@@ -221,7 +212,7 @@ impl InvocationScopes {
     ) -> anyhow::Result<ScopeLifetime> {
         self.enter(
             scope,
-            [Box::new(RoutingScope::default()) as Box<dyn InvocationAuthority>],
+            [Box::new(RoutingScope::default()) as Box<dyn Any + Send + Sync>],
             trace,
         )
     }
@@ -245,13 +236,8 @@ impl InvocationScopes {
 
     /// Resolve the route facts selected by the host for this scope.
     pub fn routes(&self, scope: &str) -> Option<Arc<dyn RouteProvider>> {
-        self.records
-            .read()
-            .expect("invocation scopes lock poisoned")
-            .get(scope)?
-            .authorities
-            .values()
-            .find_map(|authority| authority.routes())
+        self.read::<RoutingScope, _>(scope, |routing| routing.0.as_ref().map(Arc::clone))
+            .flatten()
     }
 
     pub fn trace(&self, scope: &str) -> Option<InvocationTrace> {
@@ -355,7 +341,7 @@ mod tests {
         let lifetime = scopes
             .enter(
                 "request".to_owned(),
-                [Box::new(RoutingScope::default()) as Box<dyn InvocationAuthority>],
+                [Box::new(RoutingScope::default()) as Box<dyn Any + Send + Sync>],
                 InvocationTrace::capture(),
             )
             .unwrap();

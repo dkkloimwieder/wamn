@@ -46,16 +46,8 @@ pub enum PlatformSchemaCommand {
     Apply(PlatformSchemaArgs),
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum PlatformSchemaTarget {
-    Project,
-}
-
 #[derive(Debug, Args)]
 pub struct PlatformSchemaArgs {
-    /// The project database target.
-    #[arg(long, value_enum)]
-    target: PlatformSchemaTarget,
     /// The environment document.
     #[arg(long)]
     env: PathBuf,
@@ -73,9 +65,6 @@ pub async fn run_product(command: ProductPlatformCommand) -> anyhow::Result<()> 
         PlatformSchemaCommand::Diff(args) => (args, false),
         PlatformSchemaCommand::Apply(args) => (args, true),
     };
-    let target = match args.target {
-        PlatformSchemaTarget::Project => "project",
-    };
     let document = wamn_env::env::document::EnvFile::compile(&args.env)?;
     let projects: Vec<_> = document
         .projects
@@ -86,7 +75,6 @@ pub async fn run_product(command: ProductPlatformCommand) -> anyhow::Result<()> 
     interruptible(
         &mut signals,
         control.platform_schema(serde_json::json!({
-            "target": target,
             "projects": projects,
             "org": document.org,
             "env": document.env,
