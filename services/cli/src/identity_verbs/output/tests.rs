@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 
 #[test]
 fn secret_writes_replace_links_without_following_or_sharing_them() {
-    let work = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+    let work = tempfile::tempdir().unwrap();
     for file_type in ["file", "symlink", "hardlink"] {
         let source = work.path().join(format!("{file_type}-source.json"));
         let output = work.path().join(format!("{file_type}-output.json"));

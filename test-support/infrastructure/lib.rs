@@ -11,4 +11,3 @@ pub mod operations;
 pub mod process_input;
 pub mod publish;
 pub mod record_history;
-pub mod scratch;

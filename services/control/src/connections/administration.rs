@@ -761,7 +761,6 @@ mod tests {
         ) -> anyhow::Result<StoreVersion> {
             self.0.lock().unwrap().push(value.to_vec());
             Ok(StoreVersion {
-                store: "k8s",
                 reference: format!("reference-{id}"),
                 version: "1".into(),
             })

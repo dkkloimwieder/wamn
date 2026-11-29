@@ -108,7 +108,7 @@ fn history_triggers(
 /// The existing SQL helper remains the sole history-table definition.
 pub(crate) fn history_table_sql(model: &ModelDeclaration) -> String {
     format!(
-        "SELECT wamn_history.create_history_table({}, {}, false)",
+        "SELECT wamn_history.create_history_table({}, {})",
         escape_literal(model.schema.as_str()),
         escape_literal(model.table.as_str())
     )

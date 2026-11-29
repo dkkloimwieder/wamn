@@ -5,7 +5,7 @@
 //! credential failures of the forward and whether it stopped at
 //! `credential_bound`, the pending sample count, and the key, capture time and
 //! reason of each refused sample that no operator resolved. It carries no
-//! sample body. The socket has no port and no key, so nothing off the box
+//! sample body. The socket has no port and no key, so nothing off the device
 //! reaches it, and it tests no credential, as the host's probe listener
 //! tests none. Its own accept loop keeps it apart from the release routes,
 //! which keep their one matcher.
@@ -215,20 +215,8 @@ pub async fn read(db: &Path) -> anyhow::Result<Value> {
     serde_json::from_slice(&body).context("parse the status answer")
 }
 
-/// `wamn-edge status`: the status of the running edge whose run-state file
-/// is `db`, as text. Each line is a name and its value, separated by a tab,
-/// and each refused sample is one line of its key, capture time and reason,
-/// as `wamn-edge samples list` prints them.
-///
-/// # Errors
-///
-/// Fails as [`read`] fails.
-pub async fn run(db: &Path) -> anyhow::Result<String> {
-    Ok(text_of(&read(db).await?)?)
-}
-
 /// The text of one status answer.
-fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
+pub fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
     let mut output = String::new();
     writeln!(output, "started_at\t{}", plain(&status["started_at"]))?;
     for (section, fields) in [

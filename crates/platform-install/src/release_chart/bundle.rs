@@ -254,17 +254,18 @@ fn copy_package_output(from: &Path, to: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tempfile::TempDir;
 
-    use crate::release_chart::test_util::{Chart, prepared_chart as prepare_fixture};
+    use crate::release_chart::test_util::prepared_chart as prepare_fixture;
 
-    fn prepared_chart() -> Chart {
+    fn prepared_chart() -> TempDir {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         prepare_fixture(&repository).unwrap()
     }
 
-    fn write_values(chart: &Chart, values: &Value) {
+    fn write_values(chart: &TempDir, values: &Value) {
         std::fs::write(
-            chart.0.join("values.yaml"),
+            chart.path().join("values.yaml"),
             serde_yaml::to_string(values).unwrap(),
         )
         .unwrap();
@@ -294,11 +295,11 @@ mod tests {
     #[test]
     fn selection_accepts_independent_registries_and_tags() {
         let chart = prepared_chart();
-        let selected = select(&chart.0.join("platform/..")).unwrap();
-        assert_eq!(selected.directory(), chart.0.canonicalize().unwrap());
+        let selected = select(&chart.path().join("platform/..")).unwrap();
+        assert_eq!(selected.directory(), chart.path().canonicalize().unwrap());
         assert_eq!(
             selected.version,
-            read_yaml(&chart.0.join("Chart.yaml")).unwrap()["version"]
+            read_yaml(&chart.path().join("Chart.yaml")).unwrap()["version"]
         );
         assert_eq!(
             selected.image("host").unwrap(),
@@ -319,18 +320,18 @@ mod tests {
     #[test]
     fn selection_refuses_the_previous_env_chart_version() {
         let chart = prepared_chart();
-        select(&chart.0).unwrap();
-        let path = chart.0.join("platform/env/Chart.yaml");
+        select(chart.path()).unwrap();
+        let path = chart.path().join("platform/env/Chart.yaml");
         let mut metadata = read_yaml(&path).unwrap();
         metadata["version"] = "0.1.143".into();
         std::fs::write(&path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        assert!(select(&chart.0).is_err());
+        assert!(select(chart.path()).is_err());
     }
 
     #[test]
     fn selection_requires_each_selected_core_image() {
         let chart = prepared_chart();
-        let mut values = select(&chart.0).unwrap().values;
+        let mut values = select(chart.path()).unwrap().values;
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         for pointer in pointers {
@@ -338,7 +339,7 @@ mod tests {
             for missing in [Value::Null, json!("")] {
                 *values.pointer_mut(&pointer).unwrap() = missing;
                 write_values(&chart, &values);
-                assert!(select(&chart.0).is_err(), "{pointer}");
+                assert!(select(chart.path()).is_err(), "{pointer}");
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }
@@ -347,14 +348,14 @@ mod tests {
     #[test]
     fn selection_validates_all_selected_images_recursively() {
         let chart = prepared_chart();
-        let mut values = select(&chart.0).unwrap().values;
+        let mut values = select(chart.path()).unwrap().values;
         let digest = "a".repeat(64);
         values["platform"]["extra"] =
             json!({"nested": [{"image": format!("extra.example/optional@sha256:{digest}")}]});
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         write_values(&chart, &values);
-        assert!(select(&chart.0).is_ok());
+        assert!(select(chart.path()).is_ok());
         for pointer in pointers {
             let original = values.pointer_mut(&pointer).unwrap().take();
             let image = original.as_str().unwrap();
@@ -367,7 +368,7 @@ mod tests {
             ] {
                 *values.pointer_mut(&pointer).unwrap() = invalid;
                 write_values(&chart, &values);
-                assert!(select(&chart.0).is_err(), "{pointer}");
+                assert!(select(chart.path()).is_err(), "{pointer}");
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }

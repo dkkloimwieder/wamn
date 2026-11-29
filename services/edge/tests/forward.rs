@@ -12,45 +12,28 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
-use wamn_edge::{refusals, status};
+use wamn_edge::run_refusals;
 
-use support::{ATTACHMENT, ENV, HOST, ORG, PRINCIPAL, PROJECT, ROLE, bundle};
+use support::{
+    ATTACHMENT, ENV, Edge, HOST, ORG, PRINCIPAL, PROJECT, ROLE, STEP, bundle, pseudo_terminal,
+};
 
 const TOKEN: &str = "wamn_pat_edge_forward_test";
 /// A PAT that the platform does not accept.
 const EXPIRED_TOKEN: &str = "wamn_pat_edge_forward_expired";
 const REFUSED_FRAME: &str = "refuse me";
-/// The longest wait for one step of the child.
-const STEP: Duration = Duration::from_secs(60);
-
-/// A pseudo-terminal pair: the controller that the test writes, and the path
-/// of the device that the edge reads.
-fn pseudo_terminal() -> (File, PathBuf) {
-    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-        .expect("open a pseudo-terminal");
-    grantpt(&controller).expect("grant the device");
-    unlockpt(&controller).expect("unlock the device");
-    let device = ptsname(&controller, Vec::new())
-        .expect("name the device")
-        .into_string()
-        .expect("the device name is UTF-8");
-    (File::from(controller), PathBuf::from(device))
-}
 
 /// What the platform received and applied.
 #[derive(Default)]
@@ -301,64 +284,6 @@ credential_bound = {credential_bound}
     path
 }
 
-/// The running edge, observed through its status interface.
-struct Edge {
-    child: Child,
-    db: PathBuf,
-}
-
-impl Edge {
-    async fn start(config: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
-            .arg("--config")
-            .arg(config)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("start wamn-edge");
-        let mut edge = Self {
-            child,
-            db: config
-                .parent()
-                .expect("configuration directory")
-                .join("edge.db"),
-        };
-        edge.wait_for(|_| true).await;
-        edge
-    }
-
-    async fn wait_for(&mut self, done: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + STEP;
-        loop {
-            assert!(
-                self.child.try_wait().expect("read child status").is_none(),
-                "edge exited before reaching the requested state"
-            );
-            if let Ok(Ok(value)) = tokio::time::timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                status::read(&self.db),
-            )
-            .await
-                && done(&value)
-            {
-                return value;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "edge did not reach the requested state"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Stop the child as a power loss stops the device.
-    fn kill(mut self) {
-        self.child.kill().expect("kill wamn-edge");
-        self.child.wait().expect("reap wamn-edge");
-    }
-}
-
 /// Wait until `done` holds for the platform.
 async fn until(platform: &Platform, what: &str, done: impl Fn(&Received) -> bool) {
     let deadline = Instant::now() + STEP;
@@ -481,16 +406,25 @@ async fn a_sample_is_forwarded_once_across_kills() {
     );
 
     let command = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let samples = refused_samples(&db).await;
-    assert_eq!(samples.len(), 1);
-    assert_eq!(samples[0].sample_key, refused_key);
-    refusals::run(
+    let listed = run_refusals(&command(&["list"]), &db).await.unwrap();
+    let mut lines = listed.lines();
+    assert_eq!(
+        lines.next().and_then(|line| line.split('\t').next()),
+        Some(refused_key.as_str())
+    );
+    assert!(lines.next().is_none());
+    run_refusals(
         &command(&["resolve", &refused_key, "operator-judgment"]),
         &db,
     )
     .await
     .expect("resolve the refused sample");
-    assert!(refused_samples(&db).await.is_empty());
+    assert!(
+        run_refusals(&command(&["list"]), &db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// With `credential_bound` 1, the first 401 stops the forward. The device loop
@@ -548,16 +482,6 @@ async fn a_refused_pat_stops_the_forward_at_the_bound() {
         samples_where(&directory, "forwarded_at IS NULL AND refused_at IS NULL").await,
         2
     );
-}
-
-async fn refused_samples(db: &Path) -> Vec<wamn_edge::samples::RefusedSample> {
-    let store = wamn_edge::store::EdgeStore::open(db).await.unwrap();
-    let closed = store.closed();
-    let samples = wamn_edge::samples::SampleStore::open(store).await.unwrap();
-    let refused = samples.refused_samples().await.unwrap();
-    drop(samples);
-    closed.wait().await;
-    refused
 }
 
 async fn sample_database(directory: &Path) -> sqlx::SqlitePool {

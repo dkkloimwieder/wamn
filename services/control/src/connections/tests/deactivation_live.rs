@@ -35,7 +35,6 @@ impl WriteCredentials for Secrets {
             .unwrap()
             .insert((target.name.clone(), version.clone()), value.to_vec());
         Ok(StoreVersion {
-            store: "k8s",
             reference: target.name,
             version,
         })

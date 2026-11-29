@@ -65,20 +65,7 @@ pub struct Forward {
 }
 
 impl Forward {
-    /// The answers with status 401 or 403 since start. A count above zero
-    /// shows a PAT that the platform does not accept.
-    pub fn credential_failures(&self) -> u64 {
-        self.credential_failures.load(Ordering::Relaxed)
-    }
-
-    /// Whether the forward stopped at `credential_bound`. It sends again only
-    /// after the edge restarts.
-    pub fn stopped(&self) -> bool {
-        self.credential_stop.load(Ordering::Relaxed)
-    }
-
-    /// The counter of [`Self::credential_failures`] and the flag of
-    /// [`Self::stopped`], for the status.
+    /// The credential failure count and stop flag for the status socket.
     pub(crate) fn status_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicBool>) {
         (
             Arc::clone(&self.credential_failures),

@@ -24,8 +24,7 @@ pub const OVERLAY_PACKAGE_ID: &str = "platform_fixture_overlay";
 pub const SCHEMA: &str = "inventory";
 
 /// The repository root, from this crate's own place inside it.
-#[must_use]
-pub fn repository_root() -> PathBuf {
+fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize()
@@ -54,43 +53,9 @@ pub fn manifest_path() -> PathBuf {
         .join("wamn.json")
 }
 
-/// The compiled manifest of the overlay application.
-#[must_use]
-pub fn overlay_manifest_path() -> PathBuf {
-    repository_root()
-        .join("apps/target/wamn")
-        .join(OVERLAY_PACKAGE_ID)
-        .join("wamn.json")
-}
-
-/// The compiled manifest bytes of the fixture application.
-///
-/// # Panics
-/// Panics when the fixture application is missing from the checkout.
-#[must_use]
-pub fn manifest_bytes() -> Vec<u8> {
-    read(&manifest_path())
-}
-
-/// The compiled manifest bytes of the overlay application.
-///
-/// # Panics
-/// Panics when the overlay application is missing from the checkout.
-#[must_use]
-pub fn overlay_manifest_bytes() -> Vec<u8> {
-    read(&overlay_manifest_path())
-}
-
 /// The migrations directory, for a runner that takes `--migration-dir`.
-#[must_use]
-pub fn migrations_dir() -> PathBuf {
+fn migrations_dir() -> PathBuf {
     package_root().join("migrations")
-}
-
-/// The overlay's migrations directory, which a runner applies after the base.
-#[must_use]
-pub fn overlay_migrations_dir() -> PathBuf {
-    overlay_root().join("migrations")
 }
 
 /// The fixture migrations, in the order a runner applies them.
@@ -99,18 +64,8 @@ pub fn overlay_migrations_dir() -> PathBuf {
 ///
 /// # Panics
 /// Panics when the migrations directory is unreadable.
-#[must_use]
-pub fn migrations() -> Vec<(String, String)> {
+fn migrations() -> Vec<(String, String)> {
     read_migrations(&migrations_dir())
-}
-
-/// The overlay migrations, in the order a runner applies them.
-///
-/// # Panics
-/// Panics when the migrations directory is unreadable.
-#[must_use]
-pub fn overlay_migrations() -> Vec<(String, String)> {
-    read_migrations(&overlay_migrations_dir())
 }
 
 /// The fixture's authored SQL, keyed by the path its manifest states.
@@ -157,18 +112,7 @@ fn collect_sql(root: &Path, directory: &Path, sources: &mut Vec<(String, Vec<u8>
 /// # Errors
 /// Returns the server's error when a statement is refused.
 pub async fn apply_migrations(client: &mut Client) -> Result<(), sqlx::Error> {
-    apply(client, &migrations()).await
-}
-
-/// Apply the overlay schema above the fixture schema.
-///
-/// # Errors
-/// Returns the server's error when a statement is refused.
-pub async fn apply_overlay_migrations(client: &mut Client) -> Result<(), sqlx::Error> {
-    apply(client, &overlay_migrations()).await
-}
-
-async fn apply(client: &mut Client, migrations: &[(String, String)]) -> Result<(), sqlx::Error> {
+    let migrations = migrations();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE SCHEMA IF NOT EXISTS {SCHEMA};"
     )))
@@ -176,7 +120,7 @@ async fn apply(client: &mut Client, migrations: &[(String, String)]) -> Result<(
     .await
     .map(drop)?;
     for (_, sql) in migrations {
-        sqlx::raw_sql(sqlx::AssertSqlSafe((sql).clone()))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut *client)
             .await
             .map(drop)?;

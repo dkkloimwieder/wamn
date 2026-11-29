@@ -258,9 +258,6 @@ edge:
   image: ""
   trustedProxyHops: 1
   neg: false
-  service:
-    type: ClusterIP
-    nodePort: null
   resources:
     requests:
       cpu: 50m

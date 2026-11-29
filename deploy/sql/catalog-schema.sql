@@ -125,7 +125,6 @@ CREATE TRIGGER connection_event_immutable
 CREATE TABLE platform.credential (
     id            uuid PRIMARY KEY DEFAULT uuidv7(),
     connection_id uuid NOT NULL REFERENCES platform.connection (id) ON DELETE RESTRICT,
-    store         text NOT NULL CHECK (store = 'k8s'),
     ref           text NOT NULL,
     version       text NOT NULL,
     created_at    timestamptz NOT NULL,
@@ -404,7 +403,7 @@ BEGIN
         ('catalog', 'connection_requirement'),
         ('catalog', 'workflow')
     ) AS relations(schema_name, relation_name) LOOP
-        PERFORM wamn_history.create_history_table(source.schema_name, source.relation_name, false);
+        PERFORM wamn_history.create_history_table(source.schema_name, source.relation_name);
         EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
                        'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited'')',
                        source.schema_name, source.relation_name);

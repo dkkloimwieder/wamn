@@ -26,7 +26,7 @@ use crate::containers::{Postgres, start_postgres};
 pub const PASSWORD: &str = "grant-refusal-test";
 
 /// The model schema that a package migration creates in the project database.
-pub const MODEL_SCHEMA: &str = "acme_model";
+const MODEL_SCHEMA: &str = "acme_model";
 
 /// One rendered chart document. The stand-in applies Clusters and Databases.
 #[derive(Debug, Deserialize)]
@@ -75,19 +75,19 @@ struct Managed {
     clippy::struct_excessive_bools,
     reason = "the fields mirror the CloudNativePG role schema"
 )]
-pub struct ManagedRole {
-    pub name: String,
+struct ManagedRole {
+    name: String,
     #[serde(default)]
-    pub login: bool,
+    login: bool,
     #[serde(default = "inherit_default")]
-    pub inherit: bool,
+    inherit: bool,
     #[serde(default)]
-    pub replication: bool,
-    pub connection_limit: Option<i64>,
+    replication: bool,
+    connection_limit: Option<i64>,
     #[serde(default)]
-    pub in_roles: Vec<String>,
-    #[serde(default)]
-    pub disable_password: bool,
+    in_roles: Vec<String>,
+    #[serde(default, rename = "disablePassword")]
+    _disable_password: bool,
 }
 
 fn inherit_default() -> bool {
@@ -344,7 +344,7 @@ pub struct System {
     pub postgres: Postgres,
     pub database: String,
     /// The CloudNativePG roles of the rendered system Cluster.
-    pub roles: Vec<ManagedRole>,
+    roles: Vec<ManagedRole>,
     pub control_login: OrgLogin,
     /// The extensions that the rendered Database resources declare.
     pub extensions: Vec<String>,

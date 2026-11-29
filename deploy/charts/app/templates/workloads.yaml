@@ -64,7 +64,7 @@ spec:
           image: {{ required "platform.roles.ingress.image is required: stamp the platform image set" .Values.platform.roles.ingress.image | quote }}
           imagePullPolicy: Always
           poolSize: 0
-          maxConcurrency: {{ .Values.platform.roles.ingress.maxConcurrency }}
+          maxConcurrency: 1
           localResources:
             allowedIpNameLookups: []
             config:

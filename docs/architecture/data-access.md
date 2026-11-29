@@ -19,15 +19,12 @@ Application migration declarations select qualified schemas.
 Guest SQL names relations without schema qualification and uses the host-selected `search_path`.
 Guest input cannot choose a database, schema, or database role.
 
-The release pins one runtime schema per SQL-bearing application in each serving component's `runtime-schema` field.
-Publication derives this schema from the application's models and internal relations, including models that use a base package's schema.
-A SQL wrapper can name the base relations it uses as models owned by the base, with no model operations.
-Those references select the base schema and leave table ownership with the base.
-Declared SQL relations must use that same schema.
-Publication refuses an application that spans multiple schemas.
-The host binds the pinned schema before it opens the application's transactions, including transactions shared by composed members.
-Two applications in one release each resolve unqualified SQL only in their own schema.
-For a release without the field, the host uses its process-wide `WAMN_SCHEMA` fallback.
+Deployment sets one runtime schema for each SQL-bearing application in its workload configuration.
+It derives the schema from the models, internal relations and declared SQL relations of the application and its composed bases.
+An application can declare models that refer to base relations without defining model operations.
+The base retains ownership of those tables.
+Deployment refuses an application that spans multiple schemas.
+The host uses the configured schema for unqualified SQL in the application's transactions.
 
 Package migrations run through SQLx under one restricted login for the project database.
 PostgreSQL ownership and privileges govern their effects.
@@ -739,7 +736,6 @@ An entry has these columns:
 
 - `position`: the per-row position, a `bigint` identity value that the function allocates under the row lock. Positions rise for each row, and gaps are allowed.
 - `id` identifies the entry. PostgreSQL generates it with `uuidv7()`. A table that shows these entries uses it as the row key.
-- `project_id`: the project of the row, only in a legacy history table under a project base grants.
 - `row_key`: a JSONB object of the primary key columns.
 - `type`: `insert`, `update`, or `delete`.
 - `operation`: the source of the write, from `(wamn_authority.current_identity()).operation`.
@@ -1042,7 +1038,10 @@ The host replaces that file ID with a signed URL after the operation returns. Th
 The roles that hold the operation can read the private file through that result.
 The optional `lifetime_seconds` accepts 1 through 900 and defaults to 900. Signed URLs last at most 15 minutes.
 GCS uses IAM `signBlob` with the pod identity and stores no signing key.
-The host reads the S3 credential through the `wamn-connection` reader. The reader uses `wamn-kubernetes-client` to read the value from a project Secret. Each write names the environment coordinate. The database accepts only `k8s` references.
+The host reads the S3 credential through the `wamn-connection` reader.
+The reader uses `wamn-kubernetes-client` to read the value from a project Secret.
+Control selects Kubernetes to store the credential. Each write names the environment coordinate.
+PostgreSQL stores the credential reference in `ref` and its version in `version`.
 Reads and deletes use the bucket and prefix of the recorded generation.
 
 Public exposure requires the optional `cdn_host` store parameter.

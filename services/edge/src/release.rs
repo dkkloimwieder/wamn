@@ -1,49 +1,41 @@
 //! A platform-published release loaded from a local directory.
 //!
-//! Publish writes the bundle, and the box never assembles one. The directory
-//! holds:
+//! The bundle directory holds these files.
 //!
 //! - `edge-release.json`: the bundle, which names the SHA-256 of the next
-//!   four files.
-//! - The canonical serving manifest.
-//! - `components.json`: the admitted component facts of the release, which the
-//!   cloud host reads from its catalog.
+//!   three files.
+//! - The canonical serving manifest, which carries the component facts.
 //! - `grants.json`: the permissions of each role ([`Grants`]).
-//! - `ingress.wasm`: the composed entry that serves the routes, the
-//!   ingress guest composed with the application at publish. The box
-//!   composes nothing.
+//! - `ingress.wasm`: a copy of the pinned ingress guest. The edge starts it
+//!   separately from the application.
 //! - `<sha256>.wasm`: the bytes of each component.
 //!
-//! The edge configuration pins the bundle digest, as a pod template pins the
-//! manifest digest. One pinned digest covers every file, and a later release
-//! signature signs that same digest. The loader refuses any file whose bytes do
-//! not match.
+//! The edge configuration pins the digest of `edge-release.json`.
+//! The bundle and manifest pin the other files.
 
 use crate::artifact_source::LocalComponentSource;
-use crate::release_manifest::{load_canonical_bytes, validate_component_in_release};
-use std::collections::BTreeSet;
+use crate::release_manifest::load_canonical_bytes;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::native_operation::native_workload::NativeComponent;
 use crate::serving_context::{ReleaseTarget, ServingContext};
+use anyhow::Context as _;
 use wamn_component_policy::AdmittedComponent;
 use wamn_digest::bytes_sha256;
 use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
 use wamn_edge_document::edge_bundle::{
-    BUNDLE_FILE_NAME, BUNDLE_FORMAT, COMPONENTS_FILE_NAME, EdgeBundle, GRANTS_FILE_NAME,
-    INGRESS_FILE_NAME,
+    BUNDLE_FILE_NAME, BUNDLE_FORMAT, EdgeBundle, GRANTS_FILE_NAME, INGRESS_FILE_NAME,
 };
 
 use crate::grants::Grants;
 
-/// A release, its component facts, its grants and its composed entry, each
+/// A release, its component facts, its grants and its ingress guest, each
 /// validated against the pinned bundle digest.
 pub struct EdgeRelease {
     bundle_digest: wamn_digest::Digest,
     release: Arc<ServingContext>,
-    components: Arc<[AdmittedComponent]>,
     /// The verified bytes of each component, in the order of `components`.
     bodies: Vec<Vec<u8>>,
     grants: Grants,
@@ -57,7 +49,6 @@ impl fmt::Debug for EdgeRelease {
             .debug_struct("EdgeRelease")
             .field("bundle_digest", &self.bundle_digest)
             .field("release", &self.release)
-            .field("components", &self.components)
             .field(
                 "body_bytes",
                 &self.bodies.iter().map(Vec::len).sum::<usize>(),
@@ -71,40 +62,28 @@ impl fmt::Debug for EdgeRelease {
 impl EdgeRelease {
     /// Load the bundle in `directory` whose `edge-release.json` has
     /// `bundle_digest`, and read every component body once. `target` is the
-    /// project_env_key and environment of the box, from its configuration.
+    /// project_env_key and environment of the device, from its configuration.
     pub async fn load(
         directory: &Path,
         bundle_digest: &wamn_digest::Digest,
         target: ReleaseTarget,
-    ) -> Result<Self, EdgeReleaseError> {
+    ) -> anyhow::Result<Self> {
         let bundle_bytes = read_pinned(directory, BUNDLE_FILE_NAME, bundle_digest)?;
         let bundle: EdgeBundle = serde_json::from_slice(&bundle_bytes)
-            .map_err(|error| rejected(format!("{BUNDLE_FILE_NAME} is not a bundle: {error}")))?;
-        if bundle.format != BUNDLE_FORMAT {
-            return Err(rejected(format!(
-                "{BUNDLE_FILE_NAME} has format {}, and this edge reads {BUNDLE_FORMAT}",
-                bundle.format
-            )));
-        }
+            .with_context(|| format!("parse {BUNDLE_FILE_NAME}"))?;
+        anyhow::ensure!(
+            bundle.format == BUNDLE_FORMAT,
+            "{BUNDLE_FILE_NAME} has format {}, and this edge reads {BUNDLE_FORMAT}",
+            bundle.format
+        );
 
         let manifest_bytes = read_pinned(directory, RELEASE_MANIFEST_FILE_NAME, &bundle.manifest)?;
-        let release = load_canonical_bytes(&manifest_bytes, RELEASE_MANIFEST_FILE_NAME, target)
-            .map_err(|error| rejected(error.to_string()))?;
+        let release = load_canonical_bytes(&manifest_bytes, RELEASE_MANIFEST_FILE_NAME, target)?;
 
-        let components_bytes = read_pinned(directory, COMPONENTS_FILE_NAME, &bundle.components)?;
-        let components: Vec<AdmittedComponent> = serde_json::from_slice(&components_bytes)
-            .map_err(|error| {
-                rejected(format!(
-                    "{COMPONENTS_FILE_NAME} is not a component fact list: {error}"
-                ))
-            })?;
-        require_one_fact_per_component(&release, &components)?;
         let source = LocalComponentSource::new(directory.to_path_buf());
-        let mut bodies = Vec::with_capacity(components.len());
-        for component in &components {
-            bodies.push(source.pull_verified(component).await.map_err(|error| {
-                EdgeReleaseError::new(EdgeReleaseErrorType::Mismatch, error.to_string())
-            })?);
+        let mut bodies = Vec::with_capacity(release.components().len());
+        for component in release.components().iter() {
+            bodies.push(source.pull_verified(&component.component_digest).await?);
         }
 
         let grants_bytes = read_pinned(directory, GRANTS_FILE_NAME, &bundle.grants)?;
@@ -114,7 +93,6 @@ impl EdgeRelease {
         Ok(Self {
             bundle_digest: bundle_digest.to_owned(),
             release: Arc::new(release),
-            components: components.into(),
             bodies,
             grants,
             ingress,
@@ -133,12 +111,12 @@ impl EdgeRelease {
 
     /// The admitted component facts, one per manifest component.
     pub fn components(&self) -> &Arc<[AdmittedComponent]> {
-        &self.components
+        self.release.components()
     }
 
     /// Each admitted fact with its verified bytes, for the native loader.
     pub fn native_components(&self) -> Vec<NativeComponent> {
-        self.components
+        self.components()
             .iter()
             .zip(&self.bodies)
             .map(|(fact, bytes)| NativeComponent {
@@ -153,50 +131,10 @@ impl EdgeRelease {
         &self.grants
     }
 
-    /// The bytes of the composed entry.
+    /// The bytes of the pinned ingress guest.
     pub fn ingress(&self) -> &[u8] {
         &self.ingress
     }
-}
-
-/// Require exactly one admitted fact for each manifest component, each one
-/// carried by the release.
-fn require_one_fact_per_component(
-    release: &ServingContext,
-    components: &[AdmittedComponent],
-) -> Result<(), EdgeReleaseError> {
-    let mut seen = BTreeSet::new();
-    for component in components {
-        validate_component_in_release(release, component).map_err(|error| {
-            rejected(format!(
-                "{COMPONENTS_FILE_NAME} fact {}/{}: {error}",
-                component.target.package_id, component.component
-            ))
-        })?;
-        let key = (
-            component.target.package_id.as_str(),
-            component.component.as_str(),
-        );
-        if !seen.insert(key) {
-            return Err(rejected(format!(
-                "{COMPONENTS_FILE_NAME} repeats {}/{}",
-                key.0, key.1
-            )));
-        }
-    }
-    let manifest = release.manifest();
-    if let Some(missing) = manifest.components.iter().find(|served| {
-        !seen.contains(&(
-            served.package_id.as_str(),
-            served.descriptor.component.as_str(),
-        ))
-    }) {
-        return Err(rejected(format!(
-            "{COMPONENTS_FILE_NAME} has no fact for {}/{}",
-            missing.package_id, missing.descriptor.component
-        )));
-    }
-    Ok(())
 }
 
 /// Read `name` under `directory` and refuse bytes whose SHA-256 is not `pinned`.
@@ -204,64 +142,16 @@ fn read_pinned(
     directory: &Path,
     name: &str,
     pinned: &wamn_digest::Digest,
-) -> Result<Vec<u8>, EdgeReleaseError> {
+) -> anyhow::Result<Vec<u8>> {
     let path = directory.join(name);
-    let bytes = std::fs::read(&path).map_err(|error| {
-        EdgeReleaseError::new(
-            EdgeReleaseErrorType::Unreadable,
-            format!("read {}: {error}", path.display()),
-        )
-    })?;
+    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let digest = bytes_sha256(&bytes);
-    if digest != *pinned {
-        return Err(EdgeReleaseError::new(
-            EdgeReleaseErrorType::Mismatch,
-            format!("{name} has digest {digest}, and the release pins {pinned}"),
-        ));
-    }
+    anyhow::ensure!(
+        digest == *pinned,
+        "{name} has digest {digest}, and the release pins {pinned}"
+    );
     Ok(bytes)
 }
 
-/// Stable classification for a refused edge release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EdgeReleaseErrorType {
-    /// A bundle file is missing or unreadable.
-    Unreadable,
-    /// A file's bytes do not match the digest that pins them.
-    Mismatch,
-    /// A file matches its digest, and its content is refused.
-    Rejected,
-}
-
-/// A refused edge release, with the file and the reason.
-#[derive(Debug)]
-pub struct EdgeReleaseError {
-    type_: EdgeReleaseErrorType,
-    detail: Box<str>,
-}
-
-impl EdgeReleaseError {
-    pub(crate) fn new(type_: EdgeReleaseErrorType, detail: impl Into<Box<str>>) -> Self {
-        Self {
-            type_,
-            detail: detail.into(),
-        }
-    }
-
-    /// Return the stable failure class.
-    pub fn error_type(&self) -> EdgeReleaseErrorType {
-        self.type_
-    }
-}
-
-impl fmt::Display for EdgeReleaseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "edge release refused: {}", self.detail)
-    }
-}
-
-impl std::error::Error for EdgeReleaseError {}
-
-fn rejected(detail: String) -> EdgeReleaseError {
-    EdgeReleaseError::new(EdgeReleaseErrorType::Rejected, detail)
-}
+#[cfg(test)]
+mod tests;

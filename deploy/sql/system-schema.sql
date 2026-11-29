@@ -1170,7 +1170,7 @@ BEGIN
             'project_env_membership', 'password_credential'
         ])
     LOOP
-        PERFORM wamn_history.create_history_table(source.schemaname, source.tablename, false);
+        PERFORM wamn_history.create_history_table(source.schemaname, source.tablename);
         EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
                        'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited'')',
                        source.schemaname, source.tablename);

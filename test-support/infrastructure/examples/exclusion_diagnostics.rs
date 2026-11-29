@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use wamn_codegen::build::{
     BuildRequest, DescribeMode, default_output_root, generate_prepared, prepare_source,
 };
-use wamn_test_infrastructure::{containers, scratch::ScratchRoot};
+use wamn_test_infrastructure::containers;
 
 async fn diagnostic(client: &mut sqlx::PgConnection, update: &str) -> anyhow::Result<Value> {
     sqlx::raw_sql("SET ROLE wamn_app")
@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     // Copy tracked source bytes, including current edits, without build output.
     let listed = Command::new("git")
         .current_dir(&root)
