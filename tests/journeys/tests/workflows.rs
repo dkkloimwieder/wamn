@@ -206,7 +206,7 @@ common::journey! {
             .fetch_optional(&mut database.connection)
             .await?;
             match row {
-                Some((_, status)) if status == "running" || status == "dispatched" => {}
+                Some((_, status)) if status == "running" => {}
                 Some(row) => break row,
                 None => {}
             }

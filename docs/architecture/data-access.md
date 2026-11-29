@@ -231,10 +231,8 @@ The manifest member `routes` sets how a generated route is published:
 A query that names an undeclared sort refuses with `invalid_input` on the field `sort`.
 
 Guests send SQL text and parameter values through `wamn:postgres@0.4.0`.
-The `client` interface exposes dynamic `query` on the SELECT-only `wamn_query` login.
-Each dynamic query runs in a host read transaction.
 The `statements` interface lends the host operation transaction through `operation-transaction()`.
-Its handle exposes `query` and `query-batch` on the `wamn_app` login.
+Its handle exposes `query` on the `wamn_app` login.
 The guest handle exposes no transaction completion methods.
 Every composed member borrows the same operation transaction.
 
@@ -246,7 +244,7 @@ A missing identity or a replacement transaction fails the invocation, and the ho
 An early guest commit has already committed its partial work. Its claim stays open and becomes `outcome-unknown` under R3.
 The old identity does not apply to later transactions. History triggers and row policies refuse statements with no identity.
 
-Both query interfaces return column names, a stream of rows, and a closing result.
+Each query returns column names, a stream of rows, and a closing result.
 The caller consumes the rows, then awaits the closing result to learn whether the query succeeded.
 Dropping the stream early aborts its query and destroys its connection.
 The host buffers a bounded number of rows and applies the statement timeout.
@@ -626,7 +624,6 @@ Each function takes a sequence id and refuses an id that is not a sequence.
 Guest numbering SQL resolves the sequence through the protected transaction identity.
 The counter-set host route validates the requested application against the release and resolves its sequence id.
 Both use the host operation transaction. PostgreSQL privileges and row policies govern the SQL.
-Dynamic queries run on the SELECT-only login in a host read transaction.
 
 - `per=`: look up `(counter, key_value)` with no lock — mappings are immutable, so a hit is safe to render. On a miss, `assign_counter(sequence, counter, key_value)` takes a per-key `pg_advisory_xact_lock`, looks again, and returns the existing mapping or allocates from the `''` allocator and inserts the key row with that value. Two concurrent misses for one key allocate once, so `per=` has no gaps. The first line of a batch pays the allocator lock; every later line pays only its own counter (owner ruling 2026-10-23).
 
@@ -889,11 +886,11 @@ Only the consumer schema requires CDC capture.
 
 The host inserts one caller row into `platform.tx_identity` immediately after `BEGIN`.
 The primary key is `pg_current_xact_id()`. A trigger refuses another transaction id.
-Application and dynamic query logins have INSERT only. The first insert fixes the caller until the transaction ends.
+Application and read-only query logins have INSERT only. The first insert fixes the caller until the transaction ends.
 The SECURITY DEFINER function `wamn_authority.current_identity()` reads that transaction's row.
 The row carries a required `principal_id`. It can name a user, a service, a platform component, or a workflow run's principal.
 Its accessors expose the principal, role, and application. Policies call them through `(SELECT ...)` and refuse a missing identity.
-A read operation and a dynamic query use REPEATABLE READ. After the insert, the host sets the transaction to READ ONLY.
+A read operation uses REPEATABLE READ. After the insert, the host sets the transaction to READ ONLY.
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 A shared map holds one pool per project and login.
 
@@ -955,7 +952,6 @@ Auth cache keys include the environment key, so separate environments keep separ
 `wamn_app` holds `USAGE` on `platform`, `SELECT` on `user`, `role`, `user_role`, `permission`, `env` and the seven platform configuration tables, `EXECUTE` on `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter`, and the write log grants. It holds nothing else in `platform`: no grant on `api_key` or on a history table.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`. It inserts the counter row at 1 when the row is absent, returns the value, and increments it, under the row lock. It tests no project and reads no claim. It refuses an id that is not a sequence with `undefined_object`. Guest numbering SQL resolves the sequence by `wamn_authority.current_app()` and the sequence name.
 The guest calls the counter functions in the host operation transaction.
-Dynamic queries use the SELECT-only login and cannot call these write functions.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It is the write of the `number_counter.set` host route: under the row lock, it inserts the counter row with the value or sets the value of the row. It refuses a value below 1 with `invalid_parameter_value`.
 The administration family role `wamn_administration` holds `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on `user`, `user_role`, `permission`, and `env`.
@@ -1295,5 +1291,3 @@ It reads no registry. Introspection permits references to the public keys of `pl
 Package migration grants schema access and REFERENCES only while the owner creates this foreign key, then removes those temporary grants.
 
 Database connection configuration contains no password. One native basic-auth Secret stores each role's username and password. SQLx resolves that Secret and the cluster CA in the login’s namespace. Operator connections also require verified TLS.
-
-Applications may import `wamn:postgres/client@0.4.0` for dynamic SQL. The interface exposes only `query`. It has no write method, transaction resource or cursor resource. Each call uses a separate login that inherits `wamn_query`. This role has SELECT privileges and no application writer membership. Each dynamic call runs inside a read-only transaction. Operation SQL uses the separate host transaction on `wamn_app`. Both interfaces stream their rows and report completion separately.

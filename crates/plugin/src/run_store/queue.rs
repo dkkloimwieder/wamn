@@ -9,7 +9,7 @@ use crate::{FailType, RunStatus};
 
 /// Lock the oldest expired lease for this application.
 pub(super) fn select_production_lease_sql() -> &'static str {
-    "SELECT q.run_id, r.status, r.input_json::text, r.graph_id, r.graph_version, \
+    "SELECT q.run_id, r.input_json::text, r.graph_id, r.graph_version, \
             r.graph_hash, r.execution_principal_id, r.execution_role, \
             r.state_json::text, r.event_root_run_id, r.event_depth \
        FROM run_queue AS q JOIN run AS r USING (run_id) \
@@ -62,9 +62,7 @@ pub(super) fn renew_production_lease_sql() -> String {
 /// Bind the grace period in milliseconds, the application, and the environment.
 pub(super) fn select_exhausted_production_sql() -> String {
     format!(
-        "SELECT q.run_id, selected_run.status, \
-                selected_run.graph_id, \
-                selected_run.graph_version \
+        "SELECT q.run_id, selected_run.graph_id, selected_run.graph_version \
            FROM run_queue AS q \
            JOIN run AS selected_run \
              ON selected_run.run_id = q.run_id \
@@ -74,11 +72,10 @@ pub(super) fn select_exhausted_production_sql() -> String {
                 AND q.lease_expires_at \
                     + ($1::bigint * interval '1 millisecond') <= now() \
                 AND q.attempts >= q.max_attempts \
-            AND selected_run.status IN ('{dispatched}', '{running}') \
+            AND selected_run.status = '{running}' \
           ORDER BY q.available_at, q.run_id \
           FOR UPDATE OF selected_run, q SKIP LOCKED \
           LIMIT 1",
-        dispatched = RunStatus::Dispatched.as_sql(),
         running = RunStatus::Running.as_sql(),
     )
 }
@@ -105,7 +102,7 @@ fn terminalize_exhausted_sql(status: RunStatus, fail_type: Option<FailType>) -> 
                 result_json = $2::text::jsonb, \
                 updated_at = $3::timestamptz \
            WHERE r.run_id = $1 \
-             AND r.status IN ('{dispatched}', '{running}') \
+             AND r.status = '{running}' \
            RETURNING r.run_id, r.status \
          ), \
          dequeued AS ( \
@@ -116,7 +113,6 @@ fn terminalize_exhausted_sql(status: RunStatus, fail_type: Option<FailType>) -> 
          SELECT updated.status FROM updated \
           WHERE EXISTS (SELECT 1 FROM dequeued)",
         status = status.as_sql(),
-        dispatched = RunStatus::Dispatched.as_sql(),
         running = RunStatus::Running.as_sql(),
     )
 }

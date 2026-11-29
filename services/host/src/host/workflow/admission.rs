@@ -375,9 +375,7 @@ fn completion(outcome: wit_run::Completion) -> Result<ProductionCompletion, serd
                 FailureType::InvalidInput => FailType::InvalidInput,
                 FailureType::RunawayBudget => FailType::RunawayBudget,
                 FailureType::UnresolvableName => FailType::UnresolvableName,
-                FailureType::HashInvalidBytes => FailType::HashInvalidBytes,
                 FailureType::ForeignRevision => FailType::ForeignRevision,
-                FailureType::IncompatibleContract => FailType::IncompatibleContract,
             };
             ProductionCompletion::failed(serde_json::from_str(&failure.result_json)?, failure_type)
         }

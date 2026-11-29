@@ -338,7 +338,7 @@ Before each group of journey targets, recreate `wamn-local` with the same bundle
 The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next. [T16](../plan/review-restructure.md#t16-before-any-real-customer)
 
 ```bash
-cargo xtask kind-cluster-delete wamn-local
+kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
 ```
 
@@ -538,10 +538,9 @@ For a cluster, find the clusters that your run created with `kind get clusters`.
 Delete only those clusters:
 
 ```bash
-cargo xtask kind-cluster-delete <cluster>
+kind delete cluster --name <cluster>
 ```
 
-The command deletes the cluster. It fails on a container of that cluster that remains.
 Manual platform cleanup keeps the shared build registry, as [deployment](deployment.md#cleanup) describes.
 Never remove a cluster that another session created.
 Use explicit cluster names, kubeconfig paths and contexts for Kubernetes and Helm commands.

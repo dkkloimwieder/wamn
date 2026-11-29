@@ -9,9 +9,7 @@ use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::wasmtime::component::{Accessor, Resource};
 
 use super::operation_sql::Transaction;
-use super::{
-    OperationHost, PgError, SqlValue, WAMN_POSTGRES_ID, client, scope_registry, statement_wit,
-};
+use super::{OperationHost, PgError, SqlValue, WAMN_POSTGRES_ID, scope_registry, statement_wit};
 
 /// Guest handle of the operation's transaction.
 #[derive(Debug)]
@@ -92,18 +90,6 @@ pub(super) fn db_span_for_project(
     span
 }
 
-impl client::Host for ActiveCtx<'_> {}
-
-impl<T: 'static + Send> client::HostWithStore<T> for SharedCtx {
-    async fn query(
-        accessor: &Accessor<T, Self>,
-        sql: String,
-        params: Vec<SqlValue>,
-    ) -> super::query::QueryResult {
-        super::query::dynamic_query(accessor, sql, params).await
-    }
-}
-
 impl statement_wit::Host for ActiveCtx<'_> {}
 impl<T: 'static + Send> statement_wit::HostWithStore<T> for SharedCtx {
     fn operation_transaction(
@@ -123,13 +109,6 @@ impl<T: 'static + Send> statement_wit::HostTransactionWithStore<T> for SharedCtx
         params: Vec<SqlValue>,
     ) -> super::query::QueryResult {
         super::query::transaction_query(accessor, &rep, sql, params).await
-    }
-    async fn query_batch(
-        accessor: &Accessor<T, Self>,
-        rep: Resource<PgStatementTransaction>,
-        sql: String,
-    ) -> wash_runtime::wasmtime::Result<Result<(), PgError>> {
-        super::query::transaction_batch(accessor, &rep, sql).await
     }
 }
 
@@ -204,14 +183,6 @@ impl<T: 'static + Send>
         params: Vec<SqlValue>,
     ) -> super::query::QueryResult {
         super::query::transaction_query(accessor, &rep, sql, params).await
-    }
-    async fn query_batch(
-        accessor: &Accessor<T, Self>,
-        _id: super::NamedStatements,
-        rep: Resource<PgStatementTransaction>,
-        sql: String,
-    ) -> wash_runtime::wasmtime::Result<Result<(), PgError>> {
-        super::query::transaction_batch(accessor, &rep, sql).await
     }
 }
 #[cfg(feature = "wasm_component_model_implements")]

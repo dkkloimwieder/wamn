@@ -72,8 +72,7 @@ REVOKE ALL ON FUNCTION wamn_run.guard_run_admission_pins_immutable() FROM PUBLIC
 -- The workflow identity and `idempotency_key` deduplicate redelivery. `fail_type` mirrors
 -- the engine `FailType` so history can
 -- flag an upstream bug (`invalid-input`) apart from a terminal error or an
--- exhausted retry budget. Status values are exactly wamn_run_store::RunStatus
--- as_sql (tied to the crate by a drift-guard test).
+-- exhausted retry budget. Status values match `wamn_plugin::RunStatus::as_sql`.
 -- ---------------------------------------------------------------------------
 CREATE TABLE wamn_run.run (
     run_id          text NOT NULL DEFAULT uuidv7()::text,
@@ -86,7 +85,7 @@ CREATE TABLE wamn_run.run (
     event_root_run_id text,
     event_depth      int CHECK (event_depth BETWEEN 0 AND 16),
     status          text NOT NULL DEFAULT 'running'
-        CHECK (status IN ('dispatched', 'running', 'completed', 'failed',
+        CHECK (status IN ('running', 'completed', 'failed',
                           'infrastructure-failure')),
     trigger_source  text,
     -- The principal and active role used when dispatching nodes.
@@ -108,9 +107,7 @@ CREATE TABLE wamn_run.run (
     terminal_reason text,
     fail_type       text CHECK (fail_type IN ('terminal', 'retry-exhausted', 'invalid-input',
                                               'runaway-budget',
-                                              'unresolvable-name',
-                                              'hash-invalid-bytes', 'foreign-revision',
-                                              'incompatible-contract')),
+                                              'unresolvable-name', 'foreign-revision')),
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     CHECK (package_id <> ''
@@ -176,8 +173,7 @@ CREATE TRIGGER run_event_lineage_immutable
 BEFORE UPDATE OF event_source_run_id, event_root_run_id, event_depth
 ON wamn_run.run
 FOR EACH ROW EXECUTE FUNCTION wamn_run.guard_event_lineage_immutable();
--- The guard is column-targeted, so the lease-time record columns must be named
--- here or the transition arm never fires for them.
+-- List each admission column so that the trigger checks changes to it.
 CREATE TRIGGER run_admission_pins_immutable
 BEFORE UPDATE OF package_id, env,
                  graph_id, graph_version,

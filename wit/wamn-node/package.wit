@@ -165,8 +165,3 @@ interface async-handler {
 world node {
   export handler;
 }
-
-/// Reference world for an async node: the same contract, awaited.
-world async-node {
-  export async-handler;
-}

@@ -13,9 +13,8 @@ A `wasi:io`, `wasi:clocks` or `wasi:random` row names the family `0.2`.
 The family admits every `0.2.N` patch.
 The host checks whether it implements the imported functions when it loads the component.
 An absent pair refuses, without other version ranges, normalization, or namespace guesses.
-An application component may import `wamn:postgres/client@0.4.0` with the Postgres grant.
-This interface offers only `query`. Each call uses the SELECT-only `wamn_query` login in a read-only transaction.
-The host holds no query state between calls. Applications use keyset paging when they need several pages.
+An application component can import `wamn:postgres/statements@0.4.0` with the Postgres grant.
+Each query uses the operation transaction.
 The platform's own native workloads use their separate publication authority.
 
 | Package | Version | Security class |

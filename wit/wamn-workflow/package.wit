@@ -39,9 +39,7 @@ interface run {
     invalid-input,
     runaway-budget,
     unresolvable-name,
-    hash-invalid-bytes,
     foreign-revision,
-    incompatible-contract,
   }
 
   record failure {

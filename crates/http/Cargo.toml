@@ -53,7 +53,6 @@ uuid = { workspace = true, features = ["v4"] }
 wamn-engine.workspace = true
 wamn-plugin = { workspace = true }
 wamn-postgres.workspace = true
-wat = "=1.254.2"
 
 [lints]
 workspace = true

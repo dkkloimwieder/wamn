@@ -18,7 +18,6 @@ pub fn paths(source: &PreparedSource) -> Result<BTreeSet<PathBuf>> {
         root.to_owned(),
         repository.join("apps/guests"),
         repository.join("wit"),
-        repository.join("crates/authority/wit/deps"),
         workspace.join("Cargo.toml"),
         workspace.join("Cargo.lock"),
         repository.join("Cargo.toml"),

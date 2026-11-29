@@ -31,5 +31,4 @@ world client {
     import wasi:io/streams@0.2.12;
     export read;
     export write;
-    export wamn:integration/health@0.1.0;
 }

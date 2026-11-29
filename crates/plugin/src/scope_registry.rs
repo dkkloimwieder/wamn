@@ -67,11 +67,10 @@ pub fn set_project(
     scopes: &InvocationScopes,
     component_id: &str,
     project: &wamn_registry::ProjectId,
-) -> anyhow::Result<()> {
+) {
     scopes.update::<Authority, _>(component_id, |record| {
         record.identity.project = Some(project.clone());
     });
-    Ok(())
 }
 
 pub(super) fn project_for(
@@ -82,40 +81,6 @@ pub(super) fn project_for(
         .read::<Authority, _>(component_id, |record| record.identity.project.clone())
         .flatten()
         .unwrap_or_else(|| (*DEFAULT_PROJECT).clone())
-}
-
-/// Register the component's schema from the workload's `wamn.schema` setting.
-/// The function validates the schema name before it records it in the component's scope.
-pub fn set_schema(
-    scopes: &InvocationScopes,
-    component_id: &str,
-    schema: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        valid_schema(schema),
-        "invalid schema {schema:?}: 1-63 chars of [A-Za-z0-9_] starting with a letter/underscore required"
-    );
-    scopes.update::<Authority, _>(component_id, |record| {
-        record.identity.schema = Some(schema.to_string());
-    });
-    Ok(())
-}
-
-/// Register the durable queue lease owner for a component id.
-/// Each transaction records it in the protected caller identity.
-pub fn set_runner(
-    scopes: &InvocationScopes,
-    component_id: &str,
-    runner: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        valid_runner(runner),
-        "invalid runner owner {runner:?}: 1-128 chars of [A-Za-z0-9_-] required"
-    );
-    scopes.update::<Authority, _>(component_id, |record| {
-        record.identity.runner = Some(runner.to_string());
-    });
-    Ok(())
 }
 
 pub(super) fn current_run_for(scopes: &InvocationScopes, component_id: &str) -> Option<Causation> {

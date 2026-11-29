@@ -647,9 +647,7 @@ mod tests {
         ),
         (
             "wamn-postgres.wit",
-            "package wamn:postgres@0.4.0; \
-             interface statements { run: func(); } \
-             interface client { query: func(); }",
+            "package wamn:postgres@0.4.0; interface statements { run: func(); }",
         ),
         (
             "platform-fixture.wit",
@@ -1091,20 +1089,6 @@ mod tests {
             error.error_type(),
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
-    }
-
-    /// Applications may import dynamic queries with the Postgres grant.
-    #[test]
-    fn an_app_component_importing_client_is_admitted() {
-        let engine = build_engine(&[]).expect("engine builds");
-        let bytes = component_bytes(
-            "import wamn:postgres/statements@0.4.0; import wamn:postgres/client@0.4.0;",
-        );
-        let mut request = request();
-        request.admitted_platform_packages = BTreeSet::from(["wamn:postgres".to_string()]);
-
-        validate_component_admission(&engine, &bytes, request)
-            .expect("a dynamic query import is admitted");
     }
 
     #[test]

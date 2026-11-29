@@ -1,4 +1,4 @@
-//! Bound Modbus TCP register operations and gateway health.
+//! Bound Modbus TCP register operations.
 
 #![cfg_attr(target_arch = "wasm32", expect(unsafe_code, reason = "wit-bindgen"))]
 
@@ -66,7 +66,7 @@ mod component {
             return Err(transport("invalid Modbus unit"));
         }
         let frame = [0, 1, 0, 0, 0, 6, unit, 6, hi, lo, value_hi, value_lo];
-        let response = exchange(Some(&frame))?;
+        let response = exchange(&frame)?;
         if response != frame {
             return Err(transport(
                 "Modbus write response does not match the request",
@@ -75,19 +75,11 @@ mod component {
         Ok(())
     }
 
-    impl exports::wamn::integration::health::Guest for Modbus {
-        fn probe() -> Result<(), String> {
-            exchange(None)
-                .map(|_| ())
-                .map_err(|error| format!("{error:?}"))
-        }
-    }
-
     fn read_registers(unit: u8, addr: u16, count: u16) -> Result<Vec<u16>, Error> {
         let [hi, lo] = addr.to_be_bytes();
         let [count_hi, count_lo] = count.to_be_bytes();
         let frame = super::request_frame(&[unit, hi, lo, count_hi, count_lo]).map_err(transport)?;
-        let response = exchange(Some(&frame))?;
+        let response = exchange(&frame)?;
         let registers = super::response_registers(&frame, &response).map_err(transport)?;
         Ok(registers
             .as_chunks::<2>()
@@ -101,7 +93,7 @@ mod component {
         clippy::many_single_char_names,
         reason = "the eight IPv6 segments map directly to the WIT tuple"
     )]
-    fn exchange(frame: Option<&[u8; 12]>) -> Result<Vec<u8>, Error> {
+    fn exchange(frame: &[u8; 12]) -> Result<Vec<u8>, Error> {
         let _call = wamn::integration::bound::begin().map_err(|_| Error::Unavailable)?;
         let authority = wamn::integration::bound::authority();
         // Modbus connections use an explicit IP literal and TCP port.
@@ -142,9 +134,6 @@ mod component {
                 Err(ErrorCode::WouldBlock) => socket.subscribe().block(),
                 Err(error) => return Err(socket_error(error)),
             }
-        };
-        let Some(frame) = frame else {
-            return Ok(Vec::new());
         };
         output.blocking_write_and_flush(frame).map_err(transport)?;
         let mut response = Vec::new();

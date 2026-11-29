@@ -1,6 +1,6 @@
 package wamn:postgres@0.4.0;
 
-/// SQL values and errors shared by both SQL interfaces.
+/// SQL values and errors.
 interface types {
   variant sql-value {
     null,
@@ -46,15 +46,6 @@ interface types {
   }
 }
 
-/// Dynamic reads on the SELECT-only login in a host read transaction.
-interface client {
-  use types.{sql-value, column-name, row, pg-error};
-
-  /// Column names arrive first. Consume the rows, then await completion.
-  /// Dropping the rows before completion aborts the read transaction.
-  query: async func(sql: string, params: list<sql-value>) -> result<tuple<list<column-name>, stream<row>, future<result<_, pg-error>>>, pg-error>;
-}
-
 /// SQL in the host transaction shared by an operation and its composed members.
 interface statements {
   use types.{sql-value, column-name, row, pg-error};
@@ -63,8 +54,6 @@ interface statements {
   resource transaction {
     /// Column names, streamed rows, and the closing result of one query.
     query: async func(sql: string, params: list<sql-value>) -> result<tuple<list<column-name>, stream<row>, future<result<_, pg-error>>>, pg-error>;
-    /// Execute SQL without parameters in the same host transaction.
-    query-batch: async func(sql: string) -> result<_, pg-error>;
   }
 
   /// Borrow the current operation transaction. Dropping the handle leaves it open.

@@ -21,43 +21,6 @@ impl fmt::Debug for RegistryFileConnections {
     }
 }
 impl RegistryFileConnections {
-    /// Enumerate immutable store generations using the targeted registry reader.
-    pub async fn generations(&self) -> Result<Vec<FileConnection>, FileError> {
-        let mut generations = Vec::new();
-        for (_name, id) in self
-            .facts
-            .env_connections()
-            .await
-            .map_err(|error| failed("collector", error))?
-            .connections
-        {
-            let Some(answer) = self
-                .facts
-                .answer(&id)
-                .await
-                .map_err(|error| failed("collector", error))?
-            else {
-                continue;
-            };
-            if answer.fact.status != wamn_connection::connection_memory::ConnectionStatus::Active {
-                continue;
-            }
-            let generation = &answer.generation;
-            if !matches!(generation.integration_type.as_str(), "gcs" | "s3" | "disk") {
-                continue;
-            }
-            let mut definition = generation.parameters.clone();
-            definition["provider"] = serde_json::json!(generation.integration_type);
-            generations.push(FileConnection {
-                id: id.to_string(),
-                generation: answer.fact.active_generation,
-                definition,
-                read_only: false,
-            });
-        }
-        Ok(generations)
-    }
-
     /// Resolve an application's binding or an existing file's active generation.
     pub(crate) async fn lookup(
         &self,

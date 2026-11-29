@@ -34,7 +34,7 @@ pub async fn require(root: &Path, args: &TestArgs) -> anyhow::Result<()> {
     validate(&text, args.expected_test.as_deref(), args.each_target)
 }
 
-pub fn validate(text: &str, expected: Option<&str>, each_target: bool) -> anyhow::Result<()> {
+fn validate(text: &str, expected: Option<&str>, each_target: bool) -> anyhow::Result<()> {
     let result = regex::Regex::new(r"(?m)^test result: ok\. (\d+) passed; 0 failed;")?;
     let counts = result
         .captures_iter(text)
@@ -201,28 +201,21 @@ pub struct Captured {
 }
 
 pub async fn execute(command: &mut Command) -> anyhow::Result<String> {
-    execute_checked(command, None, None).await
-}
-
-/// Report compiler activity while retaining the command's complete labeled output.
-pub async fn execute_labeled(command: &mut Command, label: &str) -> anyhow::Result<String> {
-    execute_checked(command, None, Some(label)).await
+    execute_checked(command, None).await
 }
 
 async fn execute_before(command: &mut Command, deadline: Instant) -> anyhow::Result<String> {
-    execute_checked(command, Some(deadline), None).await
+    execute_checked(command, Some(deadline)).await
 }
 
 async fn execute_checked(
     command: &mut Command,
     deadline: Option<Instant>,
-    label: Option<&str>,
 ) -> anyhow::Result<String> {
-    let output = execute_inner(command, deadline, true, label).await?;
+    let output = execute_inner(command, deadline, true).await?;
     ensure!(
         output.status.success(),
-        "{}: task child exited {}\n{}",
-        label.unwrap_or("command"),
+        "command: task child exited {}\n{}",
         output.status,
         output.text
     );
@@ -233,7 +226,6 @@ async fn execute_inner(
     command: &mut Command,
     deadline: Option<Instant>,
     combined: bool,
-    label: Option<&str>,
 ) -> anyhow::Result<Captured> {
     ensure!(
         deadline.is_none_or(|deadline| Instant::now() < deadline),
@@ -249,8 +241,7 @@ async fn execute_inner(
         "WAMN_TEST_SILENCE_SECONDS must be finite and positive"
     );
     let bound = Duration::try_from_secs_f64(seconds)?;
-    let report_activity = deadline.is_none() && label.is_some();
-    let label = label.map_or_else(|| crate::tasks::describe(command), str::to_owned);
+    let label = crate::tasks::describe(command);
     let original = command.as_std();
     // The selection rebuilds xtask while it runs, which replaces the file
     // that current_exe names. /proc/self/exe still runs this program.
@@ -280,9 +271,6 @@ async fn execute_inner(
     let mut captured = Vec::new();
     let mut diagnostics = Vec::new();
     let mut record = |error: bool, bytes: Vec<u8>| {
-        if report_activity {
-            println!("compiler output received: {label}");
-        }
         // Cargo artifacts are stdout only; diagnostics stay separate from its JSON.
         if combined || !error {
             captured.extend(bytes);

@@ -12,7 +12,3 @@ interface bound {
   }
   begin: func() -> result<call, string>;
 }
-
-interface health {
-  probe: func() -> result<_, string>;
-}
