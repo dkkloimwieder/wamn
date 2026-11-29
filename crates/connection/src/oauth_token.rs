@@ -57,13 +57,6 @@ impl std::error::Error for Error {
         Some(self.source.as_ref())
     }
 }
-pub fn is_oauth(auth_type: &str) -> bool {
-    matches!(
-        auth_type,
-        "oauth2_client_credentials" | "oauth2_client_credentials_jwt" | "oauth2_authorization_code"
-    )
-}
-
 pub struct Request<'a> {
     pub reader: &'a ConnectionCredentials,
     /// The host-attested executing principal of this call.

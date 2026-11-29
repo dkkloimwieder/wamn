@@ -59,20 +59,21 @@ mod bindings {
 }
 
 use bindings::exports::wamn::node::handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::node::types::ErrorDetail;
+use node_errors::{invalid_config, invalid_input, parse_config, parse_input, terminal};
+
+#[path = "../../node-errors.rs"]
+mod node_errors;
 
 struct Component;
 
 impl Guest for Component {
     fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|_| terminal("invalid_config", "config is not JSON"))?;
+        let config = parse_config(&context.config, |_| "config is not JSON".to_owned())?;
         let template_id = config
             .get("template_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| terminal("invalid_config", "template_id parameter must be a string"))?;
-        let mut envelope = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|_| invalid_input("input_not_json", "input is not JSON"))?;
+            .ok_or_else(|| invalid_config("template_id parameter must be a string"))?;
+        let mut envelope = parse_input(&input, |_| "input is not JSON".to_owned())?;
         let request_elements = envelope.as_array_mut().ok_or_else(|| {
             invalid_input(
                 "input_not_envelope",
@@ -91,10 +92,7 @@ impl Guest for Component {
                     "a request element's value must be a JSON object",
                 ));
             }
-            // The one translation of the implementation error into the WIT
-            // vocabulary. Every render refusal is caller-supplied input, so
-            // they all land on the invalid-input arm carrying the render
-            // type's code.
+            // Report each render failure as invalid input with the render error code.
             let zpl = template::render(template_id, fields)
                 .map_err(|error| invalid_input(error.code(), error.detail()))?;
             // ENRICHING, not replacing. An edge carries a payload verbatim, so
@@ -119,20 +117,6 @@ impl Guest for Component {
             port: None,
         })
     }
-}
-
-fn invalid_input(code: &str, message: &str) -> NodeError {
-    NodeError::InvalidInput(ErrorDetail {
-        message: message.to_string(),
-        code: Some(code.to_string()),
-    })
-}
-
-fn terminal(code: &str, message: &str) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message: message.to_string(),
-        code: Some(code.to_string()),
-    })
 }
 
 #[cfg(target_arch = "wasm32")]

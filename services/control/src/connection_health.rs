@@ -38,12 +38,9 @@ impl ConnectionHealth {
             "host" => match integration_type {
                 "http" => wamn_http::health(&self.transport, parameters, auth_type, credential)
                     .await
-                    .map_err(|error| {
-                        if matches!(error.parse::<u16>(), Ok(401 | 403 | 500..=599)) {
-                            error
-                        } else {
-                            "HTTP health failed".to_owned()
-                        }
+                    .map_err(|status| match status {
+                        Some(status) => status.to_string(),
+                        None => "HTTP health failed".to_owned(),
                     }),
                 "gcs" | "s3" => storage_health()
                     .await

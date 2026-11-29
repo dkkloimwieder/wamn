@@ -561,7 +561,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         .identity_issuer
         .as_deref()
         .map(|issuer| {
-            wamn_http::access_token::access_token_verifier(
+            wamn_authentication::access_token::access_token_verifier(
                 issuer,
                 &format!("{}/.well-known/jwks.json", issuer.trim_end_matches('/')),
                 &wamn_registry::name::org_audience(&settings.org),
