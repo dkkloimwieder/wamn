@@ -430,7 +430,6 @@ fn node_failure(error: NodeError) -> HttpResponse {
 fn response(status: u16, body: String) -> HttpResponse {
     HttpResponse {
         status,
-        content_type: "application/json",
         body: body.into_bytes(),
         read: None,
     }
@@ -462,13 +461,7 @@ fn remove(value: &mut Value, path: &[&str]) {
             }
         }
         [first, rest @ ..] => {
-            if let Some(name) = first.strip_suffix("[]") {
-                if let Some(Value::Array(request_elements)) = value.get_mut(name) {
-                    for request_element in request_elements {
-                        remove(request_element, rest);
-                    }
-                }
-            } else if let Some(value) = value.get_mut(*first) {
+            if let Some(value) = value.get_mut(*first) {
                 remove(value, rest);
             }
         }

@@ -39,15 +39,10 @@ mod data_change;
 
 bindings::export!(Component with_types_in bindings);
 
-#[derive(Default)]
 struct GuestBackend;
 impl Backend for GuestBackend {
     type AuthenticatedCaller = bindings::wamn::ingress::routing::AuthenticatedCaller;
-    fn routes(
-        &mut self,
-        method: &str,
-        _authority: &str,
-    ) -> Result<Vec<RouteDefinition>, ProviderError> {
+    fn routes(&mut self, method: &str) -> Result<Vec<RouteDefinition>, ProviderError> {
         let data = bindings::wasi::config::store::get("wamn.http.routes")
             .map_err(|_| ProviderError)?
             .ok_or(ProviderError)?;
@@ -172,7 +167,7 @@ fn send_response(response: HttpResponse) -> Response {
         let _ = headers.set(name, &[value.into_bytes()]);
     }
     if !response.body.is_empty() {
-        let _ = headers.set("content-type", &[response.content_type.as_bytes().to_vec()]);
+        let _ = headers.set("content-type", &[b"application/json".to_vec()]);
     }
     let (mut writer, reader) = bindings::wit_stream::new::<u8>();
     let (trailers, trailer_reader) = bindings::wit_future::new(|| Ok(None));

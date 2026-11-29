@@ -21,7 +21,6 @@ members = [
     "guests/jsonata-expression",
     "crates/guest",
     "crates/record-history",
-    "fixtures/guests/connection-http-standard",
 ]
 
 # Lint policy. IDENTICAL to the root workspace's by intent -- see the root
