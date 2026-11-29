@@ -9,11 +9,12 @@ use crate::invocation::{AuthorizedInvocation, InvocationRequest};
 use anyhow::Context as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppOperation, AppOperationType};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{DeliveryClass, OPERATION_METRICS_ID, OperationRefusal};
+use wamn_app::native_routes::{DeliveryClass, OperationRefusal};
 use wamn_app::result_signing::ResultSigning;
 use wamn_app::session_identity::SessionIdentity;
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_engine::entry_operation::operation::{self as wit, Begun, Refusal};
+use wamn_engine::operation::{OPERATION_ID, WamnOperation};
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
@@ -31,7 +32,7 @@ pub(super) struct OperationMetrics {
 
 impl Default for OperationMetrics {
     fn default() -> Self {
-        let meter = opentelemetry::global::meter(OPERATION_METRICS_ID);
+        let meter = opentelemetry::global::meter(OPERATION_ID);
         Self {
             attempts: meter.u64_counter("wamn.router.delivery.attempts").build(),
             errors: meter.u64_counter("wamn.router.delivery.errors").build(),
@@ -293,7 +294,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let (invoker, postgres) = accessor.with(|mut access| {
             let ctx = access.get();
             Ok::<_, wash_runtime::wasmtime::Error>((
-                ctx.try_get_plugin::<wamn_engine::operation::WamnOperation>("wamn-operation")?,
+                ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?,
                 ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?,
             ))
         })?;

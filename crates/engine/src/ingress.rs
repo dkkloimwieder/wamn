@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{
-    self, AuthRejection, AuthenticatedCaller, EnvStatus, Header, RouteAuthenticator, RoutePolicy,
+    self, AuthRejection, AuthenticatedCaller, Header, RouteAuthenticator, RoutePolicy,
     RouteProvider, authentication_unavailable,
 };
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
@@ -23,7 +23,6 @@ pub const INGRESS_ID: &str = "wamn-ingress";
 pub struct IngressRouting {
     scopes: Arc<crate::invocation_scope::InvocationScopes>,
     authenticator: Option<Arc<dyn RouteAuthenticator>>,
-    env: Option<Arc<dyn EnvStatus>>,
 }
 impl std::fmt::Debug for IngressRouting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,7 +34,6 @@ impl IngressRouting {
         Self {
             scopes,
             authenticator: None,
-            env: None,
         }
     }
     /// Read the application facts retained for the bound ingress component.
@@ -43,14 +41,7 @@ impl IngressRouting {
         crate::app::bound_app_config(&self.scopes, component_id)
     }
 
-    /// Refuse every route while the host's environment is inactive.
-    #[must_use]
-    pub fn with_env_status(mut self, env: Arc<dyn EnvStatus>) -> Self {
-        self.env = Some(env);
-        self
-    }
-
-    /// Hand every protected route to the host's credential mechanism.
+    /// Set the host's admission and authentication mechanism.
     #[must_use]
     pub fn with_authenticator(mut self, authenticator: Arc<dyn RouteAuthenticator>) -> Self {
         self.authenticator = Some(authenticator);
@@ -67,7 +58,6 @@ impl IngressRouting {
         body: &[u8],
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
         ingress::authenticate_policy(
-            self.env.as_deref(),
             self.authenticator.as_deref(),
             target,
             attachment_id,

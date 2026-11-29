@@ -10,25 +10,19 @@ pub type Object = sqlx::pool::PoolConnection<sqlx::Postgres>;
 
 use wamn_identity_protocol::AuthorityClass;
 
-use wamn_app::MAX_HOST_CALL_DURATION;
+use wamn_app::MAX_HOST_CALL_MS;
 
 pub(super) const HOST_GUEST_POOL_MAX_SIZE: usize = 16;
 pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
 pub(super) const HOST_WAIT_TIMEOUT_MS: u64 = 2_000;
 pub(super) const HOST_STATEMENT_TIMEOUT_MS: u64 = 5_000;
 
-/// The host call ceiling in milliseconds. The constant is well under an hour,
-/// so it fits every width these bounds convert to.
-fn max_host_call_ms() -> u64 {
-    u64::try_from(MAX_HOST_CALL_DURATION.as_millis()).unwrap_or(u64::MAX)
-}
-
 pub(super) fn bounded_wait_timeout_ms(value: u64) -> u64 {
-    value.clamp(1, max_host_call_ms())
+    value.clamp(1, MAX_HOST_CALL_MS)
 }
 
 pub(super) fn bounded_statement_timeout_ms(value: u64) -> u32 {
-    u32::try_from(value.clamp(1, max_host_call_ms())).unwrap_or(u32::MAX)
+    u32::try_from(value.clamp(1, MAX_HOST_CALL_MS)).unwrap_or(u32::MAX)
 }
 
 // ---------------------------------------------------------------------------
