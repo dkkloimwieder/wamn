@@ -61,11 +61,7 @@ pub(crate) async fn app_releases(
     let mut apps = env_sql_effects::app_names(system, triple).await?;
     apps.extend(platform.cluster.apps(triple).await?);
     if !apps.is_empty() {
-        wamn_platform_install::env::validate_project_env(
-            &triple.org,
-            &triple.project,
-            &triple.env,
-        )?;
+        wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
     }
     Ok(apps
         .into_iter()

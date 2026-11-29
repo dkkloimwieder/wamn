@@ -18,11 +18,7 @@ pub fn set_operation_values<'a>(
     apps: impl Iterator<Item = &'a wamn_registry::AppName>,
 ) -> anyhow::Result<()> {
     let name = {
-        wamn_platform_install::env::validate_project_env(
-            &triple.org,
-            &triple.project,
-            &triple.env,
-        )?;
+        wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
         name::project_env_resource_name(&triple.org, &triple.project, &triple.env)
     };
     let capture = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);

@@ -1,11 +1,7 @@
 //! Platform, org, and env installation workflows.
 
 mod apply;
-pub mod database_files;
-pub mod deployment;
-pub mod env;
 pub mod env_install;
-pub mod identity_role;
 pub mod install;
 pub mod org;
 pub mod org_install;
@@ -18,7 +14,6 @@ pub mod provision_org;
 pub mod provision_system;
 pub mod release_chart;
 pub mod sql;
-pub mod system_reader;
 pub mod worker_mounts;
 
 /// Core control-database schema, applied first by a fresh bootstrap.

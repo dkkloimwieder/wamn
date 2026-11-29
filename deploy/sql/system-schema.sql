@@ -533,8 +533,6 @@ CREATE TRIGGER wamn_record_history_stamp
 DO $identity_issuer_grants$ BEGIN
     IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
         GRANT EXECUTE ON FUNCTION platform.prune_tx_identity() TO wamn_identity_issuer;
-        GRANT SELECT, INSERT ON identity.nats_key TO wamn_identity_issuer;
-        GRANT UPDATE (project_count, issued_at, claim_limits, reserved_disk_bytes, published) ON identity.nats_key TO wamn_identity_issuer;
     END IF;
 END $identity_issuer_grants$;
 
@@ -1377,7 +1375,6 @@ REVOKE ALL ON FUNCTION identity.principal_in_login_org_only(uuid) FROM PUBLIC;
 
 DO $identity_membership_read$ BEGIN
     IF to_regrole('wamn_system_reader') IS NOT NULL THEN
-        GRANT SELECT (principal_id, org, active) ON identity.org_membership TO wamn_system_reader;
         GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(),
             registry.login_principal(uuid) TO wamn_system_reader;
     END IF;
@@ -1505,7 +1502,7 @@ REVOKE ALL ON FUNCTION identity.has_project_access(uuid,text,text,text) FROM PUB
 DO $authority_grants$
 DECLARE reader text;
 BEGIN
-    FOREACH reader IN ARRAY ARRAY['wamn_system_reader','wamn_identity_issuer','wamn_control','wamn_system','wamn_apply'] LOOP
+    FOREACH reader IN ARRAY ARRAY['wamn_control','wamn_system','wamn_apply'] LOOP
         IF to_regrole(reader) IS NOT NULL THEN
             EXECUTE format('GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text), identity.has_project_access(uuid,text,text,text) TO %I',reader);
         END IF;

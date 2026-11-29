@@ -28,10 +28,12 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomRe
 use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams};
 use kube::core::GroupVersionKind;
 use kube::discovery::{ApiCapabilities, ApiResource, Scope};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_env::env::document::EnvFile;
+use wamn_env::env::release;
 use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
@@ -39,9 +41,13 @@ use wamn_kubernetes::org_resources;
 use wamn_oci::package_artifact::OCI_CA_PATHS_ENV;
 use wamn_package::PackageName;
 use wamn_package::manifest::deploy::PublishedComponent;
-use wamn_platform_install::release_chart::POD_REGISTRY;
-use wamn_platform_install::release_chart::bundle::{self, SelectedChart};
-use wamn_platform_install::{deployment, env_install, org_install, platform_install};
+use wamn_platform_install::org::Provider;
+use wamn_platform_install::release_chart::{
+    PodRegistry,
+    bundle::{self, SelectedChart},
+    registry_uses_http,
+};
+use wamn_platform_install::{env_install, org_install, platform_install};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{OrgId, name};
 
@@ -173,12 +179,12 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(OsStr::from_bytes(path)))
         .collect::<Vec<_>>();
-    let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths)?;
+    let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths, None)?;
     let mut tally = Tally::default();
-    let (rendered, deploy_bases) =
+    let (rendered, deploy_bases, pod_registry) =
         render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;
-    images(&rendered, &deploy_bases, &mut tally).await?;
-    arguments(&rendered, &mut tally).await?;
+    images(&rendered, &deploy_bases, &pod_registry, &mut tally).await?;
+    arguments(&rendered, &pod_registry, &mut tally).await?;
     match client {
         Some(client) => cluster(&client, &rendered, &mut tally).await?,
         None => print_cluster(&rendered, &mut tally),
@@ -202,7 +208,7 @@ async fn render(
     api_server: &[Value],
     directory: &Path,
     tally: &mut Tally,
-) -> anyhow::Result<(Vec<Rendered>, Vec<String>)> {
+) -> anyhow::Result<(Vec<Rendered>, Vec<String>, PodRegistry)> {
     let charts = chart.directory().join("platform");
     let mut rendered = Vec::new();
 
@@ -261,7 +267,9 @@ async fn render(
             .as_str()
             .context("wamn-system-sql has no database.json")?,
     )?;
-    let org_values = wamn_platform_install::org::org_values(inputs, &database, &org, api_server)?;
+    let provider = Provider::from_inputs(inputs)?;
+    let org_values =
+        wamn_platform_install::org::org_values(inputs, provider, &database, &org, api_server)?;
     let helm_namespace = wamn_kubernetes::helm::org_release_namespace(ORG).into_owned();
     let org_file = write_json(directory, "org-values.json", &org_values)?;
     let org_chart = template(
@@ -276,6 +284,8 @@ async fn render(
     )
     .await?;
     let control = &org_values["control"]["configuration"];
+    let pod_registry = PodRegistry::deserialize(&control["pod_registry"])
+        .context("control configuration has no pod registry")?;
     let image = control["worker_image"]
         .as_str()
         .context("org values have no control image")?;
@@ -341,6 +351,7 @@ async fn render(
     let worker_login = "wamn_apply_env_0000000000000000000000000000000000000000".parse()?;
     let worker_configuration = env_install::worker_configuration(
         inputs,
+        provider,
         &database,
         &triple.org,
         &env_namespace,
@@ -377,14 +388,13 @@ async fn render(
         .as_str()
         .context("control configuration has no registry")?;
     let registry_token_metadata = control["registry_token_metadata"] == true;
-    let host_image = deployment::host_image(chart.directory()).await?;
+    let host_image = release::host_image(chart.directory()).await?;
 
     let (org_id, env, project) = (&triple.org, &triple.env, &triple.project);
     let inbox = name::nats_user_inbox(STAND_IN_NATS_KEY);
     let nats_url = wamn_platform_install::org::field(control, "nats_url")?;
     let identity_issuer = wamn_platform_install::org::field(control, "identity_issuer")?;
-    let insecure_registry = wamn_registry::registry_is_loopback(registry)
-        || registry.split('/').next() == Some(POD_REGISTRY);
+    let insecure_registry = registry_uses_http(registry, Some(&pod_registry));
     let host_values = host::host_values(
         org_id,
         env,
@@ -500,7 +510,7 @@ async fn render(
         &integration_base,
         &component_base,
     )?;
-    operation::use_pod_registry(chart, &mut app_values)?;
+    operation::use_pod_registry(chart, &mut app_values, Some(&pod_registry))?;
     let app_file = directory.join("app-values.yaml");
     std::fs::write(&app_file, serde_yaml::to_string(&app_values)?)?;
     rendered.push(
@@ -542,7 +552,11 @@ async fn render(
     );
     // The org inputs borrow the platform render until here.
     rendered.insert(1, platform);
-    Ok((rendered, vec![integration_base, component_base]))
+    Ok((
+        rendered,
+        vec![integration_base, component_base],
+        pod_registry,
+    ))
 }
 
 /// The objects that wamn org create applies outside the chart. A copy of the
@@ -753,6 +767,7 @@ fn normalize_file_modes(value: &mut Value, in_file_volume: bool) {
 async fn images(
     rendered: &[Rendered],
     deploy_bases: &[String],
+    pod_registry: &PodRegistry,
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let argument = regex::Regex::new(r"^--[A-Za-z0-9-]*image=(\S+)$")?;
@@ -783,7 +798,7 @@ async fn images(
             );
             continue;
         }
-        let local = local_reference(&reference);
+        let local = local_reference(&reference, pod_registry);
         let status = tokio::process::Command::new("docker")
             .args([
                 "buildx",
@@ -842,7 +857,11 @@ fn image_references(value: &Value, argument: &regex::Regex, found: &mut Vec<Stri
 }
 
 /// Run each wamn container with its rendered command and arguments plus --help.
-async fn arguments(rendered: &[Rendered], tally: &mut Tally) -> anyhow::Result<()> {
+async fn arguments(
+    rendered: &[Rendered],
+    pod_registry: &PodRegistry,
+    tally: &mut Tally,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
     for chart in rendered {
         for object in &chart.objects {
@@ -871,7 +890,7 @@ async fn arguments(rendered: &[Rendered], tally: &mut Tally) -> anyhow::Result<(
                 let (command, mut args) = (strings("command"), strings("args"));
                 args.push("--help".into());
                 let user = docker_user(pod, container);
-                let key = (local_reference(image), user, command, args);
+                let key = (local_reference(image, pod_registry), user, command, args);
                 if seen.contains(&key) {
                     continue;
                 }
@@ -1019,11 +1038,13 @@ fn expand(text: &str, env: &BTreeMap<&str, &str>) -> String {
 }
 
 /// Replace the pod registry address with the host registry address.
-fn local_reference(reference: &str) -> String {
-    reference.strip_prefix(POD_REGISTRY).map_or_else(
-        || reference.to_owned(),
-        |rest| format!("{REGISTRY_ADDRESS}{rest}"),
-    )
+fn local_reference(reference: &str, pod_registry: &PodRegistry) -> String {
+    match reference.split_once('/') {
+        Some((authority, path)) if authority == pod_registry.address => {
+            format!("{}/{path}", pod_registry.publishing)
+        }
+        _ => reference.to_owned(),
+    }
 }
 
 /// One object to dry-run, with its API resource and target namespace.

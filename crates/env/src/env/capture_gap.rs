@@ -22,7 +22,7 @@ pub(super) async fn set_paused(
 ) -> anyhow::Result<()> {
     let name =
         wamn_registry::name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    wamn_platform_install::deployment::update_project(
+    super::release::update_project(
         &platform.cluster,
         &platform.chart,
         &name,

@@ -7,6 +7,7 @@ pub(super) fn resolve_platform(platform: &mut Platform) -> anyhow::Result<()> {
         &platform.chart,
         Some(&platform.packages.registry_auth_file),
         &platform.packages.oci_ca_paths,
+        platform.pod_registry.as_ref(),
     )?;
     chart.directory().clone_into(&mut platform.chart);
     if chart.is_downloaded() {
