@@ -68,18 +68,21 @@ pub async fn exists(
     .await
 }
 
-/// Record a project without replacing its existing definition.
+/// Record a project and return whether it was inserted.
 pub async fn record_project(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(upsert_project_sql())
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .execute(&mut *connection)
-        .await?;
-    Ok(())
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO registry.project (org, id) VALUES ($1, $2) \
+         ON CONFLICT (org, id) DO NOTHING",
+    )
+    .bind(org.as_str())
+    .bind(project.as_str())
+    .execute(connection)
+    .await?;
+    Ok(result.rows_affected() != 0)
 }
 
 /// Find a deployment target by name.
@@ -163,14 +166,6 @@ pub async fn deactivate(
         .await?;
     }
     Ok(())
-}
-
-/// Upsert a project row into `registry.project` (idempotent). Params: `$1` org,
-/// `$2` id. `ON CONFLICT (org, id) DO NOTHING` — a project carries no mutable
-/// placement of its own (placement is per-env), so re-provisioning is a no-op.
-fn upsert_project_sql() -> &'static str {
-    "INSERT INTO registry.project (org, id) VALUES ($1, $2) \
-     ON CONFLICT (org, id) DO NOTHING"
 }
 
 /// Update the provisioned environment, then record its project database. Parameters follow the caller's

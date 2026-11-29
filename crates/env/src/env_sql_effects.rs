@@ -11,7 +11,7 @@ use crate::env_sql::{
     close_capture_gap_sql, insert_capture_gap_sql, lock_newest_capture_gap_sql,
     select_event_reader_origin_sql, upsert_event_reader_sql,
 };
-use crate::registry::lifecycle_lock::LifecycleLock as PgLifecycleLock;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -35,8 +35,8 @@ use crate::{
     env::{
         capture_gap::ClosedCaptureGap,
         database::{
-            CaptureStatus, ConnectionBinding, DatabaseConnection, IntegrationBinding,
-            LifecycleLock, MISSING_CAPTURE_REASON, PendingCaptureGap,
+            CaptureStatus, ConnectionBinding, IntegrationBinding, MISSING_CAPTURE_REASON,
+            PendingCaptureGap,
         },
         document::EnvDocument,
         drain::UnfinishedRun,
@@ -44,7 +44,7 @@ use crate::{
     migrations::SchemaReport,
 };
 
-async fn connect_project(url: &str) -> anyhow::Result<Client> {
+pub(crate) async fn connect_project(url: &str) -> anyhow::Result<Client> {
     let mut client = connect(url).await?;
     let owner: String = sqlx::query(
         "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()",
@@ -62,7 +62,10 @@ async fn connect_project(url: &str) -> anyhow::Result<Client> {
     Ok(client)
 }
 
-async fn app_names(system: &PgLifecycleLock, triple: &Triple) -> anyhow::Result<BTreeSet<AppName>> {
+pub(crate) async fn app_names(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<BTreeSet<AppName>> {
     let mut client = system.client().await;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut client).await?;
@@ -120,11 +123,12 @@ async fn unfinished(
     Ok(runs)
 }
 
-async fn project_count(
-    db: &mut sqlx::PgConnection,
+pub(crate) async fn project_count(
+    system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
 ) -> anyhow::Result<u32> {
+    let db = &mut *system.client().await;
     let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(db).await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM registry.project_env WHERE org=$1 AND env=$2 AND active",
@@ -150,8 +154,8 @@ async fn read_configuration(
     Ok(configuration)
 }
 
-async fn host_projects(
-    system: &PgLifecycleLock,
+pub(crate) async fn host_projects(
+    system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
     reserved: &[&str],
@@ -348,11 +352,12 @@ async fn write_runtime_grants(
 
 /// Create the `platform.number_sequence` row of each sequence default that has none.
 /// A row that exists keeps its pattern (`docs/architecture/data-access.md#numbering`).
-async fn create_number_sequences(
-    project: &mut sqlx::PgConnection,
+pub(crate) async fn create_number_sequences(
+    project: &LifecycleLock,
     sequences: &[SequenceDefault],
 ) -> anyhow::Result<()> {
-    let mut transaction = sqlx::Connection::begin(project).await?;
+    let mut project = project.client().await;
+    let mut transaction = sqlx::Connection::begin(&mut *project).await?;
     wamn_postgres::bind_platform_principal(
         &mut transaction,
         wamn_principal::PlatformComponent::Provisioning,
@@ -374,14 +379,18 @@ async fn create_number_sequences(
     Ok(())
 }
 
-async fn check_workflows(project: &mut sqlx::PgConnection, app: &AppConfig) -> anyhow::Result<()> {
+pub(crate) async fn check_workflows(
+    project: &LifecycleLock,
+    app: &AppConfig,
+) -> anyhow::Result<()> {
+    let mut project = project.client().await;
     let graphs = sqlx::query_as::<_, (String, Value)>(
         "SELECT workflow_id, graph_json FROM catalog.workflow
          WHERE env=$1 AND app=$2 AND enabled ORDER BY workflow_id",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
-    .fetch_all(project)
+    .fetch_all(&mut *project)
     .await?;
     for (name, value) in graphs {
         let graph = WorkflowGraph::parse(&value)?;
@@ -392,8 +401,8 @@ async fn check_workflows(project: &mut sqlx::PgConnection, app: &AppConfig) -> a
 }
 
 /// Delete migration-owned objects and application state. Callers stop users first.
-async fn reset_database(
-    system: &PgLifecycleLock,
+pub(crate) async fn reset_database(
+    system: &LifecycleLock,
     database_url: &str,
     migration_url: &str,
     triple: &wamn_registry::Triple,
@@ -406,7 +415,7 @@ async fn reset_database(
         .fetch_one(&mut client)
         .await?;
     let mut tx = client.begin().await?;
-    sqlx::raw_sql(crate::apply_package::LOCK_SQL)
+    sqlx::raw_sql(wamn_postgres::PACKAGE_LOCK_SQL)
         .execute(&mut *tx)
         .await?;
     wamn_postgres::bind_platform_principal(
@@ -529,13 +538,15 @@ pub(crate) async fn observe_package_migrations(
     .await
 }
 /// Record deactivation after teardown while the caller holds the lifecycle lock.
-async fn deactivate_registry_row(
-    system: &mut sqlx::PgConnection,
+pub(crate) async fn deactivate_registry_row(
+    system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<Vec<String>> {
-    let mut transaction = wamn_postgres::provisioning_transaction::provisioning_transaction(system)
-        .await
-        .context("begin the registry deactivation")?;
+    let mut system = system.client().await;
+    let mut transaction =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut system)
+            .await
+            .context("begin the registry deactivation")?;
     crate::registry::deployment::deactivate(&mut transaction, triple)
         .await
         .context("deactivate the registry.project_env row")?;
@@ -546,8 +557,8 @@ async fn deactivate_registry_row(
     Ok(vec![format!("deactivated the project in env {triple}")])
 }
 
-async fn reserve(
-    system: &PgLifecycleLock,
+pub(crate) async fn reserve(
+    system: &LifecycleLock,
     projects: &[EnvDocument],
     disposable: Option<bool>,
 ) -> anyhow::Result<Vec<InstanceSuffix>> {
@@ -595,8 +606,8 @@ async fn reserve_project(
     .await
 }
 
-async fn initialize_project(
-    project: &PgLifecycleLock,
+pub(crate) async fn initialize_project(
+    project: &LifecycleLock,
     database: &str,
     unconfigured: bool,
 ) -> anyhow::Result<()> {
@@ -612,8 +623,8 @@ async fn initialize_project(
     Ok(())
 }
 
-async fn save_deployment(
-    system: &PgLifecycleLock,
+pub(crate) async fn save_deployment(
+    system: &LifecycleLock,
     triple: &Triple,
     configuration: &EnvConfiguration,
 ) -> anyhow::Result<()> {
@@ -634,8 +645,8 @@ async fn save_deployment(
     Ok(())
 }
 
-async fn deactivation_inputs(
-    system: &PgLifecycleLock,
+pub(crate) async fn deactivation_inputs(
+    system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<Option<(InstanceSuffix, i32)>> {
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
@@ -689,7 +700,7 @@ pub(crate) async fn drop_capture(
     Ok(())
 }
 
-async fn disable_connection_principals(project: &PgLifecycleLock) -> anyhow::Result<()> {
+pub(crate) async fn disable_connection_principals(project: &LifecycleLock) -> anyhow::Result<()> {
     let mut project = project.client().await;
     let mut transaction = project.begin().await?;
     wamn_postgres::bind_platform_principal(
@@ -704,7 +715,7 @@ async fn disable_connection_principals(project: &PgLifecycleLock) -> anyhow::Res
     Ok(())
 }
 
-async fn connect_for_delete(
+pub(crate) async fn connect_for_delete(
     connection: impl Future<Output = anyhow::Result<sqlx::PgConnection>>,
     data: bool,
 ) -> anyhow::Result<sqlx::PgConnection> {
@@ -726,10 +737,11 @@ pub(crate) fn database_unreachable(error: &anyhow::Error) -> bool {
 }
 
 /// Whether the project has any capture gap that still needs resynchronization.
-async fn capture_gap_open(
-    client: &mut sqlx::PgConnection,
+pub(crate) async fn capture_gap_open(
+    system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<bool> {
+    let mut client = system.client().await;
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM registry.capture_gap g
          JOIN registry.project_env p USING (org, env, project)
@@ -738,12 +750,12 @@ async fn capture_gap_open(
     .bind(triple.org.as_str())
     .bind(triple.project.as_str())
     .bind(triple.env.as_str())
-    .fetch_one(client)
+    .fetch_one(&mut *client)
     .await?)
 }
 
-async fn capture_registration(
-    system: &PgLifecycleLock,
+pub(crate) async fn capture_registration(
+    system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<DateTime<Utc>> {
     sqlx::query_scalar(select_event_reader_origin_sql())
@@ -835,8 +847,8 @@ pub(crate) async fn repair_capture(
 
     Ok(end_lsn)
 }
-async fn record_capture_gap(
-    system: &PgLifecycleLock,
+pub(crate) async fn record_capture_gap(
+    system: &LifecycleLock,
     gap: &PendingCaptureGap<'_>,
 ) -> anyhow::Result<DateTime<Utc>> {
     let triple = gap.triple;
@@ -864,12 +876,13 @@ async fn record_capture_gap(
 }
 
 /// Close the newest gap, retaining its original resynchronization time on retry.
-async fn close_capture_gap(
+pub(crate) async fn close_capture_gap(
+    system: &LifecycleLock,
     triple: &Triple,
-    system: &mut Client,
 ) -> anyhow::Result<ClosedCaptureGap> {
+    let mut system = system.client().await;
     let env = &triple.env;
-    let mut transaction = capture_transaction(system).await?;
+    let mut transaction = capture_transaction(&mut system).await?;
     let newest = sqlx::query(sqlx::AssertSqlSafe(
         (lock_newest_capture_gap_sql()).to_string(),
     ))
@@ -921,8 +934,8 @@ async fn capture_transaction(
     Ok(transaction)
 }
 
-async fn env_target(
-    system: &PgLifecycleLock,
+pub(crate) async fn env_target(
+    system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<Option<Option<String>>> {
     Ok(sqlx::query_scalar::<_, Option<String>>(
@@ -934,8 +947,8 @@ async fn env_target(
     .await?)
 }
 
-async fn connection_binding(
-    project: &PgLifecycleLock,
+pub(crate) async fn connection_binding(
+    project: &LifecycleLock,
     name: &str,
 ) -> anyhow::Result<Option<ConnectionBinding>> {
     let connection=sqlx::query("SELECT c.id::text,c.integration_type,g.parameters,c.target_id::text,c.authority FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.name=$1 AND c.active")
@@ -953,8 +966,8 @@ async fn connection_binding(
         .transpose()
 }
 
-async fn integration_binding(
-    system: &PgLifecycleLock,
+pub(crate) async fn integration_binding(
+    system: &LifecycleLock,
     triple: &Triple,
     target: &str,
     version: i32,
@@ -994,34 +1007,6 @@ async fn integration_binding(
     .transpose()
 }
 
-pub(crate) async fn lock_env(
-    connection: DatabaseConnection<'_>,
-    org: &OrgId,
-    env: &EnvName,
-) -> anyhow::Result<LifecycleLock> {
-    let lock = match connection {
-        DatabaseConnection::Direct(input) => {
-            PgLifecycleLock::acquire_env(connect(input).await?, org, env).await?
-        }
-        DatabaseConnection::EnvPhase(input) => {
-            PgLifecycleLock::under_companion_lock(connect(input).await?)
-        }
-        DatabaseConnection::Wait { input, database } => {
-            let client = crate::platform_database::wait_project_connection(input, database).await?;
-            PgLifecycleLock::acquire_env(client, org, env).await?
-        }
-        DatabaseConnection::Delete { input, data } => {
-            let client = connect_for_delete(connect_project(input), data).await?;
-            PgLifecycleLock::acquire_env(client, org, env).await?
-        }
-    };
-    let lost = lock.loss_signal();
-    Ok(LifecycleLock {
-        session: PostgresSession(lock),
-        lost,
-    })
-}
-
 pub(crate) async fn read_env_configuration(
     input: &str,
     triple: &Triple,
@@ -1039,7 +1024,7 @@ pub(crate) async fn unfinished_in_database(
     unfinished(&mut connection, env, app).await
 }
 
-pub(crate) async fn installed_packages(
+pub(crate) async fn installed_packages_in_database(
     input: &str,
 ) -> anyhow::Result<Vec<(PackageName, Option<Digest>)>> {
     Ok(crate::package_catalog::installed_package_artifacts(&mut connect(input).await?).await?)
@@ -1049,214 +1034,81 @@ pub(crate) async fn package_migrations(input: &str) -> anyhow::Result<Client> {
     connect_project(input).await
 }
 
-#[derive(Debug)]
-pub(crate) struct PostgresSession(PgLifecycleLock);
+pub(crate) async fn connection(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<ConnectionConfig> {
+    crate::platform_database::connection(&mut *system.client().await, triple).await
+}
 
-impl PostgresSession {
-    pub(crate) async fn release(self) {
-        self.0.release().await;
-    }
+pub(crate) async fn read_locked_configuration(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<Option<EnvConfiguration>> {
+    Ok(read_configuration(&mut *system.client().await, triple).await?)
+}
 
-    pub(crate) async fn reserve(
-        &self,
-        projects: &[EnvDocument],
-        disposable: Option<bool>,
-    ) -> anyhow::Result<Vec<InstanceSuffix>> {
-        reserve(&self.0, projects, disposable).await
-    }
+pub(crate) async fn fill(
+    system: &LifecycleLock,
+    owner: &str,
+    triple: &Triple,
+    issuer: &str,
+) -> anyhow::Result<()> {
+    let mut project = connect(owner).await?;
+    crate::env_fill::fill(
+        &mut *system.client().await,
+        &mut project,
+        issuer,
+        wamn_authentication::administration::AppTarget {
+            org: &triple.org,
+            project: &triple.project,
+            env: &triple.env,
+        },
+    )
+    .await
+}
 
-    pub(crate) async fn project_count(&self, org: &OrgId, env: &EnvName) -> anyhow::Result<u32> {
-        project_count(&mut *self.0.client().await, org, env).await
-    }
+pub(crate) async fn capture_instance(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<InstanceSuffix> {
+    crate::env_registry::read_project_env_instance(&mut *system.client().await, triple).await
+}
 
-    pub(crate) async fn host_projects(
-        &self,
-        org: &OrgId,
-        env: &EnvName,
-        reserved: &[&str],
-        excluded: Option<&ProjectId>,
-        drain: Option<i32>,
-    ) -> anyhow::Result<(Vec<ProjectId>, i32)> {
-        host_projects(&self.0, org, env, reserved, excluded, drain).await
-    }
+pub(crate) async fn instance(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<InstanceSuffix> {
+    crate::registry::deployment::instance_suffix(&mut *system.client().await, triple)
+        .await?
+        .context("project deployment instance is absent")
+}
 
-    pub(crate) async fn connection(&self, triple: &Triple) -> anyhow::Result<ConnectionConfig> {
-        crate::platform_database::connection(&mut *self.0.client().await, triple).await
-    }
+pub(crate) async fn disposable(system: &LifecycleLock, triple: &Triple) -> anyhow::Result<bool> {
+    Ok(crate::registry::deployment::disposable(&mut *system.client().await, triple).await?)
+}
 
-    pub(crate) async fn read_configuration(
-        &self,
-        triple: &Triple,
-    ) -> anyhow::Result<Option<EnvConfiguration>> {
-        Ok(read_configuration(&mut *self.0.client().await, triple).await?)
-    }
+pub(crate) async fn grant_workload(
+    project: &LifecycleLock,
+    connections: &[(WorkloadRoleFamily, ConnectionConfig)],
+) -> anyhow::Result<()> {
+    crate::project_setup::grant(&mut *project.client().await, connections).await
+}
 
-    pub(crate) async fn fill(
-        &self,
-        owner: &str,
-        triple: &Triple,
-        issuer: &str,
-    ) -> anyhow::Result<()> {
-        let mut project = connect(owner).await?;
-        crate::env_fill::fill(
-            &mut *self.0.client().await,
-            &mut project,
-            issuer,
-            wamn_authentication::administration::AppTarget {
-                org: &triple.org,
-                project: &triple.project,
-                env: &triple.env,
-            },
-        )
-        .await
-    }
+pub(crate) async fn unfinished_runs(
+    project: &LifecycleLock,
+    env: &EnvName,
+    app: Option<&AppName>,
+) -> anyhow::Result<Vec<UnfinishedRun>> {
+    unfinished(&mut *project.client().await, env, app).await
+}
 
-    pub(crate) async fn save_deployment(
-        &self,
-        triple: &Triple,
-        configuration: &EnvConfiguration,
-    ) -> anyhow::Result<()> {
-        save_deployment(&self.0, triple, configuration).await
-    }
+pub(crate) async fn installed_packages(
+    project: &LifecycleLock,
+) -> anyhow::Result<Vec<(PackageName, Option<Digest>)>> {
+    Ok(crate::package_catalog::installed_package_artifacts(&mut *project.client().await).await?)
+}
 
-    pub(crate) async fn app_names(&self, triple: &Triple) -> anyhow::Result<BTreeSet<AppName>> {
-        app_names(&self.0, triple).await
-    }
-
-    pub(crate) async fn capture_instance(&self, triple: &Triple) -> anyhow::Result<InstanceSuffix> {
-        crate::env_registry::read_project_env_instance(&mut *self.0.client().await, triple).await
-    }
-
-    pub(crate) async fn instance(&self, triple: &Triple) -> anyhow::Result<InstanceSuffix> {
-        crate::registry::deployment::instance_suffix(&mut *self.0.client().await, triple)
-            .await?
-            .context("project deployment instance is absent")
-    }
-
-    pub(crate) async fn disposable(&self, triple: &Triple) -> anyhow::Result<bool> {
-        Ok(crate::registry::deployment::disposable(&mut *self.0.client().await, triple).await?)
-    }
-
-    pub(crate) async fn deactivation_inputs(
-        &self,
-        triple: &Triple,
-    ) -> anyhow::Result<Option<(InstanceSuffix, i32)>> {
-        deactivation_inputs(&self.0, triple).await
-    }
-
-    pub(crate) async fn deactivate_row(&self, triple: &Triple) -> anyhow::Result<Vec<String>> {
-        deactivate_registry_row(&mut *self.0.client().await, triple).await
-    }
-
-    pub(crate) async fn reset(
-        &self,
-        owner: &str,
-        migration: &str,
-        triple: &Triple,
-    ) -> anyhow::Result<()> {
-        reset_database(&self.0, owner, migration, triple).await
-    }
-
-    pub(crate) async fn initialize_project(
-        &self,
-        database: &str,
-        unconfigured: bool,
-    ) -> anyhow::Result<()> {
-        initialize_project(&self.0, database, unconfigured).await
-    }
-
-    pub(crate) async fn grant_workload(
-        &self,
-        connections: &[(WorkloadRoleFamily, ConnectionConfig)],
-    ) -> anyhow::Result<()> {
-        crate::project_setup::grant(&mut *self.0.client().await, connections).await
-    }
-
-    pub(crate) async fn unfinished(
-        &self,
-        env: &EnvName,
-        app: Option<&AppName>,
-    ) -> anyhow::Result<Vec<UnfinishedRun>> {
-        unfinished(&mut *self.0.client().await, env, app).await
-    }
-
-    pub(crate) async fn installed_packages(
-        &self,
-    ) -> anyhow::Result<Vec<(PackageName, Option<Digest>)>> {
-        Ok(
-            crate::package_catalog::installed_package_artifacts(&mut *self.0.client().await)
-                .await?,
-        )
-    }
-
-    pub(crate) async fn disable_connection_principals(&self) -> anyhow::Result<()> {
-        disable_connection_principals(&self.0).await
-    }
-
-    pub(crate) async fn platform_domain(&self) -> anyhow::Result<PlatformDomain> {
-        Ok(
-            wamn_identity::identity::app::service::platform_domain(&mut *self.0.client().await)
-                .await?,
-        )
-    }
-
-    pub(crate) async fn check_workflows(&self, app: &AppConfig) -> anyhow::Result<()> {
-        check_workflows(&mut *self.0.client().await, app).await
-    }
-
-    pub(crate) async fn create_number_sequences(
-        &self,
-        sequences: &[SequenceDefault],
-    ) -> anyhow::Result<()> {
-        create_number_sequences(&mut *self.0.client().await, sequences).await
-    }
-
-    pub(crate) async fn env_target(
-        &self,
-        triple: &Triple,
-    ) -> anyhow::Result<Option<Option<String>>> {
-        env_target(&self.0, triple).await
-    }
-
-    pub(crate) async fn connection_binding(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<Option<ConnectionBinding>> {
-        connection_binding(&self.0, name).await
-    }
-
-    pub(crate) async fn integration_binding(
-        &self,
-        triple: &Triple,
-        target: &str,
-        version: i32,
-        connection: &ConnectionBinding,
-    ) -> anyhow::Result<Option<IntegrationBinding>> {
-        integration_binding(&self.0, triple, target, version, connection).await
-    }
-
-    pub(crate) async fn has_capture_gap(&self, triple: &Triple) -> anyhow::Result<bool> {
-        capture_gap_open(&mut *self.0.client().await, triple).await
-    }
-
-    pub(crate) async fn capture_registration(
-        &self,
-        triple: &Triple,
-    ) -> anyhow::Result<DateTime<Utc>> {
-        capture_registration(&self.0, triple).await
-    }
-
-    pub(crate) async fn record_capture_gap(
-        &self,
-        gap: &PendingCaptureGap<'_>,
-    ) -> anyhow::Result<DateTime<Utc>> {
-        record_capture_gap(&self.0, gap).await
-    }
-
-    pub(crate) async fn close_capture_gap(
-        &self,
-        triple: &Triple,
-    ) -> anyhow::Result<ClosedCaptureGap> {
-        close_capture_gap(triple, &mut *self.0.client().await).await
-    }
+pub(crate) async fn platform_domain(system: &LifecycleLock) -> anyhow::Result<PlatformDomain> {
+    Ok(wamn_identity::identity::app::service::platform_domain(&mut *system.client().await).await?)
 }

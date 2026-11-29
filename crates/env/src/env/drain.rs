@@ -1,6 +1,8 @@
 //! Protect unfinished runs during application lifecycle changes.
 
 use super::Platform;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use wamn_registry::AppName;
 use wamn_registry::EnvName;
 
@@ -23,12 +25,12 @@ pub(super) fn describe(unfinished: &[UnfinishedRun]) -> String {
 /// Uninstall an application's release, and refuse while the application has unfinished runs.
 pub(super) async fn stop(
     platform: &Platform,
-    project: &crate::env_sql_effects::PostgresSession,
+    project: &LifecycleLock,
     env: &EnvName,
     app: &AppName,
     release: &str,
 ) -> anyhow::Result<()> {
-    let unfinished = project.unfinished(env, Some(app)).await?;
+    let unfinished = env_sql_effects::unfinished_runs(project, env, Some(app)).await?;
     anyhow::ensure!(unfinished.is_empty(), "{}", describe(&unfinished));
     platform.cluster.uninstall(release).await
 }

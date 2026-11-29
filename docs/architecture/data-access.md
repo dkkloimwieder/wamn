@@ -1067,7 +1067,7 @@ These system database paths pin a backend across statements or transactions.
 
 | File and symbol | Session state |
 | --- | --- |
-| `crates/env/src/registry/lifecycle_lock.rs` — `LifecycleLock::acquire_env`, `start` | Session advisory lock and `idle_session_timeout` across worker lifecycle operations. The worker opens this connection in `crates/env/src/env_sql_effects.rs::lock_env`. |
+| `crates/env/src/registry/lifecycle_lock.rs` | The worker calls `LifecycleLock::open`. The session uses an advisory lock and `idle_session_timeout` during lifecycle operations. |
 | `crates/platform-install/src/platform_database.rs` — `lock_org_login` | The org SQL Job holds a session advisory lock across role changes and Secret writes in `provision_org::provision`. |
 | `crates/identity/src/identity/session_keys.rs` — `rotate_session_keys` | Direct maintenance session serializes scheduled signing-key rotation with a session advisory lock. |
 | `crates/identity/src/identity/nats_store.rs` — `ensure_env` | E5.7 uses the pinned workload connection for the per-env account advisory lock, including publication after commit. |

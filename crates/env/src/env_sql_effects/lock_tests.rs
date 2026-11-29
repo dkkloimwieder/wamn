@@ -9,7 +9,8 @@ use tokio::{
 };
 use wamn_registry::Triple;
 
-use super::{DatabaseConnection, lock_env};
+use crate::env::database::DatabaseConnection;
+use crate::registry::lifecycle_lock::LifecycleLock;
 
 #[tokio::test]
 #[ignore = "requires: docker"]
@@ -25,26 +26,26 @@ async fn a_second_verb_refuses_until_the_holder_is_gone() {
         "wms".parse().unwrap(),
     );
 
-    let held = lock_env(DatabaseConnection::Direct(url), &prod.org, &prod.env)
+    let held = LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &prod.env)
         .await
         .unwrap();
     assert!(
         timeout(
             Duration::from_secs(7),
-            lock_env(DatabaseConnection::Direct(url), &prod.org, &prod.env),
+            LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &prod.env),
         )
         .await
         .unwrap()
         .is_err()
     );
     let dev = "dev".parse().unwrap();
-    let other = lock_env(DatabaseConnection::Direct(url), &prod.org, &dev)
+    let other = LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &dev)
         .await
         .unwrap();
     other.release().await;
 
     held.release().await;
-    lock_env(DatabaseConnection::Direct(url), &prod.org, &prod.env)
+    LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &prod.env)
         .await
         .unwrap()
         .release()
@@ -90,7 +91,7 @@ async fn abandoned_sessions_expire_even_when_a_proxy_keeps_the_socket_open() {
         std::future::pending::<()>().await;
         drop(server);
     });
-    let held = lock_env(
+    let held = LifecycleLock::open(
         DatabaseConnection::Direct(proxy_url.as_str()),
         &triple.org,
         &triple.env,
@@ -98,7 +99,7 @@ async fn abandoned_sessions_expire_even_when_a_proxy_keeps_the_socket_open() {
     .await
     .unwrap();
     let pid: i32 = sqlx::query("SELECT pg_backend_pid()")
-        .fetch_one(&mut *held.session.0.client().await)
+        .fetch_one(&mut *held.client().await)
         .await
         .unwrap()
         .get(0);
@@ -111,7 +112,7 @@ async fn abandoned_sessions_expire_even_when_a_proxy_keeps_the_socket_open() {
 
     let recovered = timeout(
         Duration::from_secs(7),
-        lock_env(
+        LifecycleLock::open(
             DatabaseConnection::Direct(database.as_str()),
             &triple.org,
             &triple.env,
@@ -143,14 +144,14 @@ async fn lock_loss_cancels_the_protected_operation() -> anyhow::Result<()> {
         "wms".parse().unwrap(),
     );
     let mut observer = wamn_postgres::connect(database.as_str()).await?;
-    let lock = lock_env(
+    let lock = LifecycleLock::open(
         DatabaseConnection::Direct(database.as_str()),
         &triple.org,
         &triple.env,
     )
     .await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *lock.session.0.client().await)
+        .fetch_one(&mut *lock.client().await)
         .await?;
     sqlx::query("SELECT pg_terminate_backend($1)")
         .bind(pid)
@@ -163,7 +164,7 @@ async fn lock_loss_cancels_the_protected_operation() -> anyhow::Result<()> {
     .await?;
     assert!(result.is_err());
     lock.release().await;
-    lock_env(
+    LifecycleLock::open(
         DatabaseConnection::Direct(database.as_str()),
         &triple.org,
         &triple.env,

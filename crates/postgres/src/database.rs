@@ -66,7 +66,7 @@ pub fn configuration(
         },
         server_ca: SecretRef {
             namespace: namespace.into(),
-            name: format!("{cluster}-ca"),
+            name: wamn_registry::name::project_server_ca(cluster),
         },
     }
 }

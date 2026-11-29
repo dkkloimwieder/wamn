@@ -37,7 +37,7 @@ pub fn set_operation_values<'a>(
         APPLY_SECRET.into(),
         name::project_login_certificate(database, wamn_role::MIGRATION_ROLE),
         name::project_login_certificate(database, wamn_role::CDC_LOGIN),
-        format!("{cluster}-ca"),
+        name::project_server_ca(cluster),
     ];
     values["operations"] = json!({
         "name":name,"cluster":cluster,

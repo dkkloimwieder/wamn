@@ -42,18 +42,6 @@ pub fn close_capture_gap_sql() -> &'static str {
      RETURNING resync_at"
 }
 
-/// Registry statement used by [`crate::env_org::set_env_status`].
-pub const IDENTITY_PLATFORM_SRC_ORG_ENV_STATUS_SQL: &str = "UPDATE registry.env SET active = $4 \
-    WHERE org = $1 AND env = ANY($3) AND EXISTS (SELECT FROM registry.project_env p WHERE p.org=$1 AND p.env=registry.env.env AND p.project=$2 AND p.active)";
-
-/// Registry statement used by [`crate::env_org::org_project_envs`].
-pub const IDENTITY_PLATFORM_SRC_ORG_ORG_PROJECT_ENVS_SQL: &str = "SELECT project, env FROM registry.project_env \
-    WHERE org = $1 AND active AND ($2::text IS NULL OR project = $2) ORDER BY project, env";
-
-/// Registry statement used by [`crate::env_org::create_project`].
-pub const IDENTITY_PLATFORM_SRC_ORG_CREATE_PROJECT_SQL: &str =
-    "INSERT INTO registry.project (org, id) VALUES ($1, $2) ON CONFLICT (org, id) DO NOTHING";
-
 /// Read the instance suffix and drain bound before project deactivation.
 pub const PROJECT_ENV_DEACTIVATE_INPUTS: &str = "SELECT instance_suffix, drain_bound_seconds FROM registry.project_env p JOIN registry.env USING (org,env) \
               WHERE org = $1 AND project = $2 AND env = $3 AND p.active";
