@@ -53,7 +53,7 @@ pub fn signing_times(
     Ok((signing_at, expires_at))
 }
 
-/// Check claim fields before opening the signing key.
+/// Check claim fields before signing.
 pub fn validate_claims(claims: &AccessTokenClaims) -> Result<(), IdentityError> {
     if claims.iss.trim().is_empty()
         || claims.aud.is_empty()

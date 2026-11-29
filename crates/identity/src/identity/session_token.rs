@@ -4,7 +4,7 @@ use crate::session_token::{IssuedSessionToken, sign_session_token, validate_clai
 use wamn_authentication::identity_error::IdentityError;
 use wamn_identity_protocol::records::AccessTokenClaims;
 
-use super::session_keys::sign_message;
+use super::session_keys::{ActiveSessionKey, sign_message};
 
 /// Sign within the caller's login transaction and optional absolute deadline.
 ///
@@ -15,11 +15,11 @@ pub async fn sign_session_token_in_transaction(
     claims: AccessTokenClaims,
     validation_started_at: i64,
     absolute_expiry: Option<i64>,
-    envelope: &wamn_envelope::encryption::Envelope,
+    signing_key: &ActiveSessionKey,
 ) -> Result<IssuedSessionToken, IdentityError> {
     validate_claims(&claims)?;
     let issuer = claims.iss.clone();
-    sign_message(transaction, &issuer, envelope, |kid, key| {
+    sign_message(transaction, &issuer, signing_key, |kid, key| {
         sign_session_token(claims, validation_started_at, absolute_expiry, kid, key)
     })
     .await

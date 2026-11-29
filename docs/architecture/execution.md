@@ -1096,8 +1096,13 @@ Private signing keys are encrypted by `wamn-envelope` with the same provider and
 The identity settings file selects the provider. The local provider reads its wrapping key from `/etc/wamn/oauth/key`.
 `identity.session_key.private_key_envelope` stores the packed JSON envelope as bytes: ciphertext, nonce, wrapped key and key id.
 The encryption uses the JSON context `["session-key", issuer, public key]`, with the public key as an array of byte values.
+Identity encrypts a new key before its transaction begins.
 PostgreSQL assigns the key ID after encryption.
-Retirement erases that whole column. Identity decrypts the active key under the existing shared issuer lock for each signature.
+Retirement erases that whole column.
+Identity reads and decrypts the active key before the login or renewal transaction. Logout requests skip this step.
+Inside the transaction, identity holds a shared issuer lock through commit.
+Identity signs only if the same key is still active and has no signing cutoff.
+If the exchange reaches signing and any of these steps fails, identity answers that signing is unavailable.
 The public endpoint exposes only public key material.
 The identity service runs signing key rotation on a persisted schedule.
 `keyRotationSeconds` in the identity chart sets the interval. Its configured value is 2,592,000 seconds, or 30 days.

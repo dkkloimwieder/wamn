@@ -9,7 +9,10 @@ use wamn_identity_protocol::{PrincipalId, records::AccessTokenClaims};
 use crate::authentication_event::{Event, Outcome, commit_success};
 use crate::control_admission::org_audience_org;
 use crate::identity::{
-    issuer::Issuer, password_login, session_token::sign_session_token_in_transaction,
+    issuer::Issuer,
+    password_login,
+    session_keys::{ActiveSessionKey, read_active_session_key},
+    session_token::sign_session_token_in_transaction,
 };
 use crate::password::{Password, PasswordError, PasswordWork};
 use crate::password_login::Renewal;
@@ -56,6 +59,7 @@ pub async fn login(
     password: Password,
     mut event: Option<&mut Event>,
 ) -> Result<Session, ExchangeFailure> {
+    let signing_key = read_active_session_key(store.0, exchange.issuer, exchange.envelope).await;
     let (mut tx, principal) = store
         .begin_login(work, email, password, event.as_deref_mut())
         .await?
@@ -72,7 +76,7 @@ pub async fn login(
     .await
     .map_err(|_| ExchangeFailure::Unavailable)?
     .ok_or(ExchangeFailure::Unauthorized)?;
-    finish_session(tx, &principal, exchange, renewal, event).await
+    finish_session(tx, &principal, exchange, renewal, signing_key, event).await
 }
 
 /// The operation presented with a renewal credential.
@@ -94,6 +98,11 @@ pub async fn renewal(
     let absent = || match action {
         RenewalAction::Logout => Ok(None),
         RenewalAction::Renew | RenewalAction::LogoutAll => Err(ExchangeFailure::Unauthorized),
+    };
+    let signing_key = if matches!(action, RenewalAction::Renew) {
+        Some(read_active_session_key(store.0, exchange.issuer, exchange.envelope).await)
+    } else {
+        None
     };
     let Some((mut tx, actor)) = store
         .begin_renewal(exchange.issuer, exchange.audience, secret, event)
@@ -139,9 +148,16 @@ pub async fn renewal(
                     return Err(ExchangeFailure::Unauthorized);
                 }
             };
-            return finish_session(tx, &principal, exchange, renewal, Some(event))
-                .await
-                .map(Some);
+            return finish_session(
+                tx,
+                &principal,
+                exchange,
+                renewal,
+                signing_key.expect("renewal reads the signing key before opening the transaction"),
+                Some(event),
+            )
+            .await
+            .map(Some);
         }
         RenewalAction::Logout => {
             password_login::revoke_login(&mut tx, exchange.issuer, exchange.audience, secret).await
@@ -164,6 +180,7 @@ async fn finish_session(
     principal: &AuthenticatedPrincipal,
     exchange: Exchange<'_>,
     renewal: Renewal,
+    signing_key: Result<ActiveSessionKey, IdentityError>,
     mut event: Option<&mut Event>,
 ) -> Result<Session, ExchangeFailure> {
     let Some(org) = org_audience_org(exchange.audience) else {
@@ -195,14 +212,20 @@ async fn finish_session(
         jti: hex::encode(random),
         client_id: "wamn-web".into(),
     };
-    let token = sign_session_token_in_transaction(
-        &mut tx,
-        claims,
-        exchange.started_at,
-        Some(renewal.login.expires_at),
-        exchange.envelope,
-    )
-    .await
+    // Earlier refusals keep their own outcomes even when the signing key is unavailable.
+    let token = match signing_key {
+        Ok(key) => {
+            sign_session_token_in_transaction(
+                &mut tx,
+                claims,
+                exchange.started_at,
+                Some(renewal.login.expires_at),
+                &key,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
     .map_err(|_| {
         if let Some(event) = &mut event {
             event.outcome = Some(Outcome::SigningFailed);

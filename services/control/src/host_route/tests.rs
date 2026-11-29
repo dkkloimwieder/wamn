@@ -16,7 +16,9 @@ use wamn_authentication::access_token::{
     AccessTokenError, AccessTokenVerifier, FetchedKeys, KeySource,
 };
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
-use wamn_identity::identity::session_keys::{initialize_session_key, session_jwks};
+use wamn_identity::identity::session_keys::{
+    initialize_session_key, read_active_session_key, session_jwks,
+};
 use wamn_identity::identity::session_token::sign_session_token_in_transaction;
 use wamn_identity_protocol::{PrincipalId, records::AccessTokenClaims};
 use wamn_registry::{OrgId, Triple};
@@ -812,6 +814,7 @@ async fn control_sessions(
     )?;
     let mut tokens = Vec::with_capacity(principals.len());
     for principal in principals {
+        let signing_key = read_active_session_key(admin, ISSUER, &envelope).await?;
         let mut transaction = admin.begin().await?;
         let signed = sign_session_token_in_transaction(
             &mut transaction,
@@ -829,7 +832,7 @@ async fn control_sessions(
                 .as_secs()
                 .try_into()?,
             None,
-            &envelope,
+            &signing_key,
         )
         .await?;
         transaction.commit().await?;

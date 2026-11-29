@@ -5,15 +5,16 @@
 //! take its exclusive lock. A committed flip is therefore a signing-cutoff
 //! barrier, not an estimate of the last signature. Retirement retains public
 //! evidence for the approved 930 seconds without per-token writes.
+//! Identity encrypts new keys and decrypts the signing key before a transaction begins.
 
 use ring::{
     rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
+    signature::{Ed25519KeyPair, KeyPair},
 };
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
 
-use wamn_envelope::encryption::{Encrypted, Envelope};
+use wamn_envelope::encryption::{Encrypted, Envelope, Plaintext};
 
 use wamn_identity_protocol::keys::{PublicSessionKey, SessionJwks, decode_public_key};
 
@@ -37,22 +38,25 @@ pub async fn initialize_session_key(
     envelope: &Envelope,
 ) -> Result<(), IdentityError> {
     validate_issuer(issuer)?;
+    if session_signing_state_exists(client, issuer).await? {
+        return Ok(());
+    }
+    let (public_key, encrypted_private_key) = generate_session_key(issuer, envelope).await?;
     let mut transaction = client.begin().await.map_err(key_database_error)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(issuer)
         .execute(&mut *transaction)
         .await
         .map_err(key_database_error)?;
-    let initialized: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM identity.session_signing_state WHERE issuer = $1)",
-    )
-    .bind(issuer)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(key_database_error)?;
-    if !initialized {
+    if !session_signing_state_exists(&mut transaction, issuer).await? {
         bind_identity_service(&mut transaction).await?;
-        let kid = insert_session_key(&mut transaction, issuer, envelope).await?;
+        let kid = insert_session_key(
+            &mut transaction,
+            issuer,
+            public_key.as_ref(),
+            &encrypted_private_key,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO identity.session_signing_state (issuer, active_kid) VALUES ($1, $2::text::uuid)",
         )
@@ -63,6 +67,19 @@ pub async fn initialize_session_key(
         .map_err(key_database_error)?;
     }
     transaction.commit().await.map_err(key_database_error)
+}
+
+async fn session_signing_state_exists(
+    client: &mut Client,
+    issuer: &str,
+) -> Result<bool, IdentityError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM identity.session_signing_state WHERE issuer = $1)",
+    )
+    .bind(issuer)
+    .fetch_one(client)
+    .await
+    .map_err(key_database_error)
 }
 
 /// Check whether the issuer has an active signing generation.
@@ -81,26 +98,34 @@ pub async fn active_session_key_exists(
     .map_err(key_database_error)
 }
 
-async fn insert_session_key(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+async fn generate_session_key(
     issuer: &str,
     envelope: &Envelope,
-) -> Result<String, IdentityError> {
+) -> Result<(<Ed25519KeyPair as KeyPair>::PublicKey, Vec<u8>), IdentityError> {
     let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| {
         IdentityError::new(IdentityErrorType::Entropy, "generate session signing key")
     })?;
     let pair = Ed25519KeyPair::from_pkcs8(document.as_ref()).map_err(|_| corrupt_key())?;
-    let public_key = pair.public_key().as_ref();
-    let context = session_key_context(issuer, public_key);
+    let public_key = *pair.public_key();
+    let context = session_key_context(issuer, public_key.as_ref());
     let encrypted = envelope.encrypt(document.as_ref(), &context).await?;
     let packed = serde_json::to_vec(&encrypted).map_err(|_| corrupt_key())?;
+    Ok((public_key, packed))
+}
+
+async fn insert_session_key(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    issuer: &str,
+    public_key: &[u8],
+    encrypted_private_key: &[u8],
+) -> Result<String, IdentityError> {
     sqlx::query_scalar(
         "INSERT INTO identity.session_key (issuer, public_key, private_key_envelope) \
          VALUES ($1, $2, $3) RETURNING kid::text",
     )
     .bind(issuer)
     .bind(public_key)
-    .bind(packed)
+    .bind(encrypted_private_key)
     .fetch_one(&mut **transaction)
     .await
     .map_err(key_database_error)
@@ -108,6 +133,43 @@ async fn insert_session_key(
 
 fn session_key_context(issuer: &str, public_key: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&("session-key", issuer, public_key)).expect("serialize session key context")
+}
+
+/// A decrypted key that signing must match to the issuer's current key.
+#[derive(Debug)]
+pub struct ActiveSessionKey {
+    kid: String,
+    document: Plaintext,
+}
+
+/// Read and decrypt the active signing key before opening a transaction.
+///
+/// # Errors
+///
+/// Returns an error if the issuer has no active key or identity cannot read or decrypt it.
+pub async fn read_active_session_key(
+    client: &mut Client,
+    issuer: &str,
+    envelope: &Envelope,
+) -> Result<ActiveSessionKey, IdentityError> {
+    let row = sqlx::query(
+        "SELECT k.kid::text, k.private_key_envelope, k.public_key \
+         FROM identity.session_signing_state s \
+         JOIN identity.session_key k ON k.issuer = s.issuer AND k.kid = s.active_kid \
+         WHERE s.issuer = $1 AND k.signing_cutoff IS NULL",
+    )
+    .bind(issuer)
+    .fetch_optional(client)
+    .await
+    .map_err(key_database_error)?
+    .ok_or_else(|| invalid("issuer has no active session signing key"))?;
+    let kid = row.get(0);
+    let packed: Option<&[u8]> = row.get(1);
+    let encrypted: Encrypted =
+        serde_json::from_slice(packed.ok_or_else(corrupt_key)?).map_err(|_| corrupt_key())?;
+    let context = session_key_context(issuer, row.get(2));
+    let document = envelope.decrypt(&encrypted, &context).await?;
+    Ok(ActiveSessionKey { kid, document })
 }
 
 async fn activate_session_key_if_current(
@@ -188,9 +250,10 @@ pub async fn rotate_session_keys(
                     activate_session_key_if_current(client, issuer, &kid, &expected).await?;
                 }
             } else {
+                let (public_key, encrypted_private_key) = generate_session_key(issuer, envelope).await?;
                 let mut transaction = client.begin().await.map_err(key_database_error)?;
                 bind_identity_service(&mut transaction).await?;
-                insert_session_key(&mut transaction, issuer, envelope).await?;
+                insert_session_key(&mut transaction, issuer, public_key.as_ref(), &encrypted_private_key).await?;
                 transaction.commit().await.map_err(key_database_error)?;
             }
         }
@@ -297,7 +360,7 @@ pub async fn retire_session_keys(client: &mut Client, issuer: &str) -> Result<u6
 pub(super) async fn sign_message<T>(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     issuer: &str,
-    envelope: &Envelope,
+    signing_key: &ActiveSessionKey,
     message: impl FnOnce(&str, &jsonwebtoken::EncodingKey) -> Result<T, IdentityError>,
 ) -> Result<T, IdentityError> {
     let row = sqlx::query(
@@ -310,25 +373,20 @@ pub(super) async fn sign_message<T>(
     let kid = row
         .and_then(|row| row.get::<Option<String>, _>(0))
         .ok_or_else(|| invalid("issuer has no active session signing key"))?;
-    let token = {
-        let row = sqlx::query(
-            "SELECT private_key_envelope, public_key FROM identity.session_key \
-             WHERE issuer = $1 AND kid::text = $2 AND signing_cutoff IS NULL",
-        )
-        .bind(issuer)
-        .bind(&kid)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(key_database_error)?;
-        let packed: Option<&[u8]> = row.get(0);
-        let encrypted: Encrypted =
-            serde_json::from_slice(packed.ok_or_else(corrupt_key)?).map_err(|_| corrupt_key())?;
-        let context = session_key_context(issuer, row.get(1));
-        let document = envelope.decrypt(&encrypted, &context).await?;
-        let key = jsonwebtoken::EncodingKey::from_ed_der(document.expose());
-        message(&kid, &key)?
-    };
-    Ok(token)
+    if kid != signing_key.kid {
+        return Err(invalid("active session signing key changed before signing"));
+    }
+    sqlx::query(
+        "SELECT 1 FROM identity.session_key \
+         WHERE issuer = $1 AND kid::text = $2 AND signing_cutoff IS NULL",
+    )
+    .bind(issuer)
+    .bind(&kid)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(key_database_error)?;
+    let key = jsonwebtoken::EncodingKey::from_ed_der(signing_key.document.expose());
+    message(&kid, &key)
 }
 
 /// Bind the identity service as the actor for key changes.
