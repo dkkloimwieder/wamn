@@ -116,7 +116,7 @@ async fn issue_token(
     } else {
         900
     };
-    let token = SecretToken::mint(secret_type(purpose)).map_err(|_| {
+    let token = SecretToken::generate(secret_type(purpose)).map_err(|_| {
         failure(
             PasswordErrorType::Infrastructure,
             "email credential entropy failed",

@@ -1300,6 +1300,7 @@ A turn beyond the budget retains the existing durable lease for recovery.
 SIGTERM and SIGINT share the host cleanup budget. The budget retains the native drain and plugin shutdown allowances.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
+The run store refuses a transition of the old generation with `lease-lost`.
 The [runtime tests](../operations/running-tests.md#host-and-package-runtime) cover the retained host and package paths.
 
 OpenTelemetry records invocation and effect spans, request timing, and delivery outcomes.

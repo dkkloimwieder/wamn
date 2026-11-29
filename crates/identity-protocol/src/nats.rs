@@ -54,7 +54,6 @@ pub enum UserPurpose {
 pub struct SignUser {
     pub org: OrgId,
     pub env: EnvName,
-    #[serde(rename = "kind")]
     pub purpose: UserPurpose,
     pub public_key: String,
 }
@@ -102,7 +101,7 @@ mod tests {
     use super::{SignUser, UserPurpose};
 
     #[test]
-    fn user_signing_preserves_the_wire_field() {
+    fn user_signing_serializes_the_purpose_field() {
         let request = SignUser {
             org: "acme".parse().unwrap(),
             env: "test".parse().unwrap(),
@@ -113,7 +112,7 @@ mod tests {
         };
         let wire = serde_json::to_value(request).unwrap();
         assert_eq!(
-            wire["kind"],
+            wire["purpose"],
             serde_json::json!({"type": "cdc", "project": "inventory"})
         );
         let decoded: SignUser = serde_json::from_value(wire).unwrap();

@@ -358,7 +358,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
             .context("the second request for dev must wait for the first publication")??;
             let committed: i64 = sqlx::query_scalar(
                 "SELECT issued_at FROM identity.nats_key
-                 WHERE issuer = $1 AND kind = 'env' AND org = $2 AND env = $3",
+                 WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3",
             )
             .bind(issuer)
             .bind(org.as_str())

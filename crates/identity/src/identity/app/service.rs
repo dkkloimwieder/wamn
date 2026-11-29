@@ -88,7 +88,7 @@ pub async fn issue(
             "invalid PAT lifetime",
         ));
     }
-    let token = PatToken::mint().map_err(|source| {
+    let token = PatToken::generate().map_err(|source| {
         ServiceError::with_source(ServiceErrorType::Entropy, "mint the project PAT", source)
     })?;
     let (created_at, expires_at) = sqlx::query_as(

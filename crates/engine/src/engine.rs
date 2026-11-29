@@ -53,8 +53,8 @@ pub fn host_memory_budgets(
         .map_err(anyhow::Error::msg)
 }
 
-/// The pool slots one instantiation of `component_bytes` takes: one for each
-/// core module it instantiates, nested components included.
+/// Count the core instances that one instantiation of `component_bytes` uses.
+/// The count includes core instances in nested components.
 pub fn core_instances_of_component(component_bytes: &[u8]) -> anyhow::Result<u32> {
     let mut core_instances = 0_u32;
     for payload in wasmparser::Parser::new(0).parse_all(component_bytes) {
@@ -547,7 +547,7 @@ interface tcp-create-socket {
           (then (return (i32.or (i32.const 0x200) (i32.load8_u (i32.const 20))))))
         (i32.load (i32.const 20))
         local.get $network
-        ;; ipv4(93.184.216.34:443), padded to the ipv6 case's eleven slots
+        ;; ipv4(93.184.216.34:443), padded to the ipv6 case's eleven values
         i32.const 0
         i32.const 443 i32.const 93 i32.const 184 i32.const 216 i32.const 34
         i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0
@@ -774,11 +774,9 @@ interface tcp-create-socket {
         );
     }
 
-    /// The other half of the sizing: slots bound CONCURRENCY, so a one-slot
-    /// engine admits one live instance and refuses the second. Without this the
-    /// slot count could be dropped on the minimum and only the cap would notice.
+    /// An engine with a core instance limit of one refuses a second live instance.
     #[test]
-    fn configured_slots_bound_concurrent_live_instances() {
+    fn configured_core_instance_limit_bounds_concurrency() {
         let budgets = host_memory_budgets(1 << 20, 1).expect("one-slot native budgets");
         let engine =
             build_engine_with_host_memory(&[], budgets, GuestMemoryMode::Count, EgressMode::Count)

@@ -123,9 +123,9 @@ pub(super) async fn platform_key(
     bind_actor(&mut tx).await?;
     let issued_at = sqlx::query_scalar(
         "INSERT INTO identity.nats_key
-            (issuer, kind, public_key, private_key_envelope)
+            (issuer, key_type, public_key, private_key_envelope)
          VALUES ($1, $2, $3, $4)
-         ON CONFLICT (issuer, kind, org, env) DO NOTHING RETURNING issued_at",
+         ON CONFLICT (issuer, key_type, org, env) DO NOTHING RETURNING issued_at",
     )
     .bind(issuer)
     .bind(key_name)
@@ -175,7 +175,7 @@ pub(super) async fn accounts_to_refresh(
                       AND (NOT d.active OR NOT p.active OR d.instance_suffix <> u.instance_suffix)
                 ) AS needs_revocation
          FROM registry.env e JOIN identity.nats_key k USING (org, env)
-         WHERE k.issuer = $1 AND k.kind = 'env'"
+         WHERE k.issuer = $1 AND k.key_type = 'env'"
     )))
     .bind(issuer)
     .fetch_all(client)
@@ -203,7 +203,7 @@ async fn read_env(
     sqlx::query_as(
         "SELECT public_key, issued_at, project_count, claim_limits, reserved_disk_bytes, published
          FROM identity.nats_key
-         WHERE issuer = $1 AND kind = 'env' AND org = $2 AND env = $3",
+         WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3",
     )
     .bind(issuer)
     .bind(org.as_str())
@@ -346,7 +346,7 @@ pub(super) async fn ensure_env(
             {
                 sqlx::query(
                     "UPDATE identity.nats_key SET published = false
-                     WHERE issuer = $1 AND kind = 'env' AND org = $2 AND env = $3",
+                     WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3",
                 )
                 .bind(issuer)
                 .bind(org.as_str())
@@ -365,7 +365,7 @@ pub(super) async fn ensure_env(
                 "UPDATE identity.nats_key
                  SET issued_at = GREATEST(issued_at + 1, $4::bigint + 1, floor(EXTRACT(EPOCH FROM clock_timestamp()))::bigint),
                      project_count = $5, claim_limits = $6, reserved_disk_bytes = $7, published = false
-                 WHERE issuer = $1 AND kind = 'env' AND org = $2 AND env = $3
+                 WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3
                  RETURNING issued_at",
             )
             .bind(issuer)
@@ -383,7 +383,7 @@ pub(super) async fn ensure_env(
         PreparedEnv::New { subject, packed } => {
             let issued_at = sqlx::query_scalar(
                 "INSERT INTO identity.nats_key
-                    (issuer, kind, org, env, public_key, private_key_envelope, project_count,
+                    (issuer, key_type, org, env, public_key, private_key_envelope, project_count,
                      claim_limits, reserved_disk_bytes, published)
                  VALUES ($1, 'env', $2, $3, $4, $5, $6, $7, $8, false) RETURNING issued_at",
             )
@@ -404,7 +404,7 @@ pub(super) async fn ensure_env(
     if let Some(packed) = new_signer {
         sqlx::query(
             "INSERT INTO identity.nats_key
-                (issuer, kind, org, env, public_key, private_key_envelope)
+                (issuer, key_type, org, env, public_key, private_key_envelope)
              VALUES ($1, 'env-signing', $2, $3, $4, $5)",
         )
         .bind(issuer)
@@ -437,7 +437,7 @@ async fn reserve_storage(
     lock(tx, "wamn NATS file store").await?;
     let available: bool = sqlx::query_scalar(
         "SELECT COALESCE(sum(reserved_disk_bytes), 0) + $1::bigint <= $2::bigint
-         FROM identity.nats_key WHERE kind = 'env'",
+         FROM identity.nats_key WHERE key_type = 'env'",
     )
     .bind(increase)
     .bind(file_store_bytes)
@@ -460,7 +460,7 @@ pub(super) async fn acknowledge(
     bind_actor(&mut tx).await?;
     sqlx::query(
         "UPDATE identity.nats_key SET published = true, reserved_disk_bytes = $4
-         WHERE issuer = $1 AND kind = 'env' AND org = $2 AND env = $3
+         WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3
            AND (NOT published OR reserved_disk_bytes <> $4)",
     )
     .bind(issuer)
@@ -500,7 +500,7 @@ pub(super) async fn stage_revocations(
         sqlx::query(
             "UPDATE identity.nats_key SET published = false,
              issued_at = GREATEST(issued_at + 1, floor(EXTRACT(EPOCH FROM clock_timestamp()))::bigint)
-             WHERE issuer = $1 AND org = $2 AND env = $3 AND kind = 'env'",
+             WHERE issuer = $1 AND org = $2 AND env = $3 AND key_type = 'env'",
         )
         .bind(issuer)
         .bind(org.as_str())
@@ -572,7 +572,7 @@ pub(super) async fn env_signer(
         "SELECT a.public_key, a.issued_at, s.private_key_envelope, s.public_key
          FROM identity.nats_key a
          JOIN identity.nats_key s USING (issuer, org, env)
-         WHERE a.issuer = $1 AND a.kind = 'env' AND s.kind = 'env-signing'
+         WHERE a.issuer = $1 AND a.key_type = 'env' AND s.key_type = 'env-signing'
                AND a.org = $2 AND a.env = $3 AND a.project_count > 0",
     )
     .bind(issuer)
@@ -609,7 +609,7 @@ async fn read(
 ) -> Result<Option<StoredKey>, Error> {
     let row: Option<(Vec<u8>, String, i64)> = sqlx::query_as(
         "SELECT private_key_envelope, public_key, issued_at FROM identity.nats_key
-         WHERE issuer = $1 AND kind = $2
+         WHERE issuer = $1 AND key_type = $2
                AND org IS NOT DISTINCT FROM $3 AND env IS NOT DISTINCT FROM $4",
     )
     .bind(issuer)

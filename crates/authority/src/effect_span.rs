@@ -5,8 +5,8 @@
 //!
 //! Every guest-visible effect this host performs — a DB call, an outbound HTTP
 //! request, a JetStream publish or ack — leaves the guest and touches
-//! something outside it. Before `wamn-0h0g.24.3` only `wamn:postgres`
-//! said so in a span, so "what did this component do off box" had no answer.
+//! something outside it. Before `wamn-0h0g.24.3`, only `wamn:postgres` recorded
+//! these calls in spans.
 //!
 //! What every one of those spans should agree on is the ENRICHMENT: which
 //! project, project and component, resolved host-side and unspoofable. What they
@@ -367,7 +367,7 @@ macro_rules! effect_span {
 
 pub use crate::effect_span;
 
-/// [9.8] Record one effect's wall time on the calling surface's histogram.
+/// [9.8] Record one effect's elapsed time on the calling surface's histogram.
 ///
 /// The histogram and the operation-label KEY belong to the caller because they
 /// are published identifiers, not implementation detail: `wamn:postgres` exports
@@ -409,13 +409,13 @@ mod span_tests {
     /// exactly the span's declared fields and a field the enrichment should not
     /// carry cannot hide among them.
     #[derive(Debug)]
-    pub struct SpanHarness {
+    pub struct SpanCapture {
         exporter: InMemorySpanExporter,
         provider: SdkTracerProvider,
         _guard: tracing::subscriber::DefaultGuard,
     }
 
-    impl SpanHarness {
+    impl SpanCapture {
         pub fn install(tracer: &'static str) -> Self {
             use opentelemetry::trace::TracerProvider as _;
             use tracing_subscriber::layer::SubscriberExt as _;
@@ -480,7 +480,7 @@ mod tests {
     /// One effect span, opened and settled the way a surface settles it, read
     /// back as the value `effect.outcome` carries.
     fn observed_outcome(tracer: &'static str, settled: Option<EffectOutcome>) -> String {
-        let harness = span_tests::SpanHarness::install(tracer);
+        let capture = span_tests::SpanCapture::install(tracer);
         {
             let span = effect_span!(
                 "wamn.outcome_test",
@@ -499,7 +499,7 @@ mod tests {
                 guard.settle(outcome);
             }
         }
-        harness
+        capture
             .attributes("wamn.outcome_test")
             .into_iter()
             .find(|(key, _)| key.as_str() == EFFECT_OUTCOME)

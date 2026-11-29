@@ -54,7 +54,7 @@ impl Workflow {
             let Some(remaining) = remaining.and_then(|ms| u64::try_from(ms).ok()) else {
                 workload.remove_authority(&request.handle);
                 return Err(terminal(
-                    "fence-lost",
+                    "lease-lost",
                     "the workflow no longer holds this lease",
                 ));
             };

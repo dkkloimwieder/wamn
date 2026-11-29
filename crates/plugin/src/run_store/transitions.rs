@@ -1,14 +1,14 @@
-//! Fenced run-state transitions.
+//! Run state transitions that require a valid lease.
 //!
 //! Every executor-owned mutation joins `run` to the queue-owned
 //! `(lease_owner, lease_generation)` authority and returns one typed result row.
 //! The explicit authority run id is deliberately separate from the target run
-//! id: accidentally presenting one run's fence while mutating another is a
-//! typed `cross-run-authority` refusal, not an empty update.
+//! id. If the caller uses one run's lease for another run, the transition
+//! returns `cross-run-authority`.
 
 use crate::RunStatus;
 
-static FENCED_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+static LEASE_CHECK_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "\
 WITH input AS ( \
@@ -37,7 +37,7 @@ authority AS ( \
                OR q.lease_owner IS DISTINCT FROM i.lease_owner \
                OR q.lease_generation IS DISTINCT FROM i.lease_generation \
                OR q.lease_expires_at IS NULL OR q.lease_expires_at <= clock_timestamp() \
-               THEN 'fence-lost' \
+               THEN 'lease-lost' \
              ELSE 'ready' \
            END AS result_code, \
            r.run_id, r.status \
@@ -51,7 +51,7 @@ authority AS ( \
     )
 });
 
-/// Store the Response checkpoint under the same fence as terminalization.
+/// Store the Response checkpoint with the same lease check as terminalization.
 /// Parameters are target run, authority run, owner, generation, and JSON text.
 pub(super) fn checkpoint_sql() -> String {
     format!(
@@ -62,7 +62,7 @@ pub(super) fn checkpoint_sql() -> String {
                 AND (r.state_json IS NULL OR r.state_json = $5::text::jsonb) \
              RETURNING r.run_id \
          ) SELECT EXISTS (SELECT 1 FROM recorded)",
-        prefix = *FENCED_PREFIX,
+        prefix = *LEASE_CHECK_PREFIX,
     )
 }
 
@@ -70,7 +70,7 @@ pub(super) fn checkpoint_sql() -> String {
 ///
 /// Params: target run id, authority run id, lease owner, lease generation,
 /// terminal status, terminal reason, result JSON text, failure type, terminal
-/// instant. The queue fence authorizes the transition.
+/// instant. The queue lease authorizes the transition.
 ///
 /// The caller supplies the terminal timestamp.
 pub(super) fn terminalize_sql() -> String {
@@ -96,6 +96,6 @@ pub(super) fn terminalize_sql() -> String {
                 COALESCE(t.status, c.status) AS run_status \
            FROM authority AS c LEFT JOIN terminalized AS t ON true \
           WHERE (SELECT count(*) FROM dequeued) >= 0",
-        prefix = *FENCED_PREFIX,
+        prefix = *LEASE_CHECK_PREFIX,
     )
 }

@@ -60,7 +60,7 @@ interface run {
     permission-denied,
     idempotency-conflict,
     invalid-authority,
-    fence-lost,
+    lease-lost,
     deadline-elapsed,
     unavailable,
   }

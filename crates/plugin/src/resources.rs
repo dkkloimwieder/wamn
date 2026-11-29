@@ -46,7 +46,7 @@ static QUERY_DURATION_MS: std::sync::LazyLock<opentelemetry::metrics::Histogram<
 /// The operation label of [`QUERY_DURATION_MS`]. Frozen with the instrument.
 const DB_OPERATION: &str = "db.operation";
 
-/// Record one guest DB call's wall time on [`QUERY_DURATION_MS`]. `op` matches
+/// Record one guest DB call's elapsed time on [`QUERY_DURATION_MS`]. `op` matches
 /// the `db_span` operation; `project` is the executing component's project.
 pub(super) fn record_query_ms(
     op: &'static str,

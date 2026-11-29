@@ -154,20 +154,20 @@ impl ProductionCompletion {
     }
 }
 
-/// Result of committing a router outcome under the exact queue fence.
+/// Result of committing a router outcome under the queue lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductionCompletionResult {
     Terminalized,
     AlreadyTerminal(RunStatus),
-    FenceLost,
+    LeaseLost,
     NotFound,
 }
 
-/// Result of one generation-fenced lease heartbeat.
+/// Result of a lease renewal that checks the lease generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductionLeaseRenewal {
     Renewed,
-    FenceLost,
+    LeaseLost,
 }
 
 /// Result of one host-owned crash-budget janitor turn.

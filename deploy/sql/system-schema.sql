@@ -464,8 +464,8 @@ CREATE TRIGGER revoke_disabled_password_login
     FOR EACH ROW WHEN (NOT NEW.active)
     EXECUTE FUNCTION identity.revoke_disabled_password_login();
 
--- never per-session state. A fresh UUID kid is generated for each publication;
--- rotation never reuses the credential machinery's A/B slot names as kids.
+-- never per-session state. A fresh UUID kid is generated for each publication.
+-- Rotation never uses the A/B credential labels as key IDs.
 -- Only the identity authority receives table access. Hosts receive a public
 -- projection through JWKS, never a database grant or private key material.
 --
@@ -500,7 +500,7 @@ CREATE TRIGGER wamn_record_history_stamp
 -- identity issuer opens the envelopes and publishes account revisions.
 CREATE TABLE identity.nats_key (
     issuer text NOT NULL CHECK (btrim(issuer) <> ''),
-    kind text NOT NULL CHECK (kind IN (
+    key_type text NOT NULL CHECK (key_type IN (
         'operator-root', 'operator-signing', 'system-account',
         'system-signing', 'platform-account', 'platform-signing',
         'runtime-operator', 'env', 'env-signing'
@@ -519,14 +519,14 @@ CREATE TABLE identity.nats_key (
     created_by uuid NOT NULL,
     updated_at timestamptz NOT NULL,
     updated_by uuid NOT NULL,
-    UNIQUE NULLS NOT DISTINCT (issuer, kind, org, env),
-    CHECK (CASE WHEN kind IN ('env', 'env-signing')
+    UNIQUE NULLS NOT DISTINCT (issuer, key_type, org, env),
+    CHECK (CASE WHEN key_type IN ('env', 'env-signing')
         THEN org IS NOT NULL AND env IS NOT NULL
         ELSE org IS NULL AND env IS NULL END),
-    CHECK ((kind = 'env') = (project_count IS NOT NULL)
-       AND (kind = 'env') = (claim_limits IS NOT NULL)
-       AND (kind = 'env') = (reserved_disk_bytes IS NOT NULL)
-       AND (kind = 'env') = (published IS NOT NULL))
+    CHECK ((key_type = 'env') = (project_count IS NOT NULL)
+       AND (key_type = 'env') = (claim_limits IS NOT NULL)
+       AND (key_type = 'env') = (reserved_disk_bytes IS NOT NULL)
+       AND (key_type = 'env') = (published IS NOT NULL))
 );
 CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON identity.nats_key

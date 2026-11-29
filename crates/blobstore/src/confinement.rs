@@ -1,4 +1,4 @@
-//! Bucket and prefix walls for the blobstore host service.
+//! Bucket and prefix restrictions for the blobstore host service.
 //!
 //! The environment sets the endpoint, bucket, and prefix. The author supplies
 //! an object key relative to that prefix.
@@ -143,7 +143,6 @@ mod tests {
     }
 
     /// Whatever the input, a resolved key always sits under the bound prefix.
-    /// This is the property the walls exist for, asserted directly.
     #[test]
     fn every_resolved_key_sits_under_the_prefix() {
         for key in [

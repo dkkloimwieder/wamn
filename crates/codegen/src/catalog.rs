@@ -279,8 +279,8 @@ SELECT namespace.nspname::text AS schema_name,
        NOT attribute.attnotnull AS nullable,
        pg_catalog.pg_get_expr(attribute_default.adbin, attribute_default.adrelid, false)
            AS default_expression,
-       attribute.attidentity::text AS identity_kind,
-       attribute.attgenerated::text AS generated_kind
+       attribute.attidentity::text AS identity_type,
+       attribute.attgenerated::text AS generated_type
   FROM pg_catalog.pg_attribute AS attribute
   JOIN pg_catalog.pg_class AS relation
     ON relation.oid = attribute.attrelid
@@ -302,7 +302,7 @@ const CONSTRAINTS_SQL: &str = r"
 SELECT namespace.nspname::text AS schema_name,
        relation.relname::text AS table_name,
        constraint_row.conname::text AS constraint_name,
-       constraint_row.contype::text AS constraint_kind,
+       constraint_row.contype::text AS constraint_type,
        COALESCE(constraint_row.conkey, ARRAY[]::smallint[]) AS column_numbers,
        referenced_namespace.nspname::text AS referenced_schema,
        referenced_relation.relname::text AS referenced_table,
@@ -688,8 +688,8 @@ fn column_row(row: &Row) -> ColumnRow {
         type_name: row.get("type_name"),
         nullable: row.get("nullable"),
         default_expression: row.get("default_expression"),
-        identity: row.get("identity_kind"),
-        generated: row.get("generated_kind"),
+        identity: row.get("identity_type"),
+        generated: row.get("generated_type"),
     }
 }
 
@@ -894,7 +894,7 @@ fn constraint_row(row: &Row) -> ConstraintRow {
         schema: row.get("schema_name"),
         table: row.get("table_name"),
         name: row.get("constraint_name"),
-        type_: row.get("constraint_kind"),
+        type_: row.get("constraint_type"),
         columns: row.get::<CatalogInt2Array, _>("column_numbers").0,
         referenced_schema: row.get("referenced_schema"),
         referenced_table: row.get("referenced_table"),

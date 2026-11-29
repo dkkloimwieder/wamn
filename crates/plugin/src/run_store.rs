@@ -187,7 +187,7 @@ impl PostgresRunStore<'_> {
         Ok(None)
     }
 
-    /// Renew a live lease under its owner and generation fence.
+    /// Renew a live lease if its owner and generation match.
     pub async fn renew(
         &mut self,
         run_id: &str,
@@ -210,11 +210,11 @@ impl PostgresRunStore<'_> {
         Ok(if renewed.is_some() {
             ProductionLeaseRenewal::Renewed
         } else {
-            ProductionLeaseRenewal::FenceLost
+            ProductionLeaseRenewal::LeaseLost
         })
     }
 
-    /// Store the terminal outcome and remove the queue entry under the lease fence.
+    /// Store the terminal outcome and remove the queue entry if the lease is valid.
     pub async fn complete(
         &mut self,
         run_id: &str,
@@ -248,7 +248,7 @@ impl PostgresRunStore<'_> {
             TerminalizeResult::RunTerminal(status) => {
                 Ok(ProductionCompletionResult::AlreadyTerminal(status))
             }
-            TerminalizeResult::FenceLost => Ok(ProductionCompletionResult::FenceLost),
+            TerminalizeResult::LeaseLost => Ok(ProductionCompletionResult::LeaseLost),
             TerminalizeResult::NotFound => Ok(ProductionCompletionResult::NotFound),
             TerminalizeResult::CrossRunAuthority => Err(ProductionLeaseError::new(
                 ProductionLeaseErrorType::Contract,
@@ -445,7 +445,7 @@ impl PostgresRunStore<'_> {
         })
     }
 
-    /// Record the Response checkpoint under the live lease fence.
+    /// Record the Response checkpoint if the lease is valid.
     pub async fn checkpoint(
         &mut self,
         run_id: &str,

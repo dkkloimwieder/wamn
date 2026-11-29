@@ -61,9 +61,9 @@ pub(super) fn project_env_key_for(
         .flatten()
 }
 
-/// Register which project's database a component uses. The bench harness
-/// calls this directly; the host path feeds it from the `wamn.project`
-/// workload config. Absent ⇒ the default project.
+/// Register which project's database a component uses. The benchmark calls this directly.
+/// The host reads `wamn.project` from the workload configuration. If the field is absent,
+/// the host uses the default project.
 pub fn set_project(
     scopes: &InvocationScopes,
     component_id: &str,
@@ -88,8 +88,8 @@ pub(super) fn project_for(
 /// Register the `search_path` schema for a component id. When set, every
 /// transaction the plugin opens for that component also runs
 /// `SET LOCAL search_path`, so the guest's unqualified table names resolve
-/// to a host-chosen schema. The bench harness calls this directly; the host
-/// path feeds it from the `wamn.schema` workload config.
+/// to a host-chosen schema. The benchmark calls this directly.
+/// The host reads `wamn.schema` from the workload configuration.
 pub fn set_schema(
     scopes: &InvocationScopes,
     component_id: &str,

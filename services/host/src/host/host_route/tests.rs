@@ -68,8 +68,8 @@ async fn generated_app_client_live() -> anyhow::Result<()> {
     let key = wamn_registry::project_env_key(&config.org, &config.project, &config.env);
     let admin_id = uuid::Uuid::new_v4();
     let member_id = uuid::Uuid::new_v4();
-    let admin_token = PatToken::mint()?;
-    let member_token = PatToken::mint()?;
+    let admin_token = PatToken::generate()?;
+    let member_token = PatToken::generate()?;
     let mut seed = wamn_test_infrastructure::identity::transaction(
         &mut connection,
         &PlatformComponent::Provisioning.principal_id(),

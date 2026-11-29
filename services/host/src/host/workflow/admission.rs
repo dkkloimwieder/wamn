@@ -455,7 +455,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             .map_err(|error| storage_error(&error))?;
             if outcome != ProductionLeaseRenewal::Renewed {
                 workload.remove_authority(&handle);
-                return Err(Refusal::FenceLost);
+                return Err(Refusal::LeaseLost);
             }
             if let Some(entry) = workload
                 .authorities
@@ -495,7 +495,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
                 authority.responded.store(true, Ordering::Release);
                 Ok(())
             } else {
-                Err(Refusal::FenceLost)
+                Err(Refusal::LeaseLost)
             }
         }
         .await)
@@ -526,8 +526,8 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             match finished {
                 ProductionCompletionResult::Terminalized
                 | ProductionCompletionResult::AlreadyTerminal(_) => Ok(()),
-                ProductionCompletionResult::FenceLost | ProductionCompletionResult::NotFound => {
-                    Err(Refusal::FenceLost)
+                ProductionCompletionResult::LeaseLost | ProductionCompletionResult::NotFound => {
+                    Err(Refusal::LeaseLost)
                 }
             }
         }

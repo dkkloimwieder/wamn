@@ -1,13 +1,13 @@
-//! Stored results for fenced run transitions.
+//! Database results for run transitions that require a valid lease.
 
 use crate::RunStatus;
 
-/// Typed result of a fenced run terminalization.
+/// Result of an attempt to complete a run under a lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalizeResult {
     Terminalized,
     RunTerminal(RunStatus),
-    FenceLost,
+    LeaseLost,
     CrossRunAuthority,
     NotFound,
 }
@@ -19,7 +19,7 @@ impl TerminalizeResult {
             "run-terminal" => Some(TerminalizeResult::RunTerminal(RunStatus::from_sql(
                 run_status,
             )?)),
-            "fence-lost" => Some(TerminalizeResult::FenceLost),
+            "lease-lost" => Some(TerminalizeResult::LeaseLost),
             "cross-run-authority" => Some(TerminalizeResult::CrossRunAuthority),
             "not-found" => Some(TerminalizeResult::NotFound),
             _ => None,

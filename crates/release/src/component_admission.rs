@@ -458,8 +458,7 @@ mod tests {
         );
     }
 
-    /// The other half of the ruling: membership is still the fence for anyone
-    /// declaring that it SERVES the package's operations.
+    /// Only a manifest member can serve the package's operations.
     #[test]
     fn stranger_registering_a_manifest_operation_is_refused_on_membership() {
         let manifest = overlay_manifest();

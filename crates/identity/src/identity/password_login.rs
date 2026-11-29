@@ -47,7 +47,7 @@ async fn credential(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     login: Login,
 ) -> Result<Renewal, IdentityError> {
-    let token = SecretToken::mint(SecretType::Renewal)?;
+    let token = SecretToken::generate(SecretType::Renewal)?;
     let digest = token.digest();
     let secret = token.into_secret();
     sqlx::query(

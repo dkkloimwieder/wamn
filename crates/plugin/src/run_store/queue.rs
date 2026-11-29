@@ -40,11 +40,11 @@ pub(super) fn grant_production_lease_sql() -> &'static str {
       WHERE q.run_id = $1 RETURNING lease_generation"
 }
 
-/// Extend one live production lease under its exact owner/generation fence.
+/// Extend a live production lease if its owner and generation match.
 ///
 /// Params: run id, host-injected lease owner, lease generation, TTL
-/// milliseconds. A missing row is the complete fence-lost result: the caller
-/// must stop the in-flight router walk without another run-store access.
+/// milliseconds. If the query returns no row, the caller lost the lease.
+/// The caller must stop the current router walk without another run-store access.
 pub(super) fn renew_production_lease_sql() -> String {
     "UPDATE run_queue AS q \
         SET lease_expires_at = clock_timestamp() \

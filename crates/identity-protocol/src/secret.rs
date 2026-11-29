@@ -27,7 +27,7 @@ impl SecretType {
 /// A purpose-bound random credential.
 pub struct SecretToken(Zeroizing<String>);
 impl SecretToken {
-    pub fn mint(type_: SecretType) -> Result<Self, TokenError> {
+    pub fn generate(type_: SecretType) -> Result<Self, TokenError> {
         Ok(Self(Zeroizing::new(format!(
             "{}{}",
             type_.prefix(),
@@ -66,7 +66,7 @@ pub struct PatToken {
     value: Zeroizing<String>,
 }
 impl PatToken {
-    pub fn mint() -> Result<Self, TokenError> {
+    pub fn generate() -> Result<Self, TokenError> {
         let lookup = random_hex::<8>()?.parse().map_err(|_| TokenError)?;
         let value = Zeroizing::new(format!(
             "{PAT_TOKEN_PREFIX}{lookup}_{}",
@@ -148,10 +148,10 @@ mod tests {
     use super::*;
     #[test]
     fn credentials_round_trip_and_refuse_malformed_or_wrong_secrets() {
-        let token = PatToken::mint().unwrap();
+        let token = PatToken::generate().unwrap();
         let parsed: PatToken = token.expose().parse().unwrap();
         assert!(parsed.matches(&token.digest()));
-        assert!(!PatToken::mint().unwrap().matches(&token.digest()));
+        assert!(!PatToken::generate().unwrap().matches(&token.digest()));
         for malformed in [
             "",
             "wamn_pat_",
@@ -165,13 +165,17 @@ mod tests {
             SecretType::Reset,
             SecretType::Renewal,
         ] {
-            let token = SecretToken::mint(type_).unwrap();
+            let token = SecretToken::generate(type_).unwrap();
             assert!(
                 SecretToken::parse(type_, token.expose())
                     .unwrap()
                     .matches(&token.digest())
             );
-            assert!(!SecretToken::mint(type_).unwrap().matches(&token.digest()));
+            assert!(
+                !SecretToken::generate(type_)
+                    .unwrap()
+                    .matches(&token.digest())
+            );
             assert!(SecretToken::parse(type_, "bad").is_err());
         }
     }

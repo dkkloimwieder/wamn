@@ -128,9 +128,8 @@ pub(super) fn host_transaction_exports(
 /// node (`label-render`, `blob-put`: one `wamn:node` handler, no registered
 /// operation) is not the package's to declare, so a component ABSENT from the
 /// manifest is admitted iff it registers no manifest operation, with an empty
-/// expected set (RULED `wamn-362o.40`). A component that declares a registered
-/// operation must be a manifest member, as before: that is the fence against
-/// a stranger serving the package's operations.
+/// expected set (RULED `wamn-362o.40`). Only a manifest member can serve the
+/// package's operations.
 ///
 /// ABSENT FROM THE MANIFEST DOES NOT MEAN UNEXAMINED. The palette node's
 /// identity and posture are governed on the same push: its imports pass the
