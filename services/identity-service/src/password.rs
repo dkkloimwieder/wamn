@@ -525,8 +525,7 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
     use wamn_http_client::{HttpClient, HttpResponse};
     use wamn_identity_protocol::PlatformComponent;
-    use wamn_platform_install::identity_role::identity_issuer_login;
-    use wamn_test_infrastructure::containers::{Postgres, start_postgres};
+    use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url, system};
 
     async fn response_body(mut response: HttpResponse) -> Vec<u8> {
         const LIMIT: usize = 64 * 1024;
@@ -592,11 +591,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker"]
+    #[ignore = "requires: docker, bin:helm"]
     async fn general_listener_throttles_and_records_the_socket_ip() {
-        let postgres = start_postgres().await.unwrap();
-        let issuer = "https://password-fixture.invalid";
-        let (mut admin, url, _) = demo_members(&postgres, issuer, &[]).await;
+        let system = system().await.unwrap();
+        let issuer = &system.identity_issuer;
+        let (mut admin, url, _) = demo_members(&system, &[]).await;
         let scratch = tempfile::tempdir().unwrap();
         let key = scratch.path().join("envelope-key");
         std::fs::OpenOptions::new()
@@ -691,36 +690,14 @@ pub(crate) mod tests {
         review_task.abort();
     }
 
-    /// Create the issuer login as CNPG would, with the identity issuer surface.
-    fn issuer_login_sql(issuer: &str, password: &str) -> String {
-        use postgres_protocol::escape::{escape_identifier, escape_literal};
-        let role = identity_issuer_login(issuer).unwrap();
-        let role = escape_identifier(role.as_str());
-        format!(
-            "{} CREATE ROLE {role} LOGIN INHERIT PASSWORD {}; GRANT wamn_identity_issuer TO {role} WITH ADMIN FALSE, INHERIT TRUE, SET FALSE; GRANT CONNECT ON DATABASE wamn_system TO {role};",
-            wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-            escape_literal(password),
-        )
-    }
-
-    /// Install the control store with the issuer login and one active member
-    /// of org `demo` per `(subject, email, display name)`. Return the
-    /// administrator connection, the issuer login URL and the members.
+    /// Add one active member of org `demo` per user.
+    /// Return the administrator connection, the issuer login URL, and the members.
     pub(crate) async fn demo_members(
-        postgres: &Postgres,
-        issuer: &str,
+        system: &System,
         users: &[(&str, &str, &str)],
     ) -> (crate::Database, url::Url, Vec<PrincipalId>) {
-        let mut url = wamn_test_infrastructure::identity::system(postgres).await;
+        let url = database_admin_url(&system.postgres, &system.database).unwrap();
         let mut admin = connect_database(url.as_str()).await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(issuer_login_sql(
-            issuer,
-            "fixture-password",
-        )))
-        .execute(&mut admin.client)
-        .await
-        .map(drop)
-        .unwrap();
         let actor = PlatformComponent::Provisioning.principal_id();
         sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,$1) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id")
             .bind(sqlx::types::Uuid::from(actor)).execute(&mut admin.client).await.unwrap();
@@ -756,20 +733,18 @@ pub(crate) mod tests {
             .unwrap();
         }
         tx.commit().await.unwrap();
-        url.set_username(identity_issuer_login(issuer).unwrap().as_str())
-            .unwrap();
-        url.set_password(Some("fixture-password")).unwrap();
+        let login = system.declared_login("wamn_identity_issuer").unwrap();
+        let url = system.login_url(login, PASSWORD).unwrap();
         (admin, url, members)
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker"]
+    #[ignore = "requires: docker, bin:helm"]
     async fn operator_invitation_recovery_and_shared_admission() {
-        let postgres = start_postgres().await.unwrap();
-        let issuer = "https://password-fixture.invalid";
+        let system = system().await.unwrap();
+        let issuer = &system.identity_issuer;
         let (mut admin, url, members) = demo_members(
-            &postgres,
-            issuer,
+            &system,
             &[
                 ("alice", "alice@example.invalid", "Alice"),
                 ("bob", "bob@example.invalid", "Bob"),

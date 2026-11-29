@@ -954,8 +954,8 @@ Supply the environment document with `--env`.
 Control selects its installed chart and pinned worker image. It reads the environment mapping, then starts a Job in that namespace.
 
 ```bash
-wamn platform schema diff --target project --env env.yaml
-wamn platform schema apply --target project --env env.yaml
+wamn platform schema diff --env env.yaml
+wamn platform schema apply --env env.yaml
 ```
 
 Both commands run the installed immutable `control` image.
@@ -981,7 +981,7 @@ The operation runs no environment provisioning or application activation.
 Fresh environment provisioning installs the catalog and project substrate, then runs every embedded project migration.
 Repeated provisioning runs no pending migration.
 If execution stops, the error reports completed and remaining files.
-Resume with `wamn platform schema apply --target project --env env.yaml` with the same installed worker image.
+Use the same installed worker image when you resume with `wamn platform schema apply --env env.yaml`.
 Application package migrations keep their own streams.
 
 ## Rollback and maintenance

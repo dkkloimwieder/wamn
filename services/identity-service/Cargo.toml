@@ -50,7 +50,6 @@ wamn-test-infrastructure = { workspace = true }
 wamn-registry = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 url = { workspace = true }
-postgres-protocol = { workspace = true }
 
 [lints]
 workspace = true

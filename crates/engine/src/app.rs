@@ -5,15 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use wamn_app::app_config::{APP_CONFIG, AppConfig};
 use wamn_app::ingress::{RoutePolicy, RouteProvider};
-use wamn_app::invocation_authority::InvocationAuthority;
 use wamn_routes::HTTP_ROUTES_CONFIG;
 use wamn_routes::http_route_data::RouteDefinition;
 use wash_runtime::engine::workload::WorkloadItem;
 
 #[derive(Default)]
 struct BoundApp(Option<Arc<AppConfig>>);
-
-impl InvocationAuthority for BoundApp {}
 
 /// Decode the application once, on the first bind that needs its configuration.
 pub fn bind_app_config(

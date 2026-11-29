@@ -203,7 +203,6 @@ pub enum Task {
         data: bool,
     },
     Schema {
-        target: String,
         #[serde(default)]
         projects: Vec<wamn_registry::ProjectId>,
         org: Option<wamn_registry::OrgId>,
@@ -333,13 +332,11 @@ pub async fn execute_task(
             Ok(json!({"configured":true}))
         }
         Task::Schema {
-            target,
             projects,
             org: request_org,
             env,
             apply,
         } => {
-            ensure!(target == "project", "unknown platform SQL target");
             let env = env.context("environment is absent")?;
             ensure!(
                 request_org.as_ref() == Some(org),

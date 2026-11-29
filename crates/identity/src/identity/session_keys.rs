@@ -137,7 +137,7 @@ fn session_key_context(issuer: &str, public_key: &[u8]) -> Vec<u8> {
 
 /// A decrypted key that signing must match to the issuer's current key.
 #[derive(Debug)]
-pub struct ActiveSessionKey {
+pub(crate) struct ActiveSessionKey {
     kid: String,
     document: Plaintext,
 }
@@ -147,7 +147,7 @@ pub struct ActiveSessionKey {
 /// # Errors
 ///
 /// Returns an error if the issuer has no active key or identity cannot read or decrypt it.
-pub async fn read_active_session_key(
+pub(crate) async fn read_active_session_key(
     client: &mut Client,
     issuer: &str,
     envelope: &Envelope,

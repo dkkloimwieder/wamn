@@ -500,6 +500,7 @@ pnpm --filter @wamn/platform-ui build
 
 The live client test starts the native control HTTP handlers and uses a private PostgreSQL container.
 Install Docker and the web packages before you run the test.
+Make sure that `helm` is on `PATH`.
 
 ```bash
 pnpm --filter @wamn/platform-ui run generate:clients
