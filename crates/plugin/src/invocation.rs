@@ -1,10 +1,9 @@
 //! SQL identity and transaction authority for one invocation scope.
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use crate::scope_registry::{Authority, validate_context, validate_identity};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::invocation_authority::InvocationAuthority;
 use wamn_app::session_identity::SessionIdentity;
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::{ReleaseContext, Scope};
@@ -57,12 +56,12 @@ impl AuthorizedInvocation {
             validate_context(&identity, context)?;
         }
         let principal = identity.user_id;
-        let mut authorities = vec![Box::new(Authority {
+        let mut authorities: Vec<Box<dyn Any + Send + Sync>> = vec![Box::new(Authority {
             identity,
             causation,
             read,
             ..Authority::default()
-        }) as Box<dyn InvocationAuthority>];
+        })];
         if context.is_some() || invocation.is_some() {
             authorities.push(Box::new(Scope {
                 principal,

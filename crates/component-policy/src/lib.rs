@@ -1,27 +1,9 @@
-//! Pure import admission for platform and project components.
+//! Import admission for WebAssembly components.
 //!
-//! MVP outcome: egress confinement (import allowlist, tested with mutations).
-//!
-//! Application admission rejects every P2 or P3 `wasi:sockets` interface before
-//! publication. WAMN installs the runtime's `SocketPolicy` with
-//! `EgressMode::Enforce`, which blocks traffic refused by policy.
-//! Project artifacts never reach that path because admission rejects the
-//! package outright. The integration profile admits pinned sockets and refuses
-//! every other effect. Integration stores enforce their bound authority.
-//! `AllowedIPNameLookups`, `allowed_hosts`, and
-//! the vanilla address-range defaults remain runtime policy layers; none grants
-//! publication authority. See
-//! `docs/architecture/native-alignment.md` for current upstream ownership
-//! and retained differences.
-//!
-//! This module is that enforcement: a single structural rule — reject a
-//! component that imports any interface of the `wasi:sockets` package — reusable
-//! by any first-party wamn build/publish path that has the component bytes. It
-//! intentionally keys on the WIT `namespace:package` (`wasi:sockets`), not
-//! fragile interface-name matching: every socket interface
-//! (`wasi:sockets/tcp@…`, `…/udp@…`, `…/ip-name-lookup@…`, a bare
-//! `wasi:sockets@…`) collapses to the same package and is caught by the one
-//! rule.
+//! Project admission refuses `wasi:sockets` because the project registry omits
+//! that package. The integration build admits the pinned socket version,
+//! selected standard WASI imports, and `wamn:integration/bound` before pushing.
+//! The runtime restricts each integration to its bound authority.
 
 mod app_member;
 mod component_facts;
@@ -111,7 +93,7 @@ pub fn instance_type<'a>(name: &'a str, implements: Option<&'a str>) -> &'a str 
     implements.unwrap_or(name)
 }
 
-/// The production admission profiles for platform components and integrations.
+/// Import policy profiles for platform components and integrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyProfile {
     FirstParty,
@@ -122,7 +104,7 @@ pub enum PolicyProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyReport;
 
-/// Analyze imports under the selected production admission profile.
+/// Analyze imports under the selected admission profile.
 pub fn analyze(
     imports: &ComponentImports,
     profile: PolicyProfile,

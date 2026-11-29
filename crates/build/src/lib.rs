@@ -7,6 +7,7 @@ pub mod eject;
 mod git_source;
 mod guest_workspace;
 mod inputs;
+pub mod integration;
 pub mod palette;
 pub mod source_build;
 pub mod source_deploy;

@@ -37,8 +37,6 @@ pub struct Authority {
     pub(crate) read: bool,
 }
 
-impl wamn_app::invocation_authority::InvocationAuthority for Authority {}
-
 /// Register the project_env_key identity for a component id from workload bind.
 pub(crate) fn set_project_env_key(
     scopes: &InvocationScopes,

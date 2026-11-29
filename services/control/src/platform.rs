@@ -37,10 +37,6 @@ impl Execution {
             .as_object_mut()
             .context("expected platform SQL object")?;
         ensure!(
-            fields.get("target").and_then(Value::as_str) == Some("project"),
-            "platform SQL through control requires the project target"
-        );
-        ensure!(
             fields.insert("type".into(), "schema".into()).is_none(),
             "platform SQL request cannot select a worker task"
         );
