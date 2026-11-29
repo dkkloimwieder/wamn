@@ -302,6 +302,21 @@ The module contains the current default body.
 Its WIT, SQL and input validation stay generated.
 The command refuses an existing implementation or output file.
 
+## Building and pushing an integration
+
+Set `WAMN_REGISTRY` to the platform registry origin.
+Set `WAMN_REGISTRY_AUTH_FILE` to the path of a JSON file with an `auths` object.
+Use the registry host as the entry key.
+If the registry address includes a port, include it in the key.
+For authenticated access, set nonempty `username` and `password` fields in that entry.
+For anonymous access, use an empty object (`{}`) as the entry.
+If the registry uses a private CA, set `WAMN_OCI_CA_PATHS` to the PEM file path.
+Run `wamn integration build <code>` from the repository root.
+The command refuses imports outside the integration policy.
+It pushes the component to `<platform-origin>/wamn/integrations`.
+The command prints the published OCI manifest digest.
+Deployment reads the digest pinned to the integration version.
+
 ## Pushing a package
 
 Build the package and any bases before publication.
