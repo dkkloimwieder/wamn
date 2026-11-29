@@ -35,7 +35,7 @@ pub struct Platform {
     /// The system database endpoint for SQL that needs no session state.
     pub system_transaction_url: String,
     /// The operation worker's writer for database credentials.
-    pub database_files: Option<Arc<DatabaseFiles>>,
+    pub database_files: Arc<DatabaseFiles>,
     /// The cluster, its context and the operator release's namespace (R6).
     pub cluster: Arc<Target>,
     /// A stamped release chart directory.
@@ -44,16 +44,8 @@ pub struct Platform {
     pub chart_download: Option<Arc<SelectedChart>>,
     pub packages: Arc<wamn_release::deploy_packages::DeployPackages>,
     pub select_chart: ChartSelector,
-    pub registry_token_metadata: bool,
-    pub oci_ca_paths: Vec<PathBuf>,
-    /// Registry transport selected by the installed platform host.
-    pub insecure_registry: bool,
     /// `<registry>/<repository>` for published and installed package artifacts.
     pub package_artifact_base: Option<String>,
-    /// A YAML mapping: the platform's part of the host group body (replicas,
-    /// resources, registry mounts). The verb adds the environment's
-    /// credential Secret references.
-    pub host_group: Option<PathBuf>,
     /// The identity issuer address for project user rows and NATS signing requests.
     pub identity_issuer: String,
     /// The shared in-cluster NATS endpoint.
@@ -71,9 +63,7 @@ impl Platform {
         &self,
         config: &wamn_postgres::database::ConnectionConfig,
     ) -> anyhow::Result<()> {
-        if let Some(files) = &self.database_files {
-            Box::pin(files.materialize(config)).await?;
-        }
+        Box::pin(self.database_files.materialize(config)).await?;
         Ok(())
     }
 }

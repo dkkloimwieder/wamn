@@ -87,11 +87,8 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
         authority: Some("meter.example:502".into()),
         integration_type: "modbus".parse()?,
         exclusive: true,
-        generation: 1,
         mode: wamn_package::manifest::ConnectionMode::Read,
         digest: Some(integration_image),
-        exports: Vec::new(),
-        write_interfaces: Vec::new(),
         resolved: None,
     };
     let manifests = BTreeMap::from([(manifest.package.id.clone(), manifest)]);

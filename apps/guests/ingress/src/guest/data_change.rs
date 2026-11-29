@@ -38,7 +38,6 @@ enum Event {
         entity: String,
         op: String,
     },
-    Derived,
 }
 
 impl Guest for Component {
@@ -48,10 +47,7 @@ impl Guest for Component {
             package_id,
             entity,
             op,
-        } = serde_json::from_str(&event).map_err(|error| error.to_string())?
-        else {
-            return Ok(());
-        };
+        } = serde_json::from_str(&event).map_err(|error| error.to_string())?;
         let config = bindings::wasi::config::store::get("wamn.app")
             .map_err(|error| format!("read wamn.app: {error:?}"))?
             .ok_or_else(|| "ingress has no wamn.app".to_owned())?;

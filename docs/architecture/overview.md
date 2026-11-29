@@ -8,7 +8,7 @@ The [architecture index](README.md) links the contracts for each part.
 ## Application ownership
 
 The root `Cargo.toml` owns native libraries, services, repository tasks, and native tests.
-`apps/Cargo.toml` owns application guests, platform guests, guest libraries, and guest fixtures.
+`apps/Cargo.toml` owns application guests, platform guests, and guest libraries.
 Each workspace keeps its members below its own directory. Cargo owns membership, dependencies, features, and targets.
 
 Applications live directly under `apps/<exact-package-id>/`.
@@ -83,7 +83,6 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `test-support/infrastructure` | Temporary external resources, HTTP fixtures, and shared test adapters |
 | `test-support/grant-tests` | `wamn-grant-tests`: grant refusal tests of every restricted deployed login |
 | `test-support/fixtures/package` | Platform fixture application paths and inputs |
-| `apps/fixtures/guests` | Guest components used by interface tests |
 | `tests/journeys` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
 | `crates/build` | `wamn-build`: shared package and guest build implementation |
@@ -214,7 +213,7 @@ Inactive org membership grants no access.
 Services retain their explicit application roles.
 
 Deactivation removes the user's system grants within that org and marks the org membership inactive.
-Projection disables the retained user row in each affected project environment, revokes its PATs, and removes its application roles.
+Projection disables the retained user row in each affected project environment and removes its application roles.
 The global principal and access in other orgs stay.
 Reactivation restores the org membership and no removed grants.
 

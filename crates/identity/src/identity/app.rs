@@ -17,7 +17,7 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_authentication::identity_error::IdentityError;
 
 /// Rebuild one principal's application authority from a locked system transaction.
-/// Loss of access disables the retained user and revokes its roles and PATs.
+/// Loss of access disables the retained user and removes its role assignments.
 /// The caller locks membership before opening the application transaction and
 /// commits the application transaction before ending the system transaction.
 pub async fn project_authority(

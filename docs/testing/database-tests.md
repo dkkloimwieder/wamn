@@ -48,7 +48,7 @@ The [stamp rules](../architecture/data-access.md#record-history) define the expe
 - The [generation tests](../../crates/codegen/tests/generation.rs) refuse each invalid declaration, retention, and history name, and keep the revision on a true no-op. They also make sure that a logged relation keeps the schema state id. A custom operation reads a history table with only its select grant.
 - The [operation grant test](../../crates/env/tests/operation_grants.rs) checks the stored grants and the absence of grant rows for `admin`.
 - The [session identity tests](../../crates/plugin/src/session_identity/tests.rs) test the principal and operation bindings and the refusal before PostgreSQL. A pooled connection keeps no earlier operation.
-- The [identity live test](../../crates/identity/tests/identity_live.rs) reads the system database stamp columns and triggers from the server. It also tests the seeded `wamn:provisioning` row, the platform CHECK, and the `actor-required` refusal.
+- The [identity live test](../../crates/identity/src/identity/live.rs) reads the system database stamp columns and triggers from the server. It also tests the seeded `wamn:provisioning` row, the platform CHECK, and the `actor-required` refusal.
 
 A fixture that installs triggers with its own SQL does not test installation by apply-package.
 These tests run only where test setup applies `app-schema.sql`, so they do not test production provisioning.

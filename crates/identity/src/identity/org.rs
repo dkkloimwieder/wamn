@@ -47,7 +47,7 @@ fn membership_write_error(error: &sqlx::Error) -> IdentityError {
 
 /// Create the user's active membership of `org`, or make an inactive
 /// membership active. It restores no project, environment or role access.
-pub async fn activate_org_membership(
+pub(crate) async fn activate_org_membership(
     client: &mut sqlx::PgConnection,
     principal_id: &PrincipalId,
     org: &wamn_registry::OrgId,

@@ -8,7 +8,7 @@ url.workspace = true
 wamn-digest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-wit-bindgen = { workspace = true, features = ["async", "async-spawn"] }
+wit-bindgen = { workspace = true, features = ["async-spawn"] }
 
 [lib]
 crate-type = ["cdylib", "rlib"]

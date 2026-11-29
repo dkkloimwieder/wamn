@@ -1,7 +1,7 @@
 //! Renewal storage, revocation races and the targeted issuer on real PostgreSQL.
 
 use crate::identity::password_login as login;
-use crate::identity::{create_user, disable_principal};
+use crate::identity::{create_or_reuse_user, disable_principal};
 use crate::password_login::Renewal;
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
@@ -24,15 +24,10 @@ async fn connect(url: &str, role: &str) -> Client {
     client
 }
 async fn user(client: &mut Client) -> PrincipalId {
-    *create_user(
-        client,
-        "alice@example.invalid",
-        "alice@example.invalid",
-        "Alice",
-    )
-    .await
-    .unwrap()
-    .id()
+    create_or_reuse_user(client, "alice@example.invalid", "Alice")
+        .await
+        .unwrap()
+        .principal_id
 }
 async fn create(client: &mut Client, user: &PrincipalId) -> Renewal {
     let mut tx = common::transaction(

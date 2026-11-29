@@ -290,9 +290,8 @@ async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()>
 #[ignore = "requires: docker, bin:helm"]
 async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Result<()> {
     use wamn_env::{env::document::EnvDocument, registry::configuration};
-    use wamn_identity::identity::{
-        create_user, grant_project_env_membership, org::activate_org_membership,
-    };
+    use wamn_identity::identity::{create_or_reuse_user, org};
+    use wamn_identity_protocol::records::MemberGrants;
     let system = wamn_test_infrastructure::database::system().await?;
     let mut admin = system.admin().await?;
     let document = EnvDocument::from_json(
@@ -321,9 +320,8 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     deployment::record(&mut tx, &registration).await?;
     assert!(configuration::write(&mut tx, &document.configuration()).await?);
     sqlx::raw_sql(
-        "INSERT INTO registry.event_reader
-           (org, project, env, publication, slot, stream, replication_secret_name)
-         VALUES ('acme', 'inventory', 'dev', 'capture', 'capture', 'stream', 'secret');
+        "INSERT INTO registry.event_reader (org, project, env)
+         VALUES ('acme', 'inventory', 'dev');
          INSERT INTO registry.capture_gap (org, project, env, slot, start_at, reason, end_lsn)
          VALUES ('acme', 'inventory', 'dev', 'capture', now(), 'lost', '0/1');",
     )
@@ -335,9 +333,11 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
 
     let mut tx = provisioning_transaction(&mut admin).await?;
     let email = "member@example.com";
-    let member = create_user(&mut tx, email, email, "Member").await?;
-    activate_org_membership(&mut tx, member.id(), org).await?;
-    grant_project_env_membership(&mut tx, member.id(), org, project, env).await?;
+    let member = create_or_reuse_user(&mut tx, email, "Member")
+        .await?
+        .principal_id;
+    org::invite_member(&mut tx, &member, org, &MemberGrants::default()).await?;
+    org::grant_member(&mut tx, &member, org, project, env).await?;
     tx.commit().await?;
 
     let reader = || {
@@ -348,7 +348,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     };
     let access = || {
         sqlx::query_scalar::<_, bool>("SELECT identity.has_project_access($1, $2, $3, $4)")
-            .bind(sqlx::types::Uuid::from(*member.id()))
+            .bind(sqlx::types::Uuid::from(member))
             .bind(org.as_str())
             .bind(env.as_str())
             .bind(project.as_str())
@@ -373,23 +373,13 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
          WHERE type='delete' AND row_key->>'principal_id'=$1
          AND row_key->>'org'='acme' AND row_key->>'project'='inventory' AND row_key->>'env'='dev')",
     )
-    .bind(member.id().to_string())
+    .bind(member.to_string())
     .fetch_one(&mut admin)
     .await?;
     assert!(
         revoked,
         "deactivation records the revoked membership in history"
     );
-
-    let mut tx = provisioning_transaction(&mut admin).await?;
-    let denied = grant_project_env_membership(&mut tx, member.id(), org, project, env)
-        .await
-        .expect_err("inactive deployments refuse new memberships");
-    assert_eq!(
-        denied.error_type(),
-        wamn_authentication::identity_error::IdentityErrorType::NotFound,
-    );
-    tx.rollback().await?;
 
     let mut tx = provisioning_transaction(&mut apply).await?;
     configuration::retain_integrations(&mut tx, org, env, &[]).await?;

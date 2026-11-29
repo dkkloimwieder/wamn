@@ -21,10 +21,7 @@ pub struct Binding {
     pub authority: Option<String>,
     pub integration_type: IntegrationCode,
     pub exclusive: bool,
-    pub generation: i64,
     pub mode: ConnectionMode,
     pub digest: Option<Digest>,
-    pub exports: Vec<String>,
-    pub write_interfaces: Vec<String>,
     pub resolved: Option<ResolvedConnection>,
 }

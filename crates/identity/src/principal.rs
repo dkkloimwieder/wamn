@@ -49,82 +49,26 @@ impl fmt::Display for PrincipalType {
     }
 }
 
-/// Whether a stored principal may authenticate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrincipalStatus {
-    /// The principal may authenticate through an admitted presenter.
-    Active,
-    /// The principal is retained but cannot authenticate.
-    Disabled,
-}
-
-impl PrincipalStatus {
-    /// Return the stable status literal.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Disabled => "disabled",
-        }
-    }
-}
-
-impl fmt::Display for PrincipalStatus {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 /// A stored first-party principal. This identity record does not authenticate
 /// the current caller as that principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     id: PrincipalId,
     type_: PrincipalType,
-    subject: Box<str>,
-    display_name: Box<str>,
-    status: PrincipalStatus,
 }
 
 impl Principal {
-    /// Decode the principal's stored type and active flag with its record fields.
-    pub fn from_storage(
-        id: PrincipalId,
-        type_: &str,
-        subject: String,
-        display_name: String,
-        active: bool,
-    ) -> Result<Self, IdentityError> {
+    /// Decode a stored principal ID and type.
+    pub fn from_storage(id: PrincipalId, type_: &str) -> Result<Self, IdentityError> {
         Ok(Self {
             id,
             type_: PrincipalType::parse(type_)?,
-            subject: subject.into(),
-            display_name: display_name.into(),
-            status: if active {
-                PrincipalStatus::Active
-            } else {
-                PrincipalStatus::Disabled
-            },
         })
     }
 
     /// Return the opaque principal ID.
     pub fn id(&self) -> &PrincipalId {
         &self.id
-    }
-
-    /// Return whether this is a user or platform principal.
-    pub const fn principal_type(&self) -> PrincipalType {
-        self.type_
-    }
-
-    /// Return the normalized first-party subject.
-    pub fn subject(&self) -> &str {
-        &self.subject
-    }
-
-    /// Return whether this principal is active or disabled.
-    pub const fn status(&self) -> PrincipalStatus {
-        self.status
     }
 }
 
@@ -272,10 +216,7 @@ mod tests {
         }
     }
 
-    /// A user email folds to lower case in full, like a subject, so two
-    /// spellings of one address become one value (`wamn-0h0g.9.18`). The
-    /// `UNIQUE (email)` in `deploy/sql/system-schema.sql` then refuses
-    /// the second user, and `identity_live` pins that refusal.
+    /// An email folds to lowercase. The database refuses duplicate addresses.
     #[test]
     fn a_user_email_folds_to_one_lowercase_address() {
         assert_eq!(
