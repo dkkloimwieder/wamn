@@ -247,7 +247,7 @@ describe("Projects and Project", () => {
       const path = new URL(String(url), "http://localhost").pathname;
       if (!path.endsWith("/env/list")) calls.push(path);
       const value = path.endsWith("/env/list")
-        ? { envs: [{ name: "dev", state: "inactive" }] }
+        ? { envs: [{ name: "envs", state: "inactive" }] }
         : path.endsWith("/project/list")
           ? { projects: [{ name: "widgets", state: "active" }] }
           : {
@@ -258,7 +258,7 @@ describe("Projects and Project", () => {
                   email: "alex@example.invalid",
                   org_admin: true,
                   project_admin: true,
-                  envs: ["dev"],
+                  envs: ["envs"],
                 },
               ],
             };
@@ -281,7 +281,9 @@ describe("Projects and Project", () => {
     fireEvent.click(within(members).getByRole("link", { name: "Alex" }));
     await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members/${principalId}`));
     const memberships = await screen.findByRole("table", { name: "Memberships for alex@example.invalid" });
-    expect(within(memberships).getByRole("link", { name: "dev" })).toBeTruthy();
+    expect(within(memberships).getByRole("link", { name: "envs" }).getAttribute("href")).toBe(
+      `/${CONTROL}/projects/widgets/%65nvs`,
+    );
   });
 });
 
