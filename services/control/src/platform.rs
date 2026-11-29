@@ -1,11 +1,11 @@
-//! Submit and run platform SQL, environment, and project operation Jobs.
+//! Submit and run environment and project operation Jobs.
 
 use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wamn_env::env::worker::{self, Task};
 use wamn_kubernetes::helm::UpgradeRolledBack;
-use wamn_kubernetes::job::{ObservationError, ObservationErrorType, observe};
+use wamn_kubernetes::job::observe;
 use wamn_kubernetes_client::client::KubernetesApi;
 
 use crate::{
@@ -23,27 +23,6 @@ struct JobStatusRequest {
 }
 
 impl Execution {
-    pub(crate) async fn platform_schema(
-        &self,
-        operation: &wamn_package::canonical_name::CanonicalName,
-        payload: &str,
-        command: Option<&Command>,
-    ) -> anyhow::Result<Value> {
-        if operation.as_str() == "platform.operation_status" {
-            return self.operation_job(operation, payload, command).await;
-        }
-        let mut input: Value = serde_json::from_str(payload)?;
-        let fields = input
-            .as_object_mut()
-            .context("expected platform SQL object")?;
-        ensure!(
-            fields.insert("type".into(), "schema".into()).is_none(),
-            "platform SQL request cannot select a worker task"
-        );
-        self.operation_job(operation, &input.to_string(), command)
-            .await
-    }
-
     async fn operation_job(
         &self,
         operation: &wamn_package::canonical_name::CanonicalName,
@@ -51,59 +30,24 @@ impl Execution {
         command: Option<&Command>,
     ) -> anyhow::Result<Value> {
         let mut api = KubernetesApi::in_cluster()?;
-        let env_operation = operation.as_str() == "project_env.deactivate"
-            || operation.as_str().starts_with("env.");
         let input: Value = serde_json::from_str(payload)?;
-        if operation.as_str() == "platform.operation_status" && input["env"].is_null() {
-            let request: JobStatusRequest = serde_json::from_value(input)?;
-            let _ = (request.project, request.env);
-            // The org-admin status route also accepts the Job-only coordinate.
-            // Complete discovery in SQL before reading any Kubernetes objects.
-            let namespaces = sqlx::query_scalar::<_, String>(
-                "SELECT namespace FROM registry.env WHERE org=$1 ORDER BY namespace",
-            )
-            .bind(self.org.as_str())
-            .fetch_all(&self.control)
-            .await?;
-            let coordinate = format!("{}/platform", self.org);
-            for namespace in namespaces {
-                api.namespace = namespace;
-                match observe(&api, &request.job, &coordinate, &["platform"]).await {
-                    Err(error)
-                        if error
-                            .downcast_ref::<ObservationError>()
-                            .is_some_and(|error| error.type_ == ObservationErrorType::NotFound) => {
-                    }
-                    result => return result,
-                }
-            }
-            return Err(ObservationError {
-                type_: ObservationErrorType::NotFound,
-            }
-            .into());
-        }
         let env: wamn_registry::EnvName = input["env"]
             .as_str()
             .context("environment is absent")?
             .parse()?;
         api.namespace = self.logins.namespace(&env).await?;
-        let coordinate = if env_operation {
-            wamn_env::env_names::project_env_resource_name(
-                &self.org,
-                &input["project"]
-                    .as_str()
-                    .context("project is absent")?
-                    .parse()?,
-                &env,
-            )?
-        } else {
-            format!("{}/platform", self.org)
-        };
-        let worker_type = if env_operation { "env" } else { "platform" };
+        let coordinate = wamn_env::env_names::project_env_resource_name(
+            &self.org,
+            &input["project"]
+                .as_str()
+                .context("project is absent")?
+                .parse()?,
+            &env,
+        )?;
         if operation.as_str().ends_with("operation_status") {
             let request: JobStatusRequest = serde_json::from_str(payload)?;
             let _ = (request.project, request.env);
-            return observe(&api, &request.job, &coordinate, &[worker_type]).await;
+            return observe(&api, &request.job, &coordinate, &["env"]).await;
         }
         ensure!(
             !matches!(
@@ -122,7 +66,7 @@ impl Execution {
         );
         job["metadata"]["namespace"] = api.namespace.as_str().into();
         job["metadata"]["annotations"] =
-            json!({"wamn.dev/operation-target":coordinate,"wamn.dev/operation":worker_type});
+            json!({"wamn.dev/operation-target":coordinate,"wamn.dev/operation":"env"});
         job["spec"]["suspend"] = false.into();
         job["spec"]["ttlSecondsAfterFinished"] = 3600.into();
         job["spec"]["template"]["spec"]["serviceAccountName"] =
@@ -136,14 +80,12 @@ impl Execution {
             {"name":"configuration","mountPath":"/etc/wamn/control","readOnly":true},
             {"name":"work","mountPath":"/work"}
         ]);
-        if env_operation {
-            wamn_kubernetes::worker_mounts::mount_broker_ca(&mut job);
-            wamn_kubernetes::worker_mounts::mount_identity_worker_token(
-                &mut job,
-                std::path::Path::new(wamn_identity_client::TOKEN_PATH),
-                wamn_identity_client::TOKEN_AUDIENCE,
-            );
-        }
+        wamn_kubernetes::worker_mounts::mount_broker_ca(&mut job);
+        wamn_kubernetes::worker_mounts::mount_identity_worker_token(
+            &mut job,
+            std::path::Path::new(wamn_identity_client::TOKEN_PATH),
+            wamn_identity_client::TOKEN_AUDIENCE,
+        );
         wamn_platform_install::worker_mounts::mount_database_files(&mut job);
         wamn_kubernetes::worker_mounts::mount_registry(&mut job, self.registry_token_metadata);
         submit(&api, &mut job, &input, command).await
@@ -169,7 +111,7 @@ pub(crate) async fn submit(
     wamn_kubernetes::job::submit(api, job, &input).await
 }
 
-/// Run a server-authorized lifecycle operation or platform SQL task in its Job.
+/// Run an authorized lifecycle operation in its Job.
 pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Value> {
     #[derive(Deserialize)]
     #[serde(untagged, deny_unknown_fields)]

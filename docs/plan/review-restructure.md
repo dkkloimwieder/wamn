@@ -179,7 +179,7 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
   - Host workflow change, enable and disable: `services/host/src/host/workflow/lifecycle.rs` holds the administration transaction across NATS connects and JetStream stream and consumer requests.
   - Identity session keys: `crates/identity/src/identity/session_keys.rs` wraps new keys through KMS inside the startup and rotation transactions, and `session_exchange.rs::finish_session` can unwrap the signing key through KMS inside the login and renewal transactions. Fixed by wamn-mhgmf: identity encrypts and decrypts session keys before opening a transaction. It signs inside the exchange transaction after it checks the active key under a shared lock.
   - Identity NATS: `crates/identity/src/identity/nats.rs` bootstrap and `nats_store.rs::ensure_env` call KMS inside their transactions, and `ensure_env` runs the resolver lookup inside its transaction. The push and the delete run after commit (F, `crates/identity/src/identity/nats_store.rs`, `services/identity-service/src/nats.rs`, correction 12). Fixed in E5.7 (d000d36e5) for `ensure_env` and in E5.8 (f3d1a4ce7) for the NATS bootstrap, which inserts its keys conflict-safe.
-  - Ingress reads and keyed writes, workflow operation nodes, and the data-change handler keep a project transaction open during guest execution. The guest can call bound HTTP or the object store (`crates/plugin/src/operation.rs`, `operation_sql`). Bound HTTP can read a Secret. Fixing this one is a design decision, because it gives up one atomic outcome for SQL and the remote effect.
+  - Ingress reads, keyed writes, and workflow operation nodes keep a project transaction open during guest execution. The guest can call bound HTTP or the object store (`crates/plugin/src/operation.rs`, `operation_sql`). Bound HTTP can read a Secret. Fixing this one is a design decision, because it gives up one atomic outcome for SQL and the remote effect.
 - Late NATS resolver writes (epic not set, found in Epic 5). `services/identity-service/src/nats.rs::State::resolver_request` can time out before a stock resolver write lands, so a write can still land after identity reports a failure (lane report, Not verified here). Preventing it needs a revision check in the resolver (nats-server v2.12.15 `server/accounts.go`).
 - Test-only lifecycle lock API (epic not set, found in Epic 5). `crates/env/src/registry/lifecycle_lock.rs::{acquire_app, acquire_shared}` have only test callers (lane report, Not verified here). Align the API and its docs with the exclusive lock that production uses.
 - Journey package in the ordinary sweep (epic not set, found in Epic 5). `cargo xtask test-changes` prints an ignored-test command for `wamn-journey-tests` and every other selected package. Route it to the authorized kind stage.
@@ -235,7 +235,7 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 
 ### Accepted risks
 
-- The environment account reads and writes every Secret in its environment namespace. It runs environment apply, `project_env.deactivate`, `platform.schema`, and the environment phase of project operations.
+- The environment account reads and writes every Secret in its environment namespace. It runs environment apply, `project_env.deactivate`, and the environment phase of project operations.
 - A project account can change another project's release records in the same env's Helm namespace (owner ruling 2026-11-26).
 - A project can claim another project's application mount in the same env through its Service's route annotation. It cannot claim another env's host, another org's host or prod (owner ruling 2026-11-27). Future option: a project key in the admission policy.
 - Applications on one origin share a browser session. A script fault in one application can act in another application on that origin.
@@ -251,7 +251,6 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 - Host and CDC reader NATS creds do not expire. Identity revokes them.
 - Host pods hold a Kubernetes service account token, against upstream guidance. It can only `get` the credential Secrets of its environment, and the pod already holds every project's database keys and its NATS creds. Mounting the Secrets as files would leave a new credential unreadable for up to about a minute. If the API server is unreachable, an uncached credential cannot be read (I).
 - The environment chart includes the stock chart's private template files by path. The chart update review catches a file move.
-- The migration appliers stay while the migration directories are empty. System migrations need them.
 - Inside one project database, a forged transaction identity and an early guest commit are detected, not prevented (T14).
 - During a rollout the old code cannot open new connections on an egress port that the new release dropped. Future option: render the ports of both releases.
 

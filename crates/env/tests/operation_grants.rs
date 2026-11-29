@@ -11,7 +11,7 @@ use wamn_release::package_source::PackageRoot;
 async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let migration = postgres.create_project_database("project").await?;
-    wamn_env::platform_migrations::install_project(
+    wamn_env::project_setup::install_project(
         &mut wamn_postgres::connect(migration.as_str()).await?,
     )
     .await?;

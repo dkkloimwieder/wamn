@@ -48,11 +48,6 @@ impl ControlHost {
         self.run_value(operation, value, "operation.status").await
     }
 
-    pub(crate) async fn platform_schema(&self, value: Value) -> anyhow::Result<()> {
-        self.run_value("platform.schema", value, "platform.operation_status")
-            .await
-    }
-
     pub(crate) async fn env(
         &self,
         operation: &str,

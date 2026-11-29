@@ -392,8 +392,7 @@ async fn apply_sql(
 ) -> anyhow::Result<()> {
     let order = packages.order()?;
     let schemas = publication_schemas(platform, owner, &packages.manifests).await?;
-    let migration =
-        wamn_postgres::migration_scope::MigrationDatabase::Project.configuration(owner)?;
+    let migration = wamn_postgres::migration_scope::project_configuration(owner)?;
     for artifact in order {
         apply_package(ApplyPackageRequest {
             package: artifact.package_root(),
@@ -527,8 +526,7 @@ pub(super) async fn reset(
                     }
                     packages.order()?;
                     phase.request(Step::SuspendHost).await?;
-                    let migration = wamn_postgres::migration_scope::MigrationDatabase::Project
-                        .configuration(&owner)?;
+                    let migration = wamn_postgres::migration_scope::project_configuration(&owner)?;
                     system.reset(&owner, &migration, &triple).await?;
                     apply_sql(platform, system, &triple, &conn, &owner, &packages, phase).await?;
                     phase.request(Step::ResumeHost).await?;

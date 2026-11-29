@@ -10,10 +10,6 @@ pub(crate) enum DatabaseConnection<'a> {
     Direct(&'a str),
     /// Use a transaction Pooler while the companion Job holds the lock.
     EnvPhase(&'a str),
-    WaitForEnv {
-        input: &'a str,
-        triple: &'a Triple,
-    },
     Wait {
         input: &'a str,
         database: &'a str,

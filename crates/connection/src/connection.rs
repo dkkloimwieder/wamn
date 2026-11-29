@@ -7,7 +7,7 @@ use wamn_authority::effect_span::EffectGraph;
 /// Host-attested identity of one component invocation.
 ///
 /// `component` is the name the catalog admitted the executing component under,
-/// and `operation`, when present, is the operation called on it. Both
+/// and `operation` is the operation called on it. Both
 /// come from the driver, never from the guest. The operation identifies the
 /// authorized export; an effect span records the host function separately.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub struct ConnectionInvocation {
     pub package_id: wamn_package::PackageName,
     pub component_digest: wamn_digest::Digest,
     pub component: wamn_package::canonical_name::CanonicalName,
-    pub operation: Option<wamn_package::canonical_name::CanonicalName>,
+    pub operation: wamn_package::canonical_name::CanonicalName,
 }
 
 impl ConnectionInvocation {
@@ -32,15 +32,7 @@ impl ConnectionInvocation {
                 && component.digest == self.component_digest
                 && component.name == self.component.as_str()
         })?;
-        match (&self.entry, &self.operation) {
-            (InvocationEntry::DataChange, None) => {
-                component.data_change.as_ref()?;
-            }
-            (InvocationEntry::Route | InvocationEntry::Graph(_), Some(operation)) => {
-                component.operations.get(operation)?;
-            }
-            _ => return None,
-        }
+        component.operations.get(&self.operation)?;
         wamn_app::app_config::binding(app, &component.name, alias.as_str())
     }
 
@@ -70,7 +62,7 @@ impl ConnectionInvocation {
             package_id: component.package.clone(),
             component_digest: component.digest,
             component: name,
-            operation: Some(operation.clone()),
+            operation: operation.clone(),
         })
     }
 
@@ -94,10 +86,7 @@ impl ConnectionInvocation {
             occurrence,
             component_digest: Some(&self.component_digest),
             component_name: self.component.as_str(),
-            operation: self
-                .operation
-                .as_ref()
-                .map_or("", |operation| operation.as_str()),
+            operation: self.operation.as_str(),
         }
     }
 }
@@ -107,8 +96,6 @@ impl ConnectionInvocation {
 pub enum InvocationEntry {
     /// A route called the origin export once. The origin names the route.
     Route,
-    /// A JetStream delivery to a declared data change handler.
-    DataChange,
     /// One node occurrence of an exact graph version.
     Graph(GraphPosition),
 }
@@ -117,7 +104,7 @@ impl InvocationEntry {
     /// The graph position, or `None` for a route.
     pub fn graph(&self) -> Option<&GraphPosition> {
         match self {
-            Self::Route | Self::DataChange => None,
+            Self::Route => None,
             Self::Graph(position) => Some(position),
         }
     }

@@ -521,7 +521,7 @@ pub(crate) async fn observe_package_migrations(
     id: &PackageName,
 ) -> anyhow::Result<SchemaReport> {
     let migrator = wamn_postgres::package_migrations::migrator(path).await?;
-    crate::platform_migrations::observe_history(
+    crate::migrations::observe_history(
         connection,
         &crate::project_migration::history_table(key, id),
         &migrator.migrations,
@@ -598,7 +598,6 @@ async fn reserve_project(
 async fn initialize_project(
     project: &PgLifecycleLock,
     database: &str,
-    owner: &str,
     unconfigured: bool,
 ) -> anyhow::Result<()> {
     let mut client = project.client().await;
@@ -607,16 +606,8 @@ async fn initialize_project(
     )))
     .execute(&mut *client)
     .await?;
-    drop(client);
     if unconfigured {
-        crate::platform_migrations::install_project(&mut *project.client().await).await?;
-        crate::env_schema::restore_project(
-            owner,
-            &wamn_postgres::migrations::embedded_sources(
-                wamn_postgres::migration_scope::MigrationDatabase::Project,
-            ),
-        )
-        .await?;
+        crate::project_setup::install_project(&mut client).await?;
     }
     Ok(())
 }
@@ -1015,9 +1006,6 @@ pub(crate) async fn lock_env(
         DatabaseConnection::EnvPhase(input) => {
             PgLifecycleLock::under_companion_lock(connect(input).await?)
         }
-        DatabaseConnection::WaitForEnv { input, triple } => {
-            PgLifecycleLock::acquire_wait(connect(input).await?, triple).await?
-        }
         DatabaseConnection::Wait { input, database } => {
             let client = crate::platform_database::wait_project_connection(input, database).await?;
             PgLifecycleLock::acquire_env(client, org, env).await?
@@ -1096,22 +1084,6 @@ impl PostgresSession {
         crate::platform_database::connection(&mut *self.0.client().await, triple).await
     }
 
-    pub(crate) async fn project_schema(
-        &self,
-        triple: &Triple,
-        migration: &str,
-        apply: bool,
-        output: &mut Vec<u8>,
-    ) -> anyhow::Result<()> {
-        let sources = wamn_postgres::migrations::embedded_sources(
-            wamn_postgres::migration_scope::MigrationDatabase::Project,
-        );
-        crate::platform_migrations::project_schema(
-            &self.0, triple, migration, &sources, apply, output,
-        )
-        .await
-    }
-
     pub(crate) async fn read_configuration(
         &self,
         triple: &Triple,
@@ -1188,10 +1160,9 @@ impl PostgresSession {
     pub(crate) async fn initialize_project(
         &self,
         database: &str,
-        owner: &str,
         unconfigured: bool,
     ) -> anyhow::Result<()> {
-        initialize_project(&self.0, database, owner, unconfigured).await
+        initialize_project(&self.0, database, unconfigured).await
     }
 
     pub(crate) async fn grant_workload(

@@ -83,7 +83,7 @@ Use an execution-time PostgreSQL failure in an ordinary migration to make sure o
 ### SQLx owns migration history and retry
 
 Environment lifecycle applies package migrations through SQLx `Migrator`.
-Initialization installs the platform schemas once. Later platform schema apply runs new migrations.
+Initialization installs the platform schemas once.
 Test effects and SQLx history through the PostgreSQL interface:
 
 | Case | Required observation |

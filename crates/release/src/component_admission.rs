@@ -170,7 +170,6 @@ mod tests {
             serde_json::from_value(document).expect("two-component manifest parses");
         let operation = "observer-fixture:audit/observe@3.0.0".parse().unwrap();
         let component = ComponentDescriptor {
-            data_change: false,
             connections: Vec::new(),
             component: primary.parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
@@ -289,7 +288,6 @@ mod tests {
         registered: Option<&wamn_package::registered_operation::RegisteredOperation>,
     ) -> ComponentDescriptor {
         ComponentDescriptor {
-            data_change: false,
             connections: Vec::new(),
             component: name.parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),

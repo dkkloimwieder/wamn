@@ -33,9 +33,6 @@ impl Execution {
             | "pat.issue"
             | "pat.list"
             | "pat.revoke" => self.service(operation, caller, payload).await,
-            "platform.schema" | "platform.operation_status" => {
-                self.platform_schema(operation, payload, command).await
-            }
             _ => anyhow::bail!("unknown control execution operation {operation}"),
         }
     }

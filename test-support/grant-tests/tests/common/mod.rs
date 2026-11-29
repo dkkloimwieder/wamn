@@ -185,7 +185,7 @@ pub async fn assert_refused(
 
 /// The actions outside the effective privileges of `role` in the database of `admin`.
 ///
-/// The set is empty for a role that owns every object, such as the system migration login.
+/// The set is empty for a role that owns every object.
 pub async fn refused_actions(admin: &mut PgConnection, role: &str) -> Result<Vec<String>> {
     let sql = REFUSED_ACTIONS_SQL
         .replace("SCHEMA_FUNCTION", SCHEMA_FUNCTION)

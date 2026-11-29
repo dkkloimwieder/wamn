@@ -337,7 +337,6 @@ impl FileRoutes {
         payload: &str,
     ) -> Result<Value, FileError> {
         match attachment.route.handler {
-            HostHandler::FilePut => Err(refused(FileRefusal::InvalidInput, "bytes")),
             HostHandler::FileGet => {
                 let request: FileRequest = decode(payload)?;
                 let principal = principal(caller, "get")?;
@@ -377,10 +376,7 @@ impl FileRoutes {
             .filter(|(_, attachment)| {
                 matches!(
                     attachment.route.handler,
-                    HostHandler::FilePut
-                        | HostHandler::FileGet
-                        | HostHandler::FileDelete
-                        | HostHandler::FileExpose
+                    HostHandler::FileGet | HostHandler::FileDelete | HostHandler::FileExpose
                 )
             })
             .find(|(_, attachment)| {

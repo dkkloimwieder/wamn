@@ -28,7 +28,6 @@ type Visibility = "public" | "private"
 type Transaction = "explicit_per_input"
 type Match = "exact" | "contains" | "prefix" | "range" | "is_null"
 type HistoryColumn = "created_at" | "created_by" | "updated_at" | "updated_by"
-type EventOp = "insert" | "update" | "delete"
 # A target type a package runs on.
 type Target = "cloud" | "local"
 # A column role a model states.
@@ -283,13 +282,7 @@ schema InternalRelation:
     table: str
     cdc: "excluded"
 
-schema DataChange:
-    role: str
-    models: {str:[EventOp]}
-    host_transaction: bool = True
-
 schema Component:
-    data_change?: DataChange
     connections?: [str]
     exports?: {str:any}
     parameters?: {str:[any]}

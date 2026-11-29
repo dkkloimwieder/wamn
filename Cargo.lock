@@ -7142,7 +7142,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wamn-digest",
- "wamn-role",
  "wamn-scalar",
  "wit-parser 0.254.2",
 ]
@@ -7169,7 +7168,6 @@ dependencies = [
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-oci",
- "wamn-package",
  "wamn-postgres",
  "wamn-principal",
  "wamn-registry",
@@ -7235,7 +7233,6 @@ dependencies = [
  "tracing",
  "url",
  "wamn-app",
- "wamn-digest",
  "wamn-identity-protocol",
  "wamn-package",
  "wamn-principal",
