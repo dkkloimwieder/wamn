@@ -95,14 +95,13 @@ impl Workflow {
         pools: Arc<wamn_postgres::WamnPostgres>,
         operations: Arc<WamnOperation>,
         nats_server: String,
-        tls_first: bool,
     ) -> Self {
         Self {
             postgres,
             database: pools,
             operations,
             workloads: RwLock::default(),
-            broker: Arc::new(broker::Broker::new(nats_server, tls_first)),
+            broker: Arc::new(broker::Broker::new(nats_server)),
         }
     }
 

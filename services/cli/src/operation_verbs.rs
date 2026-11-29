@@ -1,11 +1,9 @@
 //! Deployment operations through the authenticated control host.
 
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use serde_json::{Value, json};
-use wamn_env::env::document::EnvDocument;
 
 // The Job deadline is fifteen minutes. Allow time for scheduling and status delivery.
 const POLL_LIMIT: Duration = Duration::from_mins(16);
@@ -114,22 +112,6 @@ impl ControlHost {
         .await
         .with_context(|| format!("timed out waiting for {operation} Job {job}"))?
     }
-}
-
-/// Publish source with registry credentials and committed describe evidence.
-pub(crate) async fn publish(
-    document: &EnvDocument,
-    package: &Path,
-) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
-    wamn_build::source_deploy::publish_from_env(
-        &wamn_build::source_build::SourceBuilder {
-            describe: Ok(wamn_build::DescribeMode::Cached),
-        },
-        &crate::package_verbs::package_publisher(),
-        document,
-        package,
-    )
-    .await
 }
 
 /// Parse the existing org/env/project CLI coordinate.

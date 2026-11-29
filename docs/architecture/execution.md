@@ -1298,7 +1298,6 @@ One shutdown signal stops HTTP admission. Every resident release then drains its
 Ingress failure, probe failure, or command-task failure follows the failure cleanup path.
 The process bounds plugin coordination, auxiliary task cleanup, telemetry flush, and final runtime shutdown.
 Cleanup timeout remains an error and can leave plugin cleanup incomplete.
-The HTTP-stop allowance bounds coordination and does not guarantee native completion.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
 The platform edge closes each upstream connection after its response, so the next request selects a current Service endpoint.
@@ -1306,7 +1305,8 @@ Connection drain can therefore consume the shutdown budget even after admitted r
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
-SIGTERM and SIGINT share the host cleanup budget. The budget retains the native drain and plugin shutdown allowances.
+On SIGTERM or SIGINT, the host sets one deadline for ingress shutdown and native cleanup.
+The budget is `drain_bound_seconds` minus two seconds, with a minimum of zero seconds.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
 The run store refuses a transition of the old generation with `lease-lost`.
