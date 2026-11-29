@@ -1,4 +1,4 @@
-//! Where a package's build output lies.
+//! Paths between a package's source and build output.
 
 use anyhow::{Context as _, Result, ensure};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ pub fn package_workspace(package_root: &Path) -> PathBuf {
 }
 
 /// Whether `directory` lies directly below a `target/wamn` directory.
-pub(crate) fn is_build_output(directory: &Path) -> bool {
+fn is_build_output(directory: &Path) -> bool {
     let Some(wamn) = directory.parent() else {
         return false;
     };

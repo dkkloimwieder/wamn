@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use wamn_codegen::fingerprint;
+use wamn_build_output::fingerprint;
 use wamn_component_policy::PackageManifest;
 use wamn_env::env::document::EnvDocument;
 use wamn_oci::package_artifact::PackageRegistry;
@@ -87,7 +87,7 @@ pub async fn publish_built_from_env(
     component_artifact_base: &str,
     root: &Path,
 ) -> anyhow::Result<wamn_digest::Digest> {
-    let root = wamn_codegen::output_root(&root.canonicalize()?);
+    let root = wamn_build_output::output_root(&root.canonicalize()?);
     let parent = root
         .parent()
         .context("build directory has no parent")?
@@ -122,7 +122,7 @@ pub(crate) async fn sources(
     let sources = ordered_sources(
         prepare_source(&root)?,
         |root| async move { prepare_source(&root) },
-        |id| wamn_codegen::source_root(&package_output(&default_output_root(&root), id)),
+        |id| wamn_build_output::source_root(&package_output(&default_output_root(&root), id)),
     )
     .await?;
     Ok((app, sources))

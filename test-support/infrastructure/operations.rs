@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use wamn_codegen::package_manifest_path;
+use wamn_build_output::package_manifest_path;
 use wamn_package::manifest::OperationOwners;
 
 /// The manifest of one repository package, by its package id.

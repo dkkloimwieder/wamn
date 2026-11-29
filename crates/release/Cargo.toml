@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
-wamn-codegen.workspace = true
+wamn-build-output.workspace = true
 wamn-oci.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

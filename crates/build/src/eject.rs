@@ -8,7 +8,7 @@ use syn::{Item, spanned::Spanned as _};
 /// The operation's types, SQL and validation continue to come from the compiler.
 pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
     let (model, action) = local.split_once('.').context("use model.action")?;
-    let output = wamn_codegen::output_root(package);
+    let output = wamn_build_output::output_root(package);
     let manifest =
         wamn_component_policy::PackageManifest::from_slice(&fs::read(output.join("wamn.json"))?)?;
     let declaration = manifest
@@ -30,7 +30,7 @@ pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
                 .flatten()
         })
         .context("action has no component owner")?;
-    let workspace = wamn_codegen::package_workspace(package);
+    let workspace = wamn_build_output::package_workspace(package);
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(workspace.join("Cargo.toml"))
         .no_deps()
@@ -185,7 +185,7 @@ mod tests {
             ",
         )
         .unwrap();
-        let output = wamn_codegen::output_root(&package);
+        let output = wamn_build_output::output_root(&package);
         fs::create_dir_all(output.join("component")).unwrap();
         fs::write(output.join("wamn.json"), serde_json::to_vec(&serde_json::json!({
             "package": {"id": "package", "version": "1.0.0"},

@@ -135,7 +135,8 @@ async fn rollback_variant(
     fs::create_dir_all(workspace).with_context(|| format!("create {}", workspace.display()))?;
     let lock_root = workspace.to_owned();
     let _lock =
-        tokio::task::spawn_blocking(move || wamn_codegen::fingerprint::lock(&lock_root)).await??;
+        tokio::task::spawn_blocking(move || wamn_build_output::fingerprint::lock(&lock_root))
+            .await??;
     let staging = tempfile::tempdir_in(workspace)?;
     let staged = staging.path().join(ROLLBACK_FIXTURE);
     let status = Command::new("cp")
