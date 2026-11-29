@@ -67,7 +67,11 @@ Workers select managed database logins from the project placement and write thei
 They fetch the named Secrets in the environment namespace and write the login files and the server's `ca.crt` to `/etc/wamn/db/<login-secret>/` in memory.
 Project logins use `tls.crt` and `tls.key` in that directory.
 The recovery Job uses its projected pod token to obtain a NATS JWT. It can read its own project stream and receive replies in its own inbox.
-The [record history pruning code](../../crates/env/src/prune_record_history.rs) uses a project database login and binds `wamn:audit-retention` for each transaction.
+
+Control starts project maintenance on a 60-second timer and skips missed runs.
+For each active project database, control gives [record history and write log pruning](data-access.md#retention-task) five seconds after authority reconciliation.
+It gives the write log up to two seconds first. It resumes history pruning from the previous pass.
+Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
 The [PostgreSQL test](../../crates/env/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
 `api_service.create` returns its PAT through the authenticated response.
