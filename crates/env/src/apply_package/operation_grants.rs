@@ -1,17 +1,32 @@
+//! Create the built-in role `admin` during package installation.
+
 use anyhow::Context as _;
 use wamn_postgres::operation_grant_lock::lock_operation_grants;
 
-use crate::operation_grants::{
-    ENSURE_ADMIN_ROLE_SQL, OPERATION_GRANT_TRANSACTION_PRELUDE_SQL,
-    operation_base_grants_requirements_sql,
-};
+const PLATFORM_BASE_GRANTS_MISSING: &str = "wamn-operation-grants-platform-base-grants-missing";
 
-/// Create the project's built-in `admin` role when it is absent, and return
-/// whether a row was written. `admin` has no permission rows.
+const OPERATION_GRANT_TRANSACTION_PRELUDE_SQL: &str = "SET LOCAL row_security = off";
+
+fn operation_base_grants_requirements_sql() -> String {
+    format!(
+        "DO $operation_base_grants$ BEGIN \
+           IF pg_catalog.to_regclass('platform.role') IS NULL \
+              OR pg_catalog.to_regclass('platform.permission') IS NULL THEN \
+             RAISE EXCEPTION USING ERRCODE = '55000', \
+               MESSAGE = '{PLATFORM_BASE_GRANTS_MISSING}'; \
+           END IF; \
+         END $operation_base_grants$;"
+    )
+}
+
+const ENSURE_ADMIN_ROLE_SQL: &str = "INSERT INTO platform.role (name) \
+     VALUES ('admin') ON CONFLICT (name) DO NOTHING";
+
+/// Create the built-in `admin` role if it does not exist. `admin` has no permission rows.
 pub(super) async fn ensure_admin_role(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project_env_key: &wamn_registry::ProjectEnvKey,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     lock_operation_grants(tx, project_env_key)
         .await
         .context("lock the project operation-grant carrier")?;
@@ -25,10 +40,9 @@ pub(super) async fn ensure_admin_role(
         .await
         .map(drop)
         .context("verify the application authorization base grants")?;
-    let written = sqlx::query(ENSURE_ADMIN_ROLE_SQL)
+    sqlx::query(ENSURE_ADMIN_ROLE_SQL)
         .execute(&mut **tx)
         .await
-        .map(|result| result.rows_affected())
         .context("create the admin role")?;
-    Ok(written > 0)
+    Ok(())
 }

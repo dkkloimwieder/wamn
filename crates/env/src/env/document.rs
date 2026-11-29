@@ -7,8 +7,6 @@ pub use file::{EnvFile, Project, schema_json};
 
 use crate::env_sql_effects;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::path::Path;
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,20 +20,7 @@ pub use plan::Client;
 
 pub use plan::Integration;
 
-pub use plan::DeclaredRelease;
 pub use plan::{Schema, SchemaMode};
-
-impl EnvDocument {
-    /// Read the project from a one-project environment file.
-    pub fn compile(file: &Path) -> anyhow::Result<Self> {
-        let document = EnvFile::compile(file)?;
-        ensure!(
-            document.projects.len() == 1,
-            "select a project from the environment"
-        );
-        Ok(document.into_projects().next().expect("one project"))
-    }
-}
 
 impl EnvDocument {
     /// Read applied configuration by coordinate from the registry.
@@ -88,7 +73,7 @@ impl EnvDocument {
                         AppSelection {
                             client: app.client,
                             connections: app.connections,
-                            current: DeclaredRelease::None,
+                            current: None,
                             packages: std::collections::BTreeSet::new(),
                         },
                     )
@@ -179,17 +164,11 @@ mod tests {
     }
 
     #[test]
-    fn omitted_schema_mode_uses_the_disposable_designation() -> anyhow::Result<()> {
-        let read = EnvDocument::from_json(&serde_json::to_vec(&configuration())?)?;
-        for (disposable, expected) in [
-            (Some(true), SchemaMode::Reset),
-            (Some(false), SchemaMode::Migrate),
-            (None, SchemaMode::Migrate),
-        ] {
-            let mut read = read.clone();
-            read.settings.schema.mode = None;
-            assert_eq!(read.schema_mode(disposable), expected);
-        }
+    fn omitted_schema_mode_defaults_to_migrate() -> anyhow::Result<()> {
+        let mut document = EnvDocument::from_json(&serde_json::to_vec(&configuration())?)?;
+        assert_eq!(document.schema_mode(), SchemaMode::Reset);
+        document.settings.schema.mode = None;
+        assert_eq!(document.schema_mode(), SchemaMode::Migrate);
         Ok(())
     }
 }

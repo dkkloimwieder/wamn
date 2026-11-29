@@ -5,7 +5,7 @@ use sqlx::{Connection as _, Row as _};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use wamn_env::apply_package::{self, ApplyOutcome, ApplyPackageRequest};
+use wamn_env::apply_package::{self, ApplyPackageRequest};
 use wamn_release::package_source::PackageRoot;
 
 const SCHEMA: &str = "record_retention";
@@ -130,27 +130,21 @@ fn write_package(root: &Path) {
 ///
 /// The `apply-package` verb takes only a pushed artifact, so the fixture tree
 /// stands in for one under a digest of its own bytes.
-async fn apply(url: &str, migration: &str, package: &Path) -> anyhow::Result<ApplyOutcome> {
+async fn apply(url: &str, migration: &str, package: &Path) -> anyhow::Result<()> {
     let package = PackageRoot {
         path: package.to_path_buf(),
         artifact_digest: Some(
             wamn_test_infrastructure::fixture_digest::fixture_artifact_digest(package)?,
         ),
     };
-    let directory = wamn_release::package_source::read_package_root(&package)?;
-    let migration_root = wamn_release::package_source::migration_root(&package.path);
-    apply_package::apply_package_from_directory(
-        ApplyPackageRequest {
-            migration_database_url: migration.to_owned(),
-            package,
-            database_url: url.to_owned(),
-            org: "record-retention-t".parse().unwrap(),
-            project: "fixture".parse().unwrap(),
-            env: "dev".parse().unwrap(),
-        },
-        directory,
-        &migration_root,
-    )
+    apply_package::apply_package(ApplyPackageRequest {
+        migration_database_url: migration.to_owned(),
+        package,
+        database_url: url.to_owned(),
+        org: "record-retention-t".parse().unwrap(),
+        project: "fixture".parse().unwrap(),
+        env: "dev".parse().unwrap(),
+    })
     .await
 }
 
@@ -343,10 +337,9 @@ async fn history_table_creation_waits_for_a_running_prune() {
     pruned
         .expect("join pruning")
         .expect("prune expired history");
-    let applied = applied
+    applied
         .expect("join apply")
         .expect("repeat the exact package application");
-    assert_eq!(applied.migrations_applied, 0);
     assert!(positions(&mut admin).await["parcel"].is_empty());
 
     drop_fixture_schemas(&mut admin).await;

@@ -399,10 +399,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn env_apply_deactivates_and_reactivates_an_app() -> anyhow::Result<()> {
-    use wamn_env::{
-        env::document::{EnvDocument, EnvFile},
-        registry::configuration,
-    };
+    use wamn_env::{env::document::EnvFile, registry::configuration};
     use wamn_test_infrastructure::{database, scratch::ScratchRoot};
 
     let scratch = ScratchRoot::create()?;
@@ -447,7 +444,7 @@ projects:
         (declared, true),
     ] {
         std::fs::write(&path, file)?;
-        let document = EnvDocument::compile(&path)?;
+        let document = EnvFile::compile(&path)?.into_project(&triple.project)?;
         let mut transaction = provisioning_transaction(&mut client).await?;
         assert!(configuration::write(&mut transaction, &document.configuration()).await?);
         transaction.commit().await?;

@@ -39,15 +39,6 @@ impl std::fmt::Debug for LifecycleLock {
 }
 
 impl LifecycleLock {
-    /// Take the lock of `triple` on an opened connection.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error or refuses when another session holds the lock.
-    pub async fn acquire(client: Client, triple: &Triple) -> anyhow::Result<Self> {
-        Self::acquire_env(client, &triple.org, &triple.env).await
-    }
-
     /// Take exclusive ownership of the host shared by an org and environment.
     pub async fn acquire_env(client: Client, org: &OrgId, env: &EnvName) -> anyhow::Result<Self> {
         let lock = Self::start(client).await?;
@@ -140,47 +131,9 @@ impl LifecycleLock {
             .map(|result| result.rows_affected());
     }
 
-    /// Run `verb` under the lock of `triple`, and release the lock when the
-    /// verb ends, with its result or its error.
-    ///
-    /// # Errors
-    ///
-    /// When the lock is held, or `verb` fails.
-    pub async fn hold<T>(
-        client: Client,
-        triple: &Triple,
-        verb: impl AsyncFnOnce(&Self) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let lock = Self::acquire(client, triple).await?;
-        let result = lock.protect(verb(&lock)).await;
-        lock.release().await;
-        result
-    }
-
     /// Subscribe to loss of the session holding the advisory locks.
     pub(crate) fn loss_signal(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.guard.as_ref().map(|guard| guard.lost.clone())
-    }
-
-    /// Cancel protected work when the session that owns its advisory locks is lost.
-    ///
-    /// # Errors
-    /// Returns the operation error, or an error when the lock session is lost.
-    pub fn protect<'a, T: 'a>(
-        &'a self,
-        work: impl std::future::Future<Output = anyhow::Result<T>> + 'a,
-    ) -> impl std::future::Future<Output = anyhow::Result<T>> + 'a {
-        let work = Box::pin(work);
-        async move {
-            let Some(mut lost) = self.loss_signal() else {
-                return work.await;
-            };
-            tokio::select! {
-                biased;
-                _ = lost.wait_for(|lost| *lost) => bail!("lifecycle lock lost; operation stopped"),
-                result = work => result,
-            }
-        }
     }
 
     /// Borrow the connection for SQL. A lock heartbeat waits for this guard.
