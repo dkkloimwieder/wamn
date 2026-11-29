@@ -19,7 +19,7 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
     database.set_path("project");
     let mut connection = wamn_postgres::connect(database.as_str()).await?;
 
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let apply = async |package_id: &str| {
         let path = scratch.path().join(package_id);
         std::fs::create_dir_all(path.join("generated"))?;

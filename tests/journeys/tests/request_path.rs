@@ -16,7 +16,6 @@ use kube::api::PostParams;
 use serde_json::{Value, json};
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::{Triple, name};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 const CONNECTION: &str = "upstream";
 
@@ -90,7 +89,7 @@ common::journey! {
         let org = Org::create().await?;
         let a = OtherEnv::apply(&org, "alpha", FIXTURE).await?;
         let b = OtherEnv::apply(&org, "beta", FIXTURE).await?;
-        let scratch = ScratchRoot::create()?;
+        let scratch = tempfile::tempdir()?;
         let file = |name: String, contents: String| -> anyhow::Result<String> {
             let path = scratch.path().join(name);
             std::fs::write(&path, contents)?;

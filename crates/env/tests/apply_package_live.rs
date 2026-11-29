@@ -16,7 +16,7 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
     let migration_input = String::from(migration);
     let mut database = url::Url::parse(postgres.admin_url())?;
     database.set_path("project");
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let write_package =
         |name: &str, entity: &str, version: &str, initial: &str| -> anyhow::Result<PackageRoot> {
             let root = scratch.path().join(name);

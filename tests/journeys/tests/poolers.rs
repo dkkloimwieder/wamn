@@ -18,7 +18,6 @@ use sqlx::{ConnectOptions as _, Connection as _, PgConnection};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use wamn_http_client::HttpClient;
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 const DATABASE: &str = "wamn_system";
 const METRICS_PORT: u16 = 9127;
@@ -126,7 +125,7 @@ fn platform_pods(org: &Org) -> Api<Pod> {
 struct PoolerLogin {
     options: PgConnectOptions,
     _pooler: Pooler,
-    _scratch: ScratchRoot,
+    _scratch: tempfile::TempDir,
 }
 
 async fn pooler_login(
@@ -140,7 +139,7 @@ async fn pooler_login(
     } else {
         env.namespace()
     };
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     timeout(REQUEST_DEADLINE, async {
         let pooler = Pooler::start(pods.clone(), pod, family, scratch.path()).await?;
         let options = pooler.login(&env.org.cluster.client, &namespace).await?;

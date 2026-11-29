@@ -400,9 +400,9 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
 #[ignore = "requires: docker, bin:helm"]
 async fn env_apply_deactivates_and_reactivates_an_app() -> anyhow::Result<()> {
     use wamn_env::{env::document::EnvFile, registry::configuration};
-    use wamn_test_infrastructure::{database, scratch::ScratchRoot};
+    use wamn_test_infrastructure::database;
 
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let path = scratch.path().join("env.yaml");
     let declared = "org: acme
 env: dev

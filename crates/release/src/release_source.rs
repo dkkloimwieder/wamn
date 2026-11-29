@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn publication_reads_built_packages_with_and_without_source_migrations() {
         for with_migrations in [true, false] {
-            let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
             let root = scratch.path().join("source_fixture");
             let output = wamn_codegen::output_root(&root);
             std::fs::create_dir_all(&output).unwrap();

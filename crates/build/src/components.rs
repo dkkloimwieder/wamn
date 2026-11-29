@@ -351,34 +351,16 @@ pub(crate) fn base_components(
 mod tests {
     use super::*;
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn scratch(name: &str) -> Scratch {
-        let root = std::env::temp_dir().join(format!(
-            "wamn-compiler-components-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create the scratch directory");
-        Scratch(root)
-    }
-
     #[test]
     fn a_guest_with_a_local_path_or_off_its_pin_is_refused() {
-        let scratch = scratch("guest");
-        let repository = scratch.0.join("repository");
+        let scratch = tempfile::tempdir().expect("create a guest test directory");
+        let repository = scratch.path().join("repository");
         let crate_directory = repository.join("guest");
         fs::create_dir_all(&crate_directory).unwrap();
         let manifest = crate_directory.join("Cargo.toml");
         fs::write(&manifest, "[package]\nname = \"guest-crate\"\n").unwrap();
 
-        let file = scratch.0.join("guest.wasm");
+        let file = scratch.path().join("guest.wasm");
         fs::write(&file, b"guest bytes").unwrap();
         require_guest(&repository, "guest", &file, &manifest).expect("a clean guest is accepted");
 

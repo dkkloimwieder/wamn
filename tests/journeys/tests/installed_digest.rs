@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
 use wamn_kubernetes::helm;
-use wamn_test_infrastructure::{containers::start_postgres, scratch::ScratchRoot};
+use wamn_test_infrastructure::containers::start_postgres;
 
 use common::host::{FIXTURE as APP, FIXTURE_PACKAGE as PACKAGE};
 use common::{Env, Org, run};
@@ -23,9 +23,7 @@ common::journey! {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()?;
-        let workspace = repository.join(format!(".wamn-installed-digest-{}", org.name));
-        fs::create_dir(&workspace)?;
-        let scratch = ScratchRoot(workspace);
+        let scratch = tempfile::tempdir_in(&repository)?;
         let source = scratch.path().join(PACKAGE);
         let mut copy = std::process::Command::new("cp");
         copy.arg("-R")

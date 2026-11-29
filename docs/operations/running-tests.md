@@ -197,8 +197,9 @@ cargo run --locked --offline -p wamn-test-infrastructure --example exclusion_dia
 ```
 
 The example copies the tracked application sources into a temporary directory.
-It starts PostgreSQL, applies the platform fixture migration and adds an exclusion constraint on `widget`.
-It captures the server diagnostics of a refused update, and generates the fixture code again in the copy.
+It adds an exclusion constraint on `widget` to the copied migration.
+The package build uses PostgreSQL to generate fixture code from that migration.
+The example applies the same migration to a separate database and captures the diagnostics of a refused update.
 Then it runs the ignored test with the diagnostics, through `cargo xtask require-test-result`.
 The checkout does not change.
 
