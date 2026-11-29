@@ -3,13 +3,10 @@
 //! Control routes call these functions inside the caller's transaction and
 //! under the caller's bound actor.
 
-use sqlx::Row as _;
 use wamn_authentication::identity_error::database_error;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
-use wamn_identity::identity::org::lock_org_memberships;
+use wamn_identity::identity::org::{lock_org_memberships, require_env_in_project};
 use wamn_registry::EnvStatus;
-
-const ENV_IN_PROJECT_SQL: &str = wamn_identity::identity_sql::ENV_IN_PROJECT_SQL;
 
 /// Create an org-level project definition. An existing project is refused.
 pub async fn create_project(
@@ -77,21 +74,7 @@ pub async fn status_envs(
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
 ) -> Result<Vec<wamn_registry::EnvName>, IdentityError> {
-    let found: bool = sqlx::query(ENV_IN_PROJECT_SQL)
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .bind(env.as_str())
-        .fetch_one(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?
-        .get(0);
-    if !found {
-        return Err(IdentityError::refused(
-            IdentityErrorType::NotFound,
-            IdentityRefusal::EnvNotFound,
-            format!("environment {project}/{env} is not an environment of org {org}"),
-        ));
-    }
+    require_env_in_project(client, org, project, env).await?;
     Ok(vec![env.clone()])
 }
 

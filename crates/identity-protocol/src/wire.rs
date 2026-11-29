@@ -62,3 +62,20 @@ pub struct UserResponse {
     pub principal_id: PrincipalId,
     pub enrolled: bool,
 }
+
+/// Refusal codes shared by the identity service and its clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum IdentityRefusalCode {
+    #[serde(rename = "user_not_found")]
+    UserNotFound,
+    #[serde(rename = "user_in_another_org")]
+    UserInAnotherOrg,
+    #[serde(rename = "NATS environment limits conflict with usage or store capacity")]
+    NatsLimitsConflict,
+}
+
+/// An identity refusal. User creation returns a reason as text.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RefusalBody<E = IdentityRefusalCode> {
+    pub error: E,
+}
