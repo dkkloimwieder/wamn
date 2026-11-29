@@ -26,83 +26,47 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
-# M-STATIC-VERIFICATION: the compiler and clippy sets the guidelines name, held
-# in ONE place per M-CARGO-WORKSPACE. Members inherit with `[lints] workspace = true`.
-#
-# Levels are deliberate, not aspirational: everything here is `warn` because
-# `cargo xtask repo-lint` already runs clippy with `-D warnings`, so that condition is what
-# promotes these to errors. Setting `deny` here as well would only duplicate it
-# and break plain `cargo build` for a developer mid-edit.
-#
-# M-LINT-OVERRIDE-EXPECT: override with `#[expect(..., reason = "...")]`, never
-# `#[allow]` -- an `expect` that stops firing reports itself, so exemptions
-# cannot silently go stale.
+# Members inherit these lints with `[lints] workspace = true`.
+# `cargo xtask repo-lint` treats warnings as errors with `-D warnings`.
+# Use `#[expect(..., reason = "...")]` for overrides so unused exemptions report themselves.
 [workspace.lints.rust]
-# DENY WHAT IS ALREADY CLEAN, warn what is not. A clean lint held at `warn` only
-# asks to be re-read; held at `deny` it cannot regress. Measured clean at
-# ffe54cae -- if one of these ever fires, that is new code, not old debt.
 ambiguous_negative_literals = "deny"
 redundant_lifetimes = "deny"
 trivial_numeric_casts = "deny"
-# 6 handwritten unsafe items at 9f74f86c8, retained by owner ruling 2026-11-04.
-# Each has a targeted expect to keep new unsafe code under review.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_lifetimes = "deny"
-# Dirty today, so `warn` states the intent without breaking the build.
 missing_debug_implementations = "warn"
 redundant_imports = "warn"
 
 [workspace.lints.clippy]
-# `correctness` and `suspicious` are the two categories that find BUGS, and both
-# measured ZERO occurrences at ffe54cae -- so they are denied rather than warned.
-# This costs nothing today and is the whole point: a correctness regression stops
-# the run instead of scrolling past inside a large warning set. Clippy tool lints
-# are inert under plain `cargo build`, so denying them does not break an edit loop.
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
-# Dirty today; `cargo xtask repo-lint` promotes these to errors via `-D warnings`.
 cargo = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 
-# 97 at c6233b962, fixed here. Spell shared ownership explicitly.
 clone_on_ref_ptr = "deny"
-# 39 at c6233b962, fixed here. Move values instead of copying their last use.
 redundant_clone = "deny"
-# 0 at c6233b962. Reuse the destination allocation when replacing a clone.
 assigning_clones = "deny"
-# 0 at c6233b962. Make implicit copies explicit.
 implicit_clone = "deny"
-# 0 at c6233b962. Borrow instead of allocating an unnecessary owned value.
 unnecessary_to_owned = "deny"
-# 0 at c6233b962. Borrow parameters that do not need ownership.
 needless_pass_by_value = "deny"
-# 0 at c6233b962. Borrow large parameters instead of copying them.
 large_types_passed_by_value = "deny"
 
-# Opted back out, case-by-case, as M-STATIC-VERIFICATION allows. Counts are from
-# the adoption measurement at ffe54cae (2316 warnings, 64 lints) and are recorded
-# so the exemptions stay arguable instead of becoming folklore. These crates are
-# an APPLICATION workspace -- services plus internal libraries with no external
-# consumers and nothing published -- and the guidelines target libs-ux rules to
-# crates with a public API.
-must_use_candidate = "allow"      # 697. #[must_use] on internal APIs nobody else calls.
-missing_errors_doc = "allow"      # 254. Library-API doc contract; no external consumer.
-doc_markdown = "allow"            # 237. Formats rendered rustdoc; we publish no docs.
-cargo_common_metadata = "allow"   # 140. Wants description/license/repository on crates
-                                  #      that are never published.
-too_many_lines = "allow"          # 112. A line-count threshold would drive mechanical
-                                  #      splits, not better boundaries (M-BALANCED-MODULES
-                                  #      is the rule that actually governs this).
-missing_panics_doc = "allow"      #  72. Library-API doc contract, as above.
-multiple_crate_versions = "allow" #  46. Duplicate transitive versions we do not control;
-                                  #      the wasmtime/async-nats pins are upstream-governed.
-return_self_not_must_use = "allow"#   8. Library-API concern, as above.
-# Rust 1.100 includes this assertion style rule. Existing empty tests already assert
-# the required property; rewriting them adds no coverage.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+doc_markdown = "allow"
+cargo_common_metadata = "allow"
+# Module boundaries determine function size.
+too_many_lines = "allow"
+missing_panics_doc = "allow"
+# Repository policy checks the Wasmtime and async-nats version pins.
+multiple_crate_versions = "allow"
+return_self_not_must_use = "allow"
+# Tests can use any assertion that checks for emptiness.
 assert_is_empty = "allow"
 
 [workspace.dependencies]
@@ -126,28 +90,18 @@ kube = { version = "=5.1.0", default-features = false, features = ["client", "ru
 k8s-openapi = { version = "=0.29.0", default-features = false, features = ["v1_35"] }
 wamn-http-client = { path = "crates/http-client", version = "0.1.0" }
 mimalloc = "0.1.52"
-# Direct upstream v2.11.0, with zero patches. Source identity and evidence
-# are recorded in docs/architecture/native-alignment.md.
+# Stock wasmCloud v2.12.3.
 # default-features off keeps the excluded `wasi-webgpu` surface disabled.
 # No `oci` here, because wamn-engine must not link it. A crate that uses the
 # OCI registry source turns `oci` on in its own manifest.
 # Pin shared crates to the versions in the wasmCloud release lockfile.
 # Conformance enforces one crates.io Wasmtime type universe.
 wash-runtime = { git = "https://github.com/wasmCloud/wasmCloud", tag = "v2.12.3", default-features = false }
-# Native hosts must share one Wasmtime type universe.
-# parallel-compilation is a wasmtime DEFAULT that default-features=false drops.
-# Without it Cranelift compiles every component on one core: receiving took
-# 24,383 ms on an 8-core box against 27,250 ms under a 2-core pod cap -- a ratio
-# of 1.12, because core count cannot matter when one core does the work
-# (wamn-0h0g.17.22). It adds rayon and
-# nothing else. default-features stays false: that is the shared-wasmtime-family
-# constraint above, and naming one feature does not weaken it.
+# Enable parallel compilation explicitly so Cranelift can use more than one core.
 wasmtime = { version = "=48.0.10", default-features = false, features = ["cache", "parallel-compilation"] }
 wasmtime-wasi = "=48.0.10"
 wasmtime-wasi-http = "=48.0.10"
-# pg_walstream 0.10.0 from the fork with two patches: the typed keepalive
-# and the native TLS client certificate (sslcert, sslkey).
-# Upstream already contains the FAILOVER syntax fix.
+# This revision provides typed keepalive messages and native TLS client certificates.
 pg_walstream = { git = "https://github.com/dkkloimwieder/pg-walstream", rev = "9957974fc64efb2431ba77fb2670c034da869756" }
 anyhow = "1"
 argon2 = { version = "0.6.0", features = ["zeroize"] }
@@ -170,10 +124,6 @@ hyper = "1"
 hyper-util = "0.1"
 hyper-rustls = { version = "0.27", default-features = false }
 url = "2"
-# The two spellings the Rust client emitter reaches for that nothing in this
-# workspace declared directly: `numeric` is `rust_decimal::Decimal` and `uuid`
-# is `uuid::Uuid`. A crate that compiles emitted bindings needs both, which is
-# why the emitter's own compilation test declares them too (wamn-10yt.45).
 uuid = "1"
 opentelemetry = { version = "=0.32.0", default-features = false }
 opentelemetry_sdk = { version = "=0.32.1", default-features = false }
@@ -181,21 +131,11 @@ opentelemetry_sdk = { version = "=0.32.1", default-features = false }
 # Disable the crate's test-only default feature; wash-runtime already resolves
 # the same oci-client version with rustls.
 oci-client = { version = "=0.17.0", default-features = false, features = ["rustls-tls"] }
-# The one tar layer of a package artifact (wamn-zua8.3). No xattr: the layer
-# carries regular files with a fixed owner, mode and mtime only.
+# Package artifacts use a tar layer with fixed file ownership, modes, and modification times.
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
-# The S3 client for the blobstore host service. Chosen by the phase-1c spike
-# (wamn-15ny.4) and ratified: it is the ONLY candidate that resolves to a
-# single rustls, and that single version is 0.23 — the workspace pin. aws-sdk-s3
-# and rust-s3 each drag a second TLS stack into a host already running 0.23,
-# and aws-sdk-s3 additionally pulls two crypto providers and a 19.1 MiB release
-# binary against object_store's 6.9 MiB for the same five verbs.
-# `default-features = false` keeps every other backend (gcp, azure, http) out.
+# The blobstore host service uses the S3 backend and shares the workspace's rustls version.
 object_store = { version = "0.14.1", default-features = false, features = ["aws"] }
-# docs/testing/unit-and-property.md covers property tests and
-# shrinking on the stable pin. `std` only; the
-# `fork`/`timeout` features pull `rusty-fork` and are not used.
 ring = "0.17"
 rcgen = "0.14.8"
 rustls = { version = "0.23", default-features = false }
@@ -226,14 +166,10 @@ tracing-core = "0.1"
 tracing-opentelemetry = { version = "=0.33.0", default-features = false }
 tracing-subscriber = "0.3"
 async-trait = "0.1"
-# The composer uses the latest released wac-graph. WASI-Virt keeps its adapter pin.
 wac-graph = "0.12.0"
 wasm-encoder = "0.261.0"
 wasmparser = "0.261.0"
-# Post-link normalization uses one immutable upstream adapter. Its embedded
-# `virtual_adapter-wasip2.wasm` is sha256:28eff8a2255812b440fbad2784a5a87660321e667331c17fb9a95f29caa85632.
 
-# Every project crate has one canonical path + version identity (M-CRATES-IN-WORKSPACE).
 wamn-package = { path = "crates/package", version = "0.1.0" }
 wamn-routes = { path = "crates/routes", version = "0.1.0" }
 wamn-workflow-graph = { path = "crates/workflow-graph", version = "0.1.0" }

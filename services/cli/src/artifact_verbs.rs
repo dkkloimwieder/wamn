@@ -21,10 +21,9 @@ use crate::package_verbs::RegistryArgs;
 /// Arguments of `wamn inspect`.
 #[derive(Debug, Args)]
 pub struct InspectArgs {
-    /// Full digest `sha256:<hex>`, or tag `<package_id>-<version>`, of a
-    /// package artifact that `push-package` pushed.
+    /// Full digest `sha256:<hex>` or tag `<package_id>-<version>` of an artifact from `wamn publish`.
     pub reference: String,
-    /// The registry flags of `push-package`.
+    /// Registry access for the package artifact.
     #[command(flatten)]
     pub registry: RegistryArgs,
 }
@@ -36,7 +35,7 @@ pub struct DiffArgs {
     pub from: String,
     /// Full digest or tag of the second package artifact.
     pub to: String,
-    /// The registry flags of `push-package`.
+    /// Registry access for both package artifacts.
     #[command(flatten)]
     pub registry: RegistryArgs,
 }
