@@ -47,20 +47,14 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
             })
         };
     let request = async |package| {
-        let directory = wamn_release::package_source::read_package_root(&package)?;
-        let migration_root = wamn_release::package_source::migration_root(&package.path);
-        apply_package::apply_package_from_directory(
-            ApplyPackageRequest {
-                package,
-                database_url: database.as_str().to_owned(),
-                migration_database_url: migration_input.clone(),
-                org: "mapping".parse().unwrap(),
-                project: "fixture".parse().unwrap(),
-                env: "dev".parse().unwrap(),
-            },
-            directory,
-            &migration_root,
-        )
+        apply_package::apply_package(ApplyPackageRequest {
+            package,
+            database_url: database.as_str().to_owned(),
+            migration_database_url: migration_input.clone(),
+            org: "mapping".parse().unwrap(),
+            project: "fixture".parse().unwrap(),
+            env: "dev".parse().unwrap(),
+        })
         .await
     };
     request(write_package("first", "item", "1.0.0", INITIAL)?).await?;

@@ -6,9 +6,9 @@ use wamn_component_policy::PackageManifest;
 pub async fn install(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     manifest: &PackageManifest,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<()> {
     if manifest.connections.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let deploy = manifest
         .deploy
@@ -18,7 +18,6 @@ pub async fn install(
         deploy.declarations.is_empty(),
         "install requires a published package"
     );
-    let mut written = 0;
     for component in deploy.components.values() {
         let digest = component.descriptor.component_digest.to_string();
         for connection in &component.descriptor.connections {
@@ -34,10 +33,10 @@ pub async fn install(
                 wamn_package::manifest::ConnectionMode::Read => "read",
                 wamn_package::manifest::ConnectionMode::Write => "write",
             };
-            written += sqlx::query("INSERT INTO catalog.connection_requirement (component_digest,package_id,name,interface,mode) \
+            sqlx::query("INSERT INTO catalog.connection_requirement (component_digest,package_id,name,interface,mode) \
                  VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
                 .bind(digest.as_str()).bind(manifest.package.id.as_str()).bind(name.as_str()).bind(&declaration.interface).bind(mode)
-                .execute(&mut **tx).await?.rows_affected();
+                .execute(&mut **tx).await?;
             let exact: bool = sqlx::query("SELECT EXISTS (SELECT FROM catalog.connection_requirement WHERE component_digest=$1 \
                  AND package_id=$2 AND name=$3 AND interface=$4 AND mode=$5)")
                 .bind(digest.as_str()).bind(manifest.package.id.as_str()).bind(name.as_str()).bind(&declaration.interface).bind(mode)
@@ -49,5 +48,5 @@ pub async fn install(
             );
         }
     }
-    Ok(written)
+    Ok(())
 }

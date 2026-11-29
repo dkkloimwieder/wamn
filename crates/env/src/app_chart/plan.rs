@@ -187,9 +187,7 @@ pub fn roles(
                 },
                 integration_type: binding.integration_type.clone(),
                 runtime_type: binding.runtime_type,
-                exclusive: binding.exclusive,
                 target_type: binding.target_type.clone(),
-                integration,
             });
         }
         let mut operations = std::collections::BTreeMap::new();
@@ -610,7 +608,6 @@ mod tests {
             connection_id: connection_id.to_owned(),
             authority: None,
             integration_type: "http".parse().unwrap(),
-            exclusive: false,
             mode: wamn_package::manifest::ConnectionMode::Write,
             digest: None,
             resolved: None,

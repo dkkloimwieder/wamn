@@ -27,7 +27,7 @@ use wamn_release::release_package::{OpenedPackage, open_package_digest};
 
 use super::{
     Platform, bindings,
-    document::{DeclaredRelease, EnvDocument, WorkloadRelease},
+    document::{EnvDocument, WorkloadRelease},
     operation_phase::{Phase, Step},
     sql, stage, write,
 };
@@ -233,7 +233,7 @@ pub(super) async fn app(
                         .apps
                         .get_mut(name)
                         .expect("declared application");
-                    selection.current = DeclaredRelease::Digest(digest);
+                    selection.current = Some(digest);
                     selection.packages = packages.manifests.keys().cloned().collect();
                     let platform_domain = system.platform_domain().await?;
                     let bindings =

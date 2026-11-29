@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty, Full, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
 use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
 use hyper::service::service_fn;
 use hyper::{Method, Response, StatusCode, Uri};
@@ -609,54 +609,6 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Require the index and configuration of every web bundle, and probe each bundle's app API.
-///
-/// # Errors
-/// Returns an error naming the host and path if a response is not successful.
-pub async fn probe(path: &Path) -> anyhow::Result<()> {
-    let config: WebConfig = serde_json::from_slice(&std::fs::read(path)?)?;
-    let releases = Releases::new(KubernetesApi::in_cluster()?, config.platform_domain);
-    let client: Client<HttpConnector, Empty<Bytes>> = http_transport::http_client();
-    for (host, rows) in releases.list().await? {
-        for row in rows {
-            if web_root(&row).is_none() {
-                continue;
-            }
-            let mount = row.mount.as_deref().unwrap_or("/");
-            let pages = [
-                (Method::GET, mount.to_owned()),
-                (Method::GET, format!("{mount}config.json")),
-            ];
-            let health = row
-                .mount
-                .as_ref()
-                .map(|mount| (Method::HEAD, format!("{mount}api/health")));
-            for (method, path) in pages.into_iter().chain(health) {
-                let health = method == Method::HEAD;
-                let request = hyper::Request::builder()
-                    .method(method)
-                    .uri(format!("http://127.0.0.1:{LISTEN_PORT}{path}"))
-                    .header(HOST, &host)
-                    .body(Empty::new())?;
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    let response = client.request(request).await?;
-                    ensure!(
-                        response.status() == StatusCode::OK
-                            || (health && response.status().is_success()),
-                        "web probe {host}{path}: {}",
-                        response.status()
-                    );
-                    response.into_body().collect().await?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await
-                .with_context(|| format!("web probe {host}{path} timed out"))??;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 async fn wait_for_route(releases: &Releases, host: &str, path: &str) {
     while matches!(releases.route(host, path).await, RouteLookup::Loading) {
@@ -671,6 +623,7 @@ async fn wait_for_route(releases: &Releases, host: &str, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Empty;
     use object_store::memory::InMemory;
 
     fn row(digit: char) -> LiveRelease {

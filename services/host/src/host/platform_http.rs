@@ -238,7 +238,6 @@ mod tests {
             pools,
             operations,
             "nats://nats.example.com:4222".to_owned(),
-            false,
         ));
         let (_stop, stopping) = tokio::sync::watch::channel(false);
         let ingress = wash_runtime::host::http::Ingress::builder(

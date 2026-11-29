@@ -1,4 +1,4 @@
-use super::{BTreeMap, Deserialize, EnvApps, Serialize, Triple, ensure, fmt};
+use super::{BTreeMap, Deserialize, EnvApps, Serialize, Triple, ensure};
 use anyhow::Context as _;
 use wamn_registry::configuration::EnvSettings;
 
@@ -29,9 +29,9 @@ pub use wamn_registry::configuration::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppSelection {
-    /// Desired release, read from the registry or supplied by the deploy request.
+    /// Release selected for deployment.
     #[serde(skip)]
-    pub current: DeclaredRelease,
+    pub current: Option<wamn_digest::Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<Client>,
     /// Transient membership from the verified release manifest.
@@ -69,59 +69,10 @@ fn read_apps<'de, D: serde::Deserializer<'de>>(
         .collect()
 }
 
-/// A current release: a full digest or `none`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum DeclaredRelease {
-    /// Installed but not serving: `apply` uninstalls the release chart.
-    #[default]
-    None,
-    /// `sha256:` and 64 lowercase hex characters.
-    Digest(wamn_digest::Digest),
-}
-
-impl DeclaredRelease {
-    pub(super) fn parse(text: &str) -> anyhow::Result<Self> {
-        if text == "none" {
-            return Ok(Self::None);
-        }
-        Ok(Self::Digest(text.parse()?))
-    }
-}
-
-impl fmt::Display for DeclaredRelease {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::None => formatter.write_str("none"),
-            Self::Digest(digest) => digest.fmt(formatter),
-        }
-    }
-}
-
-impl Serialize for DeclaredRelease {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for DeclaredRelease {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::parse(&text).map_err(serde::de::Error::custom)
-    }
-}
-
 impl EnvDocument {
-    /// Resolve an omitted mode from the stored designation, never from a name or version.
-    /// An absent environment record preserves data.
-    pub fn schema_mode(&self, disposable: Option<bool>) -> SchemaMode {
-        self.settings
-            .schema
-            .mode
-            .unwrap_or(if disposable == Some(true) {
-                SchemaMode::Reset
-            } else {
-                SchemaMode::Migrate
-            })
+    /// Use migration mode when the document omits a mode.
+    pub fn schema_mode(&self) -> SchemaMode {
+        self.settings.schema.mode.unwrap_or(SchemaMode::Migrate)
     }
 
     /// Read a document from its JSON form and require_valid every field.

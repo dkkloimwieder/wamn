@@ -192,33 +192,23 @@ mod tests {
 
     #[test]
     fn source_publication_refuses_a_caller_supplied_publisher() {
-        for arguments in [
-            vec![
-                "wamn",
-                "deploy",
-                "apps/orders",
-                "--app",
-                "orders",
-                "--env",
-                "env.yaml",
-            ],
-            vec![
-                "wamn",
-                "schema",
-                "publish",
-                "apps/orders",
-                "--env",
-                "env.yaml",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(&arguments).is_ok());
-            let mut impersonated = arguments;
-            impersonated.extend(["--verified-publisher-principal", "another-user"]);
-            assert_eq!(
-                Cli::try_parse_from(impersonated).unwrap_err().kind(),
-                clap::error::ErrorKind::UnknownArgument
-            );
-        }
+        let arguments = [
+            "wamn",
+            "deploy",
+            "apps/orders",
+            "--app",
+            "orders",
+            "--env",
+            "env.yaml",
+        ];
+        assert!(Cli::try_parse_from(arguments).is_ok());
+        let impersonated = arguments
+            .into_iter()
+            .chain(["--verified-publisher-principal", "another-user"]);
+        assert_eq!(
+            Cli::try_parse_from(impersonated).unwrap_err().kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
     }
 
     #[test]
