@@ -12,14 +12,15 @@ use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{DeliveryError, DeliveryOutcome, resolve_authorized_host_route};
 use wamn_authentication::authorization::Authorization;
-use wamn_package::canonical_name::CanonicalName;
 use wamn_plugin::OperationHost;
+use wamn_plugin::blobstore::file_route::{FileRefusal, FileRoutes};
 
 use super::app_route::AppRoutes;
 use super::route_refusal::Refusal;
 use super::workflow::{self, Workflow};
 
 pub(super) struct HostRouteDelivery {
+    pub(super) files: FileRoutes,
     postgres: Arc<OperationHost>,
     authorization: Arc<Authorization>,
     config: Arc<AppConfig>,
@@ -28,6 +29,7 @@ pub(super) struct HostRouteDelivery {
 
 impl HostRouteDelivery {
     pub(super) fn new(
+        files: FileRoutes,
         postgres: Arc<OperationHost>,
         authorization: Arc<Authorization>,
         config: Arc<AppConfig>,
@@ -35,6 +37,7 @@ impl HostRouteDelivery {
         let project_env_key =
             wamn_registry::project_env_key(&config.org, &config.project, &config.env);
         Self {
+            files,
             postgres,
             authorization,
             config,
@@ -90,6 +93,21 @@ impl HostRouteDelivery {
                     .administer(workload, attachment, &caller, payload)
                     .await
             }
+            handler if is_file_json_route(handler) => self
+                .files
+                .handle(attachment, &caller, payload)
+                .await
+                .map_err(|error| match error.refusal {
+                    Some(refusal) => Refusal::Declared {
+                        code: refusal.code(),
+                        detail: if refusal == FileRefusal::PermissionDenied {
+                            json!({ "operation": attachment.reference })
+                        } else {
+                            json!({ "field": error.field })
+                        },
+                    },
+                    None => Refusal::Failed(error.into()),
+                }),
             _ => {
                 AppRoutes {
                     postgres: &self.postgres,
@@ -103,6 +121,13 @@ impl HostRouteDelivery {
             }
         }
     }
+}
+
+fn is_file_json_route(handler: HostHandler) -> bool {
+    matches!(
+        handler,
+        HostHandler::FileGet | HostHandler::FileDelete | HostHandler::FileExpose
+    )
 }
 
 /// Public component operations and the Application host route contract.
@@ -121,29 +146,40 @@ fn served_references(config: &AppConfig) -> BTreeSet<String> {
     registered.chain(host).collect()
 }
 
-/// The one request element of a host route request: its request id and its input. A
-/// read carries its input as the request element, and a write carries a request id and
-/// its input under `value`, as every generated route takes them. Any other
-/// payload is `None`.
-fn request_element(payload: &str, read: bool) -> Option<(Option<String>, Value)> {
-    let Ok(Value::Array(request_elements)) = serde_json::from_str::<Value>(payload) else {
+/// A read carries its input directly. A write carries its input under `value`.
+fn request_element(
+    payload: Value,
+    read: bool,
+    file_json_route: bool,
+) -> Option<(Option<Value>, Value)> {
+    let Value::Array(request_elements) = payload else {
         return None;
     };
-    let [Value::Object(mut request_element)] = <[Value; 1]>::try_from(request_elements).ok()?
-    else {
+    let [mut element] = <[Value; 1]>::try_from(request_elements).ok()?;
+    if file_json_route {
+        if read {
+            return Some((None, element));
+        }
+        let request_id = element
+            .get_mut("request_id")
+            .map_or(Value::Null, Value::take);
+        let value = element.get_mut("value").map_or(Value::Null, Value::take);
+        return Some((Some(request_id), value));
+    }
+    let Value::Object(mut element) = element else {
         return None;
     };
     if read {
-        return Some((None, Value::Object(request_element)));
+        return Some((None, Value::Object(element)));
     }
-    let Some(Value::String(request_id)) = request_element.remove("request_id") else {
+    let Some(Value::String(request_id)) = element.remove("request_id") else {
         return None;
     };
-    let value = request_element
+    let value = element
         .remove("value")
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    (request_element.is_empty() && !request_id.is_empty() && value.is_object())
-        .then_some((Some(request_id), value))
+    (element.is_empty() && !request_id.is_empty() && value.is_object())
+        .then_some((Some(Value::String(request_id)), value))
 }
 
 impl HostRouteDelivery {
@@ -151,38 +187,37 @@ impl HostRouteDelivery {
         &self,
         workflow: &Workflow,
         workload: &str,
-        id: &CanonicalName,
-        payload: &str,
-        caller: Option<AuthenticatedCaller>,
+        attachment: &HostAttachment,
+        payload: Value,
+        caller: AuthenticatedCaller,
     ) -> Result<DeliveryOutcome, DeliveryError> {
-        let attachment = resolve_authorized_host_route(HostRouteSet::App, id, caller.as_ref())
-            .ok_or(DeliveryError::SourceNotFound)??;
-        let caller = caller.expect("a resolved host route has its caller");
         let read = attachment.route.type_.is_read();
-        let Some((request_id, input)) = request_element(payload, read) else {
+        let Some((request_id, input)) =
+            request_element(payload, read, is_file_json_route(attachment.route.handler))
+        else {
             return Err(DeliveryError::InvalidPayload);
         };
-        // The answer is the one outcome of the one request element, as a generated
-        // route answers. A read carries no request id and echoes none.
-        let outcome = |member: &str, value: Value| {
-            let mut request_element = serde_json::Map::new();
-            if let Some(request_id) = &request_id {
-                request_element.insert("request_id".to_owned(), json!(request_id));
-            }
-            request_element.insert(member.to_owned(), value);
-            Ok(Value::Array(vec![Value::Object(request_element)]).to_string())
-        };
-        match self
+        let request_id_text = request_id.as_ref().and_then(Value::as_str);
+        let result = self
             .handle(
                 workflow,
                 workload,
                 attachment,
                 caller,
-                request_id.as_deref(),
+                request_id_text,
                 &input.to_string(),
             )
-            .await
-        {
+            .await;
+        // The outcome echoes the request ID on writes.
+        let outcome = |member: &str, value: Value| {
+            let mut request_element = serde_json::Map::new();
+            if let Some(request_id) = request_id {
+                request_element.insert("request_id".to_owned(), request_id);
+            }
+            request_element.insert(member.to_owned(), value);
+            Ok(Value::Array(vec![Value::Object(request_element)]).to_string())
+        };
+        match result {
             Ok(result) => outcome("value", result),
             Err(Refusal::Declared { code, detail }) => {
                 let mut error = serde_json::Map::new();
@@ -278,6 +313,16 @@ impl HostRouteDelivery {
             Ok(caller) => caller,
             Err(error) => return answer(error.status, json!({"error":{"code":error.code}})),
         };
+        let file_json_route = is_file_json_route(attachment.route.handler);
+        let authorized = resolve_authorized_host_route(HostRouteSet::App, id, caller.as_ref());
+        if file_json_route {
+            if caller.is_none() {
+                return answer(401, json!({"error":{"code":"unauthorized"}}));
+            }
+            if !matches!(authorized, Some(Ok(_))) {
+                return answer(403, json!({"error":{"code":"permission-denied"}}));
+            }
+        }
         let payload = if read {
             let parsed = wamn_routes::read_query::decode_read_query(&query);
             match parsed {
@@ -290,14 +335,26 @@ impl HostRouteDelivery {
                 Err(_) => return answer(400, json!({"error":{"code":"malformed-json"}})),
             }
         };
-        match self
-            .deliver(workflow, workload, id, &payload.to_string(), caller)
-            .await
-        {
+        let outcome = match authorized {
+            Some(Ok(attachment)) => {
+                let caller = caller.expect("a resolved host route has its caller");
+                self.deliver(workflow, workload, attachment, payload, caller)
+                    .await
+            }
+            Some(Err(error)) => Err(error),
+            None => Err(DeliveryError::SourceNotFound),
+        };
+        match outcome {
             Ok(body) => match serde_json::from_str(&body) {
                 Ok(body) => answer(200, body),
                 Err(_) => answer(503, json!({"error":{"code":"execution-failed"}})),
             },
+            Err(DeliveryError::InvalidPayload) if file_json_route => {
+                answer(400, json!({"error":{"code":"invalid-input"}}))
+            }
+            Err(DeliveryError::ExecutionFailed) if file_json_route => {
+                answer(503, json!({"error":"file_unavailable"}))
+            }
             Err(DeliveryError::PermissionDenied(denial)) => answer(
                 403,
                 json!({"error":{"code":"permission-denied", "operation": denial.operation}}),
