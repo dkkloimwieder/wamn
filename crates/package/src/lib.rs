@@ -45,9 +45,6 @@ pub use signed_file_read::{
     SignedFileReadError, SignedFileReads, SignedFileResultClass,
 };
 
-/// The interface exported by an application data change handler.
-pub const DATA_CHANGE_EXPORT: &str = "wamn:handler/data-change@0.1.0";
-
 /// An invalid package identity or operation reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageIdentityError {

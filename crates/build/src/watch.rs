@@ -308,7 +308,7 @@ impl FilesystemInvalidationSource {
         Ok(source)
     }
 
-    /// Replace the build closure while retaining queued invalidations and exact configuration files.
+    /// Replace the build dependency set and keep queued invalidations and exact configuration files.
     pub async fn replace_roots(
         &mut self,
         packages: Vec<PathBuf>,
@@ -526,7 +526,8 @@ impl FilesystemInvalidationSource {
         Ok(())
     }
 
-    pub(crate) async fn replace_inputs(
+    /// Update the source paths and configuration files for the next pass.
+    pub async fn replace_inputs(
         &mut self,
         inputs: WatchInputs,
     ) -> Result<(), FilesystemInvalidationError> {
@@ -905,14 +906,14 @@ mod tests {
             git,
         )
         .await
-        .expect("watch original closure");
+        .expect("watch original dependency set");
         source
             .replace_roots(
                 vec![repository.package()],
                 vec![repository.component(), dependency],
             )
             .await
-            .expect("refresh dependency closure");
+            .expect("refresh dependency set");
         fs::write(input, "pub fn changed() {}\n").expect("edit new dependency");
         assert!(
             next_batch(&mut source)

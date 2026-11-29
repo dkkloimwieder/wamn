@@ -297,7 +297,7 @@ where
                     retry_after_ms: retry_after_ms(&response.headers),
                 }));
             }
-            500..=599 => return Err(NodeError::Retryable(response_error(&response))),
+            408 | 500..=599 => return Err(NodeError::Retryable(response_error(&response))),
             400..=499 => return Err(NodeError::Terminal(response_error(&response))),
             _ => {}
         }

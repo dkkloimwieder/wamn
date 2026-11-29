@@ -6,8 +6,8 @@
 //! fixed handler instead of a guest component. The platform builds the routes
 //! of each set, and a serving manifest records only which sets it serves.
 //!
-//! Each route derives its operation token, path and attachment id from the
-//! native package identity and route prefixes, as a generated package route does.
+//! Each route derives its operation token and attachment ID from the native
+//! package identity. JSON routes also derive their path from the route prefix.
 
 use crate::host_wire::{
     ApiServiceCreateRequest, ApiServiceCreateResult, AppChoice, AppDeployRequest, AppDeployResult,
@@ -19,12 +19,12 @@ use crate::host_wire::{
     DeclaredRefusal, Empty, EnvConfigureRequest, EnvListRequest, EnvListResult,
     EnvOperationStatusRequest, EnvOperationStatusResult, EnvRequest, EnvStatus, EnvStatusResult,
     ExternalSystemDeleteResult, ExternalSystemListResult, FileDeleteRequest, FileDeleteResult,
-    FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest,
-    IntegrationTypeListRequest, IntegrationTypeListResult, MemberGrantRequest, MemberGrantResult,
-    MemberListRequest, MemberListResult, NumberCounterSetRequest, NumberCounterSetResult,
-    OrgAdminGrantRequest, OrgAdminGrantResult, PatIssueRequest, PatListRequest, PatListResult,
-    PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
-    PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
+    FileExposeRequest, FileExposeResult, FileGetRequest, IntegrationTypeListRequest,
+    IntegrationTypeListResult, MemberGrantRequest, MemberGrantResult, MemberListRequest,
+    MemberListResult, NumberCounterSetRequest, NumberCounterSetResult, OrgAdminGrantRequest,
+    OrgAdminGrantResult, PatIssueRequest, PatListRequest, PatListResult, PatRevokeRequest,
+    PermissionGrantRequest, PermissionGrantResult, PermissionListRequest, PermissionListResult,
+    PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
     ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
     ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult,
     RoleDeactivateResult, RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest,
@@ -87,7 +87,7 @@ pub fn is_granted_host_route_operation(operation: &str) -> bool {
     })
 }
 
-/// The path prefix of every host route, with its closing `/`. Publish
+/// The path prefix of JSON host routes, with its closing `/`. Publish
 /// refuses an authored route under it.
 pub fn host_route_path_prefix() -> &'static str {
     static PREFIX: LazyLock<String> = LazyLock::new(|| format!("{PATH_PREFIX}/"));
@@ -247,8 +247,15 @@ pub struct HostRoute {
     pub type_: OperationType,
     pub authority: HostRouteAuthority,
     pub handler: HostHandler,
-    schemas: fn() -> (Value, Value),
+    schemas: Option<fn() -> (Value, Value)>,
     refusals: &'static [RefusalSource],
+}
+
+impl HostRoute {
+    /// Whether this operation is served only on its native HTTP path.
+    pub fn is_native_only(&self) -> bool {
+        self.schemas.is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -275,7 +282,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<EnvConfigureRequest, AppDeployResult>,
+        schemas: Some(schemas::<EnvConfigureRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -289,7 +296,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<ProjectEnvDeactivateRequest, AppDeployResult>,
+        schemas: Some(schemas::<ProjectEnvDeactivateRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -303,7 +310,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<EnvOperationStatusRequest, EnvOperationStatusResult>,
+        schemas: Some(schemas::<EnvOperationStatusRequest, EnvOperationStatusResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -317,7 +324,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<ServicePrincipalCreateRequest, ServicePrincipalCreateResult>,
+        schemas: Some(schemas::<ServicePrincipalCreateRequest, ServicePrincipalCreateResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -331,7 +338,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatListRequest, ServicePrincipalDisableResult>,
+        schemas: Some(schemas::<PatListRequest, ServicePrincipalDisableResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -345,7 +352,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatIssueRequest, ApiServiceCreateResult>,
+        schemas: Some(schemas::<PatIssueRequest, ApiServiceCreateResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -359,7 +366,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatListRequest, PatListResult>,
+        schemas: Some(schemas::<PatListRequest, PatListResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -373,7 +380,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatRevokeRequest, UserRoleRevokeResult>,
+        schemas: Some(schemas::<PatRevokeRequest, UserRoleRevokeResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -387,16 +394,8 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Granted,
         handler: HostHandler::FilePut,
-        schemas: schemas::<FilePutRequest, FileDeleteResult>,
-        refusals: &[
-            TransactionInvariant("binding_refused", None),
-            TransactionInvariant("cdn_host_required", None),
-            TransactionInvariant("file_not_found", None),
-            TransactionInvariant("file_private", None),
-            TransactionInvariant("file_referenced", None),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
+        schemas: None,
+        refusals: &[],
     },
     HostRoute {
         set: HostRouteSet::App,
@@ -404,7 +403,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Granted,
         handler: HostHandler::FileGet,
-        schemas: schemas::<FileGetRequest, FileExposeResult>,
+        schemas: Some(schemas::<FileGetRequest, FileExposeResult>),
         refusals: &[
             TransactionInvariant("binding_refused", None),
             TransactionInvariant("cdn_host_required", None),
@@ -421,7 +420,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Granted,
         handler: HostHandler::FileDelete,
-        schemas: schemas::<FileDeleteRequest, FileDeleteResult>,
+        schemas: Some(schemas::<FileDeleteRequest, FileDeleteResult>),
         refusals: &[
             TransactionInvariant("binding_refused", None),
             TransactionInvariant("cdn_host_required", None),
@@ -438,7 +437,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Granted,
         handler: HostHandler::FileExpose,
-        schemas: schemas::<FileExposeRequest, FileExposeResult>,
+        schemas: Some(schemas::<FileExposeRequest, FileExposeResult>),
         refusals: &[
             TransactionInvariant("binding_refused", None),
             TransactionInvariant("cdn_host_required", None),
@@ -455,7 +454,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<CaptureGapCloseRequest, AppDeployResult>,
+        schemas: Some(schemas::<CaptureGapCloseRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -469,7 +468,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<CaptureGapCloseRequest, AppDeployResult>,
+        schemas: Some(schemas::<CaptureGapCloseRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -483,7 +482,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ControlExecution,
-        schemas: schemas::<ApiServiceCreateRequest, ApiServiceCreateResult>,
+        schemas: Some(schemas::<ApiServiceCreateRequest, ApiServiceCreateResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -497,7 +496,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<AppStopRequest, AppDeployResult>,
+        schemas: Some(schemas::<AppStopRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -511,7 +510,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<AppDeployRequest, AppDeployResult>,
+        schemas: Some(schemas::<AppDeployRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -525,7 +524,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<AppRollbackRequest, AppDeployResult>,
+        schemas: Some(schemas::<AppRollbackRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -539,7 +538,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<SchemaDiffRequest, AppDeployResult>,
+        schemas: Some(schemas::<SchemaDiffRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -553,7 +552,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<AppDeployRequest, AppDeployResult>,
+        schemas: Some(schemas::<AppDeployRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -567,7 +566,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<CaptureGapCloseRequest, AppDeployResult>,
+        schemas: Some(schemas::<CaptureGapCloseRequest, AppDeployResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -581,7 +580,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::OperationJob,
-        schemas: schemas::<EnvOperationStatusRequest, EnvOperationStatusResult>,
+        schemas: Some(schemas::<EnvOperationStatusRequest, EnvOperationStatusResult>),
         refusals: &[
             TransactionInvariant("env_not_found", None),
             TransactionInvariant("invalid_input", None),
@@ -595,7 +594,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<IntegrationTypeListRequest, IntegrationTypeListResult>,
+        schemas: Some(schemas::<IntegrationTypeListRequest, IntegrationTypeListResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -620,7 +619,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ExternalSystemDeleteResult>,
+        schemas: Some(schemas::<ConnectionAuthorizeRequest, ExternalSystemDeleteResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -645,7 +644,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<CaptureGapCloseRequest, ExternalSystemListResult>,
+        schemas: Some(schemas::<CaptureGapCloseRequest, ExternalSystemListResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -670,7 +669,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ExternalSystemDeleteResult>,
+        schemas: Some(schemas::<ConnectionAuthorizeRequest, ExternalSystemDeleteResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -695,7 +694,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionWriteRequest, ConnectionSummary>,
+        schemas: Some(schemas::<ConnectionWriteRequest, ConnectionSummary>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -723,7 +722,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ConnectionAuthorizeResult>,
+        schemas: Some(schemas::<ConnectionAuthorizeRequest, ConnectionAuthorizeResult>),
         refusals: &[
             TransactionInvariant("connection_inactive", None),
             TransactionInvariant(
@@ -749,7 +748,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionTestRequest, ConnectionTest>,
+        schemas: Some(schemas::<ConnectionTestRequest, ConnectionTest>),
         refusals: &[
             TransactionInvariant("connection_inactive", None),
             TransactionInvariant("invalid_input", None),
@@ -762,7 +761,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionCopyRequest, ConnectionSummary>,
+        schemas: Some(schemas::<ConnectionCopyRequest, ConnectionSummary>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -787,7 +786,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionSetCredentialRequest, ConnectionSummary>,
+        schemas: Some(schemas::<ConnectionSetCredentialRequest, ConnectionSummary>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -812,7 +811,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ConnectionStatusResult>,
+        schemas: Some(schemas::<ConnectionAuthorizeRequest, ConnectionStatusResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -832,7 +831,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionActivateRequest, ConnectionStatusResult>,
+        schemas: Some(schemas::<ConnectionActivateRequest, ConnectionStatusResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -855,7 +854,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<CaptureGapCloseRequest, ConnectionListResult>,
+        schemas: Some(schemas::<CaptureGapCloseRequest, ConnectionListResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -880,7 +879,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionEventsRequest, ConnectionEventsResult>,
+        schemas: Some(schemas::<ConnectionEventsRequest, ConnectionEventsResult>),
         refusals: &[
             TransactionInvariant("invalid_input", None),
             TransactionInvariant("not_found", None),
@@ -893,7 +892,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ConnectionGetResult>,
+        schemas: Some(schemas::<ConnectionAuthorizeRequest, ConnectionGetResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -918,7 +917,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Member,
         handler: HostHandler::PermissionMine,
-        schemas: schemas::<Empty, PermissionMineResult>,
+        schemas: Some(schemas::<Empty, PermissionMineResult>),
         refusals: &[PermissionDenied],
     },
     HostRoute {
@@ -927,7 +926,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::AppUserList,
-        schemas: schemas::<Empty, AppUserListResult>,
+        schemas: Some(schemas::<Empty, AppUserListResult>),
         refusals: &[PermissionDenied],
     },
     HostRoute {
@@ -936,7 +935,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::RoleList,
-        schemas: schemas::<Empty, RoleListResult>,
+        schemas: Some(schemas::<Empty, RoleListResult>),
         refusals: &[PermissionDenied],
     },
     HostRoute {
@@ -945,7 +944,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::RoleCreate,
-        schemas: schemas::<PermissionListRequest, RoleCreateResult>,
+        schemas: Some(schemas::<PermissionListRequest, RoleCreateResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_fixed",
@@ -961,7 +960,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::RoleDeactivate,
-        schemas: schemas::<PermissionListRequest, RoleDeactivateResult>,
+        schemas: Some(schemas::<PermissionListRequest, RoleDeactivateResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_fixed",
@@ -977,7 +976,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::RoleActivate,
-        schemas: schemas::<PermissionListRequest, RoleActivateResult>,
+        schemas: Some(schemas::<PermissionListRequest, RoleActivateResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_fixed",
@@ -993,7 +992,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::PermissionList,
-        schemas: schemas::<PermissionListRequest, PermissionListResult>,
+        schemas: Some(schemas::<PermissionListRequest, PermissionListResult>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1006,7 +1005,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::PermissionGrant,
-        schemas: schemas::<PermissionGrantRequest, PermissionGrantResult>,
+        schemas: Some(schemas::<PermissionGrantRequest, PermissionGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_fixed",
@@ -1031,7 +1030,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::PermissionRevoke,
-        schemas: schemas::<PermissionGrantRequest, PermissionRevokeResult>,
+        schemas: Some(schemas::<PermissionGrantRequest, PermissionRevokeResult>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1048,7 +1047,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::UserRoleGrant,
-        schemas: schemas::<UserRoleGrantRequest, UserRoleGrantResult>,
+        schemas: Some(schemas::<UserRoleGrantRequest, UserRoleGrantResult>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1062,7 +1061,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::UserRoleRevoke,
-        schemas: schemas::<UserRoleGrantRequest, UserRoleRevokeResult>,
+        schemas: Some(schemas::<UserRoleGrantRequest, UserRoleRevokeResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_covered",
@@ -1081,7 +1080,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Granted,
         handler: HostHandler::NumberCounterSet,
-        schemas: schemas::<NumberCounterSetRequest, NumberCounterSetResult>,
+        schemas: Some(schemas::<NumberCounterSetRequest, NumberCounterSetResult>),
         refusals: &[
             TransactionInvariant(
                 "counter_assigned_per_key",
@@ -1109,7 +1108,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::WorkflowAuthor,
-        schemas: schemas::<WorkflowAuthorRequest, WorkflowAuthorResult>,
+        schemas: Some(schemas::<WorkflowAuthorRequest, WorkflowAuthorResult>),
         refusals: &[
             TransactionInvariant("apply_in_progress", None),
             MalformedInput("invalid_input", None),
@@ -1124,7 +1123,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::WorkflowEnable,
-        schemas: schemas::<WorkflowDisableRequest, WorkflowAuthorResult>,
+        schemas: Some(schemas::<WorkflowDisableRequest, WorkflowAuthorResult>),
         refusals: &[
             TransactionInvariant("apply_in_progress", None),
             MalformedInput("invalid_input", None),
@@ -1139,7 +1138,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::WorkflowDisable,
-        schemas: schemas::<WorkflowDisableRequest, WorkflowAuthorResult>,
+        schemas: Some(schemas::<WorkflowDisableRequest, WorkflowAuthorResult>),
         refusals: &[
             TransactionInvariant("apply_in_progress", None),
             MalformedInput("invalid_input", None),
@@ -1153,7 +1152,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::WorkflowList,
-        schemas: schemas::<Empty, WorkflowAuthorResult>,
+        schemas: Some(schemas::<Empty, WorkflowAuthorResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
     },
     HostRoute {
@@ -1162,7 +1161,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Admin,
         handler: HostHandler::WorkflowRun,
-        schemas: schemas::<WorkflowRunRequest, WorkflowRunResult>,
+        schemas: Some(schemas::<WorkflowRunRequest, WorkflowRunResult>),
         refusals: &[
             TransactionInvariant("active_role_required", None),
             TransactionInvariant("idempotency_conflict", None),
@@ -1177,7 +1176,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Member,
         handler: HostHandler::AppMine,
-        schemas: schemas::<Empty, AppMineResult>,
+        schemas: Some(schemas::<Empty, AppMineResult>),
         refusals: &[PermissionDenied],
     },
     HostRoute {
@@ -1186,7 +1185,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::Member,
         handler: HostHandler::AppDefault,
-        schemas: schemas::<Option<AppChoice>, Empty>,
+        schemas: Some(schemas::<Option<AppChoice>, Empty>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1199,7 +1198,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Member,
         handler: HostHandler::ControlMine,
-        schemas: schemas::<ControlMineRequest, ControlMineResult>,
+        schemas: Some(schemas::<ControlMineRequest, ControlMineResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
     },
     HostRoute {
@@ -1208,7 +1207,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::Member,
         handler: HostHandler::UserList,
-        schemas: schemas::<ControlMineRequest, UserListResult>,
+        schemas: Some(schemas::<ControlMineRequest, UserListResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
     },
     HostRoute {
@@ -1217,7 +1216,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::UserCreate,
-        schemas: schemas::<UserCreateRequest, UserCreateResult>,
+        schemas: Some(schemas::<UserCreateRequest, UserCreateResult>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1237,7 +1236,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::UserInvite,
-        schemas: schemas::<UserInviteRequest, UserInviteResult>,
+        schemas: Some(schemas::<UserInviteRequest, UserInviteResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1272,7 +1271,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::UserDisable,
-        schemas: schemas::<OrgAdminGrantRequest, UserActivateResult>,
+        schemas: Some(schemas::<OrgAdminGrantRequest, UserActivateResult>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1289,7 +1288,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::UserActivate,
-        schemas: schemas::<OrgAdminGrantRequest, UserActivateResult>,
+        schemas: Some(schemas::<OrgAdminGrantRequest, UserActivateResult>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1306,7 +1305,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::UserDeactivate,
-        schemas: schemas::<OrgAdminGrantRequest, UserActivateResult>,
+        schemas: Some(schemas::<OrgAdminGrantRequest, UserActivateResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1319,14 +1318,14 @@ const ROUTES: &[HostRoute] = &[
             TransactionInvariant("user_not_found", Some("The org has no such user.")),
         ],
     },
-    // Project inventory includes inactive projects so org admins can activate them.
+    // The project list includes inactive projects so org admins can activate them.
     HostRoute {
         set: HostRouteSet::Control,
         operation: "project.list",
         type_: OperationType::Get,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::ProjectList,
-        schemas: schemas::<ControlMineRequest, ProjectListResult>,
+        schemas: Some(schemas::<ControlMineRequest, ProjectListResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
     },
     HostRoute {
@@ -1335,7 +1334,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::OrgAdminGrant,
-        schemas: schemas::<OrgAdminGrantRequest, OrgAdminGrantResult>,
+        schemas: Some(schemas::<OrgAdminGrantRequest, OrgAdminGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1358,7 +1357,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::OrgAdminRevoke,
-        schemas: schemas::<OrgAdminGrantRequest, OrgAdminGrantResult>,
+        schemas: Some(schemas::<OrgAdminGrantRequest, OrgAdminGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1376,7 +1375,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::EnvList,
-        schemas: schemas::<EnvListRequest, EnvListResult>,
+        schemas: Some(schemas::<EnvListRequest, EnvListResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
     },
     HostRoute {
@@ -1385,7 +1384,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::EnvStatus,
-        schemas: schemas::<EnvRequest, EnvStatusResult>,
+        schemas: Some(schemas::<EnvRequest, EnvStatusResult>),
         refusals: &[
             TransactionInvariant(
                 "env_not_found",
@@ -1401,7 +1400,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Get,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::MemberList,
-        schemas: schemas::<MemberListRequest, MemberListResult>,
+        schemas: Some(schemas::<MemberListRequest, MemberListResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
     },
     HostRoute {
@@ -1410,7 +1409,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::MemberGrant,
-        schemas: schemas::<MemberGrantRequest, MemberGrantResult>,
+        schemas: Some(schemas::<MemberGrantRequest, MemberGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1437,7 +1436,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::MemberRevoke,
-        schemas: schemas::<MemberGrantRequest, MemberGrantResult>,
+        schemas: Some(schemas::<MemberGrantRequest, MemberGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_covered",
@@ -1461,7 +1460,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ProjectAdminGrant,
-        schemas: schemas::<ProjectAdminGrantRequest, ProjectAdminGrantResult>,
+        schemas: Some(schemas::<ProjectAdminGrantRequest, ProjectAdminGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1488,7 +1487,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::ProjectAdmin,
         handler: HostHandler::ProjectAdminRevoke,
-        schemas: schemas::<ProjectAdminGrantRequest, ProjectAdminGrantResult>,
+        schemas: Some(schemas::<ProjectAdminGrantRequest, ProjectAdminGrantResult>),
         refusals: &[
             TransactionInvariant(
                 "admin_covered",
@@ -1512,7 +1511,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::EnvActivate,
-        schemas: schemas::<EnvRequest, EnvStatus>,
+        schemas: Some(schemas::<EnvRequest, EnvStatus>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1534,7 +1533,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::EnvDeactivate,
-        schemas: schemas::<EnvRequest, EnvStatus>,
+        schemas: Some(schemas::<EnvRequest, EnvStatus>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1556,7 +1555,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::ProjectActivate,
-        schemas: schemas::<ProjectRequest, ProjectStatus>,
+        schemas: Some(schemas::<ProjectRequest, ProjectStatus>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1578,7 +1577,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::ProjectDeactivate,
-        schemas: schemas::<ProjectRequest, ProjectStatus>,
+        schemas: Some(schemas::<ProjectRequest, ProjectStatus>),
         refusals: &[
             TransactionInvariant(
                 "app_write_incomplete",
@@ -1600,7 +1599,7 @@ const ROUTES: &[HostRoute] = &[
         type_: OperationType::Command,
         authority: HostRouteAuthority::OrgAdmin,
         handler: HostHandler::ProjectCreate,
-        schemas: schemas::<ProjectCreateRequest, ProjectCreated>,
+        schemas: Some(schemas::<ProjectCreateRequest, ProjectCreated>),
         refusals: &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
@@ -1621,6 +1620,7 @@ pub struct HostAttachment {
     pub operation: wamn_package::registered_operation::RegisteredOperation,
     /// The operation id without its version, as a stored permission names it.
     pub reference: String,
+    /// The JSON route definition. Native-only operations have no JSON route.
     pub definition: Value,
     pub auth_policy: Value,
 }
@@ -1673,15 +1673,19 @@ static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachm
                     route,
                     reference: sealed_operation_reference(operation.as_str()).to_owned(),
                     operation,
-                    definition: json!({
-                        "id": id,
-                        "type": "http",
-                        "route": {
-                            "host": "*",
-                            "method": method,
-                            "path": route_path(PATH_PREFIX, model, action),
-                        },
-                    }),
+                    definition: if route.is_native_only() {
+                        Value::Null
+                    } else {
+                        json!({
+                            "id": id,
+                            "type": "http",
+                            "route": {
+                                "host": "*",
+                                "method": method,
+                                "path": route_path(PATH_PREFIX, model, action),
+                            },
+                        })
+                    },
                     auth_policy: json!({ "modes": modes }),
                 };
                 ((route.set, id), attachment)
@@ -1704,13 +1708,14 @@ impl HostRouteSet {
                 (code, shape)
             })
             .collect();
-        let paths = self.attachments().map(|(_, attachment)| {
+        let paths = self.attachments().filter_map(|(_, attachment)| {
             let route = attachment.route;
+            let schemas = route.schemas?;
             let path = attachment.definition["route"]["path"].as_str().expect("native route path");
             let method = attachment.definition["route"]["method"].as_str()
                 .expect("native route method").to_ascii_lowercase();
             let read = route.type_.is_read();
-            let (input, output) = (route.schemas)();
+            let (input, output) = schemas();
             let mut errors = Vec::new();
             let variants = route.refusals.iter().map(|refusal| {
                 let (code, text, source) = refusal.parts();
@@ -1749,7 +1754,7 @@ impl HostRouteSet {
                     "required": true, "content": media_type(wire_array(wire_item("value", input, true)))
                 });
             }
-            (path, json!({(method): operation}))
+            Some((path, json!({(method): operation})))
         }).collect::<BTreeMap<_, _>>();
         json!({"openapi": "3.1.0", "info": {"title": PACKAGE, "version": VERSION}, "paths": paths})
     }
@@ -1926,7 +1931,10 @@ mod tests {
             assert!(route.registered_operation().is_some());
             assert!(is_granted_host_route_operation(&route.reference));
             assert!(HostRouteSet::Control.attachment(id).is_none());
-            let (input, _) = (route.route.schemas)();
+            let Some(schemas) = route.route.schemas else {
+                continue;
+            };
+            let (input, _) = schemas();
             let fields = input["properties"].as_object().unwrap();
             assert!(fields.contains_key("app"));
             assert!(fields.keys().all(|field| {

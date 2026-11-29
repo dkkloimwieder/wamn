@@ -7143,7 +7143,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wamn-digest",
- "wamn-role",
  "wamn-scalar",
  "wit-parser 0.254.2",
 ]
@@ -7280,7 +7279,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "url",
  "wamn-build",
  "wamn-codegen",
  "wamn-component-policy",

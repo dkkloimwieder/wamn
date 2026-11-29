@@ -1,4 +1,4 @@
-//! Build the source closure selected by development.
+//! Build the source dependency set selected by development.
 
 use std::fmt;
 use std::path::PathBuf;

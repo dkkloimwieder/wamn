@@ -26,7 +26,7 @@ pub const SCHEMA: &str = "inventory";
 /// The repository root, from this crate's own place inside it.
 fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
+        .join("../..")
         .canonicalize()
         .expect("the fixture crate sits inside the repository")
 }

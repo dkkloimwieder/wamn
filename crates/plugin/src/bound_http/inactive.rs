@@ -147,7 +147,6 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
                 },
             )]
             .into(),
-            data_change: None,
         }],
     });
     let authorization = Arc::new(wamn_authentication::authorization::Authorization::new(

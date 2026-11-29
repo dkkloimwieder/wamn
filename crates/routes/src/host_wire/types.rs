@@ -65,15 +65,6 @@ pub struct FileGetRequest {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct FilePutRequest {
-    pub app: String,
-    pub binding: String,
-    pub name: String,
-    pub media_type: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NumberCounterSetRequest {
     pub app: String,
     pub sequence: String,

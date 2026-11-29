@@ -12,7 +12,6 @@ const OPERATION: &str = "scale:device/record@1.0.0";
 
 fn authority() -> EdgeAuthority {
     let fact = AdmittedComponent {
-        data_change: false,
         target: ComponentPackageCoordinate {
             project_env_key: "org-a--dev--project".parse().unwrap(),
             package_id: "scale".parse().unwrap(),

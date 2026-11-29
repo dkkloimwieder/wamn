@@ -308,7 +308,7 @@ Use the registry host as the entry key.
 If the registry address includes a port, include it in the key.
 For authenticated access, set nonempty `username` and `password` fields in that entry.
 For anonymous access, use an empty object (`{}`) as the entry.
-If the registry uses a private CA, set `WAMN_OCI_CA_PATHS` to the PEM file path.
+If the registry uses private CAs, set `WASH_OCI_CA_PATHS` to the comma-separated PEM file paths.
 Run `wamn integration build <code>` from the repository root.
 The command refuses imports outside the integration policy.
 It pushes the component to `<platform-origin>/wamn/integrations`.
@@ -359,7 +359,7 @@ The two layers appear in this order. Each title is an `org.opencontainers.image.
 | Layer | Media type | Title | Content |
 |---|---|---|---|
 | 0 | `application/vnd.wamn.package.manifest.v2+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
-| 1 | `application/vnd.wamn.package.v1.tar` | `migrations` | `migrations/` and `history/` |
+| 1 | `application/vnd.wamn.package.v1.tar` | `migrations` | Files directly in `migrations/` and `history/` |
 
 The tar uses sorted package-relative paths, GNU headers, mode 0644, owner and group IDs 0, and modification time 0.
 A web source or output edit leaves the package digest unchanged. [Web artifacts](web-upload.md#build-and-push)

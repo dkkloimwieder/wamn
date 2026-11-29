@@ -199,8 +199,8 @@ Use five-field cron in UTC. The workflow principal runs schedules and admitted D
 Author, enable, disable, and list workflows through the application host. Check enable, deploy, and rollback under the environment lock. Refuse a release that removes a sibling or export used by an enabled graph. Environment apply and `project_env.deactivate` also hold the affected project locks.
 Keep run SQL in the host. Each node call carries the run identity and role. A run executes its stored graph against the live release. Keep the implementation and delivery contract in [Request execution](architecture/execution.md#workflows).
 Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge a delivery after run admission. Take back expired leases every 30 seconds. Default to three attempts for retryable and rate-limited errors.
-Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires. An unacknowledged handler delivery returns after its acknowledgement wait.
-Use the existing [application handler contract](architecture/execution.md#application-data-change-delivery) for declared handlers. The [workflow design](plan/review-restructure.md#6-workflow-design) owns the proposed component and consumer changes.
+Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires.
+The [workflow design](plan/review-restructure.md#6-workflow-design) owns the proposed component and consumer changes.
 
 ## Authored and generated contracts
 

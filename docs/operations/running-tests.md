@@ -361,7 +361,7 @@ If a command runs zero cases, the smoke run is incomplete.
 
 The RC runner and the separate identity and session cluster journey are removed.
 No test replaces their combinations of command histories, delivery, materialization and host restart.
-No journey covers a declared application Data change handler. The workflow journey covers a Data change workflow.
+The workflow journey covers a Data change workflow.
 Native application, identity, and session tests run at their own tiers.
 
 ## Capture a run

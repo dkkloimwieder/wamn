@@ -215,9 +215,6 @@ pub struct AdmittedComponentOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AdmittedComponent {
-    /// The component bytes export the data change handler contract.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub data_change: bool,
     pub target: ComponentPackageCoordinate,
     pub component: CanonicalName,
     pub interface_version: CanonicalName,
@@ -260,9 +257,6 @@ fn imports_fingerprint(imports: &[String]) -> wamn_digest::Digest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ComponentDescriptor {
-    /// The component bytes export the data change handler contract.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub data_change: bool,
     pub component: CanonicalName,
     pub interface_version: CanonicalName,
     pub component_digest: wamn_digest::Digest,
@@ -283,7 +277,6 @@ impl ComponentDescriptor {
         verify_projection(
             package,
             version,
-            self.data_change,
             &self.operations,
             &self.imports,
             &self.effects,
@@ -300,7 +293,6 @@ impl ComponentDescriptor {
             imports: component.imports,
             imports_fingerprint: component.imports_fingerprint,
             effects: component.effects,
-            data_change: component.data_change,
             connections,
         }
     }
@@ -317,7 +309,6 @@ impl ComponentDescriptor {
                 imports: self.imports,
                 imports_fingerprint: self.imports_fingerprint,
                 effects: self.effects,
-                data_change: self.data_change,
             },
             connections: self.connections,
         }
@@ -384,7 +375,7 @@ pub fn normalize_component_fact(
     imports: impl IntoIterator<Item = String>,
     effects: Vec<AdmittedComponentEffect>,
 ) -> Result<ComponentDescriptor, ComponentFactError> {
-    if declaration.operations.is_empty() && !declaration.data_change {
+    if declaration.operations.is_empty() {
         return Err(ComponentFactError::new(
             ComponentFactErrorType::EmptyOperationSet,
             "component operations must not be empty",
@@ -440,7 +431,6 @@ pub fn normalize_component_fact(
     let connections = normalize_connections(declaration.connections, &effects)?;
 
     Ok(ComponentDescriptor {
-        data_change: declaration.data_change,
         component: declaration.component,
         interface_version: declaration.interface_version,
         operations,
@@ -467,7 +457,6 @@ pub fn verify_stored_effect_projection(
     verify_projection(
         &component.target.package_id,
         &component.target.package_version,
-        component.data_change,
         &component.operations,
         &component.imports,
         &component.effects,
@@ -477,12 +466,11 @@ pub fn verify_stored_effect_projection(
 fn verify_projection(
     package: &wamn_package::PackageName,
     version: &wamn_package::package_version::PackageVersion,
-    data_change: bool,
     operations: &BTreeMap<CanonicalName, AdmittedComponentOperation>,
     imports: &[String],
     effects: &[AdmittedComponentEffect],
 ) -> Result<(), ComponentFactError> {
-    if operations.is_empty() && !data_change {
+    if operations.is_empty() {
         return Err(ComponentFactError::new(
             ComponentFactErrorType::EmptyOperationSet,
             "component operations must not be empty",
@@ -798,7 +786,6 @@ mod tests {
 
     fn declaration() -> ComponentDeclaration {
         ComponentDeclaration {
-            data_change: false,
             connections: Vec::new(),
             target: PackageCoordinate::new("orders".parse().unwrap(), "1.2.0".parse().unwrap())
                 .unwrap(),
@@ -1125,7 +1112,6 @@ mod tests {
     /// wrote over them.
     fn migration_defaulted_fact(imports: &[&str]) -> AdmittedComponent {
         AdmittedComponent {
-            data_change: false,
             target: deployment(),
             component: "transform".parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),

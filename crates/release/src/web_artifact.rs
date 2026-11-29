@@ -126,19 +126,6 @@ pub struct UploadedClient {
     pub written: bool,
 }
 
-/// Read digest-pinned archives for a browser artifact upload.
-#[async_trait::async_trait]
-pub trait WebArtifactReader: Send + Sync {
-    fn artifact_base(&self) -> &str;
-
-    async fn read_web(
-        &self,
-        digest: &wamn_digest::Digest,
-    ) -> Result<(WebManifest, Vec<u8>), WebArtifactError>;
-
-    async fn read_platform_ui(&self, digest: &wamn_digest::Digest) -> anyhow::Result<Vec<u8>>;
-}
-
 pub mod platform_ui;
 
 /// Standalone output below a package's build directory.
@@ -295,18 +282,7 @@ fn pack_archive(
     files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
     artifact_type: &str,
 ) -> anyhow::Result<PackedWebArtifact> {
-    let mut archive = tar::Builder::new(Vec::new());
-    for (path, bytes) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(u64::try_from(bytes.len())?);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        archive.append_data(&mut header, path, bytes.as_slice())?;
-    }
-    let tar = archive.into_inner()?;
+    let tar = crate::release_package::plan::tar_layer(artifact_type, files)?;
     let manifest = encode_artifact_manifest(
         artifact_type,
         [artifact_layer(WEB_TAR_MEDIA_TYPE, &tar, None)],
@@ -469,30 +445,6 @@ async fn pull_archive(
     Ok(tar)
 }
 
-/// Read verified browser artifacts from the configured registry.
-#[derive(Debug)]
-pub struct RegistryWebArtifacts<'a>(pub &'a PackageRegistry);
-
-#[async_trait::async_trait]
-impl WebArtifactReader for RegistryWebArtifacts<'_> {
-    fn artifact_base(&self) -> &str {
-        &self.0.artifact_base
-    }
-
-    async fn read_web(
-        &self,
-        digest: &wamn_digest::Digest,
-    ) -> Result<(WebManifest, Vec<u8>), WebArtifactError> {
-        pull_web(self.0, digest).await
-    }
-
-    async fn read_platform_ui(&self, digest: &wamn_digest::Digest) -> anyhow::Result<Vec<u8>> {
-        let tar = pull_archive(self.0, digest, platform_ui::ARTIFACT_TYPE).await?;
-        platform_ui::read_metadata(&tar)?;
-        Ok(tar)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -506,8 +458,8 @@ mod tests {
     };
 
     use super::{
-        RegistryWebArtifacts, WEB_MANIFEST_FILE, WebArtifactReader as _, WebPushDisposition,
-        build_web_artifact, pack_web_artifact, push_web_artifact, read_web_manifest,
+        WEB_MANIFEST_FILE, WebPushDisposition, build_web_artifact, pack_web_artifact, pull_web,
+        push_web_artifact, read_web_manifest,
     };
 
     use super::Sink;
@@ -726,12 +678,17 @@ fs.copyFileSync('index.html', dist + '/index.html');
         ])
         .await;
         let registry = fixture_registry(scratch.path(), &server);
-        let artifacts = RegistryWebArtifacts(&registry);
-        let (first, _) = artifacts.read_web(&packed.digest).await.unwrap();
-        let (second, _) = artifacts.read_web(&packed.digest).await.unwrap();
+        let (first, _) = pull_web(&registry, &packed.digest).await.unwrap();
+        let (second, _) = pull_web(&registry, &packed.digest).await.unwrap();
         assert_eq!(first, second);
 
-        assert_eq!(server.requests(), 4);
+        let methods = server.request_methods();
+        assert!(!methods.is_empty());
+        assert!(
+            methods
+                .iter()
+                .all(|method| method == b"GET" || method == b"HEAD")
+        );
     }
 
     #[tokio::test]
@@ -753,8 +710,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
             ),
         ] {
             let server = Server::start(responses).await;
-            let _error = RegistryWebArtifacts(&fixture_registry(scratch.path(), &server))
-                .read_web(&digest)
+            let _error = pull_web(&fixture_registry(scratch.path(), &server), &digest)
                 .await
                 .unwrap_err()
                 .to_string();

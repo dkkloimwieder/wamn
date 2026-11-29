@@ -51,17 +51,14 @@
 {{- $ca := "/etc/wamn/nats-ca/ca.crt" }}
 {{- $volumes = append $volumes (dict "name" "nats-ca" "configMap" (dict "name" "nats-ca")) }}
 {{- $mounts = append $mounts (dict "name" "nats-ca" "mountPath" (dir $ca) "readOnly" true) }}
-{{- $brokerNames := dict "data" $broker.data "workflow-native" $broker.native "workflow" $broker.workflow.secret "ingress" $broker.ingress.secret }}
+{{- $brokerNames := dict "data" $broker.data "workflow-native" $broker.native "workflow" $broker.workflow.secret }}
 {{- range $name, $secret := $brokerNames }}
 {{- $volumes = append $volumes (dict "name" (printf "nats-%s" $name) "secret" (dict "secretName" $secret "defaultMode" 256 "items" (list (dict "key" "user.creds" "path" "user.creds")))) }}
 {{- $mounts = append $mounts (dict "name" (printf "nats-%s" $name) "mountPath" (printf "/etc/wamn/nats/%s" $name) "readOnly" true) }}
 {{- end }}
 {{- $natsConfig := dict "stream-allow" (join "," $streams) "subject-allow" $broker.subjects }}
-{{- $bindings := dict }}
-{{- range $binding := list "workflow" "ingress" }}
-{{- $user := index $broker $binding }}
-{{- $_ := set $bindings $binding (dict "config" (dict "servers" $nats "tls-ca" $ca "creds" (printf "/etc/wamn/nats/%s/user.creds" $binding) "inbox-prefix" $user.inbox)) }}
-{{- end }}
+{{- $workflowConfig := dict "servers" $nats "tls-ca" $ca "creds" "/etc/wamn/nats/workflow/user.creds" "inbox-prefix" $broker.workflow.inbox }}
+{{- $bindings := dict "workflow" (dict "config" $workflowConfig) }}
 {{- $plugins := list
     (dict "id" "wamn-postgres" "workloadConfig" "deny")
     (dict "id" "wasmcloud-nats" "workloadConfig" "deny" "config" $natsConfig "bindings" $bindings)

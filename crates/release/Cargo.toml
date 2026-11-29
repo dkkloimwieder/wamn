@@ -9,7 +9,6 @@ license.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 wamn-codegen.workspace = true
 wamn-oci.workspace = true
-url.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 object_store.workspace = true

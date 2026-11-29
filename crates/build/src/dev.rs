@@ -3,10 +3,7 @@
 #[cfg(target_os = "linux")]
 pub mod development;
 
-use std::path::{Path, PathBuf};
-
-use wamn_digest::Digest;
-use wamn_registry::AppName;
+use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 use crate::watch::FilesystemInvalidationSource;
@@ -24,16 +21,6 @@ pub struct WatchInputs {
     pub roots: Vec<PathBuf>,
     pub shared: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
-}
-
-/// Deploy a published digest through the application deployment entry point.
-pub trait Deploy: Sync {
-    fn deploy(
-        &self,
-        configuration: &Path,
-        app: AppName,
-        release: Digest,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// Build, publish and deploy once, then repeat for coalesced source changes.

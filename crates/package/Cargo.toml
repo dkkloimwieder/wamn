@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 wit-parser.workspace = true
 anyhow.workspace = true
-wamn-role.workspace = true
 wamn-digest.workspace = true
 wamn-scalar.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

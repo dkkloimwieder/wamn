@@ -43,7 +43,6 @@ mod tests {
             },
             components: BTreeSet::from([ServingComponent::project(
                 &AdmittedComponent {
-                    data_change: false,
                     target: ComponentPackageCoordinate {
                         project_env_key: "org-a--dev--project".parse().unwrap(),
                         package_id: "cat".parse().unwrap(),

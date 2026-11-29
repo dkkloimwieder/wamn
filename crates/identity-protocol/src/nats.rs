@@ -40,7 +40,6 @@ pub struct Account {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum UserPurpose {
     Workflow,
-    Ingress,
     WorkflowNative,
     Cdc { project: ProjectId },
     Recovery { project: ProjectId },

@@ -32,27 +32,6 @@ pub struct AppComponent {
     /// Absent for a component that declares no SQL.
     pub schema: Option<String>,
     pub operations: BTreeMap<wamn_package::canonical_name::CanonicalName, AppOperation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_change: Option<AppDataChange>,
-}
-
-/// The role, SQL transaction policy and resolved models of a handler.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct AppDataChange {
-    pub role: wamn_role::RoleName,
-    pub host_transaction: bool,
-    pub models: Vec<DataChangeModel>,
-}
-
-/// The source package and entity that identify one model in a CDC message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct DataChangeModel {
-    pub owner_package: wamn_package::PackageName,
-    pub model: wamn_package::manifest::source_name::SourceName,
-    pub entity: wamn_package::manifest::source_name::SourceName,
-    pub ops: Vec<wamn_package::RowOperation>,
 }
 
 /// The host policy of one component export.
@@ -206,7 +185,6 @@ mod tests {
                             (export.parse().unwrap(), operation)
                         })
                         .collect(),
-                    data_change: None,
                 })
                 .collect(),
         }
