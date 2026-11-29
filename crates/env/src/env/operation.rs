@@ -40,7 +40,6 @@ pub enum App<'a> {
         integration_base: &'a str,
         component_base: &'a str,
         chart: &'a SelectedChart,
-        authority_port: write::AuthorityPort,
     },
     Apply(Digest),
     Diff(Option<Digest>),
@@ -224,7 +223,6 @@ pub(super) async fn app(
                     integration_base,
                     component_base,
                     chart,
-                    authority_port,
                 } => {
                     let (deadline, readiness) =
                         recover_release(platform, &document, &release).await?;
@@ -248,7 +246,6 @@ pub(super) async fn app(
                         &bindings,
                         integration_base,
                         component_base,
-                        authority_port,
                     )?;
                     use_pod_registry(chart, &mut values)?;
                     for image in write::workload_images(&values, chart)? {

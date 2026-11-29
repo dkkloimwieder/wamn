@@ -25,7 +25,6 @@ pub(super) fn release_values(
     bindings: &[Binding],
     integration_repository: &str,
     component_repository: &str,
-    authority_port: super::AuthorityPort,
 ) -> anyhow::Result<Value> {
     let contracts = route_contracts(package_manifests)?;
     let routes = deployment_routes(package_manifests, &contracts, app, package_digest)?;
@@ -61,7 +60,6 @@ pub(super) fn release_values(
         document.revocation_seconds,
         bindings,
         integration_repository,
-        |authority| Ok(authority_port(authority)?),
     )?;
     let selection = &document.apps[app];
     let apps = std::collections::BTreeMap::from([(

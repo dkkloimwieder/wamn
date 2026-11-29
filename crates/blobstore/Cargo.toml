@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[package.metadata.cargo-machete]
+# A path attribute loads tests/common/connection.rs, which uses these dependencies.
+ignored = ["sqlx", "wamn-identity-protocol", "wamn-test-infrastructure"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -25,9 +29,12 @@ wamn-storage.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 object_store.workspace = true
+sqlx = { workspace = true, features = ["postgres", "uuid"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 wamn-app.workspace = true
+wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true
+wamn-test-infrastructure.workspace = true
 
 [lints]
 workspace = true

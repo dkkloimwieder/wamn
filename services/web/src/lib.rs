@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::poll_fn;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -366,7 +366,7 @@ async fn respond(
     releases: &Releases,
     proxy: &Proxy,
     identity_password_url: &str,
-    peer: std::net::IpAddr,
+    peer: IpAddr,
     trusted_proxy_hops: usize,
     mut request: hyper::Request<hyper::body::Incoming>,
 ) -> anyhow::Result<Response<ProxyBody>> {
@@ -423,65 +423,89 @@ async fn respond(
             format!("http://{}{upstream_path}", route.upstream_host)
         }
         .parse()?;
-        let address =
-            if trusted_proxy_hops == 0 || !request.headers().contains_key("x-forwarded-for") {
-                peer
-            } else {
-                let address = request
-                    .headers()
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .rev()
-                    .flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b','))
-                    .nth(trusted_proxy_hops - 1)
-                    .context("forwarded client address is absent from the trusted proxy chain")?;
-                std::str::from_utf8(address)?
-                    .trim()
-                    .parse::<std::net::IpAddr>()?
-            };
-        let mut request =
-            match browser_session::forward(request, password_route, password_request).await {
-                Ok(request) => request,
-                Err(status) => return Ok(boxed(empty(status))),
-            };
-        request
-            .headers_mut()
-            .insert("x-forwarded-for", address.to_string().parse()?);
-        // Upstream ingress does not retire pooled connections when its host drains.
-        // Select a current Service endpoint for each request, without replaying it.
-        request.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
-        let upstream_host = if password_request {
-            request
-                .uri()
-                .authority()
-                .context("identity authority")?
-                .as_str()
-        } else if route.mount.is_some() {
-            &route.upstream_host
-        } else {
-            &host
-        };
-        let upstream_host = upstream_host.parse()?;
-        request.headers_mut().insert(HOST, upstream_host);
-        let mut response = proxy.client.request(request).await?;
-        remove_hop_headers(response.headers_mut());
-        if password_request {
-            return browser_session::respond(password_route, response).await;
-        }
-        if let Some(location) = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|location| public_location(location, &route, api_request))
-        {
-            response.headers_mut().insert(LOCATION, location.parse()?);
-        }
-        return Ok(response.map(http_body_util::BodyExt::boxed_unsync));
+        let address = client_address(request.headers(), peer, trusted_proxy_hops)?;
+        return proxy_upstream(
+            &route,
+            request,
+            proxy,
+            &host,
+            address,
+            api_request,
+            (password_request, password_route),
+        )
+        .await;
     }
     Ok(boxed(web.answer(&route, path, request.method()).await?))
+}
+
+fn client_address(
+    headers: &hyper::HeaderMap,
+    peer: IpAddr,
+    trusted_proxy_hops: usize,
+) -> anyhow::Result<IpAddr> {
+    if trusted_proxy_hops == 0 || !headers.contains_key("x-forwarded-for") {
+        return Ok(peer);
+    }
+    let address = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b','))
+        .nth(trusted_proxy_hops - 1)
+        .context("forwarded client address is absent from the trusted proxy chain")?;
+    Ok(std::str::from_utf8(address)?.trim().parse()?)
+}
+
+async fn proxy_upstream(
+    route: &LiveRelease,
+    request: hyper::Request<hyper::body::Incoming>,
+    proxy: &Proxy,
+    public_host: &str,
+    address: IpAddr,
+    api_request: bool,
+    (password_request, password_route): (bool, Option<browser_session::PasswordRoute>),
+) -> anyhow::Result<Response<ProxyBody>> {
+    let mut request =
+        match browser_session::forward(request, password_route, password_request).await {
+            Ok(request) => request,
+            Err(status) => return Ok(boxed(empty(status))),
+        };
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", address.to_string().parse()?);
+    // Upstream ingress does not retire pooled connections when its host drains.
+    // Select a current Service endpoint for each request, without replaying it.
+    request.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    let upstream_host = if password_request {
+        request
+            .uri()
+            .authority()
+            .context("identity authority")?
+            .as_str()
+    } else if route.mount.is_some() {
+        &route.upstream_host
+    } else {
+        public_host
+    };
+    let upstream_host = upstream_host.parse()?;
+    request.headers_mut().insert(HOST, upstream_host);
+    let mut response = proxy.client.request(request).await?;
+    remove_hop_headers(response.headers_mut());
+    if password_request {
+        return browser_session::respond(password_route, response).await;
+    }
+    if let Some(location) = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| public_location(location, route, api_request))
+    {
+        response.headers_mut().insert(LOCATION, location.parse()?);
+    }
+    Ok(response.map(http_body_util::BodyExt::boxed_unsync))
 }
 
 fn response_headers(headers: &mut hyper::HeaderMap) {

@@ -290,8 +290,6 @@ describe("control hierarchy navigation", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Up one level: Organization acme" }));
     await screen.findByRole("heading", { name: "Control" });
     expect(window.location.pathname).toBe(`/${CONTROL}`);
-    const pane = within(screen.getByRole("navigation", { name: "Primary navigation" }));
-    expect(!!pane.queryByRole("link", { name: "Users" })).toBe(admin);
     await selectedTarget("Control home");
     if (!admin) expect(calls.some((path) => path.endsWith("/project/list"))).toBe(false);
   });

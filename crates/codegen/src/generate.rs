@@ -10,7 +10,7 @@ mod routes;
 mod rust;
 mod rust_source;
 mod typed_exports;
-mod validation;
+pub(crate) mod validation;
 mod wit;
 use operations::{emit_custom_operation, emit_model};
 use validation::{authored_sql_map, validate};
@@ -37,7 +37,6 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 
-const QUERY_LIMIT: u32 = 100;
 const CURSOR_VERSION: u8 = 1;
 /// The create input field that carries the caller's idempotency key.
 pub(crate) const CREATE_KEY_FIELD: &str = "idempotency_key";
@@ -78,8 +77,8 @@ pub(crate) struct StatementTransactionality {
 
 /// The catalog, authored SQL, statement descriptions, and output paths.
 #[derive(Debug)]
-pub(crate) struct GenerationInput<'a> {
-    catalog: &'a CatalogIr,
+pub(crate) struct GenerationInput<'catalog, 'a> {
+    catalog: &'catalog CatalogIr,
     authored_sql: &'a [AuthoredSql<'a>],
     transactional: &'a StatementTransactionality,
     paths: OutputPaths<'a>,
@@ -91,10 +90,10 @@ pub(super) struct OutputPaths<'a> {
     authored: &'a Path,
 }
 
-impl<'a> GenerationInput<'a> {
+impl<'catalog, 'a> GenerationInput<'catalog, 'a> {
     /// Construct a generation input from exact in-memory artifacts.
     pub fn new(
-        catalog: &'a CatalogIr,
+        catalog: &'catalog CatalogIr,
         authored_sql: &'a [AuthoredSql<'a>],
         transactional: &'a StatementTransactionality,
     ) -> Self {
@@ -214,7 +213,9 @@ pub(crate) fn derive_model(
 }
 
 #[derive(Debug)]
-pub(crate) struct SqlCorpus {
+pub(crate) struct SqlCorpus<'a> {
+    models:
+        BTreeMap<wamn_package::manifest::source_name::SourceName, validation::ValidatedModel<'a>>,
     pub(crate) statements: BTreeMap<String, Vec<u8>>,
     model_paths:
         BTreeMap<wamn_package::manifest::source_name::SourceName, BTreeMap<String, Vec<String>>>,
@@ -224,23 +225,23 @@ pub(crate) struct SqlCorpus {
     >,
 }
 
-pub(crate) fn sql_corpus(
-    input: &GenerationInput<'_>,
-    manifest: &PackageManifest,
-) -> Result<SqlCorpus, GenerateError> {
-    validate(input, manifest)?;
+pub(crate) fn sql_corpus<'a>(
+    input: &GenerationInput<'a, '_>,
+    manifest: &'a PackageManifest,
+) -> Result<SqlCorpus<'a>, GenerateError> {
+    let models = validate(input, manifest)?;
     let mut statements = authored_sql_map(input.authored_sql)?;
     let mut model_paths = BTreeMap::new();
     for (name, model) in &manifest.models {
-        let table = relation(input.catalog, model).expect("validated relation");
+        let validated = &models[name];
         let mut operations = BTreeMap::new();
-        for (action, operation) in &model.operations {
+        for (action, operation) in &validated.operations {
             operations.insert(
                 action.as_str().to_owned(),
                 operations::emit_operation_sql(
                     &mut statements,
                     name,
-                    table,
+                    validated,
                     *action,
                     operation,
                     model,
@@ -252,12 +253,13 @@ pub(crate) fn sql_corpus(
     let mut custom_operations = BTreeMap::new();
     for (name, operation) in &manifest.custom_operations {
         if let Some(prepared) =
-            authored_feed::prepare_sql(&mut statements, input.catalog, name, operation)
+            authored_feed::prepare_sql(&mut statements, input.catalog, name, operation)?
         {
             custom_operations.insert(name.clone(), prepared);
         }
     }
     Ok(SqlCorpus {
+        models,
         statements,
         model_paths,
         custom_operations,
@@ -265,9 +267,9 @@ pub(crate) fn sql_corpus(
 }
 
 pub(crate) fn generate_described(
-    input: &GenerationInput<'_>,
+    input: &GenerationInput<'_, '_>,
     manifest: &PackageManifest,
-    corpus: &SqlCorpus,
+    corpus: &SqlCorpus<'_>,
 ) -> Result<GeneratedPackage, GenerateError> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     let sql_corpus = &corpus.statements;
@@ -279,7 +281,6 @@ pub(crate) fn generate_described(
     let mut operations = BTreeMap::new();
 
     for (model_name, model) in &manifest.models {
-        let table = relation(input.catalog, model).expect("validation resolved every relation");
         emit_model(
             &mut files,
             input.paths,
@@ -291,7 +292,7 @@ pub(crate) fn generate_described(
             manifest,
             model_name,
             model,
-            table,
+            &corpus.models[model_name],
         )?;
     }
     let custom = manifest
@@ -392,7 +393,10 @@ fn custom_operation_constraint_origin(
     None
 }
 
-fn query_variants(operation: &OperationDeclaration) -> Vec<(&str, CursorDirection)> {
+fn query_variants<'a>(
+    operation: &'a OperationDeclaration,
+    pagination: &'a wamn_package::manifest::PaginationDeclaration,
+) -> Vec<(&'a str, CursorDirection)> {
     if let Some(authored) = &operation.authored_sql {
         return authored
             .variants
@@ -402,10 +406,6 @@ fn query_variants(operation: &OperationDeclaration) -> Vec<(&str, CursorDirectio
     }
     operation.sort.as_ref().map_or_else(
         || {
-            let pagination = operation
-                .pagination
-                .as_ref()
-                .expect("query validation requires pagination");
             vec![(
                 pagination.default_sort.field.as_str(),
                 pagination.default_sort.direction,

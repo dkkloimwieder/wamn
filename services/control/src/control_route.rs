@@ -297,9 +297,7 @@ impl ControlRoutes<'_> {
                 })
                 .await?
             }
-            // A read for every control caller: `org-admin`, or `project-admin`
-            // of a project of the org.
-            HostRouteAuthority::Member => {
+            HostRouteAuthority::OrgOrProjectAdmin => {
                 let org_admin = self
                     .read(caller, async |connection| {
                         self.admits(connection, caller, None).await
@@ -317,7 +315,9 @@ impl ControlRoutes<'_> {
                 )
                 .await?
             }
-            authority @ (HostRouteAuthority::Admin | HostRouteAuthority::Granted) => {
+            authority @ (HostRouteAuthority::Member
+            | HostRouteAuthority::Admin
+            | HostRouteAuthority::Granted) => {
                 return Err(Refusal::Failed(anyhow::anyhow!(
                     "the control host does not admit the authority {authority:?}"
                 )));

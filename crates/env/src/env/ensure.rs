@@ -240,15 +240,13 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    platform
-        .broker
-        .provision(
-            &platform.nats_url,
-            &broker,
-            triple,
-            &wamn_event::deploy_broker::EventBroker::default(),
-        )
-        .await
+    wamn_broker::deployment::provision(
+        &platform.nats_url,
+        &broker,
+        triple,
+        &wamn_broker::deployment::EventBroker::default(),
+    )
+    .await
 }
 
 /// Resolve the schemas already recorded in the project database.

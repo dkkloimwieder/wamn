@@ -146,8 +146,6 @@ pub(super) enum ConnectionAuthority {
         id: uuid::Uuid,
         generation: i64,
     },
-    #[cfg(test)]
-    Test,
 }
 
 impl core::fmt::Debug for BoundContainer {
@@ -184,21 +182,11 @@ impl BoundContainer {
     }
 
     pub(super) async fn permit_connection(&self, verb: &'static str) -> Result<(), StoreError> {
-        #[cfg(not(test))]
         let ConnectionAuthority::Live {
             facts,
             id,
             generation,
         } = &self.authority;
-        #[cfg(test)]
-        let ConnectionAuthority::Live {
-            facts,
-            id,
-            generation,
-        } = &self.authority
-        else {
-            return Ok(());
-        };
         if !facts.answer(id).await.ok().flatten().is_some_and(|answer| {
             answer.fact.status == ConnectionStatus::Active
                 && answer.fact.active_generation == *generation
@@ -358,9 +346,7 @@ impl BoundContainer {
 
     /// Every object under the bound prefix, as author-visible keys.
     ///
-    /// Keys are returned RELATIVE to the prefix: a component that cannot name
-    /// the prefix must not be shown it either, or listing would hand back the
-    /// very coordinate the wall exists to hide.
+    /// The listing returns keys relative to the prefix to hide it from the component.
     ///
     /// # Errors
     ///
@@ -396,33 +382,18 @@ impl BoundContainer {
     }
 }
 
-/// Containers bound the way the plugin binds one, for this crate's unit tests.
 #[cfg(test)]
-pub(crate) mod test_binding {
-    use std::sync::Arc;
+#[path = "../tests/common/connection.rs"]
+pub(crate) mod test_binding;
 
-    use object_store::ObjectStore;
+#[cfg(test)]
+mod tests {
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
 
-    use super::{BoundContainer, ConnectionAuthority, Objects};
+    use super::test_binding::ActiveConnection;
+    use super::*;
 
-    pub(crate) fn admitted(
-        store: Arc<dyn ObjectStore>,
-        container: &str,
-        prefix: &str,
-    ) -> BoundContainer {
-        BoundContainer::new(
-            Objects::new(store),
-            container,
-            prefix,
-            ConnectionAuthority::Test,
-        )
-    }
-
-    pub(crate) fn unavailable(
-        store: Arc<dyn ObjectStore>,
-        container: &str,
-        prefix: &str,
-    ) -> BoundContainer {
+    fn unavailable(store: Arc<dyn ObjectStore>, container: &str, prefix: &str) -> BoundContainer {
         let postgres = Arc::new(
             wamn_postgres::WamnPostgres::from_host_config(std::collections::BTreeMap::new())
                 .unwrap(),
@@ -450,19 +421,10 @@ pub(crate) mod test_binding {
             },
         )
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
-
-    use super::test_binding::{admitted, unavailable};
-    use super::*;
-
-    fn bound(prefix: &str) -> (BoundContainer, Arc<InMemory>) {
+    fn bound(connection: &ActiveConnection, prefix: &str) -> (BoundContainer, Arc<InMemory>) {
         let store = Arc::new(InMemory::new());
         (
-            admitted(
+            connection.bind(
                 Arc::clone(&store) as Arc<dyn ObjectStore>,
                 "wamn-labels",
                 prefix,
@@ -526,8 +488,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn put_get_delete_list_round_trip() {
-        let (container, _store) = bound("org-a/labels");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _store) = bound(&connection, "org-a/labels");
 
         assert!(!container.has("a.zpl").await.expect("has succeeds"));
         container
@@ -563,8 +527,10 @@ mod tests {
     /// The at-least-once rule: the CALLER supplies a deterministic key and put
     /// overwrites, so a redelivery is one object, not two.
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn a_redelivery_overwrites_rather_than_duplicating() {
-        let (container, _store) = bound("p");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _store) = bound(&connection, "p");
 
         container
             .put("widget/W-42.zpl", b"first".to_vec())
@@ -589,12 +555,11 @@ mod tests {
         );
     }
 
-    /// Listing must not hand back the prefix. A component that cannot NAME the
-    /// prefix must not be shown it either, or listing leaks the coordinate the
-    /// wall exists to hide.
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn listing_returns_author_relative_keys_and_never_the_prefix() {
-        let (container, _store) = bound("org-a/labels");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _store) = bound(&connection, "org-a/labels");
         container.put("a.zpl", b"x".to_vec()).await.expect("put");
         container
             .put("deep/b.zpl", b"x".to_vec())
@@ -611,11 +576,11 @@ mod tests {
         }
     }
 
-    /// The wall holds against the store, not just in the resolver: a traversal
-    /// key never reaches an object another binding could see.
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn a_traversal_key_is_refused_before_the_store_is_touched() {
-        let (container, store) = bound("org-a");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, store) = bound(&connection, "org-a");
         // An object belonging to another project, planted directly.
         store
             .put(&Path::from("org-b/secret"), b"theirs".to_vec().into())
@@ -638,8 +603,10 @@ mod tests {
 
     /// Deleting an absent object succeeds, as the contract requires.
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn deleting_an_absent_object_succeeds() {
-        let (container, _store) = bound("p");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _store) = bound(&connection, "p");
         container
             .delete("never-existed")
             .await
@@ -647,8 +614,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn getting_an_absent_object_is_no_such_object() {
-        let (container, _store) = bound("p");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _store) = bound(&connection, "p");
         let error = container
             .get_range("absent", 0, u64::MAX)
             .await
@@ -658,10 +627,12 @@ mod tests {
 
     /// Two bindings on one store cannot see each other's objects.
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn two_prefixes_on_one_store_are_isolated() {
+        let connection = ActiveConnection::start().await.expect("active connection");
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let a = admitted(Arc::clone(&store), "wamn-labels", "org-a");
-        let b = admitted(Arc::clone(&store), "wamn-labels", "org-b");
+        let a = connection.bind(Arc::clone(&store), "wamn-labels", "org-a");
+        let b = connection.bind(Arc::clone(&store), "wamn-labels", "org-b");
 
         a.put("shared-name.zpl", b"a's".to_vec())
             .await
@@ -689,8 +660,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn head_reports_size_and_a_real_timestamp() {
-        let (container, _store) = bound("p");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _store) = bound(&connection, "p");
         container.put("a.bin", vec![7; 42]).await.expect("put");
 
         let head = container.head("a.bin").await.expect("head");
@@ -709,10 +682,12 @@ mod tests {
     /// component that cannot name the container must not be able to empty it
     /// for everyone sharing it.
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn clear_empties_only_the_bound_prefix() {
+        let connection = ActiveConnection::start().await.expect("active connection");
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let mine = admitted(Arc::clone(&store), "wamn-labels", "org-a");
-        let theirs = admitted(Arc::clone(&store), "wamn-labels", "org-b");
+        let mine = connection.bind(Arc::clone(&store), "wamn-labels", "org-a");
+        let theirs = connection.bind(Arc::clone(&store), "wamn-labels", "org-b");
 
         mine.put("x.zpl", b"mine".to_vec()).await.expect("put");
         mine.put("deep/y.zpl", b"mine".to_vec()).await.expect("put");
@@ -733,8 +708,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn read_binding_reads_but_refuses_every_mutation() {
-        let (container, _) = bound("p");
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (container, _) = bound(&connection, "p");
         container.put("item", b"original".to_vec()).await.unwrap();
         let reader = container.with_read_only(true);
         assert!(reader.put("item", b"changed".to_vec()).await.is_err());
@@ -750,11 +727,11 @@ mod tests {
     }
 
     /// The store handle can carry credentials; Debug must never render it.
-    #[tokio::test]
-    async fn debug_does_not_render_the_store_handle() {
+    #[test]
+    fn debug_does_not_render_the_store_handle() {
         let private = "private-backend-marker";
         let store = object_store::prefix::PrefixStore::new(InMemory::new(), private);
-        let container = admitted(Arc::new(store), "labels", "p");
+        let container = unavailable(Arc::new(store), "labels", "p");
         assert!(!format!("{container:?}").contains(private));
     }
 }

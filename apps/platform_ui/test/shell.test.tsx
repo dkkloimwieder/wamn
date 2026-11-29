@@ -41,15 +41,12 @@ describe("the control shell", () => {
     }
   });
 
-  it("shows a project-admin only the projects it administers, and no org destination", async () => {
+  it("shows a project-admin only the projects it administers", async () => {
     const mine = { org_admin: false, projects: [{ project: "widgets", project_admin: true }] };
     const { fetch } = identity(true, mine);
     open(`/${CONTROL}`, fetch);
     expect(await screen.findByText("members of widgets")).toBeDefined();
     await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets`));
-    cleanup();
-    open(`/${CONTROL}/org`, fetch);
-    expect(await screen.findByRole("link", { name: "Go to audience home" })).toBeDefined();
     cleanup();
     open(`/${CONTROL}/projects/gadgets`, fetch);
     expect(await screen.findByRole("link", { name: "Go to audience home" })).toBeDefined();

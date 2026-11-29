@@ -4,17 +4,40 @@ import { ValueDisplay } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { TableView, type ColumnPresentation, type CustomCellProps } from "@wfe/generator";
 
-interface ServerPage<Row> {
+export function createLoad() {
+  const [trouble, setTrouble] = createSignal<string>();
+  let mounted = true;
+  onCleanup(() => {
+    mounted = false;
+  });
+  const active = () => mounted;
+  const run = (load: (current: () => boolean) => Promise<void>) => {
+    let cancelled = false;
+    const current = () => active() && !cancelled;
+    void untrack(() => load(current)).catch((error: unknown) => {
+      if (current()) setTrouble(String(error));
+    });
+    return () => {
+      cancelled = true;
+    };
+  };
+  return { active, trouble, setTrouble, run };
+}
+
+interface ServerPage<Row, Cursor> {
   readonly rows: readonly Row[];
-  readonly next_cursor: string | null;
+  readonly next_cursor: Cursor | null;
   readonly total: number | null;
+  readonly restarted?: boolean;
 }
 
 /** Keep accepted pages and cursor history in the application. */
-export function createServerPage<Row>(load: (input: { limit: number; cursor?: string }) => Promise<ServerPage<Row>>) {
+export function createServerPage<Row, Cursor = string>(
+  load: (input: { limit: number; cursor?: Cursor }) => Promise<ServerPage<Row, Cursor>>,
+) {
   const [rows, setRows] = createSignal<readonly Row[]>([]);
-  const [cursors, setCursors] = createSignal<readonly (string | undefined)[]>([undefined]);
-  const [next, setNext] = createSignal<string | null>(null);
+  const [cursors, setCursors] = createSignal<readonly (Cursor | undefined)[]>([undefined]);
+  const [next, setNext] = createSignal<Cursor | null>(null);
   const [total, setTotal] = createSignal<number | null>(null);
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal<string>();
@@ -37,7 +60,7 @@ export function createServerPage<Row>(load: (input: { limit: number; cursor?: st
     restart();
     setRows([]);
   };
-  const request = async (history: readonly (string | undefined)[]) => {
+  const request = async (history: readonly (Cursor | undefined)[]) => {
     if (!active) return;
     const current = ++generation;
     setPending(true);
@@ -47,8 +70,8 @@ export function createServerPage<Row>(load: (input: { limit: number; cursor?: st
       const result = await load({ limit: 25, ...(cursor === undefined ? {} : { cursor }) });
       if (current !== generation) return;
       setRows(result.rows);
-      setCursors(history);
-      setNext(result.next_cursor);
+      setCursors(result.restarted ? [undefined] : history);
+      setNext(() => result.next_cursor);
       setTotal(result.total);
       return result;
     } catch (failure) {

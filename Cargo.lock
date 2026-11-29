@@ -6255,6 +6255,7 @@ dependencies = [
  "object_store",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
  "url",
  "uuid",
@@ -6262,10 +6263,12 @@ dependencies = [
  "wamn-connection",
  "wamn-connection-type",
  "wamn-digest",
+ "wamn-identity-protocol",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
  "wamn-storage",
+ "wamn-test-infrastructure",
 ]
 
 [[package]]
@@ -6274,7 +6277,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
- "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -6511,7 +6513,6 @@ dependencies = [
  "uuid",
  "wamn-app",
  "wamn-authentication",
- "wamn-broker",
  "wamn-connection",
  "wamn-digest",
  "wamn-env",
@@ -6654,12 +6655,14 @@ dependencies = [
  "wamn-app",
  "wamn-authentication",
  "wamn-authority",
+ "wamn-broker",
  "wamn-component-policy",
  "wamn-connection",
  "wamn-connection-type",
  "wamn-digest",
  "wamn-envelope",
  "wamn-event",
+ "wamn-http",
  "wamn-http-client",
  "wamn-identity",
  "wamn-identity-client",
@@ -6698,7 +6701,6 @@ name = "wamn-event"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bytes",
  "chrono",
  "jmespath",
@@ -8867,7 +8869,6 @@ dependencies = [
  "wamn-component-policy",
  "wamn-digest",
  "wamn-env",
- "wamn-http",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-oci",

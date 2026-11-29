@@ -37,8 +37,7 @@ use super::analyse::app_releases;
 /// # Errors
 ///
 /// When the lock is held, pods are still live after the drain bound, a run is
-/// unfinished and `data` is false, the replication slot is active, the event
-/// broker is needed and not configured, or a step fails.
+/// unfinished and `data` is false, the replication slot is active, or a step fails.
 pub(crate) async fn deactivate(
     platform: &mut Platform,
     triple: &Triple,
@@ -185,11 +184,7 @@ async fn deactivate_locked(
         match super::broker::job_user(platform, org, env, UserPurpose::StreamAdmin).await {
             Ok(broker) => {
                 let stream = name::stream_name(org, project, env);
-                if platform
-                    .broker
-                    .remove(&platform.nats_url, &broker, &stream)
-                    .await?
-                {
+                if wamn_broker::deployment::remove(&platform.nats_url, &broker, &stream).await? {
                     lines.push(format!("deleted stream {stream}"));
                 }
             }

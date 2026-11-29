@@ -499,7 +499,6 @@ async fn render(
         &[],
         &integration_base,
         &component_base,
-        wamn_http::wasm_authority::wasm_authority_port,
     )?;
     operation::use_pod_registry(chart, &mut app_values)?;
     let app_file = directory.join("app-values.yaml");

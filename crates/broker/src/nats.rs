@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-pub use wamn_event::deploy_broker::{CA_FILE, CREDENTIALS_KEY};
+pub const CA_FILE: &str = "/etc/wamn/nats-ca/ca.crt";
+pub const CREDENTIALS_KEY: &str = "user.creds";
 
 /// Credentials for a broker operation.
 #[derive(Debug, Clone)]
