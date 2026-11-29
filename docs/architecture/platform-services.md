@@ -168,7 +168,7 @@ Cursor paging uses `{"style":"cursor","pointer":"/next","param":"cursor"}` and s
 Link paging uses `{"style":"link-header"}` and follows relative links with `rel="next"` unchanged.
 Absolute next links return a terminal error, because the guest does not see the binding's origin (`wamn-62h0t`).
 A 429 returns `rate-limited` with numeric `Retry-After` seconds converted to milliseconds.
-A 5xx returns `retryable`. Other 4xx responses, including 408, return `terminal`.
+HTTP 408 and 5xx responses return `retryable`. Other 4xx responses return `terminal`.
 The [REST connector](../../apps/rest_connector/README.md) carries the schedule due time and maps items with JSONata.
 It calls the registered command of the separate consumer application, then advances its checkpoint after success.
 
