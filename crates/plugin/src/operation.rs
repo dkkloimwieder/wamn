@@ -14,7 +14,6 @@ use wamn_app::result_signing::ResultSigning;
 use wamn_app::session_identity::SessionIdentity;
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_engine::entry_operation::operation::{self as wit, Begun, Refusal};
-use wamn_engine::operation::WamnOperation;
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
@@ -309,39 +308,6 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             )
             .await
             .map_err(wash_runtime::wasmtime::Error::from_anyhow)
-    }
-
-    async fn dispatch_data_change(
-        accessor: &Accessor<T, Self>,
-        component: String,
-        event: String,
-    ) -> wash_runtime::wasmtime::Result<Result<(), String>> {
-        let (invoker, postgres, ingress) = accessor.with(|mut access| {
-            let ctx = access.get();
-            let invoker = ctx.try_get_plugin::<WamnOperation>("wamn-operation")?;
-            let postgres = ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?;
-            let ingress = invoker
-                .is_ingress_caller(&ctx.component_id, &ctx.workload_id)
-                .then(|| Arc::clone(&ctx.component_id));
-            Ok::<_, wash_runtime::wasmtime::Error>((invoker, postgres, ingress))
-        })?;
-        let Some(ingress) = ingress else {
-            return Ok(Err(
-                "data change dispatch requires the workload ingress".into()
-            ));
-        };
-        Ok(
-            match postgres
-                .deliver_data_change(&invoker, &ingress, &component, event)
-                .await
-            {
-                Ok(answer) => answer,
-                Err(error) => {
-                    tracing::warn!(%error, "data change delivery failed");
-                    Err(error.type_.message().into())
-                }
-            },
-        )
     }
 
     async fn sign_result(
@@ -1005,54 +971,10 @@ impl OperationHost {
     }
 }
 
-#[derive(Debug)]
-struct DataChangeError<'a> {
-    type_: DataChangeErrorType,
-    sibling: &'a str,
-    source: anyhow::Error,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum DataChangeErrorType {
-    Target,
-    Authority,
-    Dispatch,
-    Transaction,
-}
-
-impl DataChangeErrorType {
-    fn message(self) -> &'static str {
-        match self {
-            Self::Target => "data change handler is unavailable",
-            Self::Authority => "data change authority is unavailable",
-            Self::Dispatch => "data change handler did not return a result",
-            Self::Transaction => "data change transaction failed",
-        }
-    }
-}
-
-impl std::fmt::Display for DataChangeError<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{} on {}: {:#}",
-            self.type_.message(),
-            self.sibling,
-            self.source
-        )
-    }
-}
-
-impl std::error::Error for DataChangeError<'_> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
 struct SiblingAuthority<'a> {
     caller: AuthenticatedCaller,
     entry: InvocationEntry,
-    operation: Option<&'a CanonicalName>,
+    operation: &'a CanonicalName,
     grant: Option<&'a RegisteredOperation>,
     causation: Option<wamn_event::Causation>,
     read: bool,
@@ -1078,7 +1000,7 @@ impl OperationWorkload {
             schema: component.schema.clone(),
             user_id: Some(*request.caller.principal_id()),
             role: request.caller.active_role().map(String::from),
-            operation: request.operation.cloned(),
+            operation: Some(request.operation.clone()),
             ..self.identity.clone()
         };
         AuthorizedInvocation::enter(
@@ -1095,7 +1017,7 @@ impl OperationWorkload {
                     package_id: component.package.clone(),
                     component_digest: component.digest,
                     component: component.name.parse()?,
-                    operation: request.operation.cloned(),
+                    operation: request.operation.clone(),
                 }),
                 read: request.read,
             },
@@ -1131,92 +1053,6 @@ impl OperationHost {
             .get(ingress)
             .map(Arc::clone)
             .context("ingress has no SQL authority")
-    }
-
-    async fn deliver_data_change<'a>(
-        &self,
-        invoker: &WamnOperation,
-        ingress: &str,
-        sibling: &'a str,
-        event: String,
-    ) -> Result<Result<(), String>, DataChangeError<'a>> {
-        let error = |type_, source| DataChangeError {
-            type_,
-            sibling,
-            source,
-        };
-        let target = |source| error(DataChangeErrorType::Target, source);
-        let authorization = |source| error(DataChangeErrorType::Authority, source);
-        let settlement = |source| error(DataChangeErrorType::Transaction, source);
-        let facts = self.sibling_workload(ingress).map_err(target)?;
-        let component = facts.component(sibling).map_err(target)?;
-        let handler = component
-            .data_change
-            .as_ref()
-            .context("sibling has no data change declaration")
-            .map_err(target)?;
-        let project_key = facts
-            .identity
-            .project_env_key
-            .as_ref()
-            .context("ingress project identity is missing")
-            .map_err(authorization)?;
-        let caller = self
-            .workflow_node_caller(
-                &facts.app.project,
-                project_key,
-                &wamn_identity_protocol::workflow_user_id(),
-                handler.role.as_str(),
-            )
-            .await
-            .map_err(authorization)?
-            .context("data change execution role is unavailable")
-            .map_err(authorization)?;
-        let authority = facts
-            .enter_sibling(
-                self,
-                ingress,
-                component,
-                SiblingAuthority {
-                    caller,
-                    entry: InvocationEntry::DataChange,
-                    operation: None,
-                    grant: None,
-                    causation: None,
-                    read: false,
-                },
-            )
-            .map_err(authorization)?;
-        let transaction = self
-            .sibling_transaction(&authority, handler.host_transaction)
-            .await
-            .map_err(settlement)?;
-        let answer = invoker
-            .dispatch_data_change(
-                ingress,
-                sibling,
-                &self.scopes,
-                Arc::from(authority.id()),
-                event,
-            )
-            .await;
-        if let Some(transaction) = transaction {
-            if matches!(answer, Ok(Ok(()))) {
-                transaction
-                    .commit()
-                    .await
-                    .context("commit data change transaction")
-                    .map_err(settlement)?;
-            } else {
-                transaction
-                    .rollback()
-                    .await
-                    .context("roll back data change transaction")
-                    .map_err(settlement)?;
-            }
-            scope_registry::revoke_operation_transaction(&self.scopes, authority.id());
-        }
-        answer.map_err(|source| error(DataChangeErrorType::Dispatch, source))
     }
 
     async fn sibling_transaction(
@@ -1262,7 +1098,7 @@ impl OperationHost {
             SiblingAuthority {
                 caller: node.caller,
                 entry: InvocationEntry::Graph(node.position),
-                operation: Some(node.operation),
+                operation: node.operation,
                 grant: grant.as_ref(),
                 causation: node.causation,
                 read: operation.type_ == Some(AppOperationType::Read),

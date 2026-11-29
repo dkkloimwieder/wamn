@@ -355,11 +355,12 @@ Identity records project user public keys in `identity.nats_user`.
 Project deactivation revokes those keys. Identity publishes the revocations in the retained account JWT.
 Environment deactivation keeps the namespace, account and streams and blocks new credentials.
 
-The host group mounts shared data credentials and separate credentials for its `workflow` and `ingress` bindings and native workflow client.
-Bindings use `workloadConfig: deny` and narrow access to the application's project stream and subjects.
+The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
+The NATS plugin sets `workloadConfig: deny`.
+The `workflow` binding limits access to the application's project stream and subjects.
 The NATS HTTP monitor binds to loopback.
 
-Delivery is at least once for application handlers.
+The workflow service acknowledges each data change message after admission.
 
 ## Org password login
 

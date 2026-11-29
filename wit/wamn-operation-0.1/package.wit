@@ -24,7 +24,7 @@ interface operation {
   }
 
   variant begun {
-    /// The host-minted delivery id, which the application only reads.
+    /// The delivery ID from the host, which the application only reads.
     new(string),
     /// The stored result text. The entry returns it and runs no work.
     finished(string),
@@ -36,16 +36,13 @@ interface operation {
   /// Call the typed application export under the current invocation authority.
   invoke: async func(operation: sealed-operation-id, context: node-context, input: string) -> result<emission, node-error>;
 
-  /// Dispatch one data change delivery from the workload's ingress.
-  dispatch-data-change: async func(component: string, event: string) -> result<_, string>;
-
   /// Sign results after commit or replay, using the retained invocation authority.
   sign-result: async func(payload: string) -> result<string, node-error>;
 
   /// End an authorized read and record its delivery outcome without SQL.
   finish-read: async func() -> result<_, refusal>;
 
-  /// Make sure of the host-issued caller and its grant, mint the delivery id, and
+  /// Verify the host-issued caller and its grant, issue a delivery ID, and
   /// claim the key. SQL claims share the work transaction. Calls without SQL
   /// commit the claim before external effects. The host stores the request
   /// hash unchanged. Reads refuse with reads-claim-nothing.

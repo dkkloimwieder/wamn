@@ -403,7 +403,7 @@ The worker reads each required PostgreSQL cluster, Database, and reader Deployme
 The project chart creates the PostgreSQL publication for change data capture (CDC).
 Environment apply reads the schemas for that publication from the package digests recorded in the project database.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
-CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema before restoring platform migrations. It checks the publication in SQL before it creates the replication slot.
+CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
 The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project's applied configuration.
 The reader stays paused while a capture gap is open.
@@ -973,45 +973,11 @@ The identity Deployment in `platform` reads its database connection from the mou
 The chart rolls the Deployment when the settings file changes.
 The readiness probe checks that the database answers and that the issuer has an active signing key.
 
-## Platform schema upgrades
+## Platform database initialization
 
-The `provision-system` Job in `platform` initializes an empty system database and applies pending system migrations from the control image.
-Each platform upgrade runs the Job again. It preserves the baseline and skips migrations recorded in SQLx history.
-
-Set `WAMN_CONTROL_URL` and `WAMN_TOKEN` for project SQL operations.
-Supply the environment document with `--env`.
-Control selects its installed chart and pinned worker image. It reads the environment mapping, then starts a Job in that namespace.
-
-```bash
-wamn platform schema diff --env env.yaml
-wamn platform schema apply --env env.yaml
-```
-
-Both commands run the installed immutable `control` image.
-Both read the migration bytes embedded in that image.
-Diff writes no SQL state.
-It reports installed and pending SQLx versions, checksums, and missing files.
-If the image lacks an applied file, apply refuses.
-Each transactional file commits with its SQLx history row.
-A later failure keeps earlier commits.
-Files that begin with `-- no-transaction` need safe retries after partial execution.
-
-Control reads the environment's recorded database instance and installed connection projection.
-The SQL Job runs as `wamn-env` and uses each project's migration login.
-The platform owner roles stay `NOLOGIN`. Migration logins inherit their privileges through membership.
-Platform migration execution refuses administrator sessions.
-
-The Job holds one exclusive environment lock for the whole operation.
-It visits each project in file order and stops on the first error.
-It changes WAMN substrate SQL and `platform._sqlx_migrations` in each selected project database.
-Application tables, rows, code selections, Helm releases, and other environments stay unchanged.
-The operation runs no environment provisioning or application activation.
-
-Fresh environment provisioning installs the catalog and project substrate, then runs every embedded project migration.
-Repeated provisioning runs no pending migration.
-If execution stops, the error reports completed and remaining files.
-Use the same installed worker image when you resume with `wamn platform schema apply --env env.yaml`.
-Application package migrations keep their own streams.
+The `provision-system` Job in `platform` installs the control store on an empty system database.
+Each platform upgrade runs the Job again to configure grants and record the platform domain.
+Environment provisioning installs the catalog and project schemas in each new project database.
 
 ## Rollback and maintenance
 
@@ -1054,7 +1020,7 @@ The database client reads `ca.crt` from `/etc/wamn/db/<login-secret>/` to verify
 For a password login, the client reads `username` and `password` from that directory.
 It makes sure that the username matches the configured login.
 For project logins and platform logins on the system database, SQLx reads `tls.crt` and `tls.key` on each new connection. PostgreSQL matches the certificate's common name to the configured login.
-The namespaced system database issuer signs the platform certificates. The platform SQL Job mounts separate certificates for `postgres` and its restricted migration login. Org provisioning Jobs mount only the `postgres` certificate.
+The namespaced system database issuer signs the platform certificates. The platform SQL Job and org provisioning Jobs mount the `postgres` certificate.
 Project clients use `ca.crt` from the CloudNativePG server CA Secret to verify the server.
 Explicit operator connection strings must name a readable CA file through `sslrootcert`.
 The database hostname must match the server certificate.

@@ -14,10 +14,6 @@ pub(crate) fn package_declaration<T>(
         .with_context(|| format!("component {component} was not compiled"))?;
     Ok(wamn_package::ComponentDeclaration {
         target,
-        data_change: manifest
-            .components
-            .get(component.as_str())
-            .is_some_and(|component| component.data_change.is_some()),
         component: component.to_owned(),
         interface_version: declaration.interface_version,
         operations: declaration.operations,

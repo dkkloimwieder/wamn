@@ -55,6 +55,3 @@ pub const ENV_LOCK_SQL: &str =
 /// Transaction-scoped exclusion for integration mutations. Params: org, environment.
 pub const ENV_TRANSACTION_LOCK_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtextextended('wamn-env/' || $1 || '/' || $2, 0))";
-
-/// Migration history table in the registry schema.
-pub const REGISTRY_HISTORY_TABLE: &str = "registry._sqlx_migrations";

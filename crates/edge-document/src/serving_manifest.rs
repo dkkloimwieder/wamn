@@ -434,7 +434,7 @@ impl ServingManifest {
                 validate_package_member(&package_versions, &component.package_id)?;
             }
 
-            if component.descriptor.operations.is_empty() && !component.descriptor.data_change {
+            if component.descriptor.operations.is_empty() {
                 return invalid("a serving component must export at least one operation");
             }
             for operation in descriptor.operations.values() {
@@ -689,7 +689,6 @@ mod tests {
         .into_iter()
         .map(|(package, version, component, digest, operation)| {
             let fact = AdmittedComponent {
-                data_change: false,
                 target: wamn_component_policy::ComponentPackageCoordinate {
                     project_env_key: "org-a--dev--project".parse().unwrap(),
                     package_id: package.parse().unwrap(),

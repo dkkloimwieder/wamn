@@ -1,6 +1,6 @@
 //! Each journey test gets its own org and environment through product commands.
 //!
-//! `cargo xtask journey-cluster` writes the outputs file that [`Outputs`] reads.
+//! `cargo xtask journey-cluster` writes the cluster inputs that these tests read.
 //! At most [`CAPACITY`] tests hold an org at one time. Observers use the read-only
 //! login that journey-cluster creates on the system Cluster.
 #![allow(
@@ -50,9 +50,11 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_package::local_operation::LocalOperation;
 use wamn_registry::{OrgId, Triple, name};
 
-#[path = "../../support/cluster.rs"]
 pub(crate) mod cluster;
-pub(crate) use cluster::{Cluster, Observed, PLATFORM, PortForward, exec, run, secret_key};
+pub(crate) use cluster::{Cluster, Observed, exec, run};
+#[path = "../../support/cluster.rs"]
+mod cluster_support;
+pub(crate) use cluster_support::{PLATFORM, PortForward, secret_key};
 mod failure;
 pub(super) use failure::capture;
 pub mod host;

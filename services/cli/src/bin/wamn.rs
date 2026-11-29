@@ -54,7 +54,7 @@ enum Command {
     /// Inspect or apply application SQL independently of serving code.
     #[command(subcommand)]
     Schema(wamn_cli::schema_verbs::SchemaCommand),
-    /// Inspect or apply platform SQL.
+    /// Install or upgrade the shared Kubernetes platform.
     #[command(subcommand)]
     Platform(wamn_cli::platform_verbs::ProductPlatformCommand),
     /// Manage organizations.

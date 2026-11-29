@@ -107,7 +107,7 @@ Enforce and warn at the `restricted` pod security level in org, environment, `pl
 Share nodes by default. An org can use a dedicated node pool. Keep the stock host user in the pod specification. Journeys collect pod logs without a `hostPath` export.
 Store compute limits in `registry.env_quota`. Apply CPU and memory request quotas, a memory limit quota, and the LimitRange at provisioning. Require CPU and memory requests on WAMN pods. Make quota changes effective without chart upgrades or restarts.
 
-Use the environment account and Role for environment apply and `project_env.deactivate` Jobs. Use the project operation account and Role for deploy, rollback, stop, schema diff, schema apply, schema reset, and capture-gap Jobs. Use the environment account for project chart and host upgrades in the same operation, and for `platform.schema`.
+Use the environment account and Role for environment apply and `project_env.deactivate` Jobs. Use the project operation account and Role for deploy, rollback, stop, schema diff, schema apply, schema reset, and capture-gap Jobs. Use the environment account for project chart and host upgrades in the same operation.
 Grant no `pods/exec` to the environment worker. Limit its explicit `bind` rights by name, and give it no Ingress or `escalate` rights. The project operation Role names its login Secrets and workloads and grants no Role, RoleBinding, or Deployment rights.
 Use one Helm storage namespace, `wamn-helm-<org>--<env>`, for each environment. Only Helm release records belong there. Project operation accounts can list those records and write their releases. This access spans projects in that environment.
 Scope Secret access by `resourceNames` where possible. WAMN charts grant no Secret watch. Charts name each object's target namespace. Helm uses server-side apply.
@@ -199,8 +199,8 @@ Use five-field cron in UTC. The workflow principal runs schedules and admitted D
 Author, enable, disable, and list workflows through the application host. Check enable, deploy, and rollback under the environment lock. Refuse a release that removes a sibling or export used by an enabled graph. Environment apply and `project_env.deactivate` also hold the affected project locks.
 Keep run SQL in the host. Each node call carries the run identity and role. A run executes its stored graph against the live release. Keep the implementation and delivery contract in [Request execution](architecture/execution.md#workflows).
 Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge a delivery after run admission. Take back expired leases every 30 seconds. Default to three attempts for retryable and rate-limited errors.
-Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires. An unacknowledged handler delivery returns after its acknowledgement wait.
-Use the existing [application handler contract](architecture/execution.md#application-data-change-delivery) for declared handlers. The [workflow design](plan/review-restructure.md#6-workflow-design) owns the proposed component and consumer changes.
+Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires.
+The [workflow design](plan/review-restructure.md#6-workflow-design) owns the proposed component and consumer changes.
 
 ## Authored and generated contracts
 

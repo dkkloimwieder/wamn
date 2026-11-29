@@ -53,7 +53,6 @@ pub struct WamnOperation {
 
 struct Binding {
     workload: String,
-    ingress: bool,
     app: Arc<AppConfig>,
     targets: OnceLock<BTreeMap<String, ComponentTarget>>,
 }
@@ -121,38 +120,6 @@ impl WamnOperation {
         let binding = self.binding(route)?;
         binding
             .invoke(sibling, scopes, scope, operation, context, input)
-            .await
-    }
-
-    /// Verify the active component is the resolved ingress of this workload.
-    pub fn is_ingress_caller(&self, active: &str, workload: &str) -> bool {
-        self.binding(active).is_ok_and(|binding| {
-            binding.ingress
-                && binding
-                    .targets
-                    .get()
-                    .and_then(BTreeMap::first_key_value)
-                    .is_some_and(|(_, target)| target.dispatch.workload().id() == workload)
-        })
-    }
-
-    /// Deliver one event to the exact sibling under the admitted invocation scope.
-    pub async fn dispatch_data_change(
-        &self,
-        ingress: &str,
-        sibling: &str,
-        scopes: &InvocationScopes,
-        scope: Arc<str>,
-        event: String,
-    ) -> anyhow::Result<Result<(), String>> {
-        let binding = self.binding(ingress)?;
-        let deadline = Instant::now() + Duration::from_millis(bounded_node_deadline_ms(None));
-        binding
-            .target(sibling)?
-            .call(scopes, scope, deadline, move |call| DataChangeInvocation {
-                call,
-                event,
-            })
             .await
     }
 
@@ -264,7 +231,6 @@ impl HostPlugin for WamnOperation {
                     component.id().to_owned(),
                     Arc::new(Binding {
                         workload: component.workload_id().to_owned(),
-                        ingress: component.name() == "ingress",
                         app,
                         targets: OnceLock::new(),
                     }),
@@ -371,11 +337,6 @@ struct OperationInvocation {
     input: String,
 }
 
-struct DataChangeInvocation {
-    call: ScopedCall<Result<(), String>>,
-    event: String,
-}
-
 /// Restore the native identity before an instance can serve another invocation.
 struct ActiveScope<'a> {
     accessor: &'a Accessor<SharedCtx>,
@@ -472,55 +433,6 @@ impl GuestCall for OperationInvocation {
             };
             let refused = outcome.is_err().then_some("handler");
             result.send(accessor, outcome)?;
-            Ok(refused)
-        }))
-    }
-}
-
-impl GuestCall for DataChangeInvocation {
-    fn describe(&self) -> &str {
-        wamn_package::DATA_CHANGE_EXPORT
-    }
-
-    fn deadline(&self) -> Duration {
-        self.call
-            .execution
-            .deadline()
-            .saturating_duration_since(Instant::now())
-    }
-
-    fn call(
-        self: Box<Self>,
-        accessor: &Accessor<SharedCtx>,
-        instance: Instance,
-    ) -> GuestCallFuture<'_> {
-        let Self { call, event } = *self;
-        let ScopedCall {
-            scope,
-            execution,
-            trace,
-            result,
-        } = call;
-        Box::pin(trace.run(async move {
-            let _active = ActiveScope::enter(accessor, scope);
-            let handle = accessor.with(|mut access| {
-                let interface = instance
-                    .get_export_index(&mut access, None, wamn_package::DATA_CHANGE_EXPORT)
-                    .context("component has no data change export")?;
-                let export = instance
-                    .get_export_index(&mut access, Some(&interface), "handle")
-                    .context("data change interface has no handle entrypoint")?;
-                instance
-                    .get_typed_func::<(String,), (Result<(), String>,)>(&mut access, export)
-                    .map_err(anyhow::Error::from)
-                    .context("data change handle has the wrong signature")
-            })?;
-            let (answer,) = execution
-                .run(handle.call_concurrent(accessor, (event,)))
-                .await
-                .context("data change invocation ended")??;
-            let refused = answer.is_err().then_some("handler");
-            result.send(accessor, answer)?;
             Ok(refused)
         }))
     }
