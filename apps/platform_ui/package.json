@@ -3,9 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": {
-    ".": "./src/index.ts"
-  },
   "scripts": {
     "openapi": "pnpm --workspace-root exec cargo xtask platform-ui-openapi",
     "generate:clients": "pnpm run openapi && openapi-ts",
@@ -13,12 +10,6 @@
     "test": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && vitest run",
     "build": "pnpm run openapi && pnpm run build:platform",
     "build:platform": "openapi-ts && pnpm --workspace-root run wfe:build && vite build"
-  },
-  "wamn": {
-    "clients": [
-      "wamn_control",
-      "wamn_control_org"
-    ]
   },
   "dependencies": {
     "@wfe/components": "workspace:*",

@@ -38,7 +38,7 @@ function mount(path: string, missing = false) {
   };
   window.history.pushState({}, "", `/${CONTROL}/${path}`);
   vi.stubGlobal("fetch", fetch);
-  render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={[...controlSections, ...userSections]} />);
+  render(() => <Shell title="WAMN" org="acme" controlSections={[...controlSections, ...userSections]} />);
   return calls;
 }
 

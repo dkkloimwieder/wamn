@@ -8,7 +8,7 @@ import {
   type ResponseContract,
   type Transport,
 } from "@wamn/web-runtime";
-import { createClient } from "./generated/wamn_control/client/index.js";
+import { createClient } from "./generated/wamn_control_org/client/index.js";
 import { createClientConfig } from "./client-config";
 
 interface HostOperation {

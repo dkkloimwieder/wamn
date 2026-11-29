@@ -10,7 +10,7 @@ The package is named `@wamn/vite` and contains no UI components or application s
 It builds an application and makes sure that Node parses every emitted script.
 
 Each application declares the workspace packages that it imports, and imports each one through its package entry.
-The [platform UI](../../apps/platform_ui/README.md) owns the shared application shell.
+The org console is in the [platform UI](../../apps/platform_ui/README.md).
 
 Install dependencies with `pnpm install` at the repository root.
 To compile the Vite helper, run:

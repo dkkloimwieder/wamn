@@ -1,5 +1,5 @@
 import { encodeReadQuery, type JsonValue } from "@wamn/web-runtime";
-import type { CreateClientConfig } from "./generated/wamn_control/client/index.js";
+import type { CreateClientConfig } from "./generated/wamn_control_org/client/index.js";
 
 export const createClientConfig: CreateClientConfig = (config) => ({
   ...config,
