@@ -22,7 +22,7 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 | [services](services/) | Deployable native processes, including the combined HTTP and queue host, and their service tests |
 | [crates](crates/) | Libraries with one directory per concern |
 | [crates/schema](crates/schema/) | Normalized catalog records |
-| [web](web/README.md) | Browser runtime, wfe packages, and shared Vite tooling |
+| [web](web/README.md) | Browser runtime and wfe packages |
 | [xtask](xtask/) | Repository commands, build orchestration, lint, and test selection |
 | [tests](tests/) | Cluster journeys |
 | [test-support](test-support/) | Shared application fixtures, guest fixtures, Postgres servers, and temporary resources |

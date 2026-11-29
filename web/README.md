@@ -7,7 +7,6 @@ The generator writes the bindings, and this directory holds what the bindings ca
 | --- | --- |
 | [runtime](runtime/) | `@wamn/web-runtime`: the wire contract, and the transport that classifies one response |
 | [wfe](wfe/README.md) | The UI library that the platform UI uses |
-| [shell](shell/README.md) | Shared Vite configuration |
 
 ## Runtime
 

@@ -518,17 +518,6 @@ cargo test --locked --lib -p wamn-control generated_org_client_live -- --ignored
 Browser sessions use the installed web, identity and control services.
 Use the [development loop](development-loop.md) to publish and deploy an application before you open its screens.
 
-### Shared Vite tooling and platform UI
-
-`web/shell` holds the shared Vite configuration.
-The platform UI owns the org console shell and its tests.
-Use these commands to lint the helper and the platform UI.
-
-```bash
-pnpm --dir web/shell lint
-pnpm --dir apps/platform_ui lint
-```
-
 ## Cleanup
 
 The test drops each PostgreSQL container at its end. Then testcontainers removes the container and its anonymous volumes.

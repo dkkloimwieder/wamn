@@ -8,15 +8,7 @@
 import * as z from "zod/mini";
 
 import { encodeReadQuery } from "./readQuery.js";
-import type {
-  InvokeOptions,
-  JsonValue,
-  OperationRoute,
-  Outcome,
-  ResponseContract,
-  Transport,
-  WireRequest,
-} from "./wire.js";
+import type { InvokeOptions, JsonValue, OperationRoute, Outcome, ResponseContract, WireRequest } from "./wire.js";
 
 /** Run an SDK write through the caller's authenticated transport. */
 export function transportFetch(transport: Transport, route: OperationRoute): typeof fetch {
@@ -210,7 +202,7 @@ function isPointerOnly(error: { [key: string]: unknown }): boolean {
 }
 
 /** Create the transport that the platform UI uses with its session cookie. */
-export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: TransportOptions): Transport {
+export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: TransportOptions) {
   return {
     async invoke(request: WireRequest, options?: InvokeOptions): Promise<Outcome<JsonValue>> {
       const read = request.method === "GET";
@@ -243,6 +235,8 @@ export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: Tra
     },
   };
 }
+
+export type Transport = ReturnType<typeof createTransport>;
 
 /** Whether an echoed identity matches the submitted one, or is absent for a read. */
 function matchesRequest(requestId: string | null, echoed: string | undefined): boolean {
