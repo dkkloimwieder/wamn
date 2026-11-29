@@ -8,12 +8,10 @@ use sqlx::Row as _;
 
 use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role};
 use wamn_postgres::database::ConnectionConfig;
+use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_registry::platform_domain::PlatformDomain;
 
 use crate::{CONTROL_BOOTSTRAP_SQL, sql};
-
-/// Database containing the control store and identity issuer surface.
-pub const SYSTEM_DATABASE: &str = "wamn_system";
 
 /// Inputs of one `provision-system` run.
 #[derive(Debug)]

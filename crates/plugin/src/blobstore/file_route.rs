@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
+use wamn_routes::HOST_ROUTE_BODY_LIMIT;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wasmtime_wasi_http::WasiBody;
@@ -413,7 +414,7 @@ impl FileRoutes {
                 ));
             };
             if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) > 1024 * 1024 {
+                if bytes.len().saturating_add(data.len()) > HOST_ROUTE_BODY_LIMIT {
                     return std::ops::ControlFlow::Break(response(
                         413,
                         &json!({"error":{"code":"body-too-large"}}),
@@ -485,21 +486,6 @@ impl FileRoutes {
                 }
             }
         };
-        if let Some(schema) = attachment.definition.get("input-schema") {
-            let mut schemas = boon::Schemas::new();
-            let mut compiler = boon::Compiler::new();
-            let location = "https://wamn.invalid/platform-input";
-            let valid = compiler.add_resource(location, schema.clone()).is_ok()
-                && compiler
-                    .compile(location, &mut schemas)
-                    .is_ok_and(|index| schemas.validate(&payload, index).is_ok());
-            if !valid {
-                return std::ops::ControlFlow::Break(response(
-                    400,
-                    &json!({"error":{"code":"invalid-input"}}),
-                ));
-            }
-        }
         let Some(elements) = payload.as_array().filter(|elements| elements.len() == 1) else {
             return std::ops::ControlFlow::Break(response(
                 400,

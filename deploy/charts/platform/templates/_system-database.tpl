@@ -2,7 +2,7 @@
 {{- $namespace := "platform" -}}
 {{- $cluster := "wamn-pg" -}}
 {{- $name := "wamn_system" -}}
-{{- /* The name follows wamn_platform_install::identity_role::identity_issuer_login for the platform issuer. */ -}}
+{{- /* The name follows wamn_identity_protocol::issuer::identity_issuer_login for the platform issuer. */ -}}
 {{- $identityRole := dict "name" "wamn_identity_issuer_172c451f63aa4fdc22159b71333ebbf4e46732ee" "login" true "inherit" true "inRoles" (list "wamn_identity_issuer") "disablePassword" true -}}
 {{- dict "namespace" $namespace "cluster" $cluster "name" $name "host" (printf "%s-rw.%s.svc.cluster.local" $cluster $namespace) "port" 5432 "signingCa" (printf "%s-signing-ca" $cluster) "serverTls" (printf "%s-server-tls" $cluster) "adminTlsSecret" (printf "%s-postgres-tls" $cluster) "identityTlsSecret" "wamn-identity-db-tls" "identityRole" $identityRole | toJson -}}
 {{- end -}}

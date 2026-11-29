@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use wamn_routes::HOST_ROUTE_BODY_LIMIT;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wamn_routes::HostRouteSet;
@@ -249,9 +250,6 @@ impl HostRouteDelivery {
             .collect::<Vec<_>>();
         let query = request.uri().query().unwrap_or_default().to_owned();
         let read = attachment.route.type_.is_read();
-        let maximum = attachment.definition["raw-body-bytes"]["maximum"]
-            .as_u64()
-            .unwrap_or(1024 * 1024);
         let mut body = request.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -259,7 +257,7 @@ impl HostRouteDelivery {
                 return answer(400, json!({"error":{"code":"invalid-body"}}));
             };
             if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) as u64 > maximum {
+                if bytes.len().saturating_add(data.len()) > HOST_ROUTE_BODY_LIMIT {
                     return answer(413, json!({"error":{"code":"body-too-large"}}));
                 }
                 bytes.extend_from_slice(&data);
@@ -292,18 +290,6 @@ impl HostRouteDelivery {
                 Err(_) => return answer(400, json!({"error":{"code":"malformed-json"}})),
             }
         };
-        if let Some(schema) = attachment.definition.get("input-schema") {
-            let mut schemas = boon::Schemas::new();
-            let mut compiler = boon::Compiler::new();
-            let location = "https://wamn.invalid/platform-input";
-            let valid = compiler.add_resource(location, schema.clone()).is_ok()
-                && compiler
-                    .compile(location, &mut schemas)
-                    .is_ok_and(|index| schemas.validate(&payload, index).is_ok());
-            if !valid {
-                return answer(400, json!({"error":{"code":"invalid-input"}}));
-            }
-        }
         match self
             .deliver(workflow, workload, id, &payload.to_string(), caller)
             .await
