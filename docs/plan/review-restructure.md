@@ -270,7 +270,7 @@ F. `env apply` saves the applied configuration once per project, at the end of `
 **Rule.**
 
 - That loop also copies the current system authority into every project database of the org.
-- A user row in a project database is never deleted, because created_by and updated_by on other rows name it. When a user loses all access to the project, the row stays with status set to disabled, the user's PATs get revoked_at, and the user's role rows go. A later re-add sets the row active again, with no roles. Today remove_user (`crates/identity/src/identity/application/user.rs`) deletes the row, and the delete fails for a user who holds a PAT, because `platform.pat.user_id` is ON DELETE RESTRICT (F). That foreign key stays.
+- A user row in a project database is never deleted, because created_by and updated_by on other rows name it. When a user loses all access to the project, projection disables the retained row and removes the user's role assignments. A later re-add sets the row active again, with no roles. Today remove_user (`crates/identity/src/identity/application/user.rs`) deletes the row, and the delete fails for a user who holds a PAT, because `platform.pat.user_id` is ON DELETE RESTRICT (F). That foreign key stays.
 - No pending table, retry record or status route.
 - The route keeps answering `application_write_incomplete` at once.
 - While control and a project database are up, a revocation reaches that database within one period, plus `revocation_seconds` for the host cache.

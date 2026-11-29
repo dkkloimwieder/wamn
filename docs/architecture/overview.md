@@ -214,7 +214,7 @@ Inactive org membership grants no access.
 Services retain their explicit application roles.
 
 Deactivation removes the user's system grants within that org and marks the org membership inactive.
-Projection disables the retained user row in each affected project environment, revokes its PATs, and removes its application roles.
+Projection disables the retained user row in each affected project environment and removes its application roles.
 The global principal and access in other orgs stay.
 Reactivation restores the org membership and no removed grants.
 

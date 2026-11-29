@@ -3,11 +3,10 @@
 use crate::identity::password::{
     authenticate_password_with_event, establish_password, issue_invitation,
 };
-use crate::identity::{create_user, disable_principal};
+use crate::identity::{create_or_reuse_user, disable_principal};
 use crate::password::{
     INVITATION_PURPOSE, Password, PasswordErrorType, RESET_PURPOSE, RefusalCause, password_work,
 };
-use crate::principal::Principal;
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
 use wamn_identity_protocol::PrincipalId;
@@ -32,15 +31,11 @@ async fn connect(url: &str) -> Client {
         .unwrap();
     client
 }
-async fn new_user(client: &mut Client, name: &str) -> Principal {
-    create_user(
-        client,
-        &format!("{name}@example.invalid"),
-        &format!("{name}@example.invalid"),
-        name,
-    )
-    .await
-    .unwrap()
+async fn new_user(client: &mut Client, name: &str) -> PrincipalId {
+    create_or_reuse_user(client, &format!("{name}@example.invalid"), name)
+        .await
+        .unwrap()
+        .principal_id
 }
 
 #[tokio::test]
@@ -73,8 +68,7 @@ async fn email_delivery_records_acceptance_and_consumes_failed_credentials() {
         ("delivery-failed", false, Some(Outcome::DeliveryFailed)),
         ("append-refused", true, None),
     ] {
-        let user = new_user(&mut owner, name).await;
-        let principal = *user.id();
+        let principal = new_user(&mut owner, name).await;
         let token = issue_invitation(
             &mut issuer,
             &PlatformComponent::IdentityService.principal_id(),
@@ -154,34 +148,34 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix) VALUES ('password-test','widgets','dev','password-test-secret','a1b2c3d4')").execute(&mut client).await.map(drop).unwrap();
     crate::identity::org::activate_org_membership(
         &mut client,
-        user.id(),
+        &user,
         &"password-test".parse().unwrap(),
     )
     .await
     .unwrap();
     crate::identity::grant_project_env_membership(
         &mut client,
-        user.id(),
+        &user,
         &"password-test".parse().unwrap(),
         &"widgets".parse().unwrap(),
         &"dev".parse().unwrap(),
     )
     .await
     .unwrap();
-    let membership: String = sqlx::query("SELECT row_to_json(m)::text FROM identity.project_env_membership m WHERE principal_id = $1::text::uuid").bind(user.id().to_string().as_str()).fetch_one(&mut client).await.unwrap().get(0);
+    let membership: String = sqlx::query("SELECT row_to_json(m)::text FROM identity.project_env_membership m WHERE principal_id = $1::text::uuid").bind(user.to_string().as_str()).fetch_one(&mut client).await.unwrap().get(0);
     // Capture principal and authority rows as they exist before enrollment.
     let before: String = sqlx::query(
         "SELECT row_to_json(p)::text FROM identity.principal p WHERE id = $1::text::uuid",
     )
-    .bind(user.id().to_string().as_str())
+    .bind(user.to_string().as_str())
     .fetch_one(&mut client)
     .await
     .unwrap()
     .get(0);
-    let first = issue_invitation(&mut client, &actor(), user.id())
+    let first = issue_invitation(&mut client, &actor(), &user)
         .await
         .unwrap();
-    let second = issue_invitation(&mut client, &actor(), user.id())
+    let second = issue_invitation(&mut client, &actor(), &user)
         .await
         .unwrap();
     assert_ne!(first.secret(), second.secret());
@@ -192,7 +186,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         establish_password(
             &mut client,
             &work,
-            other.id(),
+            &other,
             first.secret(),
             password(),
             INVITATION_PURPOSE,
@@ -208,7 +202,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             first.secret(),
             short,
             INVITATION_PURPOSE,
@@ -222,7 +216,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     establish_password(
         &mut client,
         &work,
-        user.id(),
+        &user,
         first.secret(),
         password(),
         INVITATION_PURPOSE,
@@ -235,7 +229,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
             establish_password(
                 &mut client,
                 &work,
-                user.id(),
+                &user,
                 secret,
                 password(),
                 INVITATION_PURPOSE,
@@ -248,7 +242,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         );
     }
     assert_eq!(
-        issue_invitation(&mut client, &actor(), user.id())
+        issue_invitation(&mut client, &actor(), &user)
             .await
             .unwrap_err()
             .cause(),
@@ -257,13 +251,13 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     let after: String = sqlx::query(
         "SELECT row_to_json(p)::text FROM identity.principal p WHERE id = $1::text::uuid",
     )
-    .bind(user.id().to_string().as_str())
+    .bind(user.to_string().as_str())
     .fetch_one(&mut client)
     .await
     .unwrap()
     .get(0);
     assert_eq!(before, after);
-    assert_eq!(membership, sqlx::query("SELECT row_to_json(m)::text FROM identity.project_env_membership m WHERE principal_id = $1::text::uuid").bind(user.id().to_string().as_str()).fetch_one(&mut client).await.unwrap().get::<String, _>(0));
+    assert_eq!(membership, sqlx::query("SELECT row_to_json(m)::text FROM identity.project_env_membership m WHERE principal_id = $1::text::uuid").bind(user.to_string().as_str()).fetch_one(&mut client).await.unwrap().get::<String, _>(0));
     let authenticated = authenticate_password_with_event(
         &mut client,
         &work,
@@ -274,7 +268,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(authenticated.principal().id(), user.id());
+    assert_eq!(authenticated.principal().id(), &user);
     assert!(
         authenticate_password_with_event(
             &mut client,
@@ -311,12 +305,12 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         .unwrap()
         .is_none()
     );
-    let row = sqlx::query("SELECT password_hash, created_by::text FROM identity.password_credential WHERE principal_id = $1::text::uuid").bind(user.id().to_string().as_str()).fetch_one(&mut client).await.unwrap();
+    let row = sqlx::query("SELECT password_hash, created_by::text FROM identity.password_credential WHERE principal_id = $1::text::uuid").bind(user.to_string().as_str()).fetch_one(&mut client).await.unwrap();
     let hash: String = row.get(0);
     assert!(hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
     assert!(!hash.contains(PASSWORD));
-    assert_eq!(row.get::<&str, _>(1), user.id().to_string().as_str());
-    let rows = sqlx::query("SELECT token_hash, consumed_at IS NOT NULL, created_by::text FROM identity.password_token WHERE principal_id = $1::text::uuid").bind(user.id().to_string().as_str()).fetch_all(&mut client).await.unwrap();
+    assert_eq!(row.get::<&str, _>(1), user.to_string().as_str());
+    let rows = sqlx::query("SELECT token_hash, consumed_at IS NOT NULL, created_by::text FROM identity.password_token WHERE principal_id = $1::text::uuid").bind(user.to_string().as_str()).fetch_all(&mut client).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
@@ -326,7 +320,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         |r| r.get::<&str, _>(0).parse::<wamn_digest::Digest>().unwrap()
             == wamn_digest::bytes_sha256(first.secret().as_bytes())
     ));
-    disable_principal(&mut client, user.id()).await.unwrap();
+    disable_principal(&mut client, &user).await.unwrap();
     assert!(
         authenticate_password_with_event(
             &mut client,
@@ -351,15 +345,15 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
     let mut client = connect(database.as_str()).await;
     let user = new_user(&mut client, "expired").await;
     let work = password_work();
-    let invitation = issue_invitation(&mut client, &actor(), user.id())
+    let invitation = issue_invitation(&mut client, &actor(), &user)
         .await
         .unwrap();
-    sqlx::query("UPDATE identity.password_token SET expires_at = created_at + interval '1 microsecond' WHERE principal_id = $1::text::uuid").bind(user.id().to_string().as_str()).execute(&mut client).await.map(|result| result.rows_affected()).unwrap();
+    sqlx::query("UPDATE identity.password_token SET expires_at = created_at + interval '1 microsecond' WHERE principal_id = $1::text::uuid").bind(user.to_string().as_str()).execute(&mut client).await.map(|result| result.rows_affected()).unwrap();
     assert_eq!(
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             invitation.secret(),
             password(),
             INVITATION_PURPOSE,
@@ -382,7 +376,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
          VALUES ($1, $2, 'unknown-purpose', clock_timestamp() + interval '1 hour')",
     )
     .bind(wamn_digest::Digest::from([1u8; 32]).to_string())
-    .bind(sqlx::types::Uuid::from(*user.id()))
+    .bind(sqlx::types::Uuid::from(user))
     .execute(&mut client)
     .await
     .map(|result| result.rows_affected())
@@ -394,7 +388,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
             .as_deref(),
         Some("23514")
     );
-    let invitation = issue_invitation(&mut client, &actor(), user.id())
+    let invitation = issue_invitation(&mut client, &actor(), &user)
         .await
         .unwrap();
     sqlx::raw_sql("CREATE FUNCTION identity.refuse_consumption() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test refusal'; END $$; CREATE TRIGGER test_refuse BEFORE UPDATE ON identity.password_token FOR EACH ROW EXECUTE FUNCTION identity.refuse_consumption()").execute(&mut client).await.map(drop).unwrap();
@@ -402,7 +396,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             invitation.secret(),
             password(),
             INVITATION_PURPOSE,
@@ -429,7 +423,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
     establish_password(
         &mut client,
         &work,
-        user.id(),
+        &user,
         invitation.secret(),
         password(),
         INVITATION_PURPOSE,
@@ -449,18 +443,14 @@ async fn concurrent_enrollment_creates_exactly_one_password() {
     let mut left = connect(database.as_str()).await;
     let mut right = connect(database.as_str()).await;
     let user = new_user(&mut left, "concurrent").await;
-    let first = issue_invitation(&mut left, &actor(), user.id())
-        .await
-        .unwrap();
-    let second = issue_invitation(&mut right, &actor(), user.id())
-        .await
-        .unwrap();
+    let first = issue_invitation(&mut left, &actor(), &user).await.unwrap();
+    let second = issue_invitation(&mut right, &actor(), &user).await.unwrap();
     let work = password_work();
     let (a, b) = tokio::join!(
         establish_password(
             &mut left,
             &work,
-            user.id(),
+            &user,
             first.secret(),
             password(),
             INVITATION_PURPOSE,
@@ -469,7 +459,7 @@ async fn concurrent_enrollment_creates_exactly_one_password() {
         establish_password(
             &mut right,
             &work,
-            user.id(),
+            &user,
             second.secret(),
             Password::new("another uncommon passphrase".into()).unwrap(),
             INVITATION_PURPOSE,
@@ -525,13 +515,13 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         .await
         .unwrap();
     let work = password_work();
-    let invitation = issue_invitation(&mut client, &actor(), user.id())
+    let invitation = issue_invitation(&mut client, &actor(), &user)
         .await
         .unwrap();
     establish_password(
         &mut issuer,
         &work,
-        user.id(),
+        &user,
         invitation.secret(),
         password(),
         INVITATION_PURPOSE,
@@ -540,33 +530,22 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
     .await
     .unwrap();
     let mut tx = client.begin().await.unwrap();
-    let renewal =
-        password_login::create_login(&mut tx, user.id(), "https://reset.invalid", "widgets")
-            .await
-            .unwrap()
-            .unwrap();
+    let renewal = password_login::create_login(&mut tx, &user, "https://reset.invalid", "widgets")
+        .await
+        .unwrap()
+        .unwrap();
     tx.commit().await.unwrap();
-    let first = issue_reset(
-        &mut client,
-        &actor(),
-        user.id(),
-        "reset-user@example.invalid",
-    )
-    .await
-    .unwrap();
-    let second = issue_reset(
-        &mut client,
-        &actor(),
-        user.id(),
-        "reset-user@example.invalid",
-    )
-    .await
-    .unwrap();
+    let first = issue_reset(&mut client, &actor(), &user, "reset-user@example.invalid")
+        .await
+        .unwrap();
+    let second = issue_reset(&mut client, &actor(), &user, "reset-user@example.invalid")
+        .await
+        .unwrap();
     assert!(
         establish_password(
             &mut client,
             &work,
-            other.id(),
+            &other,
             first.secret(),
             password(),
             RESET_PURPOSE,
@@ -579,7 +558,7 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             first.secret(),
             password(),
             INVITATION_PURPOSE,
@@ -614,13 +593,13 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Succeeded.code());
-    assert_eq!(principal, sqlx::types::Uuid::from(*user.id()));
+    assert_eq!(principal, sqlx::types::Uuid::from(user));
     assert_eq!(attempted_email, email);
     assert!(
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             first.secret(),
             replacement(),
             RESET_PURPOSE,
@@ -633,7 +612,7 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             second.secret(),
             replacement(),
             RESET_PURPOSE,
@@ -666,7 +645,7 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         .unwrap()
         .is_some()
     );
-    let principal_id = sqlx::types::Uuid::from(*user.id());
+    let principal_id = sqlx::types::Uuid::from(user);
     let history: Vec<(sqlx::types::Uuid, String, String)> = sqlx::query_as(
         "SELECT changed_by, type, operation FROM identity.password_credential_history
          WHERE row_key = jsonb_build_object('principal_id', $1::uuid)
@@ -702,35 +681,25 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
     sqlx::query(
         "UPDATE identity.principal SET email='replacement@example.invalid' WHERE id=$1::text::uuid",
     )
-    .bind(user.id().to_string().as_str())
+    .bind(user.to_string().as_str())
     .execute(&mut client)
     .await
     .map(|result| result.rows_affected())
     .unwrap();
     assert!(
-        issue_reset(
-            &mut client,
-            &actor(),
-            user.id(),
-            "reset-user@example.invalid"
-        )
-        .await
-        .is_err()
+        issue_reset(&mut client, &actor(), &user, "reset-user@example.invalid")
+            .await
+            .is_err()
     );
-    let expired = issue_reset(
-        &mut client,
-        &actor(),
-        user.id(),
-        "replacement@example.invalid",
-    )
-    .await
-    .unwrap();
+    let expired = issue_reset(&mut client, &actor(), &user, "replacement@example.invalid")
+        .await
+        .unwrap();
     sqlx::raw_sql("UPDATE identity.password_token SET expires_at=created_at+interval '1 microsecond' WHERE purpose='reset'").execute(&mut client).await.map(drop).unwrap();
     assert!(
         establish_password(
             &mut client,
             &work,
-            user.id(),
+            &user,
             expired.secret(),
             replacement(),
             RESET_PURPOSE,
