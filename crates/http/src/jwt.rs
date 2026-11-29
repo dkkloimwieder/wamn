@@ -5,46 +5,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{EncodingKey, Header};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::Deserialize;
+use wamn_connection_type::http_auth::{JwtAlgorithm, JwtParameters, ScopeSeparator};
 use zeroize::Zeroizing;
 
 use super::{ConnectionError, Oauth2Request};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Parameters {
-    client_id: String,
-    token_url: String,
-    token_authority: Option<String>,
-    #[serde(default)]
-    scopes: Vec<String>,
-    key_id: String,
-    algorithm: Algorithm,
-    #[serde(default)]
-    scope_separator: ScopeSeparator,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-enum Algorithm {
-    PS256,
-    ES256,
-    RS256,
-}
-
-#[derive(Default, Deserialize)]
-enum ScopeSeparator {
-    #[default]
-    #[serde(rename = " ")]
-    Space,
-    #[serde(rename = ",")]
-    Comma,
-}
-
 /// Build and sign before dispatch, with a clock supplied by the host.
-pub(super) fn request(
-    parameters: &serde_json::Value,
+pub(super) fn request<'a>(
+    parameters: &'a JwtParameters,
     material: Option<&str>,
     now: i64,
-) -> Result<Oauth2Request, ConnectionError> {
+) -> Result<Oauth2Request<'a>, ConnectionError> {
     use ConnectionError::CredentialUnavailable;
 
     #[derive(Deserialize)]
@@ -52,8 +23,6 @@ pub(super) fn request(
     struct Credential {
         private_key: String,
     }
-    let parameters: Parameters =
-        serde_json::from_value(parameters.clone()).map_err(|_| CredentialUnavailable)?;
     let credential: Credential = serde_json::from_str(material.ok_or(CredentialUnavailable)?)
         .map_err(|_| CredentialUnavailable)?;
     let pem = Zeroizing::new(credential.private_key);
@@ -64,12 +33,12 @@ pub(super) fn request(
         })
     });
     let algorithm = match parameters.algorithm {
-        Algorithm::RS256 => jsonwebtoken::Algorithm::RS256,
-        Algorithm::PS256 => jsonwebtoken::Algorithm::PS256,
-        Algorithm::ES256 => jsonwebtoken::Algorithm::ES256,
+        JwtAlgorithm::RS256 => jsonwebtoken::Algorithm::RS256,
+        JwtAlgorithm::PS256 => jsonwebtoken::Algorithm::PS256,
+        JwtAlgorithm::ES256 => jsonwebtoken::Algorithm::ES256,
     };
     let mut header = Header::new(algorithm);
-    header.kid = Some(parameters.key_id);
+    header.kid = Some(parameters.key_id.clone());
     let random = SystemRandom::new();
     // A fresh 256-bit identifier keeps assertions distinct even within one second.
     let mut nonce = [0_u8; 32];
@@ -83,16 +52,16 @@ pub(super) fn request(
         claims["scope"] = scope.clone().into();
     }
     let key = match parameters.algorithm {
-        Algorithm::RS256 | Algorithm::PS256 => EncodingKey::from_rsa_pem(pem.as_bytes()),
-        Algorithm::ES256 => EncodingKey::from_ec_pem(pem.as_bytes()),
+        JwtAlgorithm::RS256 | JwtAlgorithm::PS256 => EncodingKey::from_rsa_pem(pem.as_bytes()),
+        JwtAlgorithm::ES256 => EncodingKey::from_ec_pem(pem.as_bytes()),
     }
     .map_err(|_| CredentialUnavailable)?;
     let assertion =
         jsonwebtoken::encode(&header, &claims, &key).map_err(|_| CredentialUnavailable)?;
     Oauth2Request::assertion(
-        parameters.client_id,
-        parameters.token_url,
-        parameters.token_authority,
+        &parameters.client_id,
+        &parameters.token_url,
+        parameters.token_authority.as_deref(),
         scope,
         assertion,
     )

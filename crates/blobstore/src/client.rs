@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionFacts};
+use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition, ConnectionFacts};
 use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_connection::invocation::ReleaseContext;
-use wamn_connection_type::{BlobstoreDefinition, BlobstoreProvider, RuntimeType};
+use wamn_connection_type::{
+    BlobstoreDefinition, BlobstoreProvider, ConnectionDefinitionError, RuntimeType,
+};
 use wamn_storage::client::{self, StoreClient};
 
 use crate::files::{FileStorageError, FileStorageErrorType, StoredFiles};
@@ -79,7 +81,7 @@ impl ObjectStorage {
             Ok::<_, anyhow::Error>(StoredFiles::new(
                 container,
                 client.signer.clone(),
-                bound.cdn_host,
+                bound.cdn_host.clone(),
                 &release.env,
                 deadline,
             ))
@@ -99,17 +101,20 @@ impl ObjectStorage {
         })
     }
 
-    async fn bind(
+    async fn bind<'a>(
         &self,
         facts: &Arc<ConnectionFacts>,
         id: uuid::Uuid,
         read_only: bool,
-        answer: &ConnectionAnswer,
-    ) -> anyhow::Result<(BoundContainer, Arc<StoreClient>, BlobstoreDefinition)> {
-        let generation = &answer.generation;
-        let bound =
-            BlobstoreDefinition::parse_for(&generation.parameters, &generation.integration_type)?;
-        let client = self.client(facts, id, answer, &bound).await?;
+        answer: &'a ConnectionAnswer,
+    ) -> anyhow::Result<(BoundContainer, Arc<StoreClient>, &'a BlobstoreDefinition)> {
+        let ConnectionDefinition::Blobstore(bound) = &answer.definition else {
+            return Err(ConnectionDefinitionError::not_storage_integration().into());
+        };
+        let bound = bound
+            .as_ref()
+            .map_err(|error| anyhow::Error::new(Arc::clone(error)))?;
+        let client = self.client(facts, id, answer, bound).await?;
         let container = BoundContainer::new(
             client.store.clone(),
             Arc::clone(&bound.container),
