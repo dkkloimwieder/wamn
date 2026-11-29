@@ -10,6 +10,7 @@ import {
   envRoutes,
   operation,
   schema,
+  type EnvListResultEnvs,
   type EnvStatusResult,
   type OperationStatusResult,
 } from "./control-client";
@@ -22,65 +23,148 @@ import type { ScreenProps } from "./shell";
 
 const workloadFields = controlFields.status.workloads.items.properties;
 
-const operationActions = {
-  deploy: { label: "Deploy release", route: appRoutes.deploy.route, effect: "" },
-  stop: { label: "Stop application", route: appRoutes.stop.route, effect: "" },
-  rollback: {
-    label: "Rollback application",
-    route: appRoutes.rollback.route,
-    effect: "Replace the running application code with the selected or previous release. SQL is not reversed.",
-  },
-  diff: { label: "Diff schema", route: schema.diff.route, effect: "" },
-  apply: {
-    label: "Apply schema",
-    route: schema.apply.route,
-    effect: "Apply SQL changes to this application's database tables. Changes may remove data.",
-  },
-  reset: {
-    label: "Reset schema",
-    route: schema.reset.route,
-    effect:
-      "Stop all applications, clear their data, runs, queued events and authored workflows, then reapply migrations.",
-  },
-};
+type OperationTarget = { project: string; env: string };
+const operationDefaults = { app: "", release: "", revision: "" };
+type OperationInput = typeof operationDefaults;
 
-function OperationControls(props: ScreenProps) {
-  const config = untrack(() => ({ project: props.params.project!, env: props.params.env! }));
-  const [action, setAction] = createSignal<keyof typeof operationActions>();
-  const [observed, setObserved] = createSignal<OperationStatusResult>();
-  const [busy, setBusy] = createSignal(false);
-  const [trouble, setTrouble] = createSignal<string>();
+function operationActions(props: ScreenProps, target: OperationTarget, signal: AbortSignal) {
+  const options = { signal };
+  return {
+    deploy: {
+      label: "Deploy release",
+      route: appRoutes.deploy.route,
+      effect: "",
+      send: (snapshot: OperationInput, requestId: string) =>
+        appRoutes.deploy(
+          props.transport,
+          [{ ...target, app: snapshot.app.trim(), release: snapshot.release.trim() }],
+          options,
+          requestId,
+        ),
+    },
+    stop: {
+      label: "Stop application",
+      route: appRoutes.stop.route,
+      effect: "",
+      send: (snapshot: OperationInput, requestId: string) =>
+        appRoutes.stop(props.transport, [{ ...target, app: snapshot.app.trim() }], options, requestId),
+    },
+    rollback: {
+      label: "Rollback application",
+      route: appRoutes.rollback.route,
+      effect: "Replace the running application code with the selected or previous release. SQL is not reversed.",
+      send: (snapshot: OperationInput, requestId: string) =>
+        appRoutes.rollback(
+          props.transport,
+          [
+            {
+              ...target,
+              app: snapshot.app.trim(),
+              revision: snapshot.revision.trim() ? Number(snapshot.revision) : null,
+            },
+          ],
+          options,
+          requestId,
+        ),
+    },
+    diff: {
+      label: "Diff schema",
+      route: schema.diff.route,
+      effect: "",
+      send: (snapshot: OperationInput, requestId: string) =>
+        schema.diff(
+          props.transport,
+          [{ ...target, app: snapshot.app.trim(), release: snapshot.release.trim() || null }],
+          options,
+          requestId,
+        ),
+    },
+    apply: {
+      label: "Apply schema",
+      route: schema.apply.route,
+      effect: "Apply SQL changes to this application's database tables. Changes may remove data.",
+      send: (snapshot: OperationInput, requestId: string) =>
+        schema.apply(
+          props.transport,
+          [{ ...target, app: snapshot.app.trim(), release: snapshot.release.trim() }],
+          options,
+          requestId,
+        ),
+    },
+    reset: {
+      label: "Reset schema",
+      route: schema.reset.route,
+      effect:
+        "Stop all applications, clear their data, runs, queued events and authored workflows, then reapply migrations.",
+      send: (_snapshot: OperationInput, requestId: string) =>
+        schema.reset(props.transport, [target], options, requestId),
+    },
+  };
+}
+
+function JobStatus(props: {
+  transport: ScreenProps["transport"];
+  target: OperationTarget;
+  job: string;
+  onDone: (error?: string) => void;
+}) {
+  const job = untrack(() => props.job);
+  const [observed, setObserved] = createSignal<OperationStatusResult>({ job, state: "pending", log: "" });
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => {
     controller.abort();
     clearTimeout(timer);
   });
-  const poll = async (job: string) => {
+  const poll = async () => {
     try {
-      const next = value(await operation.status(props.transport, [{ ...config, job }], { signal: controller.signal }));
+      const next = value(
+        await operation.status(props.transport, [{ ...props.target, job }], { signal: controller.signal }),
+      );
       if (controller.signal.aborted) return;
       setObserved(next);
       if (next.state === "pending" || next.state === "running") {
-        timer = setTimeout(() => void poll(job), 1000);
+        timer = setTimeout(() => void poll(), 1000);
       } else {
-        setBusy(false);
+        props.onDone();
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
-        setTrouble(String(error));
-        setBusy(false);
-      }
+      if (!controller.signal.aborted) props.onDone(String(error));
     }
   };
+  void untrack(poll);
   return (
-    <Show when={Object.values(operationActions).some((entry) => props.holds(entry.route.operation, config.project))}>
+    <div role="region" aria-label="Operation status">
+      <p>Job: {observed().job}</p>
+      <p role="status">
+        {controlFields.operation.state.title}: {observed().state}
+      </p>
+      <pre aria-label={controlFields.operation.log.title}>{observed().log}</pre>
+    </div>
+  );
+}
+
+function OperationControls(props: ScreenProps) {
+  const config = untrack(() => ({ project: props.params.project!, env: props.params.env! }));
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  const actions = operationActions(props, config, controller.signal);
+  const [action, setAction] = createSignal<keyof typeof actions>();
+  const [job, setJob] = createSignal<string>();
+  const [busy, setBusy] = createSignal(false);
+  const [trouble, setTrouble] = createSignal<string>();
+  const finish = (error?: string) => {
+    setTrouble(error);
+    setBusy(false);
+  };
+  return (
+    <Show when={Object.values(actions).some((entry) => props.holds(entry.route.operation, config.project))}>
       <DashboardPanel role="region" aria-label="Deployment controls">
         <h2>Application and schema operations</h2>
-        <For each={Object.entries(operationActions)}>
+        <For each={Object.entries(actions)}>
           {([key, entry]) => (
             <Show when={props.holds(entry.route.operation, config.project)}>
-              <Button disabled={busy()} onClick={() => setAction(key as keyof typeof operationActions)}>
+              <Button disabled={busy()} onClick={() => setAction(key as keyof typeof actions)}>
                 {entry.label}
               </Button>
             </Show>
@@ -88,8 +172,8 @@ function OperationControls(props: ScreenProps) {
         </For>
         <Show when={action()} keyed>
           {(selected) => {
-            const entry = operationActions[selected];
-            const defaults = { app: "", release: "", revision: "" };
+            const entry = actions[selected];
+            const defaults = operationDefaults;
             const [values, setValues] = createSignal(defaults);
             const [confirmation, setConfirmation] = createSignal<typeof defaults>();
             const needsApp = selected !== "reset";
@@ -103,46 +187,13 @@ function OperationControls(props: ScreenProps) {
               if (busy() || controller.signal.aborted || !props.holds(entry.route.operation, config.project)) return;
               setBusy(true);
               setTrouble(undefined);
-              setObserved(undefined);
+              setJob(undefined);
               setConfirmation(undefined);
-              const options = { signal: controller.signal };
-              const target = {
-                ...config,
-                app: snapshot.app.trim(),
-                release: snapshot.release.trim() || null,
-              };
               try {
-                const result = value(
-                  await (selected === "deploy"
-                    ? appRoutes.deploy(props.transport, [{ ...target, release: snapshot.release.trim() }], options)
-                    : selected === "stop"
-                      ? appRoutes.stop(props.transport, [{ ...config, app: target.app }], options)
-                      : selected === "rollback"
-                        ? appRoutes.rollback(
-                            props.transport,
-                            [
-                              {
-                                ...config,
-                                app: target.app,
-                                revision: snapshot.revision.trim() ? Number(snapshot.revision) : null,
-                              },
-                            ],
-                            options,
-                          )
-                        : selected === "diff"
-                          ? schema.diff(props.transport, [target], options)
-                          : selected === "apply"
-                            ? schema.apply(props.transport, [{ ...target, release: snapshot.release.trim() }], options)
-                            : schema.reset(props.transport, [config], options)),
-                );
-                if (controller.signal.aborted) return;
-                setObserved({ job: result.job, state: "pending", log: "" });
-                void poll(result.job);
+                const result = value(await entry.send(snapshot, crypto.randomUUID()));
+                if (!controller.signal.aborted) setJob(result.job);
               } catch (error) {
-                if (!controller.signal.aborted) {
-                  setTrouble(String(error));
-                  setBusy(false);
-                }
+                if (!controller.signal.aborted) finish(String(error));
               }
             };
             const form = createForm({
@@ -179,9 +230,7 @@ function OperationControls(props: ScreenProps) {
                       id: "env-operation",
                       title: entry.label,
                       fields: [
-                        ...(appField
-                          ? [{ field: "app", label: appField.title, control: "text" } as const]
-                          : []),
+                        ...(appField ? [{ field: "app", label: appField.title, control: "text" } as const] : []),
                         ...(releaseField
                           ? [
                               {
@@ -240,16 +289,8 @@ function OperationControls(props: ScreenProps) {
           }}
         </Show>
         <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
-        <Show when={observed()}>
-          {(current) => (
-            <div role="region" aria-label="Operation status">
-              <p>Job: {current().job}</p>
-              <p role="status">
-                {controlFields.operation.state.title}: {current().state}
-              </p>
-              <pre aria-label={controlFields.operation.log.title}>{current().log}</pre>
-            </div>
-          )}
+        <Show when={job()} keyed>
+          {(current) => <JobStatus transport={props.transport} target={config} job={current} onDone={finish} />}
         </Show>
       </DashboardPanel>
     </Show>
@@ -262,7 +303,7 @@ export function Environment(
   },
 ): JSX.Element {
   const config = untrack(() => ({ project: props.params.project!, env: props.params.env! }));
-  const [state, setState] = createSignal<"active" | "inactive">();
+  const [state, setState] = createSignal<EnvListResultEnvs["state"]>();
   const [status, setStatus] = createSignal<EnvStatusResult>();
   const { active, trouble, setTrouble, run } = createLoad();
   const [missing, setMissing] = createSignal(false);

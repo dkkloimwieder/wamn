@@ -3,7 +3,7 @@ import type { JSX } from "@solidjs/web";
 import { Icon } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { createLoad, createServerPage, Records } from "./records";
+import { createLoad, createServerPage, createWrite, Records } from "./records";
 import { createForm } from "@wfe/form";
 import {
   control,
@@ -12,10 +12,11 @@ import {
   member,
   project,
   projectAdmin,
+  type ControlMineResult,
   type EnvListResultEnvs,
   type MemberListResultMembers,
+  type ProjectListResultProjects,
 } from "./control-client";
-import type { Outcome } from "@wamn/web-runtime";
 import { MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { value } from "./outcome";
@@ -24,8 +25,11 @@ import { Environment } from "./env";
 import { envSegment } from "./address";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
+type ProjectRow = Pick<ProjectListResultProjects, "name"> &
+  Partial<Pick<ProjectListResultProjects, "state"> & Pick<ControlMineResult["projects"][number], "project_admin">>;
+
 function Projects(props: ScreenProps): JSX.Element {
-  const page = createServerPage<{ name: string; state?: string; project_admin?: boolean }>(async (input) => {
+  const page = createServerPage<ProjectRow>(async (input) => {
     if (!props.holds(project.list.route.operation)) {
       const mine = value(await control.mine(props.transport, [input]));
       return {
@@ -132,143 +136,138 @@ function CreateProject(props: ScreenProps): JSX.Element {
   );
 }
 
-function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Element {
-  const name = () => props.params.project!;
-  const projectBase = () => `projects/${encodeURIComponent(name())}`;
-  const base = () => (props.params.env ? `${projectBase()}/${envSegment(props.params.env)}` : projectBase());
-  const envPage = createServerPage<EnvListResultEnvs>(async (input) => {
-    const result = value(await envRoutes.list(props.transport, [{ project: name(), ...input }]));
-    return { ...result, rows: result.envs };
-  });
-  // The server keeps only the members of the selected environment.
-  const memberFilter = () => ({ project: name(), ...(props.params.env ? { env: props.params.env } : {}) });
-  const memberPage = createServerPage<MemberListResultMembers>(async (input) => {
-    const result = value(await member.list(props.transport, [{ ...memberFilter(), ...input }]));
-    return { ...result, rows: result.members };
-  });
-  const [state, setState] = createSignal<"active" | "inactive">();
-  const [members, setMembers] = createSignal<readonly MemberListResultMembers[]>([]);
+function projectPath(project: string, env?: string): string {
+  const base = `projects/${encodeURIComponent(project)}`;
+  return env ? `${base}/${envSegment(env)}` : base;
+}
+
+function memberScope(project: string, env?: string) {
+  return { project, ...(env ? { env } : {}) };
+}
+
+function createProjectLoad(props: ScreenProps, load: (current: () => boolean) => Promise<boolean>, reset?: () => void) {
+  const loading = createLoad();
+  const { active, setTrouble, run } = loading;
+  const [state, setState] = createSignal<ProjectListResultProjects["state"]>();
   const [missing, setMissing] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
-  const { active, trouble, setTrouble, run } = createLoad();
-  const [pending, setPending] = createSignal(false);
-  let refreshGeneration = 0;
+  let generation = 0;
   const refresh = async () => {
-    const current = ++refreshGeneration;
+    const request = ++generation;
+    const current = () => active() && request === generation;
     setTrouble(undefined);
     if (props.holds(project.list.route.operation)) {
-      const found = value(await project.list(props.transport, [{}])).projects.find((entry) => entry.name === name());
-      if (!active() || current !== refreshGeneration) return;
+      const found = value(await project.list(props.transport, [{}])).projects.find(
+        (entry) => entry.name === props.params.project,
+      );
+      if (!current()) return;
       setMissing(!found);
       if (!found) return;
       setState(found.state);
       if (found.state === "inactive") {
-        setMembers([]);
         setLoaded(true);
         return;
       }
     }
-    if (props.table === "envs") {
-      // The table shows its own page error.
-      await envPage.refresh().catch(() => {});
-    } else if (props.table === "members") {
-      // The environment lookup needs the complete set, even beyond page one.
-      if (props.params.env) {
-        const listed = value(await envRoutes.list(props.transport, [{ project: name() }])).envs;
-        if (!active() || current !== refreshGeneration) return;
-        if (!listed.some((env) => env.name === props.params.env)) {
-          setMissing(true);
-          return;
-        }
-      }
-      // The table shows its own page error.
-      await memberPage.refresh().catch(() => {});
-    } else {
-      const [envs, people] = await Promise.all([
-        envRoutes.list(props.transport, [{ project: name() }]),
-        member.list(props.transport, [memberFilter()]),
-      ]);
-      if (!active() || current !== refreshGeneration) return;
-      if ([envs, people].some((result) => result.status === "refused" && result.code === "project_not_found")) {
-        setMissing(true);
-        return;
-      }
-      const listed = value(envs).envs;
-      if (props.params.env && !listed.some((env) => env.name === props.params.env)) {
-        setMissing(true);
-        return;
-      }
-      setMembers(value(people).members);
+    const found = await load(current);
+    if (current()) {
+      setMissing(!found);
+      setLoaded(found);
     }
-    if (active() && current === refreshGeneration) setLoaded(true);
   };
   createEffect(
-    () => [props.transport, props.params.project, props.params.env, props.params.principal, props.table],
+    () => [props.transport, props.params.project, props.params.env, props.params.principal],
     () => {
-      envPage.reset();
-      memberPage.reset();
+      reset?.();
       setMissing(false);
       setLoaded(false);
       const cancel = run(refresh);
       return () => {
         cancel();
-        refreshGeneration++;
+        generation++;
       };
     },
   );
-  const write = async (invoke: () => Promise<Outcome<unknown>>) => {
-    if (pending()) return;
-    setPending(true);
-    setTrouble(undefined);
-    try {
-      value(await invoke());
-      await refresh();
-      if (active() && !missing() && props.params.principal && !selectedMember()) props.open(`${base()}/members`);
-    } catch (error) {
-      if (active()) setTrouble(String(error));
-    } finally {
-      if (active()) setPending(false);
-    }
-  };
-  const selectedMember = () => members().find((entry) => entry.principal_id === props.params.principal);
+  return { ...loading, refresh, state, missing, loaded };
+}
+
+async function listProjectMembers(props: ScreenProps, current: () => boolean) {
+  const filter = memberScope(props.params.project!, props.params.env);
+  const [envs, listedMembers] = await Promise.all([
+    envRoutes.list(props.transport, [{ project: filter.project }]),
+    member.list(props.transport, [filter]),
+  ]);
+  if (
+    !current() ||
+    [envs, listedMembers].some((result) => result.status === "refused" && result.code === "project_not_found")
+  ) {
+    return;
+  }
+  const listed = value(envs).envs;
+  if (filter.env && !listed.some((env) => env.name === filter.env)) return;
+  return value(listedMembers).members;
+}
+
+function ProjectPage(props: ScreenProps): JSX.Element {
+  const name = () => props.params.project!;
+  const load = createProjectLoad(props, async (current) => (await listProjectMembers(props, current)) !== undefined);
+  const { state, missing, trouble } = load;
+  const { write, pending } = createWrite(load, load.refresh);
   return (
-    <Show when={!missing() && !(loaded() && props.params.principal && !selectedMember())} fallback={<MissingPage />}>
+    <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
-      <Show when={!props.table && !props.params.principal}>
-        <Page
-          title={name()}
-          actions={
-            <Show
-              when={
-                state() &&
-                props.holds(
-                  state() === "active" ? project.deactivate.route.operation : project.activate.route.operation,
+      <Page
+        title={name()}
+        actions={
+          <Show
+            when={
+              state() &&
+              props.holds(state() === "active" ? project.deactivate.route.operation : project.activate.route.operation)
+            }
+          >
+            <Button
+              disabled={pending()}
+              onClick={() =>
+                void write(() =>
+                  (state() === "active" ? project.deactivate : project.activate)(props.transport, [
+                    { project: name() },
+                  ]),
                 )
               }
             >
-              <Button
-                disabled={pending()}
-                onClick={() =>
-                  void write(() =>
-                    (state() === "active" ? project.deactivate : project.activate)(props.transport, [
-                      { project: name() },
-                    ]),
-                  )
-                }
-              >
-                {state() === "active" ? "Deactivate project" : "Activate project"}
-              </Button>
-            </Show>
-          }
-        >
-          <Show when={state()}>
-            <p>
-              {controlFields.env.state.title}: {state()}
-            </p>
+              {state() === "active" ? "Deactivate project" : "Activate project"}
+            </Button>
           </Show>
-        </Page>
-      </Show>
-      <Show when={props.table === "envs" && state() !== "inactive"}>
+        }
+      >
+        <Show when={state()}>
+          <p>
+            {controlFields.env.state.title}: {state()}
+          </p>
+        </Show>
+      </Page>
+    </Show>
+  );
+}
+
+function EnvTable(props: ScreenProps): JSX.Element {
+  const envPage = createServerPage<EnvListResultEnvs>(async (input) => {
+    const result = value(await envRoutes.list(props.transport, [{ project: props.params.project!, ...input }]));
+    return { ...result, rows: result.envs };
+  });
+  const { state, missing, trouble, refresh } = createProjectLoad(
+    props,
+    async () => {
+      // The table shows its own page error.
+      await envPage.refresh().catch(() => {});
+      return true;
+    },
+    envPage.reset,
+  );
+  return (
+    <Show when={!missing()} fallback={<MissingPage />}>
+      <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={state() !== "inactive"}>
         <div class="platform-table-screen">
           <Records
             refresh={refresh}
@@ -283,7 +282,7 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
             ]}
             cells={{
               env: (cell) => (
-                <RecordLink screen={props} path={`${base()}/${envSegment(cell.row.name)}`}>
+                <RecordLink screen={props} path={projectPath(props.params.project!, cell.row.name)}>
                   {cell.row.name}
                 </RecordLink>
               ),
@@ -291,7 +290,35 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
           />
         </div>
       </Show>
-      <Show when={props.table === "members" && state() !== "inactive"}>
+    </Show>
+  );
+}
+
+function MemberTable(props: ScreenProps): JSX.Element {
+  const base = () => projectPath(props.params.project!, props.params.env);
+  const memberPage = createServerPage<MemberListResultMembers>(async (input) => {
+    const result = value(
+      await member.list(props.transport, [{ ...memberScope(props.params.project!, props.params.env), ...input }]),
+    );
+    return { ...result, rows: result.members };
+  });
+  const { state, missing, trouble, refresh } = createProjectLoad(
+    props,
+    async (current) => {
+      if (props.params.env) {
+        const listed = value(await envRoutes.list(props.transport, [{ project: props.params.project! }])).envs;
+        if (!current() || !listed.some((env) => env.name === props.params.env)) return false;
+      }
+      // The table shows its own page error.
+      await memberPage.refresh().catch(() => {});
+      return true;
+    },
+    memberPage.reset,
+  );
+  return (
+    <Show when={!missing()} fallback={<MissingPage />}>
+      <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={state() !== "inactive"}>
         <div class="platform-table-screen">
           <Records
             refresh={refresh}
@@ -343,7 +370,32 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
           />
         </div>
       </Show>
-      <Show when={!!props.params.principal && selectedMember()}>
+    </Show>
+  );
+}
+
+function MemberPage(props: ScreenProps): JSX.Element {
+  const name = () => props.params.project!;
+  const projectBase = () => projectPath(name());
+  const base = () => projectPath(name(), props.params.env);
+  const [members, setMembers] = createSignal<readonly MemberListResultMembers[]>([]);
+  const load = createProjectLoad(props, async (current) => {
+    const listed = await listProjectMembers(props, current);
+    if (!current() || !listed) return false;
+    setMembers(listed);
+    return true;
+  });
+  const { active, state, missing, loaded, trouble, refresh } = load;
+  const selectedMember = () =>
+    state() === "inactive" ? undefined : members().find((entry) => entry.principal_id === props.params.principal);
+  const { write, pending } = createWrite(load, async () => {
+    await refresh();
+    if (active() && !missing() && !selectedMember()) props.open(`${base()}/members`);
+  });
+  return (
+    <Show when={!missing() && !(loaded() && !selectedMember())} fallback={<MissingPage />}>
+      <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={selectedMember()}>
         {(current) => (
           <>
             <Page
@@ -440,20 +492,20 @@ export const projectPages = {
   detail: {
     path: "projects/:project",
     operation: member.list.route.operation,
-    component: Project,
+    component: ProjectPage,
   },
   environments: {
     path: "projects/:project/envs",
     label: "Environments",
     operation: envRoutes.list.route.operation,
-    component: (props) => <Project {...props} table="envs" />,
+    component: EnvTable,
     scroll: "content",
   },
   members: {
     path: "projects/:project/members",
     label: "Members",
     operation: member.list.route.operation,
-    component: (props) => <Project {...props} table="members" />,
+    component: MemberTable,
     scroll: "content",
   },
   environment: {
@@ -479,7 +531,7 @@ export const projectPages = {
     path: "projects/:project/:env/members",
     label: "Members",
     operation: member.list.route.operation,
-    component: (props) => <Project {...props} table="members" />,
+    component: MemberTable,
     scroll: "content",
   },
 } satisfies Record<string, ShellRoute>;
@@ -515,7 +567,7 @@ export const controlSections: readonly ShellSection[] = [
       {
         path: "projects/:project/members/:principal",
         operation: member.list.route.operation,
-        component: Project,
+        component: MemberPage,
         scroll: "content",
       },
       projectPages.detail,
@@ -547,7 +599,7 @@ export const controlSections: readonly ShellSection[] = [
       {
         path: "projects/:project/:env/members/:principal",
         operation: member.list.route.operation,
-        component: Project,
+        component: MemberPage,
         scroll: "content",
       },
       projectPages.environment,
