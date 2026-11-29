@@ -31,7 +31,7 @@ impl Broker {
         let context = self.client.get_or_try_init(|| self.connect(app)).await?;
         Ok(Consumer {
             context: Arc::clone(context),
-            stream: wamn_event::stream_name(&app.org, &app.project, &app.env),
+            stream: wamn_registry::name::stream_name(&app.org, &app.project, &app.env),
             name: wamn_registry::resource_names::workflow_event_consumer(&app.app, workflow_id),
         })
     }

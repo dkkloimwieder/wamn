@@ -953,7 +953,6 @@ impl OAuthRefreshFixture {
     )> {
         use wamn_connection::{
             connection_credentials::ConnectionCredentials, connection_facts::ConnectionFacts,
-            connection_memory::ConnectionMemory,
         };
         use wamn_identity_protocol::AuthorityClass;
         use wamn_postgres::{
@@ -979,7 +978,6 @@ impl OAuthRefreshFixture {
         );
         let database = Arc::new(WamnPostgres::with_provider(Arc::new(provider)));
         let facts = ConnectionFacts::new(
-            Arc::new(ConnectionMemory::default()),
             Arc::new(ConnectionCredentials::for_org(&org, None)),
             &database,
             &key,

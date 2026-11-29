@@ -15,8 +15,8 @@ Run `cargo xtask --help` from the repository root. The `justfile` calls these co
 | `kind-cluster-delete` | `cargo xtask kind-cluster-delete` |
 | `lane-start` | `cargo xtask lane-start` |
 | `cargo-cranelift` | `cargo xtask cranelift` |
-| Package builds | `cargo xtask build-package`, `cargo xtask install-kcl`, `cargo xtask guest-rustflags` |
-| Installers for Helm, OpenTofu, and cargo-deny | `mise install` |
+| Package builds | `cargo xtask build-package`, `cargo xtask guest-rustflags` |
+| Installers for KCL, Helm, OpenTofu, and cargo-deny | `mise install` |
 
 BuildKit imports and exports the image caches. The build command no longer hashes input files, copies old image tags, scans processes, or submits Cloud Build jobs.
 A failed publication stops at that step. Earlier successful pushes remain published.

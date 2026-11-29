@@ -1,46 +1,21 @@
-//! Provision declared event streams and event consumers.
-
-mod plan;
-pub use plan::validate_inputs;
+//! Provision and delete event streams.
 
 use std::time::Duration;
 
-use crate::events::{
-    consumer_config_matches, event_consumer_config, source_stream_config, stream_config_matches,
-};
+use crate::events::{source_stream_config, stream_config_matches};
 use anyhow::{Context as _, ensure};
 use async_nats::jetstream::Context;
-use async_nats::jetstream::consumer::pull;
-use async_nats::jetstream::context::ConsumerInfoErrorKind;
 use wamn_registry::Triple;
 
-/// Discard only the stopped environment's backlog, retaining its stream declarations.
-/// The caller excludes writers and waits for CDC publishers before this operation.
-pub async fn discard(context: &Context, target: &Triple) -> anyhow::Result<()> {
-    let source = wamn_event::stream_name(&target.org, &target.project, &target.env);
-    for name in [source] {
-        let stream = context
-            .get_stream(&name)
-            .await
-            .context("read the environment stream before reset")?;
-        stream
-            .purge()
-            .await
-            .with_context(|| format!("discard backlog of {name}"))?;
-    }
-    Ok(())
-}
-
-/// Create missing broker objects with the caller's provisioning credential.
-/// Existing objects must match the fields their declaration owns before attachment.
+/// Create the event stream with the caller's provisioning credential.
+/// An existing stream must match its declaration.
 pub async fn provision(
     context: &Context,
     target: &Triple,
     replicas: usize,
     duplicate_window: Duration,
-    consumers: &[pull::Config],
 ) -> anyhow::Result<()> {
-    validate_inputs(target, replicas, duplicate_window, consumers)?;
+    validate_inputs(target, replicas, duplicate_window)?;
     let source_config = source_stream_config(target, replicas, duplicate_window);
     let source = context
         .get_or_create_stream(source_config.clone())
@@ -51,31 +26,33 @@ pub async fn provision(
         "source stream {} differs from its complete declaration",
         source_config.name
     );
-    prepare_consumers(&source, consumers).await
+    Ok(())
 }
 
-async fn prepare_consumers(
-    source: &async_nats::jetstream::stream::Stream,
-    consumers: &[pull::Config],
+fn validate_inputs(
+    target: &Triple,
+    replicas: usize,
+    duplicate_window: Duration,
 ) -> anyhow::Result<()> {
-    for expected in consumers {
-        let durable = expected.durable_name.as_deref().expect("validated durable");
-        let actual = match source.consumer_info(durable).await {
-            Ok(info) => info.config,
-            Err(error) if error.kind() == ConsumerInfoErrorKind::NotFound => source
-                .create_consumer_strict(expected.clone())
-                .await
-                .with_context(|| format!("create declared event consumer {durable}"))?
-                .cached_info()
-                .config
-                .clone(),
-            Err(error) => return Err(error).context("read declared event consumer"),
-        };
-        ensure!(
-            consumer_config_matches(expected, &actual),
-            "event consumer {durable} differs from its complete declaration"
-        );
-    }
+    ensure!(
+        [target.org.as_str(), target.project.as_str()]
+            .into_iter()
+            .all(|value| {
+                !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            }),
+        "event coordinates must be nonempty broker tokens"
+    );
+    ensure!(
+        (1..=5).contains(&replicas),
+        "event stream replicas must be between one and five"
+    );
+    ensure!(
+        !duplicate_window.is_zero(),
+        "event duplicate window must be positive"
+    );
     Ok(())
 }
 
@@ -88,87 +65,5 @@ pub async fn delete(context: &Context, name: &str) -> anyhow::Result<bool> {
             Ok(false)
         }
         Err(error) => Err(error).with_context(|| format!("delete stream {name}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provision_refuses_foreign_consumers_before_connecting() {
-        let target = Triple::new(
-            "example".parse().unwrap(),
-            "dev".parse().unwrap(),
-            "fixture".parse().unwrap(),
-        );
-        let expected = event_consumer_config(
-            "mat_t_pkg_r1",
-            "evt.example.dev.fixture.widget.>",
-            Duration::from_secs(30),
-            5,
-        );
-        validate_inputs(
-            &target,
-            3,
-            Duration::from_secs(120),
-            std::slice::from_ref(&expected),
-        )
-        .unwrap();
-        for filter in [
-            "evt.example.dev.other.widget.>",
-            "evt.example.prod.fixture.widget.>",
-            "evt.example.fixture.dev",
-        ] {
-            let config = pull::Config {
-                filter_subject: filter.into(),
-                ..expected.clone()
-            };
-            assert!(validate_inputs(&target, 3, Duration::from_secs(120), &[config]).is_err());
-        }
-        assert!(
-            validate_inputs(
-                &target,
-                3,
-                Duration::from_secs(120),
-                &[expected.clone(), expected]
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn provision_refuses_implicit_or_unbounded_delivery_inputs() {
-        let target = Triple::new(
-            "example".parse().unwrap(),
-            "dev".parse().unwrap(),
-            "fixture".parse().unwrap(),
-        );
-        let config = event_consumer_config(
-            "mat_t_pkg_r1",
-            "evt.example.dev.fixture.widget.>",
-            Duration::from_secs(30),
-            5,
-        );
-        for replicas in [0, 6] {
-            assert!(validate_inputs(&target, replicas, Duration::from_secs(120), &[]).is_err());
-        }
-        assert!(validate_inputs(&target, 3, Duration::ZERO, &[]).is_err());
-        for changed in [
-            pull::Config {
-                max_deliver: -1,
-                ..config.clone()
-            },
-            pull::Config {
-                ack_wait: Duration::ZERO,
-                ..config.clone()
-            },
-            pull::Config {
-                max_batch: 0,
-                ..config
-            },
-        ] {
-            assert!(validate_inputs(&target, 3, Duration::from_secs(120), &[changed]).is_err());
-        }
     }
 }

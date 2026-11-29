@@ -583,7 +583,7 @@ fn org_create_objects(
 
 /// The published manifest of the deployed application, with placeholder digests.
 async fn app_manifest(root: &Path) -> anyhow::Result<wamn_component_policy::PackageManifest> {
-    let source = wamn_build::prepare_source(&root.join(APP)).await?;
+    let source = wamn_build::prepare_source(&root.join(APP))?;
     ensure!(
         source.bases().is_empty(),
         "{APP} has base packages, which preflight does not build"

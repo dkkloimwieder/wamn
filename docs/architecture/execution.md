@@ -806,8 +806,7 @@ The lease lasts for the 30-second HTTP request timeout plus a 10-second margin.
 A second transaction checks the active generation and exact lease expiry and commits the token and success event while clearing the lease.
 A waiting host polls every 50 milliseconds up to its request deadline. It can read the published token or claim a lease that has expired.
 
-The host keeps decrypted access tokens under the connection id and generation until the refresh margin.
-A new connection generation replaces the cached token entries of older generations.
+On each OAuth2 attempt, `oauth2_token` reads the encrypted token from the project database.
 An OAuth API response of 401 or 403 follows the same lease path and permits one fresh token and one retry.
 Concurrent refusals reuse a token that another host already refreshed.
 If a token request fails before an API call, the host returns `credential-unavailable`.

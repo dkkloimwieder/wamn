@@ -7,7 +7,6 @@ pub mod eject;
 mod git_source;
 mod guest_workspace;
 mod inputs;
-pub mod kcl;
 pub mod palette;
 pub mod source_build;
 pub mod source_deploy;
@@ -59,22 +58,14 @@ pub struct BuiltPackage {
     pub manifest_digest: Digest,
 }
 
-/// Install pinned KCL if needed and compile one frozen authored document.
-pub async fn prepare_source(root: &Path) -> Result<PreparedSource> {
-    if std::env::var_os(wamn_codegen::kcl::KCL_ENV).is_none() {
-        kcl::install(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .as_path(),
-        )
-        .await?;
-    }
+/// Compile and freeze one authored package.
+pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
     wamn_codegen::build::prepare_source(&root.canonicalize()?)
 }
 
 /// Build into the package workspace output.
 pub async fn build_package(request: &BuildRequest<'_>) -> Result<BuiltPackage> {
-    let source = prepare_source(&request.package_root).await?;
+    let source = prepare_source(&request.package_root)?;
     build_prepared(request, &source, BuildMode::Published).await
 }
 

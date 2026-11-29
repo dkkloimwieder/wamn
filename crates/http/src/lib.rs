@@ -61,7 +61,7 @@ impl BoundHttp for HttpTransport {
                 principal,
                 &authority,
                 (auth_type, parameters, material),
-                &(call.connection, answer.fact.active_generation),
+                (call.connection, answer.fact.active_generation),
                 rejected,
                 &transport,
             )
@@ -88,17 +88,10 @@ async fn oauth2_token(
     principal: wamn_identity_protocol::PrincipalId,
     authority: &HttpConnectionAuthority,
     (auth_type, parameters, material): (&str, &serde_json::Value, Option<&str>),
-    key: &wamn_connection::oauth_token::CacheKey,
+    (connection, generation): (uuid::Uuid, i64),
     rejected: Option<&str>,
     transport: &HttpTransport,
 ) -> Result<String, ConnectionError> {
-    let oauth2_cache = facts.oauth_tokens();
-    if rejected.is_none()
-        && let Some(token) = oauth2_cache.get(key)
-    {
-        return Ok(token);
-    }
-    oauth2_cache.remove(key);
     let envelope = facts
         .oauth_encryption()
         .ok_or(ConnectionError::CredentialUnavailable)?;
@@ -108,8 +101,8 @@ async fn oauth2_token(
             principal,
             project: facts.project(),
             env: facts.env(),
-            connection: key.0,
-            generation: key.1,
+            connection,
+            generation,
             authorization_code: auth_type == "oauth2_authorization_code",
             deadline: transport.deadline(),
             rejected,
