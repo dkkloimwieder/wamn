@@ -149,20 +149,6 @@ impl LocalReleaseFiles<'_> {
             },
         )
     }
-
-    pub fn assemble(
-        &self,
-        request: &PublishReleaseRequest,
-        package: &Path,
-        admission: &ComponentAdmission,
-    ) -> anyhow::Result<PublishedRelease> {
-        assemble_release(
-            request,
-            &[package.to_owned()],
-            std::slice::from_ref(admission),
-            &[],
-        )
-    }
 }
 
 struct TemporaryFile(std::path::PathBuf);

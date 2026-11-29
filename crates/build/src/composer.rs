@@ -22,9 +22,6 @@ use wac_graph::{CompositionGraph, EncodeOptions, NodeId, PackageId};
 use wamn_component_policy::STATEMENTS_INTERFACE;
 use wasmparser::{Parser, Payload};
 
-/// The HTTP entry exported only by the platform route component.
-pub const HTTP_HANDLER: &str = "wasi:http/handler@0.3.0";
-
 /// One registered and instantiated member of the composition.
 #[derive(Debug, Clone, Copy)]
 struct Member {
@@ -228,9 +225,10 @@ mod tests {
 
     use wac_graph::types::{Package, Types};
 
-    use super::{HTTP_HANDLER, compose};
+    use super::compose;
     use wamn_component_policy::validate_app_member;
 
+    const HTTP_HANDLER: &str = "wasi:http/handler@0.3.0";
     const HOST_LOG: &str =
         r#"(import "test:host/log@1.0.0" (instance (export "log" (func (param "x" u32)))))"#;
 

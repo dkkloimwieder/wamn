@@ -6,7 +6,6 @@ use crate::password_login::Renewal;
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
 use wamn_identity_protocol::PrincipalId;
-use wamn_platform_install::identity_role::grant_identity_issuer_surface_sql;
 
 use wamn_test_infrastructure::identity as common;
 
@@ -60,23 +59,19 @@ async fn rotate(client: &mut Client, secret: &str) -> Option<Renewal> {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
     use crate::identity::{issuer::Issuer, org, session_keys};
     use crate::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction};
     use std::io::Write as _;
 
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let db = common::system(&postgres).await;
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let db =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let mut owner = connect(db.as_str(), "wamn_system").await;
     let user = user(&mut owner).await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(grant_identity_issuer_surface_sql()))
-        .execute(&mut wamn_postgres::connect(db.as_str()).await.unwrap())
-        .await
-        .unwrap();
     let mut issuer = connect(db.as_str(), "wamn_identity_issuer").await;
     let org = "demo".parse().unwrap();
     let mut setup = common::transaction(
@@ -287,12 +282,12 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn inactivity_absolute_expiry_and_bounded_cleanup() {
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let db = common::system(&postgres).await;
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let db =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let mut owner = connect(db.as_str(), "wamn_system").await;
     let user = user(&mut owner).await;
     let idle = create(&mut owner, &user).await;
@@ -307,10 +302,6 @@ async fn inactivity_absolute_expiry_and_bounded_cleanup() {
     }
     sqlx::raw_sql("UPDATE identity.password_login SET authenticated_at=authenticated_at-interval '9 hours',expires_at=expires_at-interval '9 hours',renewal_expires_at=renewal_expires_at-interval '9 hours'").execute(&mut owner).await.map(drop).unwrap();
     assert!(rotate(&mut owner, last.secret()).await.is_none());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(grant_identity_issuer_surface_sql()))
-        .execute(&mut wamn_postgres::connect(db.as_str()).await.unwrap())
-        .await
-        .unwrap();
     let mut issuer = connect(db.as_str(), "wamn_identity_issuer").await;
     let mut tx = common::transaction(
         &mut issuer,

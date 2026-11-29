@@ -29,7 +29,7 @@ use wamn_edge_document::edge_bundle::{
 };
 use wamn_package::PackageCoordinate;
 use wamn_release::publish_release::PublishReleaseRequest;
-use wamn_release::release_source::LocalReleaseFiles;
+use wamn_release::release_source::{LocalReleaseFiles, assemble_release};
 
 pub const PACKAGE: &str = "edge_device";
 /// A registered export is keyed by its permission identity.
@@ -108,8 +108,7 @@ fn build_bundle() -> PathBuf {
             .expect("edge_device coordinate"),
         ],
     };
-    let published = release
-        .assemble(&request, &package, &admission)
+    let published = assemble_release(&request, &[package], std::slice::from_ref(&admission), &[])
         .expect("assemble edge_device");
     let manifest = &published.canonical_bytes;
     let permissions = published

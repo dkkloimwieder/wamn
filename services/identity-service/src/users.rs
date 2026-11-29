@@ -389,18 +389,14 @@ mod tests {
     use crate::password::tests::demo_members;
     use wamn_identity::identity::password::issue_invitation;
     use wamn_identity_protocol::PlatformComponent;
-    use wamn_test_infrastructure::containers::start_postgres;
+    use wamn_test_infrastructure::database::system;
 
     #[tokio::test]
-    #[ignore = "requires: docker"]
+    #[ignore = "requires: docker, bin:helm"]
     async fn failed_delivery_consumes_only_the_new_invitation() {
-        let postgres = start_postgres().await.unwrap();
-        let (mut admin, url, members) = demo_members(
-            &postgres,
-            "https://invitation-fixture.invalid",
-            &[("alice", "alice@example.invalid", "Alice")],
-        )
-        .await;
+        let system = system().await.unwrap();
+        let (mut admin, url, members) =
+            demo_members(&system, &[("alice", "alice@example.invalid", "Alice")]).await;
         let principal = members[0];
         let mut issuer = connect_database(url.as_str()).await.unwrap();
         let earlier = issue_invitation(
