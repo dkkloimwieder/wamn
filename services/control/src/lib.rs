@@ -5,7 +5,7 @@ mod connection_health;
 mod connections;
 mod control_route;
 mod control_sql;
-pub mod env_status;
+mod env_status;
 mod execution;
 pub mod first_owner;
 mod host_route;
@@ -13,7 +13,7 @@ mod paging;
 pub mod platform;
 mod platform_event;
 mod project_login;
-pub mod retention;
+mod retention;
 mod writer;
 
 use std::{
@@ -24,20 +24,21 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-pub use host_route::{HostRouteDelivery, HostRouteHandlers};
+use host_route::{HostRouteDelivery, HostRouteHandlers};
 use serde::Deserialize;
 use serde_json::json;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::env::Platform;
 use wamn_identity_client::users::UserClient;
 use wamn_platform_install::database_files::DatabaseFiles;
-pub use writer::Writer;
+use writer::Writer;
 
 const HTTP_PORT: u16 = 8080;
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const REGISTRY_AUTH_FILE: &str = "/credentials/registry/config.json";
 const IDENTITY_CA: &str = "/etc/identity-ca/ca.crt";
-const SETTINGS_FILE: &str = "/etc/wamn/control/settings.json";
+/// Path to the mounted control configuration.
+pub const SETTINGS_FILE: &str = "/etc/wamn/control/settings.json";
 
 /// Public component configuration. Database passwords stay in CNPG Secrets.
 #[derive(Debug, Deserialize)]
@@ -60,16 +61,7 @@ pub struct Configuration {
     pub registry_token_metadata: bool,
     #[serde(default)]
     pub oci_ca_paths: Vec<PathBuf>,
-    pub events: Option<Events>,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
-}
-
-/// The installed event stream policy.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Events {
-    pub stream_replicas: usize,
-    pub dup_window_secs: u64,
 }
 
 impl Configuration {
@@ -137,20 +129,11 @@ impl Configuration {
                 insecure_registry,
                 oci_ca_paths: self.oci_ca_paths.clone(),
             }),
-            select_chart: |path| {
-                Ok(Arc::new(
-                    wamn_platform_install::release_chart::bundle::select(path)?,
-                ))
-            },
             package_artifact_base: Some(package_base),
             identity_issuer: self.identity_issuer.clone(),
             nats_url: self.nats_url.clone(),
             oauth_encryption: self.oauth_encryption.clone(),
             broker: std::sync::Arc::new(wamn_broker::deployment::NatsDeployment),
-            events: self.events.as_ref().map(|events| wamn_broker::EventBroker {
-                stream_replicas: events.stream_replicas,
-                dup_window_secs: events.dup_window_secs,
-            }),
         })
     }
 }

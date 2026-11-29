@@ -11,7 +11,7 @@ use tokio::{
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The client connection that serializes writes through the transaction Pooler.
-pub struct Writer {
+pub(crate) struct Writer {
     database: String,
     connection: Mutex<Option<PgConnection>>,
 }
@@ -24,7 +24,7 @@ impl fmt::Debug for Writer {
 
 impl Writer {
     /// Keep the startup connection and the configuration used to open it.
-    pub fn new(database: String, connection: PgConnection) -> Self {
+    pub(crate) fn new(database: String, connection: PgConnection) -> Self {
         Self {
             database,
             connection: Mutex::new(Some(connection)),
@@ -32,25 +32,24 @@ impl Writer {
     }
 
     pub(crate) async fn lock(&self) -> anyhow::Result<MappedMutexGuard<'_, PgConnection>> {
-        let mut slot = self.connection.lock().await;
-        if let Some(mut connection) = slot.take()
+        let mut guard = self.connection.lock().await;
+        if let Some(mut connection) = guard.take()
             && matches!(
                 timeout(CONNECTION_TIMEOUT, connection.ping()).await,
                 Ok(Ok(()))
             )
         {
-            return Ok(MutexGuard::map(slot, |slot| slot.insert(connection)));
+            return Ok(MutexGuard::map(guard, |stored| stored.insert(connection)));
         }
 
-        // The old client has dropped. Keep the slot locked for one bounded
-        // attempt so another caller cannot open a second writer.
+        // Hold the lock during the reconnect attempt so only one caller can open a writer.
         let connection = timeout(CONNECTION_TIMEOUT, wamn_postgres::connect(&self.database))
             .await
             .map_err(|source| ReconnectError {
                 source: source.into(),
             })?
             .map_err(|source| ReconnectError { source })?;
-        Ok(MutexGuard::map(slot, |slot| slot.insert(connection)))
+        Ok(MutexGuard::map(guard, |stored| stored.insert(connection)))
     }
 }
 

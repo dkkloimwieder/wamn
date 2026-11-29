@@ -29,10 +29,6 @@ pub struct CredentialSecrets {
 }
 
 impl CredentialSecrets {
-    pub fn in_cluster() -> Result<Self, Error> {
-        Ok(Self::new(KubernetesApi::in_cluster()?))
-    }
-
     /// Read and patch credential versions in a namespace selected by the caller.
     pub fn in_namespace(namespace: &str) -> Result<Self, Error> {
         let mut api = KubernetesApi::in_cluster()?;

@@ -1,17 +1,18 @@
 //! Native control and its private operation worker.
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::Path;
+
+use wamn_control::{Configuration, SETTINGS_FILE};
 
 use wamn_platform_install::{
     env_install::{self, EnvSqlStep},
+    org_install::SQL_CONFIG_PATH,
     provision_org::{self, OrgActivity},
 };
 
 #[derive(Parser)]
 struct Cli {
-    #[arg(long)]
-    settings: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -24,15 +25,11 @@ enum Command {
     /// Install or upgrade the in-cluster system database.
     ProvisionSystem {
         #[arg(long)]
-        database: PathBuf,
-        #[arg(long)]
         platform_domain: wamn_registry::platform_domain::PlatformDomain,
     },
     #[command(hide = true)]
     ProvisionOrg {
         org: wamn_registry::OrgId,
-        #[arg(long)]
-        database: PathBuf,
     },
     #[command(hide = true)]
     ProvisionEnv(ProvisionEnv),
@@ -41,14 +38,10 @@ enum Command {
     #[command(hide = true)]
     ActivateOrg {
         org: wamn_registry::OrgId,
-        #[arg(long)]
-        database: PathBuf,
     },
     #[command(hide = true)]
     DeactivateOrg {
         org: wamn_registry::OrgId,
-        #[arg(long)]
-        database: PathBuf,
     },
     #[command(hide = true)]
     InviteOrgOwner {
@@ -64,15 +57,13 @@ struct ProvisionEnv {
     env: wamn_registry::EnvName,
     #[arg(long)]
     prod: bool,
-    #[arg(long)]
-    database: PathBuf,
 }
 
 impl ProvisionEnv {
-    async fn run(&self, step: EnvSqlStep) -> anyhow::Result<()> {
+    async fn run(&self, database_path: &Path, step: EnvSqlStep) -> anyhow::Result<()> {
         let default_cpu_millicores =
-            env_install::read_env_default_cpu_millicores(&self.database).await?;
-        let database = wamn_postgres::read_connection_config(&self.database)
+            env_install::read_env_default_cpu_millicores(database_path).await?;
+        let database = wamn_postgres::read_connection_config(database_path)
             .await?
             .to_json()?;
         env_install::provision_in_cluster(
@@ -98,15 +89,9 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .log_internal_errors(false)
         .init();
-    let cli = Cli::parse();
-    let configuration = || {
-        wamn_control::Configuration::read(
-            cli.settings
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("--settings is required"))?,
-        )
-    };
-    match cli.command {
+    let configuration = || Configuration::read(Path::new(SETTINGS_FILE));
+    let database_path = Path::new(SQL_CONFIG_PATH);
+    match Cli::parse().command {
         Command::Platform => wamn_control::serve(configuration()?).await,
         Command::Worker => {
             let config = configuration()?;
@@ -117,34 +102,33 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::ProvisionSystem {
-            database,
-            platform_domain,
-        } => {
+        Command::ProvisionSystem { platform_domain } => {
             let request = wamn_platform_install::provision_system::ProvisionSystemRequest {
-                database: wamn_postgres::read_connection_config(&database).await?,
+                database: wamn_postgres::read_connection_config(database_path).await?,
                 platform_domain,
             };
             wamn_platform_install::provision_system::provision_system(&request).await
         }
-        Command::ProvisionOrg { org, database } => {
-            let database = wamn_postgres::read_connection_config(&database)
+        Command::ProvisionOrg { org } => {
+            let database = wamn_postgres::read_connection_config(database_path)
                 .await?
                 .to_json()?;
             let setup = wamn_kubernetes_client::client::KubernetesApi::in_cluster()
                 .map_err(anyhow::Error::from);
             wamn_platform_install::provision_org::provision_org(&database, &org, setup).await
         }
-        Command::ProvisionEnv(args) => args.run(EnvSqlStep::Record).await,
-        Command::ProvisionEnvWorker(args) => args.run(EnvSqlStep::PublishWorker).await,
-        Command::ActivateOrg { org, database } => {
-            let database = wamn_postgres::read_connection_config(&database)
+        Command::ProvisionEnv(args) => args.run(database_path, EnvSqlStep::Record).await,
+        Command::ProvisionEnvWorker(args) => {
+            args.run(database_path, EnvSqlStep::PublishWorker).await
+        }
+        Command::ActivateOrg { org } => {
+            let database = wamn_postgres::read_connection_config(database_path)
                 .await?
                 .to_json()?;
             provision_org::set_activity(&database, &org, OrgActivity::Active).await
         }
-        Command::DeactivateOrg { org, database } => {
-            let database = wamn_postgres::read_connection_config(&database)
+        Command::DeactivateOrg { org } => {
+            let database = wamn_postgres::read_connection_config(database_path)
                 .await?
                 .to_json()?;
             provision_org::set_activity(&database, &org, OrgActivity::Inactive).await

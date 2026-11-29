@@ -2,10 +2,7 @@
 
 use uuid::Uuid;
 use wamn_connection::administration::ConnectionError;
-use wamn_kubernetes_client::{
-    ErrorType,
-    kubernetes::{CredentialSecret, CredentialSecrets},
-};
+use wamn_kubernetes_client::kubernetes::{CredentialSecret, CredentialSecrets};
 
 use super::administration::store_error;
 
@@ -25,38 +22,23 @@ pub(crate) trait WriteCredentials: Send + Sync {
 }
 
 /// Read, save, and retire control-plane credential versions.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct KubernetesStore<'a> {
-    namespace: Option<&'a str>,
+    namespace: &'a str,
 }
 
 impl<'a> KubernetesStore<'a> {
     /// Use a namespace already resolved from the project environment.
     pub(crate) fn in_namespace(namespace: &'a str) -> Self {
-        Self {
-            namespace: Some(namespace),
-        }
+        Self { namespace }
     }
 
     fn credentials(&self) -> Result<CredentialSecrets, wamn_kubernetes_client::Error> {
-        match self.namespace {
-            Some(namespace) => CredentialSecrets::in_namespace(namespace),
-            None => CredentialSecrets::in_cluster(),
-        }
+        CredentialSecrets::in_namespace(self.namespace)
     }
 
     pub(crate) async fn read(&self, reference: &str, version: &str) -> anyhow::Result<Vec<u8>> {
-        let store = self.credentials().map_err(|error| {
-            let local = error.type_ == Some(ErrorType::NoCluster);
-            let error = anyhow::Error::new(error);
-            if local {
-                let reason = "no credential store in local mode";
-                tracing::warn!("{reason}");
-                error.context(reason)
-            } else {
-                error
-            }
-        })?;
+        let store = self.credentials()?;
         Ok(store.get(reference, version).await?)
     }
 }
