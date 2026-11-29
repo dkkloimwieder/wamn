@@ -111,11 +111,11 @@ impl Envelope {
         }
     }
 
-    /// Encrypt one row under a fresh random AES-256 data key.
-    pub async fn encrypt(&self, plaintext: &[u8]) -> Result<Encrypted, Error> {
+    /// Encrypt one row under a fresh random AES-256 data key and bind it to the context.
+    pub async fn encrypt(&self, plaintext: &[u8], context: &[u8]) -> Result<Encrypted, Error> {
         let mut key = Zeroizing::new([0; 32]);
         random(key.as_mut())?;
-        let (nonce, ciphertext) = seal(&key, plaintext)?;
+        let (nonce, ciphertext) = seal(&key, plaintext, context)?;
         let (key_id, wrapped_key) = self.key.wrap(&key).await?;
         Ok(Encrypted {
             ciphertext,
@@ -125,8 +125,8 @@ impl Envelope {
         })
     }
 
-    /// Decrypt a row, with at most 1024 unwrapped data keys in this host.
-    pub async fn decrypt(&self, row: &Encrypted) -> Result<Plaintext, Error> {
+    /// Decrypt a row with its original context. Cache at most 1024 unwrapped data keys.
+    pub async fn decrypt(&self, row: &Encrypted, context: &[u8]) -> Result<Plaintext, Error> {
         let cached = {
             let mut cache = self.cache.lock().await;
             cache
@@ -144,7 +144,7 @@ impl Envelope {
                 key,
             }
         };
-        let plaintext = unseal(&key.key, &row.nonce, &row.ciphertext);
+        let plaintext = unseal(&key.key, &row.nonce, &row.ciphertext, context);
         let mut cache = self.cache.lock().await;
         cache.retain(|entry| entry.id != key.id || entry.wrapped != key.wrapped);
         if cache.len() == CACHE_ENTRIES {
@@ -165,31 +165,32 @@ fn cipher(key: &[u8; 32]) -> Result<aead::LessSafeKey, Error> {
         .map(aead::LessSafeKey::new)
         .map_err(|_| Error::new("cipher", "invalid AES key"))
 }
-/// Encrypt bytes with an AES-256 data key and a fresh nonce.
-pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+/// Encrypt bytes with an AES-256 data key, a fresh nonce, and an authenticated context.
+pub fn seal(key: &[u8; 32], plaintext: &[u8], context: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let mut nonce = [0; NONCE_BYTES];
     random(&mut nonce)?;
     let mut bytes = Zeroizing::new(plaintext.to_vec());
     cipher(key)?
         .seal_in_place_append_tag(
             aead::Nonce::assume_unique_for_key(nonce),
-            aead::Aad::empty(),
+            aead::Aad::from(context),
             &mut *bytes,
         )
         .map_err(|_| Error::new("encrypt", "AES encryption refused"))?;
     Ok((nonce.to_vec(), std::mem::take(&mut *bytes)))
 }
-/// Authenticate and decrypt bytes with an AES-256 data key.
+/// Authenticate and decrypt bytes with an AES-256 data key and the original context.
 pub fn unseal(
     key: &[u8; 32],
     nonce: &[u8],
     ciphertext: &[u8],
+    context: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     let nonce = aead::Nonce::try_assume_unique_for_key(nonce)
         .map_err(|_| Error::new("decrypt", "invalid nonce"))?;
     let mut bytes = Zeroizing::new(ciphertext.to_vec());
     let length = cipher(key)?
-        .open_in_place(nonce, aead::Aad::empty(), &mut bytes)
+        .open_in_place(nonce, aead::Aad::from(context), &mut bytes)
         .map_err(|_| Error::new("decrypt", "AES authentication refused"))?
         .len();
     bytes.truncate(length);

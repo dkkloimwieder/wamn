@@ -1,4 +1,5 @@
 //! Local file and Cloud KMS keys for envelope encryption.
+//! Local wrapping authenticates the fixed JSON context `["data-key-wrap"]`.
 
 use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 
@@ -8,6 +9,8 @@ use wamn_envelope::encryption::{Configuration, Envelope, Error, Key, NONCE_BYTES
 use wamn_gcp_metadata::Metadata;
 use wamn_http_client::HttpClient;
 use zeroize::Zeroizing;
+
+const DATA_KEY_WRAP_CONTEXT: &[u8] = br#"["data-key-wrap"]"#;
 
 struct FileKey {
     key: Zeroizing<[u8; 32]>,
@@ -73,7 +76,7 @@ impl Key for Backend {
     async fn wrap(&self, key: &[u8; 32]) -> Result<(String, Vec<u8>), Error> {
         match self {
             Self::File(file) => {
-                let (nonce, ciphertext) = seal(&file.key, key)?;
+                let (nonce, ciphertext) = seal(&file.key, key, DATA_KEY_WRAP_CONTEXT)?;
                 Ok((file.id.clone(), [nonce, ciphertext].concat()))
             }
             Self::Kms(kms) => {
@@ -90,7 +93,7 @@ impl Key for Backend {
                     return Err(Error::new("unwrap", "envelope key does not match"));
                 }
                 let (nonce, ciphertext) = wrapped.split_at(NONCE_BYTES);
-                unseal(&file.key, nonce, ciphertext)?
+                unseal(&file.key, nonce, ciphertext, DATA_KEY_WRAP_CONTEXT)?
             }
             Self::Kms(kms) => {
                 if !valid_version(&kms.name, id) {

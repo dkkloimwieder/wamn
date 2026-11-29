@@ -1,4 +1,4 @@
-//! Envelope-encrypted NKey seeds and the environment account's claim revision.
+//! Row-bound encrypted NKey seeds and the environment account's claim revision.
 //! The account's session lock spans SQL changes and resolver publication.
 
 use std::collections::BTreeMap;
@@ -114,11 +114,12 @@ pub(super) async fn platform_key(
     key_type: KeyPairType,
 ) -> Result<Key, Error> {
     let scope = Scope::default();
+    let context = nats_key_context(issuer, key_name, scope);
     if let Some(row) = read(client, issuer, key_name, scope).await? {
-        return open(envelope, row).await;
+        return open(envelope, row, &context).await;
     }
     let pair = KeyPair::new(key_type);
-    let packed = seal(envelope, &pair).await?;
+    let packed = seal(envelope, &pair, &context).await?;
     let mut tx = client.begin().await.map_err(database_error)?;
     bind_actor(&mut tx).await?;
     let issued_at = sqlx::query_scalar(
@@ -141,7 +142,7 @@ pub(super) async fn platform_key(
     let row = read(client, issuer, key_name, scope)
         .await?
         .ok_or_else(|| database_error(sqlx::Error::RowNotFound))?;
-    open(envelope, row).await
+    open(envelope, row, &context).await
 }
 
 const ENV_LIMITS: &str = "nats_connections AS connections, nats_consumers AS consumers,
@@ -284,17 +285,18 @@ pub(super) async fn ensure_env(
         }
     } else {
         let pair = KeyPair::new_account();
-        let packed = seal(envelope, &pair).await?;
+        let packed = seal(envelope, &pair, &nats_key_context(issuer, "env", scope)).await?;
         PreparedEnv::New {
             subject: pair.public_key(),
             packed,
         }
     };
+    let signer_context = nats_key_context(issuer, "env-signing", scope);
     let (signer, new_signer) = if let Some(row) = stored_signer {
-        (open(envelope, row).await?.pair, None)
+        (open(envelope, row, &signer_context).await?.pair, None)
     } else {
         let pair = KeyPair::new_account();
-        let packed = seal(envelope, &pair).await?;
+        let packed = seal(envelope, &pair, &signer_context).await?;
         (pair, Some(packed))
     };
 
@@ -584,6 +586,10 @@ pub(super) async fn env_signer(
     let Some((subject, issued_at, seed, public)) = row else {
         return Ok(None);
     };
+    let scope = Scope {
+        org: Some(org.as_str()),
+        env: Some(env.as_str()),
+    };
     let signer = open(
         envelope,
         StoredKey {
@@ -591,6 +597,7 @@ pub(super) async fn env_signer(
             public,
             issued_at,
         },
+        &nats_key_context(issuer, "env-signing", scope),
     )
     .await?
     .pair;
@@ -626,23 +633,28 @@ async fn read(
     }))
 }
 
-async fn seal(envelope: &Envelope, pair: &KeyPair) -> Result<Vec<u8>, Error> {
+fn nats_key_context(issuer: &str, key_type: &str, scope: Scope<'_>) -> Vec<u8> {
+    serde_json::to_vec(&("nats-key", issuer, key_type, scope.org, scope.env))
+        .expect("serialize NATS key context")
+}
+
+async fn seal(envelope: &Envelope, pair: &KeyPair, context: &[u8]) -> Result<Vec<u8>, Error> {
     let seed = Zeroizing::new(
         pair.seed()
             .map_err(|source| Error::new("encode NATS seed", source))?,
     );
     let encrypted = envelope
-        .encrypt(seed.as_bytes())
+        .encrypt(seed.as_bytes(), context)
         .await
         .map_err(|source| Error::new("encrypt NATS seed", source))?;
     serde_json::to_vec(&encrypted).map_err(|source| Error::new("encode NATS seed envelope", source))
 }
 
-async fn open(envelope: &Envelope, row: StoredKey) -> Result<Key, Error> {
+async fn open(envelope: &Envelope, row: StoredKey, context: &[u8]) -> Result<Key, Error> {
     let encrypted: Encrypted = serde_json::from_slice(&row.seed)
         .map_err(|source| Error::new("decode NATS seed envelope", source))?;
     let plaintext = envelope
-        .decrypt(&encrypted)
+        .decrypt(&encrypted, context)
         .await
         .map_err(|source| Error::new("decrypt NATS seed", source))?;
     let seed = std::str::from_utf8(plaintext.expose())

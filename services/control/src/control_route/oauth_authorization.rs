@@ -17,7 +17,7 @@ use crate::connections::{
 };
 use wamn_connection::project_connections::{
     ConnectionEvent, EventOutcome, EventType, OAUTH_LEASE_POLL_INTERVAL, OAuthLease,
-    lock_active_generation,
+    lock_active_generation, oauth_token_context,
 };
 use wamn_envelope::encryption::{Encrypted, Envelope};
 use wamn_http::{oauth, transport::HttpTransport};
@@ -162,7 +162,7 @@ impl Authorization {
         .map_err(|error| failed("invalid authorization parameters", error))?;
         let verifier = Zeroizing::new(verifier);
         let encrypted = envelope
-            .encrypt(verifier.as_bytes())
+            .encrypt(verifier.as_bytes(), &store::verifier_context(&state))
             .await
             .map_err(|error| failed("authorization state encryption failed", error))?;
         Ok(PreparedAuthorization {
@@ -228,7 +228,7 @@ impl Authorization {
         let result = async {
             let token = timeout_at(
                 lease.work_deadline(),
-                self.exchange(envelope, namespace, &code, &context, &authorization),
+                self.exchange(envelope, namespace, &code, &context, &authorization, state),
             )
             .await
             .map_err(|error| failed("authorization exchange timed out", error))??;
@@ -248,9 +248,10 @@ impl Authorization {
         code: &str,
         context: &Value,
         authorization: &store::LockedAuthorization,
+        state: &str,
     ) -> Result<CallbackToken, Error> {
         let verifier = envelope
-            .decrypt(&authorization.verifier)
+            .decrypt(&authorization.verifier, &store::verifier_context(state))
             .await
             .map_err(|error| failed("authorization state decryption failed", error))?;
         let verifier = std::str::from_utf8(verifier.expose())
@@ -274,7 +275,7 @@ impl Authorization {
                 .map_err(|error| failed("token encoding failed", error))?,
         );
         let encrypted = envelope
-            .encrypt(&plaintext)
+            .encrypt(&plaintext, &oauth_token_context(authorization.connection))
             .await
             .map_err(|error| failed("token encryption failed", error))?;
 

@@ -1,6 +1,8 @@
 use super::*;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+const ROW_CONTEXT: &[u8] = br#"["test-token","first"]"#;
+
 fn local(bytes: &[u8], mode: u32) -> Result<Envelope, Error> {
     use std::io::Write as _;
     let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -15,11 +17,11 @@ fn local(bytes: &[u8], mode: u32) -> Result<Envelope, Error> {
 async fn file_round_trip_uses_fresh_data_keys_and_redacts_plaintext() {
     let envelope = local(&[7; 32], 0o600).unwrap();
     let row = envelope
-        .encrypt(b"private-token-and-verifier")
+        .encrypt(b"private-token-and-verifier", ROW_CONTEXT)
         .await
         .unwrap();
     let second = envelope
-        .encrypt(b"private-token-and-verifier")
+        .encrypt(b"private-token-and-verifier", ROW_CONTEXT)
         .await
         .unwrap();
     assert_ne!(row.wrapped_key, second.wrapped_key);
@@ -28,7 +30,7 @@ async fn file_round_trip_uses_fresh_data_keys_and_redacts_plaintext() {
         row.key_id,
         format!("file:{}", &hex::encode(Sha256::digest([7; 32]))[..16])
     );
-    let plaintext = envelope.decrypt(&row).await.unwrap();
+    let plaintext = envelope.decrypt(&row, ROW_CONTEXT).await.unwrap();
     assert_eq!(plaintext.expose(), b"private-token-and-verifier");
     for debug in [
         format!("{envelope:?}"),
@@ -62,13 +64,23 @@ fn key_file_requires_exact_length_and_private_permissions() {
 async fn wrong_envelope_key_and_tampered_columns_refuse() {
     let envelope = local(&[7; 32], 0o600).unwrap();
     let other = from_secret(&[8; 32]).unwrap();
-    let row = envelope.encrypt(b"private-token").await.unwrap();
+    let row = envelope
+        .encrypt(b"private-token", ROW_CONTEXT)
+        .await
+        .unwrap();
     let same = from_secret(&[7; 32]).unwrap();
-    assert_eq!(same.decrypt(&row).await.unwrap().expose(), b"private-token");
-    assert!(other.decrypt(&row).await.is_err());
+    assert_eq!(
+        same.decrypt(&row, ROW_CONTEXT).await.unwrap().expose(),
+        b"private-token"
+    );
+    assert!(other.decrypt(&row, ROW_CONTEXT).await.is_err());
     let mut relabeled = row.clone();
-    relabeled.key_id = other.encrypt(b"private-token").await.unwrap().key_id;
-    assert!(other.decrypt(&relabeled).await.is_err());
+    relabeled.key_id = other
+        .encrypt(b"private-token", ROW_CONTEXT)
+        .await
+        .unwrap()
+        .key_id;
+    assert!(other.decrypt(&relabeled, ROW_CONTEXT).await.is_err());
     for column in ["ciphertext", "nonce", "wrapped_key", "key_id"] {
         let mut tampered = row.clone();
         match column {
@@ -77,12 +89,12 @@ async fn wrong_envelope_key_and_tampered_columns_refuse() {
             "wrapped_key" => tampered.wrapped_key[20] ^= 1,
             _ => tampered.key_id.push('0'),
         }
-        let error = envelope.decrypt(&tampered).await.unwrap_err();
+        let error = envelope.decrypt(&tampered, ROW_CONTEXT).await.unwrap_err();
         assert!(!format!("{error:?} {error}").contains("private-token"));
     }
     let mut short_nonce = row;
     short_nonce.nonce.pop();
-    assert!(envelope.decrypt(&short_nonce).await.is_err());
+    assert!(envelope.decrypt(&short_nonce, ROW_CONTEXT).await.is_err());
 }
 
 #[tokio::test]

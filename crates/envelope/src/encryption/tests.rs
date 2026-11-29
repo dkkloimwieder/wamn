@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use tokio::sync::{Semaphore, mpsc};
 
+const ROW_CONTEXT: &[u8] = br#"["test-token","first"]"#;
+
 struct TestKey {
     unwraps: Arc<AtomicUsize>,
     pending: Option<(mpsc::Sender<()>, Arc<Semaphore>)>,
@@ -31,6 +33,23 @@ impl Key for TestKey {
 }
 
 #[tokio::test]
+async fn decrypt_rejects_another_row_context() {
+    let envelope = Envelope::new(Box::new(TestKey {
+        unwraps: Arc::new(AtomicUsize::new(0)),
+        pending: None,
+    }));
+    let row = envelope.encrypt(b"token", ROW_CONTEXT).await.unwrap();
+    let plaintext = envelope.decrypt(&row, ROW_CONTEXT).await.unwrap();
+    assert_eq!(plaintext.expose(), b"token");
+    assert!(
+        envelope
+            .decrypt(&row, br#"["test-token","second"]"#)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn data_key_cache_reuses_unwraps_and_evicts_the_least_recently_used() {
     let unwraps = Arc::new(AtomicUsize::new(0));
     let envelope = Envelope::new(Box::new(TestKey {
@@ -39,19 +58,19 @@ async fn data_key_cache_reuses_unwraps_and_evicts_the_least_recently_used() {
     }));
     let mut rows = Vec::new();
     for _ in 0..CACHE_ENTRIES {
-        let row = envelope.encrypt(b"token").await.unwrap();
-        envelope.decrypt(&row).await.unwrap();
+        let row = envelope.encrypt(b"token", ROW_CONTEXT).await.unwrap();
+        envelope.decrypt(&row, ROW_CONTEXT).await.unwrap();
         rows.push(row);
     }
     assert_eq!(unwraps.load(Ordering::Relaxed), CACHE_ENTRIES);
-    envelope.decrypt(&rows[0]).await.unwrap();
+    envelope.decrypt(&rows[0], ROW_CONTEXT).await.unwrap();
     assert_eq!(unwraps.load(Ordering::Relaxed), CACHE_ENTRIES);
-    let extra = envelope.encrypt(b"token").await.unwrap();
-    envelope.decrypt(&extra).await.unwrap();
+    let extra = envelope.encrypt(b"token", ROW_CONTEXT).await.unwrap();
+    envelope.decrypt(&extra, ROW_CONTEXT).await.unwrap();
     assert_eq!(envelope.cache.lock().await.len(), CACHE_ENTRIES);
-    envelope.decrypt(&rows[0]).await.unwrap();
+    envelope.decrypt(&rows[0], ROW_CONTEXT).await.unwrap();
     assert_eq!(unwraps.load(Ordering::Relaxed), CACHE_ENTRIES + 1);
-    envelope.decrypt(&rows[1]).await.unwrap();
+    envelope.decrypt(&rows[1], ROW_CONTEXT).await.unwrap();
     assert_eq!(unwraps.load(Ordering::Relaxed), CACHE_ENTRIES + 2);
 }
 
@@ -59,7 +78,7 @@ async fn data_key_cache_reuses_unwraps_and_evicts_the_least_recently_used() {
 async fn slow_unwrap_allows_cached_decrypt_and_keeps_cache_bounded() {
     let key_id = "fixture-key".to_owned();
     let data_key = [9; 32];
-    let (nonce, ciphertext) = seal(&data_key, b"private-token").unwrap();
+    let (nonce, ciphertext) = seal(&data_key, b"private-token", ROW_CONTEXT).unwrap();
     let cached_row = Encrypted {
         nonce: nonce.clone(),
         ciphertext: ciphertext.clone(),
@@ -91,21 +110,24 @@ async fn slow_unwrap_allows_cached_decrypt_and_keeps_cache_bounded() {
     let first = {
         let envelope = Arc::clone(&envelope);
         let row = slow_row.clone();
-        tokio::spawn(async move { envelope.decrypt(&row).await })
+        tokio::spawn(async move { envelope.decrypt(&row, ROW_CONTEXT).await })
     };
     tokio::time::timeout(Duration::from_secs(5), pending.recv())
         .await
         .unwrap()
         .unwrap();
-    let plaintext = tokio::time::timeout(Duration::from_secs(5), envelope.decrypt(&cached_row))
-        .await
-        .expect("a stalled unwrap must not block a cached decrypt")
-        .unwrap();
+    let plaintext = tokio::time::timeout(
+        Duration::from_secs(5),
+        envelope.decrypt(&cached_row, ROW_CONTEXT),
+    )
+    .await
+    .expect("a stalled unwrap must not block a cached decrypt")
+    .unwrap();
     assert_eq!(plaintext.expose(), b"private-token");
     let second = {
         let envelope = Arc::clone(&envelope);
         let row = slow_row.clone();
-        tokio::spawn(async move { envelope.decrypt(&row).await })
+        tokio::spawn(async move { envelope.decrypt(&row, ROW_CONTEXT).await })
     };
     tokio::time::timeout(Duration::from_secs(5), pending.recv())
         .await

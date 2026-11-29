@@ -220,7 +220,8 @@ The `scope_separator` accepts a space or comma and defaults to a space.
 The token form carries `grant_type=client_credentials`, the RFC 7523 `client_assertion_type`, and `client_assertion`.
 Malformed keys or keys that do not match the algorithm return `credential-unavailable` before dispatch.
 Connection health uses the same assertion request and token response rules.
-Both client credentials types use the shared encrypted token row and locked refresh path described in [execution](execution.md#connection-memory).
+Both client credentials types share an encrypted token row with the JSON context `["oauth-token", connection id]`.
+The [execution contract](execution.md#connection-memory) describes the locked refresh path.
 
 The host injects `Authorization: Bearer` into the API request.
 For every authentication type, an API 401 or 403 causes the host to reload the connection fact and refresh the credential.
@@ -330,6 +331,8 @@ The platform runs one NATS server in operator mode. TLS protects the connection,
 Identity signs account and user JWTs. NATS stores account JWTs in its full resolver.
 The `purpose` field of a `POST /nats/users` request selects the NATS permissions for the user.
 The system database records the signing key type in `identity.nats_key.key_type`.
+Identity encrypts each seed with the JSON context `["nats-key", issuer, key type, org, env]`.
+An absent org or env uses JSON null.
 The `PLATFORM` account contains a user for the runtime operator and a separate scheduler user for each host pod.
 The scheduler user subscribes to `runtime.host.<pod-name>.>` and publishes its ready marker and heartbeat.
 It can publish and subscribe under its own key-based inbox prefix. It publishes operator replies to `_INBOX_wasmcloud-operator.>`.

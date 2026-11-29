@@ -90,18 +90,24 @@ async fn insert_session_key(
         IdentityError::new(IdentityErrorType::Entropy, "generate session signing key")
     })?;
     let pair = Ed25519KeyPair::from_pkcs8(document.as_ref()).map_err(|_| corrupt_key())?;
-    let encrypted = envelope.encrypt(document.as_ref()).await?;
+    let public_key = pair.public_key().as_ref();
+    let context = session_key_context(issuer, public_key);
+    let encrypted = envelope.encrypt(document.as_ref(), &context).await?;
     let packed = serde_json::to_vec(&encrypted).map_err(|_| corrupt_key())?;
     sqlx::query_scalar(
         "INSERT INTO identity.session_key (issuer, public_key, private_key_envelope) \
          VALUES ($1, $2, $3) RETURNING kid::text",
     )
     .bind(issuer)
-    .bind(pair.public_key().as_ref())
+    .bind(public_key)
     .bind(packed)
     .fetch_one(&mut **transaction)
     .await
     .map_err(key_database_error)
+}
+
+fn session_key_context(issuer: &str, public_key: &[u8]) -> Vec<u8> {
+    serde_json::to_vec(&("session-key", issuer, public_key)).expect("serialize session key context")
 }
 
 async fn activate_session_key_if_current(
@@ -306,7 +312,7 @@ pub(super) async fn sign_message<T>(
         .ok_or_else(|| invalid("issuer has no active session signing key"))?;
     let token = {
         let row = sqlx::query(
-            "SELECT private_key_envelope FROM identity.session_key \
+            "SELECT private_key_envelope, public_key FROM identity.session_key \
              WHERE issuer = $1 AND kid::text = $2 AND signing_cutoff IS NULL",
         )
         .bind(issuer)
@@ -317,7 +323,8 @@ pub(super) async fn sign_message<T>(
         let packed: Option<&[u8]> = row.get(0);
         let encrypted: Encrypted =
             serde_json::from_slice(packed.ok_or_else(corrupt_key)?).map_err(|_| corrupt_key())?;
-        let document = envelope.decrypt(&encrypted).await?;
+        let context = session_key_context(issuer, row.get(1));
+        let document = envelope.decrypt(&encrypted, &context).await?;
         let key = jsonwebtoken::EncodingKey::from_ed_der(document.expose());
         message(&kid, &key)?
     };

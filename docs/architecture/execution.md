@@ -794,8 +794,11 @@ OAuth storage uses `platform.oauth_token` and `platform.oauth_authorization` in 
 The callback attributes its event and token write to the principal that created the authorization state.
 Only the host connection role and the control role receive table grants.
 Each row uses a fresh AES-256 data key and AES-256-GCM encryption.
+The encryption authenticates a JSON array as its context. Decryption requires the same context.
+The token uses `["oauth-token", connection id]`. The verifier uses `["oauth-verifier", state]`.
 An envelope key protects that data key.
 `wamn-key` wraps data keys through regional Cloud KMS or with a key from a local file. [Key providers](../../crates/key/src/lib.rs)
+Local wrapping authenticates the fixed JSON context `["data-key-wrap"]`.
 The host reads its provider from the `oauth_encryption` field in its settings file.
 Use `gcp` for Cloud KMS or `local` for a key file.
 The [environment chart](../../deploy/charts/env/templates/host.yaml) writes that field to the host settings file.
@@ -1092,6 +1095,8 @@ Previously cached keys can still authenticate for their remaining 300-second fre
 Private signing keys are encrypted by `wamn-envelope` with the same provider and wrapping key as OAuth tokens.
 The identity settings file selects the provider. The local provider reads its wrapping key from `/etc/wamn/oauth/key`.
 `identity.session_key.private_key_envelope` stores the packed JSON envelope as bytes: ciphertext, nonce, wrapped key and key id.
+The encryption uses the JSON context `["session-key", issuer, public key]`, with the public key as an array of byte values.
+PostgreSQL assigns the key ID after encryption.
 Retirement erases that whole column. Identity decrypts the active key under the existing shared issuer lock for each signature.
 The public endpoint exposes only public key material.
 The identity service runs signing key rotation on a persisted schedule.

@@ -17,6 +17,11 @@ const LEASE_DURATION: Duration = MAX_HOST_CALL_DURATION.saturating_add(LEASE_MAR
 /// Time between reads when another process holds an OAuth lease.
 pub const OAUTH_LEASE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Build the encryption context for the connection's OAuth token row.
+pub fn oauth_token_context(connection: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&("oauth-token", connection)).expect("serialize OAuth token context")
+}
+
 /// A committed claim, identified by its exact expiration in PostgreSQL.
 #[derive(Debug)]
 pub struct OAuthLease {
@@ -187,7 +192,9 @@ pub(super) async fn get_token(
         let reusable = stored.reusable(refreshed);
         let old = timeout_at(deadline, async {
             match stored.encrypted {
-                Some(encrypted) => decrypt(envelope, &encrypted).await.map(Some),
+                Some(encrypted) => decrypt(envelope, &encrypted, request.connection)
+                    .await
+                    .map(Some),
                 None => Ok(None),
             }
         })
@@ -282,7 +289,7 @@ async fn refresh(
     let result: anyhow::Result<Option<Available>> = async {
         let (encrypted, access, seconds, fetched_at) =
             timeout_at(request.deadline.min(lease.work_deadline()), async {
-                fetch_and_encrypt(envelope, old?, fetch).await
+                fetch_and_encrypt(envelope, old?, fetch, lease.connection).await
             })
             .await
             .context("OAuth refresh timed out")??;
@@ -428,8 +435,14 @@ async fn read_token(
     .await
 }
 
-async fn decrypt(envelope: &Envelope, encrypted: &Encrypted) -> anyhow::Result<Token> {
-    let plaintext = envelope.decrypt(encrypted).await?;
+async fn decrypt(
+    envelope: &Envelope,
+    encrypted: &Encrypted,
+    connection: Uuid,
+) -> anyhow::Result<Token> {
+    let plaintext = envelope
+        .decrypt(encrypted, &oauth_token_context(connection))
+        .await?;
     serde_json::from_slice(plaintext.expose()).context("decode OAuth token")
 }
 
@@ -437,6 +450,7 @@ async fn fetch_and_encrypt(
     envelope: &Envelope,
     old: Option<Token>,
     fetch: Fetch<'_>,
+    connection: Uuid,
 ) -> anyhow::Result<(Encrypted, String, f64, Instant)> {
     let previous_refresh = old.as_ref().and_then(|token| token.refresh_token.clone());
     let fetched_at = Instant::now();
@@ -448,7 +462,10 @@ async fn fetch_and_encrypt(
         fetched.token.refresh_token = previous_refresh;
     }
     let encrypted = envelope
-        .encrypt(&serde_json::to_vec(&fetched.token)?)
+        .encrypt(
+            &serde_json::to_vec(&fetched.token)?,
+            &oauth_token_context(connection),
+        )
         .await
         .context("OAuth encryption unavailable")?;
     let access = fetched

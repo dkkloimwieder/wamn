@@ -23,7 +23,9 @@ use wamn_postgres::{ConnectionGuard, ExecutorOpenError, WamnPostgres, open_execu
 use self::store::ConnectionStore;
 
 pub use event::{ConnectionEvent, EventOutcome, EventType};
-pub use oauth::{OAUTH_LEASE_POLL_INTERVAL, OAuthLease, lock_active_generation};
+pub use oauth::{
+    OAUTH_LEASE_POLL_INTERVAL, OAuthLease, lock_active_generation, oauth_token_context,
+};
 
 struct ProjectDatabase<'a> {
     pools: &'a WamnPostgres,

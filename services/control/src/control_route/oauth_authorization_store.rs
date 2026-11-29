@@ -6,6 +6,11 @@ use uuid::Uuid;
 use wamn_envelope::encryption::Encrypted;
 use wamn_identity_protocol::PrincipalId;
 
+/// Build the encryption context for the pending authorization's PKCE verifier.
+pub(super) fn verifier_context(state: &str) -> Vec<u8> {
+    serde_json::to_vec(&("oauth-verifier", state)).expect("serialize OAuth verifier context")
+}
+
 pub(super) async fn find(
     database: &mut PgConnection,
     state: &str,
