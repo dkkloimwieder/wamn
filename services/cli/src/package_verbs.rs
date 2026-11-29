@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 use clap::{Args, Parser};
 use std::path::PathBuf;
-use wamn_component_admission::ReleaseComponentAdmission;
+use wamn_component_admission::EngineComponentAdmission;
 use wamn_oci::package_artifact::OCI_CA_PATHS_ENV;
 use wamn_oci::package_artifact::PackageRegistry;
 use wamn_registry::{org_artifact_bases, registry_is_loopback};
@@ -88,7 +88,7 @@ pub(crate) fn package_registry() -> anyhow::Result<(PackageRegistry, String)> {
 }
 
 pub(crate) fn package_publisher() -> RegistryPackagePublisher<'static> {
-    RegistryPackagePublisher::new(&ReleaseComponentAdmission, &StockComponentPublisher)
+    RegistryPackagePublisher::new(&EngineComponentAdmission, &StockComponentPublisher)
 }
 
 struct StockComponentPublisher;

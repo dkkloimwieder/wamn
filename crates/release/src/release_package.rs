@@ -23,7 +23,7 @@ use crate::package_artifact::{
     ComponentPublisher, ComponentPush, VerifiedComponent, verify_component,
 };
 use crate::package_source::{PackageRoot, is_migration_path, read_migrations};
-use wamn_component_policy::ComponentAdmissionEngine;
+use wamn_component_policy::ComponentAdmission;
 use wamn_digest::bytes_sha256;
 use wamn_oci::package_artifact::{CREATED_ANNOTATION, PulledPackage, Repository, is_dev_tag};
 use wamn_oci::package_artifact::{
@@ -153,7 +153,7 @@ pub struct VerifiedPackage {
 /// When the build is not finished or differs from its fingerprint, or a
 /// component is refused.
 pub fn verify_package(
-    engine: &dyn ComponentAdmissionEngine,
+    engine: &dyn ComponentAdmission,
     root: &Path,
 ) -> anyhow::Result<VerifiedPackage> {
     let output = wamn_codegen::output_root(root);
@@ -205,7 +205,7 @@ pub fn verify_package(
 }
 
 fn admit_components(
-    engine: &dyn ComponentAdmissionEngine,
+    engine: &dyn ComponentAdmission,
     output: &Path,
     finished: &wamn_codegen::fingerprint::Fingerprint,
     manifest: &mut PackageManifest,
@@ -301,7 +301,7 @@ async fn push_artifact(repository: &Repository, packed: PackedPackage) -> anyhow
 
 /// Publish built packages to the registry configured for source publication.
 pub struct RegistryPackagePublisher<'a> {
-    admission: &'a dyn ComponentAdmissionEngine,
+    admission: &'a dyn ComponentAdmission,
     components: &'a dyn ComponentPublisher,
 }
 
@@ -315,7 +315,7 @@ impl std::fmt::Debug for RegistryPackagePublisher<'_> {
 
 impl<'a> RegistryPackagePublisher<'a> {
     pub fn new(
-        admission: &'a dyn ComponentAdmissionEngine,
+        admission: &'a dyn ComponentAdmission,
         components: &'a dyn ComponentPublisher,
     ) -> Self {
         Self {
