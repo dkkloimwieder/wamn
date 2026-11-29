@@ -81,7 +81,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `services/cli` | `wamn-cli`: user CLI and internal operation worker; binary `wamn` |
 | `test-support/infrastructure` | Temporary external resources, HTTP fixtures, and shared test adapters |
 | `test-support/grant-tests` | `wamn-grant-tests`: grant refusal tests of every restricted deployed login |
-| `test-support/fixtures/package` | Platform fixture application paths and inputs |
+| `test-support/fixture-package` | Platform fixture application paths and inputs |
 | `tests/journeys` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
 | `crates/build` | `wamn-build`: shared package and guest build implementation |
