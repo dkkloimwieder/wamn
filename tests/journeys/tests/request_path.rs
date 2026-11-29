@@ -82,9 +82,8 @@ common::journey! {
 }
 
 common::journey! {
-    /// `connection copy` from A into B keeps B's active Secret version, and
-    /// B's host ServiceAccount may get its own credential Secret but not A's. The outside
-    /// call with the credential is a service test (Epic 15 ruling Q-B).
+    /// The `connection.copy` route copies A's parameters to B and keeps B's active Secret version.
+    /// B's host ServiceAccount can read its own credential Secret. The API denies it access to A's Secret.
     async fn another_envs_credential_is_refused() -> anyhow::Result<()> {
         let org = Org::create().await?;
         let a = OtherEnv::apply(&org, "alpha", FIXTURE).await?;
@@ -142,8 +141,7 @@ common::journey! {
 
         let mut copy = target(&b.triple);
         copy["source_env"] = json!(a.triple.env);
-        let copy = file("copy.json".to_owned(), copy.to_string())?;
-        wamn(&org, &["connection", "copy", "--file", &copy]).await?;
+        common::host::control(&org, "connection.copy", copy).await?;
         let copied = get(&b.triple).await?;
         ensure!(
             copied["parameters"] == alpha["parameters"],
