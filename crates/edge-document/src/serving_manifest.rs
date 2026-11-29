@@ -302,21 +302,18 @@ impl ServingManifest {
         package: &wamn_package::PackageName,
         component: &CanonicalName,
         operation: &CanonicalName,
-    ) -> bool {
-        self.components
+    ) -> Result<bool, wamn_package::SignedFileReadError> {
+        let operation = self
+            .components
             .iter()
             .find(|served| {
                 &served.package_id == package && &served.descriptor.component == component
             })
-            .and_then(|served| served.descriptor.operations.get(operation))
-            .is_some_and(|operation| {
-                operation.output_ports.iter().any(|port| {
-                    port.schema
-                        .schema
-                        .get(wamn_package::SIGNED_FILE_READS)
-                        .is_some()
-                })
-            })
+            .and_then(|served| served.descriptor.operations.get(operation));
+        match operation {
+            Some(operation) => Ok(wamn_component_policy::signed_file_reads(operation)?.is_some()),
+            None => Ok(false),
+        }
     }
 
     /// One route attachment by id.

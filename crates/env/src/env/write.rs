@@ -30,7 +30,13 @@ pub fn release_values(
     component_repository: &str,
 ) -> anyhow::Result<Value> {
     let contracts = route_contracts(package_manifests)?;
-    let routes = deployment_routes(package_manifests, &contracts, app, package_digest)?;
+    let routes = deployment_routes(
+        package_manifests,
+        &contracts,
+        app,
+        package_digest,
+        wamn_app::MAX_HOST_CALL_MS,
+    )?;
     let schemas = package_manifests
         .iter()
         .map(|(id, package)| Ok((id, deploy_runtime_schema(package, package_manifests)?)))

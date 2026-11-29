@@ -1,17 +1,15 @@
 //! The per-call authority of the edge application.
 //!
 //! An edge application imports `wamn:node/types` only, so a call needs no
-//! invocation binding. Activation tests the deadline, that the operation is
-//! admitted and released, and the released-operation grant under the caller.
+//! invocation binding. Activation checks that the release admits the
+//! operation and that the caller has its grant.
 
-use crate::serving_context::ServingContext;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::native_operation::native_call::NativeInvocation;
 use crate::native_operation::native_workload::native_component_name;
 use anyhow::Context as _;
-use tokio::time::Instant;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_authority::edge::EdgeAuthority;
 use wamn_component_policy::AdmittedComponent;
@@ -55,20 +53,9 @@ pub struct EdgePolicy {
 
 impl EdgePolicy {
     /// A policy over `components`, each with its released operations.
-    pub fn new(components: &[AdmittedComponent], release: &ServingContext) -> anyhow::Result<Self> {
+    pub fn new(components: &[AdmittedComponent]) -> anyhow::Result<Self> {
         let mut policies = BTreeMap::new();
         for fact in components {
-            release
-                .manifest()
-                .components
-                .iter()
-                .find(|served| {
-                    served.package_id == fact.target.package_id
-                        && served.descriptor.component == fact.component
-                        && served.descriptor.component_digest == fact.component_digest
-                        && served.descriptor.operations == fact.operations
-                })
-                .context("component-not-in-carried-release")?;
             policies.insert(native_component_name(fact)?, Arc::new(fact.clone()));
         }
         Ok(Self {
@@ -86,8 +73,6 @@ impl EdgePolicy {
             component_id,
             request.operation.as_str(),
             request.facts.caller.as_ref(),
-            Instant::now().into_std(),
-            request.deadline.into_std(),
         )
     }
 
