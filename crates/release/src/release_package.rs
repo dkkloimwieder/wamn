@@ -4,7 +4,6 @@
 pub(super) mod plan;
 use plan::{package_coordinate, refuse_workflow_declarations, tar_layer, validate_append};
 use wamn_package::PackageCoordinate;
-use wamn_package::manifest::PolicyContractState;
 use wamn_package::manifest::deploy::PublishedComponent;
 
 use std::collections::BTreeMap;
@@ -257,14 +256,6 @@ fn admit_components(
     finished: &wamn_codegen::fingerprint::Fingerprint,
     manifest: &mut PackageManifest,
 ) -> anyhow::Result<Vec<VerifiedComponent>> {
-    let contract = &manifest.required_platform_policy_contract;
-    ensure!(
-        contract.state == PolicyContractState::Satisfied,
-        "{}@{} requires platform policy contract {}, which is not satisfied",
-        manifest.package.id,
-        manifest.package.version,
-        contract.id
-    );
     let base_digests = manifest
         .base_dependencies
         .values()
@@ -809,7 +800,6 @@ mod tests {
             "generated/wamn.json",
             &serde_json::to_vec(&serde_json::json!({
                 "package": {"id": "orders", "version": version},
-                "required_platform_policy_contract": {"id": "access", "state": "satisfied"},
                 "models": {}, "connections": {}, "components": {}, "deploy": {"routes": {}}
             }))?,
         );
@@ -882,7 +872,7 @@ mod tests {
         write(
             &root,
             "generated/wamn.json",
-            br#"{"package":{"id":"wamn_receiving","version":"2.1.0"},"required_platform_policy_contract":{"id":"access","state":"satisfied"},"models":{},"connections":{},"components":{}}"#,
+            br#"{"package":{"id":"wamn_receiving","version":"2.1.0"},"models":{},"connections":{},"components":{}}"#,
         );
         write(&root, "generated/web/index.html", b"old output\n");
         write(&root, "web/src/main.ts", b"old source\n");

@@ -45,7 +45,6 @@ async fn install_feed(
 
 manifest.Package {{
     package = {{id = "fixture", version = "1.0.0"}}
-    required_platform_policy_contract = {{id = "fixture", state = "satisfied"}}
     models = {{{models}
     }}
     components = {{fixture = {{}}}}

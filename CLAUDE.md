@@ -4,7 +4,7 @@ CONCISE OUTPUT ONLY!
 
 This file provides instructions and context for AI coding agents working on this project.
 
-[wamn restructure, Part 1](docs/plan/wamn-restructure.md#part-1-current-state) controls the restructure and overrides conflicting repository guidance.
+[Repository structure](docs/structure.md) defines the architecture and crate boundaries that code reviews enforce.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->
 ## Beads Issue Tracker
@@ -97,6 +97,10 @@ When your changes create orphans:
 
 The test: Every changed line should trace directly to the user's request.
 
+Give each part of the code one job and each fact one owner. Derive any other use of that fact from its owner.
+Simplify or remove unnecessary code, even if the change spans many files. Keep checks for developer practices out of the runtime.
+Edit authored sources and regenerate their outputs with the owning tool.
+
 ### 4. Findings & Closure
 
 Findings are tracked as beads. There is no findings file in the tree: `docs/archive/findings.md` was deleted with `docs/archive/` at `ff04842e`, and the `wamn-at62` owner ruling of 2026-08-24 records the tracker as its live successor. File findings with `bd`; do not create a findings document.
@@ -127,12 +131,28 @@ Use Beads and Git for work status.
 
 Use [running tests](docs/operations/running-tests.md) for test commands, required inputs, result storage, and cleanup.
 Read [building](docs/operations/building.md) for artifact commands and [deployment](docs/operations/deployment.md) for deployed environments.
+Unit tests use no services. Mark service tests `#[ignore]` and use real services through product library code. Test the cluster-only host contracts through journeys on kind. Observe stored state with a read-only login. Keep edge service tests independent of Kubernetes.
+Build fixture applications once before the test run. Fail a test if its input is missing. Use a separate Postgres or NATS container for each test that needs one. Use the production image digest and the shared test helper. Do not use a shared server, test locks, or `#[sqlx::test]`. Pause Tokio time for timing tests.
+Keep shared helpers in `wamn-test-infrastructure`. A helper for a single crate belongs in its `tests/common/`. Keep grant refusals in `wamn-grant-tests`. Do not define a `test-util` feature in a workspace crate. Use Tokio's `test-util` feature for paused-clock tests.
 Build debug artifacts by default with `cargo build` or `cargo test`.
 Use `--release` only when the selected test needs release artifacts.
 The deployed host uses the Docker image target `--target host`.
 A journey test drives the product's own deploy path, which is the `wamn` commands and control routes that clients use, and it asserts the end state (owner ruling 2026-11-04).
 Test code that does again what the product does is deleted, not fixed or hardened.
 If the product cannot drive a step that a journey needs, that is a product gap: file it as a bead against the deploy routes (Track 2), and do not compensate in test code.
+
+If a change affects a name, namespace, address, or wire field, update every journey that reads it. Reviewers check those consumers.
+In journeys, use the product naming functions for Kubernetes namespaces and object names.
+Run a new or changed test tool against a real target before merge.
+
+At epic close, build both workspaces and run Clippy on both. Run the unit and service tests, the unused dependency check, and `cargo xtask build-platform`.
+Apply the schema to a fresh local PostgreSQL instance. Use `cargo xtask helm-size` to check application Helm records against the 1 MiB Secret limit.
+Before a kind install, build the platform images and run preflight with the required resource types installed.
+Make sure that every rendered image resolves. Run each rendered WAMN container command with `--help`. Make sure that server-side dry run accepts the objects.
+At epic close, smoke-test platform install, org creation, environment apply, and application deploy on kind. Call the application and control through web.
+Make sure that a pod in one org cannot reach a host or PostgreSQL pod in another org. Collect every pod failure at the failed step before stopping.
+Get explicit owner approval before running on kind or another cluster.
+For a wasmCloud chart update, render the platform and environment charts with the old and new versions and the same values. Review the object changes before merge.
 
 ### Test rules
 

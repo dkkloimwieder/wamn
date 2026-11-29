@@ -25,11 +25,11 @@ use super::insert_bytes;
 use super::rust_source::{insert_rust, rust_ident};
 use super::wit::wit_ident;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::FilterMatch;
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
     CrudAction, ModelDeclaration, OperationDeclaration, rust_type_identifier,
 };
+use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from the package manifest; do not edit.\n\n";
 

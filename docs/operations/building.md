@@ -355,7 +355,7 @@ The two layers appear in this order. Each title is an `org.opencontainers.image.
 
 | Layer | Media type | Title | Content |
 |---|---|---|---|
-| 0 | `application/vnd.wamn.package.manifest.v1+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
+| 0 | `application/vnd.wamn.package.manifest.v2+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
 | 1 | `application/vnd.wamn.package.v1.tar` | `migrations` | `migrations/` and `history/` |
 
 The tar uses sorted package-relative paths, GNU headers, mode 0644, owner and group IDs 0, and modification time 0.

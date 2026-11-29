@@ -20,9 +20,8 @@ pub mod schema;
 mod signed_file_read;
 
 pub use attachment::{
-    AttachmentAuthPolicy, AttachmentTarget, AttachmentType, INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL,
-    NO_AUTHENTICATION_MODE, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE,
-    ServingAttachment, parse_attachment_auth_policy,
+    AttachmentAuthPolicy, INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL, PAT_AUTHENTICATION_MODE,
+    SESSION_AUTHENTICATION_MODE, ServingAttachment, parse_attachment_auth_policy,
 };
 pub use component_declaration::{
     ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, ComponentDeclaration,
@@ -38,8 +37,8 @@ pub use palette::{
     palette_package,
 };
 pub use route_identity::{
-    OperationContract, OperationDescription, StatementDescription, StatementValue,
-    operation_contract, operation_token, sealed_operation_reference, split_sealed_operation,
+    OperationContract, OperationDescription, StatementDescription, StatementValue, operation_token,
+    sealed_operation_reference,
 };
 pub use row_operation::RowOperation;
 pub use signed_file_read::{

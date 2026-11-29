@@ -92,10 +92,6 @@ fn write_package(root: &Path) {
     });
     let manifest = serde_json::json!({
         "package": {"id": PACKAGE_ID, "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "record_retention_access",
-            "state": "unsatisfied"
-        },
         "models": models,
         "connections": {},
         "components": {"data": {}}
@@ -292,8 +288,9 @@ async fn history_table_creation_waits_for_a_running_prune() {
         .await
         .map(drop)
         .unwrap();
-    let prune =
-        tokio::spawn(async move { wamn_env::prune_record_history::prune(&mut pruning).await });
+    let prune = tokio::spawn(async move {
+        wamn_env::prune_record_history::prune(&mut pruning, &mut None).await
+    });
     wait_for_blocker(&mut admin, prune_session, holder_pid).await;
 
     let mut applying_url = database;

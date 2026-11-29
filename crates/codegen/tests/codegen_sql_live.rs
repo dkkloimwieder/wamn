@@ -11,7 +11,6 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
     let path = format!("generated/sql/{relation}/{statement}.sql");
     let manifest = json!({
         "package": {"id": "fixture", "version": "1.0.0"},
-        "required_platform_policy_contract": {"id": "fixture", "state": "satisfied"},
         "models": {(relation): {
             "schema": table.schema(), "table": relation, "owner": "fixture",
             "audit_log": {"columns": if table.columns().iter().any(|column| column.name() == "created_at") { vec!["created_at"] } else { vec![] }, "retention": "none"},

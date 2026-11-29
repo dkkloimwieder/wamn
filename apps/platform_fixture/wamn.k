@@ -6,7 +6,6 @@ _schema = "inventory"
 
 manifest.Package {
     package = {id = "platform_fixture", version = "2.1.3"}
-    required_platform_policy_contract = {id = "platform_fixture_data_access", state = "satisfied"}
     sequences = {
         label = {pattern = "L-{seq:n}"}
         record_label = {pattern = "{field:stock_id}-G{seq:n,reset=stock_id,width=4}"}
@@ -66,7 +65,6 @@ manifest.Package {
         widget = manifest.Model("widget", _schema) {
             table = "widget"
             owner = "platform_fixture"
-            client_field_extensible = True
             server_owned_fields = ["edit_version"]
             field_text = {
                 code = {label = "Widget code", description = "The code an operator types to find one widget."}

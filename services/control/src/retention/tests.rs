@@ -86,17 +86,24 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let prod_login =
         postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, "test-only")?;
     let attempted_dev = Cell::new(false);
-    super::identities(&control, &org, issuer, |triple, _| {
-        let url = match triple.env.as_str() {
-            "dev" => {
-                attempted_dev.set(true);
-                &dev_login
-            }
-            "prod" => &prod_login,
-            _ => panic!("unexpected fixture environment"),
-        };
-        std::future::ready((triple, url.as_str().parse().map_err(anyhow::Error::from)))
-    })
+    super::identities(
+        &control,
+        &org,
+        issuer,
+        &mut super::HistoryPositions::default(),
+        |triple, instance| {
+            let url = match triple.env.as_str() {
+                "dev" => {
+                    attempted_dev.set(true);
+                    &dev_login
+                }
+                "prod" => &prod_login,
+                _ => panic!("unexpected fixture environment"),
+            };
+            let login = url.as_str().parse().map_err(anyhow::Error::from);
+            std::future::ready((triple, instance, login))
+        },
+    )
     .await?;
     assert!(attempted_dev.get());
 

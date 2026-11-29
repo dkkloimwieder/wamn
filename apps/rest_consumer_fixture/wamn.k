@@ -2,7 +2,6 @@ import manifest
 
 manifest.Package {
     package = {id = "rest_consumer_fixture", version = "0.1.2"}
-    required_platform_policy_contract = {id = "rest_consumer_fixture_data_access", state = "satisfied"}
     models = {
         item = manifest.Model("item", "rest_consumer_fixture") {
             table = "item"

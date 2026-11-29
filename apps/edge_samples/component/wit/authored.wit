@@ -1,6 +1,0 @@
-package edge-samples:component@0.1.0;
-
-/// The edge samples component exports the generated operation and its record command.
-world samples {
-  include edge-samples:generated/generated;
-}

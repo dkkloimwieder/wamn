@@ -136,7 +136,6 @@ mod tests {
         let source = r#"import manifest
 manifest.Package {
     package = {id = "files", version = "1.0.0"}
-    required_platform_policy_contract = {id = "files_access", state = "satisfied"}
     models = {}
     custom_operations = {
         "file.read" = manifest.Command("file.read") {

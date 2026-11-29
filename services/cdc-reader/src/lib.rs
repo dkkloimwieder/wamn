@@ -14,20 +14,17 @@ use wamn_event::reader::{ReaderConfig, SessionFate, drain};
 use crate::replication::ReplicationSource;
 
 const CAPTURE_GAP_EVENT: &str = "CDC_CAPTURE_GAP";
+const MAX_CONSECUTIVE_FAILURES: u32 = 10;
+const REOPEN_RATE_WINDOW: Duration = Duration::from_secs(60);
+const REOPEN_RATE_CAP: usize = 20;
+const BASE_REOPEN_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_REOPEN_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Shared reopen backoff + cap ladder (R11). BOTH the open-failure arm and the
-/// drain-sever arm feed this ONE ladder, so a session that opens cleanly then
-/// severs immediately can no longer hot-loop connect→sever as fast as
-/// Postgres answers: every re-open is a bounded backoff, and the cap trips two
-/// independent ways.
+/// The reader applies the same retry rules after an open or drain failure.
 ///
-/// - `consecutive_failures` is the FAST-flap guard. It resets ONLY when a drain
-///   committed a transaction (`note_reopen(_, commits > 0)` — productivity, not
-///   open success), so an open-then-sever session that never commits keeps
-///   incrementing it until `max_consecutive` trips.
-/// - `window_reopens` is the SLOW-flap guard. EVERY re-open (productive or not)
-///   is timestamped; more than `rate_cap` inside `rate_window` trips even when
-///   each session commits once and thus keeps clearing the streak.
+/// A committed transaction resets the consecutive failure count. The reader
+/// stops when that count reaches `MAX_CONSECUTIVE_FAILURES`. It also stops when
+/// the number of reopens in `REOPEN_RATE_WINDOW` exceeds `REOPEN_RATE_CAP`.
 struct ReopenLadder {
     /// Consecutive re-opens with no committed transaction between them.
     consecutive_failures: u32,
@@ -35,11 +32,6 @@ struct ReopenLadder {
     total_reopens: u64,
     /// Re-open instants inside the trailing window, oldest first.
     window_reopens: VecDeque<Instant>,
-    max_consecutive: u32,
-    rate_window: Duration,
-    rate_cap: usize,
-    base_backoff: Duration,
-    max_backoff: Duration,
 }
 
 /// The ladder's verdict for one re-open.
@@ -56,15 +48,6 @@ impl ReopenLadder {
             consecutive_failures: 0,
             total_reopens: 0,
             window_reopens: VecDeque::new(),
-            // Bails at 10 in a row (the pre-R11 open-path cap), now measuring
-            // productivity rather than open success.
-            max_consecutive: 10,
-            // >20 re-opens inside a rolling minute is a sustained flap even if
-            // each one committed and cleared the streak.
-            rate_window: Duration::from_secs(60),
-            rate_cap: 20,
-            base_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
         }
     }
 
@@ -88,32 +71,30 @@ impl ReopenLadder {
         }
         self.window_reopens.push_back(now);
         while let Some(&front) = self.window_reopens.front() {
-            if now.saturating_duration_since(front) > self.rate_window {
+            if now.saturating_duration_since(front) > REOPEN_RATE_WINDOW {
                 self.window_reopens.pop_front();
             } else {
                 break;
             }
         }
-        if self.consecutive_failures >= self.max_consecutive {
+        if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
             return LadderStep::Trip(format!(
                 "{} consecutive re-opens with no committed transaction between them",
                 self.consecutive_failures
             ));
         }
-        if self.window_reopens.len() > self.rate_cap {
+        if self.window_reopens.len() > REOPEN_RATE_CAP {
             return LadderStep::Trip(format!(
                 "{} re-opens within {:?} — a sustained flap",
                 self.window_reopens.len(),
-                self.rate_window
+                REOPEN_RATE_WINDOW
             ));
         }
-        // Backoff grows with the unproductive streak (a productive re-open,
-        // streak 0, backs off the base minimum). Capped at `max_backoff`.
+        // The delay grows with consecutive failures up to MAX_REOPEN_BACKOFF.
         let shift = self.consecutive_failures.saturating_sub(1).min(20);
-        let backoff = self
-            .base_backoff
+        let backoff = BASE_REOPEN_BACKOFF
             .saturating_mul(1u32 << shift)
-            .min(self.max_backoff);
+            .min(MAX_REOPEN_BACKOFF);
         LadderStep::Backoff(backoff)
     }
 }
@@ -126,7 +107,7 @@ pub async fn run(
     token: &CancellationToken,
 ) -> anyhow::Result<()> {
     let monitor = token.child_token();
-    source.start_monitor(Duration::from_secs(30), 256 << 20, monitor.clone());
+    source.start_monitor(monitor.clone());
     let _monitor_shutdown = monitor.drop_guard();
     let is_stopping = || token.is_cancelled();
     let wait_to_retry = async |delay| {
@@ -141,10 +122,7 @@ pub async fn run(
         if token.is_cancelled() {
             return Ok(());
         }
-        let mut session = match source
-            .open(Duration::from_secs(5), token.child_token())
-            .await
-        {
+        let mut session = match source.open(token.child_token()).await {
             Ok(session) => session,
             Err(error) => match error.fate {
                 SessionFate::Cancelled => return Ok(()),
