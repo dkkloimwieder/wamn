@@ -6664,6 +6664,7 @@ dependencies = [
  "wamn-event",
  "wamn-http-client",
  "wamn-identity",
+ "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
@@ -6924,7 +6925,6 @@ name = "wamn-identity-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "hyper",
  "rcgen",
  "rustls",
@@ -6941,8 +6941,6 @@ dependencies = [
 name = "wamn-identity-protocol"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "base64 0.22.1",
  "hex",
  "ring",

@@ -146,12 +146,6 @@ impl Configuration {
             package_artifact_base: Some(package_base),
             host_group: None,
             identity_issuer: self.identity_issuer.clone(),
-            broker_identity: |issuer| {
-                Ok(Box::new(wamn_identity_client::nats::NatsClient::new(
-                    issuer,
-                    Path::new("/etc/identity-ca/ca.crt"),
-                )?))
-            },
             nats_url: self.nats_url.clone(),
             oauth_encryption: self.oauth_encryption.clone(),
             broker: std::sync::Arc::new(wamn_broker::deployment::NatsDeployment),

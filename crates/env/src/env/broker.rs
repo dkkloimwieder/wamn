@@ -1,15 +1,19 @@
 //! Environment-owned NATS credentials and the environment's resolver account.
 
+use std::path::Path;
+
 use anyhow::Context as _;
 use wamn_event::deploy_broker::CREDENTIALS_KEY;
-use wamn_identity_protocol::nats::{
-    BrokerIdentity, EnsureAccount, SignUser, UserPurpose, UserRefusal,
-};
-
+use wamn_identity_client::nats::NatsClient;
+use wamn_identity_protocol::nats::{EnsureAccount, SignUser, UserPurpose, UserRefusal};
 use wamn_registry::{EnvName, OrgId, Triple, name};
 use zeroize::Zeroizing;
 
 use super::Platform;
+
+fn identity_client(issuer: &str) -> anyhow::Result<NatsClient> {
+    NatsClient::new(issuer, Path::new("/etc/identity-ca/ca.crt"))
+}
 
 fn env_users() -> [(&'static str, UserPurpose); 4] {
     [
@@ -26,12 +30,12 @@ pub(super) async fn configure(
     env: &EnvName,
     count: u32,
 ) -> anyhow::Result<()> {
-    let identity = (platform.broker_identity)(&platform.identity_issuer)?;
-    set_limit(&*identity, org, env, count).await?;
+    let identity = identity_client(&platform.identity_issuer)?;
+    set_limit(&identity, org, env, count).await?;
     for (purpose_name, user) in env_users() {
         ensure_user(
             platform,
-            &*identity,
+            &identity,
             org,
             env,
             &name::env_nats_secret(org, env, purpose_name),
@@ -46,7 +50,7 @@ pub(super) async fn configure_project(
     platform: &Platform,
     triple: &Triple,
 ) -> anyhow::Result<String> {
-    let identity = (platform.broker_identity)(&platform.identity_issuer)?;
+    let identity = identity_client(&platform.identity_issuer)?;
     let secret = name::project_nats_secret(triple, "cdc");
     let request = |public_key| SignUser {
         org: triple.org.clone(),
@@ -94,17 +98,17 @@ pub(super) async fn after_delete(
     env: &EnvName,
     remaining: u32,
 ) -> anyhow::Result<()> {
-    let identity = (platform.broker_identity)(&platform.identity_issuer)?;
+    let identity = identity_client(&platform.identity_issuer)?;
     if remaining == 0 {
         for (purpose_name, _) in env_users() {
             delete_secret(platform, &name::env_nats_secret(org, env, purpose_name)).await?;
         }
     }
-    set_limit(&*identity, org, env, remaining).await
+    set_limit(&identity, org, env, remaining).await
 }
 
 async fn set_limit(
-    identity: &dyn BrokerIdentity,
+    identity: &NatsClient,
     org: &OrgId,
     env: &EnvName,
     count: u32,
@@ -121,7 +125,7 @@ async fn set_limit(
 
 async fn ensure_user(
     platform: &Platform,
-    identity: &dyn BrokerIdentity,
+    identity: &NatsClient,
     org: &OrgId,
     env: &EnvName,
     secret_name: &str,
@@ -196,7 +200,7 @@ pub(super) async fn job_user(
     env: &EnvName,
     purpose: UserPurpose,
 ) -> anyhow::Result<Zeroizing<String>> {
-    let identity = (platform.broker_identity)(&platform.identity_issuer)?;
+    let identity = identity_client(&platform.identity_issuer)?;
     let key = nkeys::KeyPair::new_user();
     let signed = identity
         .sign_user(&SignUser {

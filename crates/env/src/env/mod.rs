@@ -22,7 +22,6 @@ pub mod write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use wamn_identity_protocol::nats::BrokerIdentity;
 use wamn_kubernetes::Target;
 use wamn_platform_install::{database_files::DatabaseFiles, release_chart::bundle::SelectedChart};
 
@@ -55,9 +54,8 @@ pub struct Platform {
     /// resources, registry mounts). The verb adds the environment's
     /// credential Secret references.
     pub host_group: Option<PathBuf>,
-    /// The identity issuer address used for project user rows.
+    /// The identity issuer address for project user rows and NATS signing requests.
     pub identity_issuer: String,
-    pub broker_identity: fn(&str) -> anyhow::Result<Box<dyn BrokerIdentity>>,
     /// The shared in-cluster NATS endpoint.
     pub nats_url: String,
     /// Provider for the host's OAuth wrapping key.

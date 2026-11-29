@@ -6,8 +6,8 @@ use hyper::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 use wamn_identity_protocol::nats::{
-    Account, BrokerIdentity, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH,
-    SIGN_USER_PATH, SignHostUser, SignUser, SignedUser, UserRefusal,
+    Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
+    SignUser, SignedUser, UserRefusal,
 };
 
 use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
@@ -90,15 +90,4 @@ async fn post<T: DeserializeOwned>(
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid identity NATS response"))
-}
-
-#[async_trait::async_trait]
-impl BrokerIdentity for NatsClient {
-    async fn ensure_account(&self, request: &EnsureAccount) -> anyhow::Result<Account> {
-        self.ensure_account(request).await
-    }
-
-    async fn sign_user(&self, request: &SignUser) -> anyhow::Result<SignedUser> {
-        self.sign_user(request).await
-    }
 }

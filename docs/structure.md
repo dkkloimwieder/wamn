@@ -18,6 +18,7 @@ The apps workspace links only portable crates. Runtime binaries and runtime doma
 A runtime domain crate holds no module that only deployment binaries use. Keep `wamn_http::wasm_authority`, which reads authorities with the host rules of `wash-runtime`, and `wamn_connection::administration`, which holds its error type.
 
 Among library crates, only infrastructure crates link Kubernetes, OCI, and NATS client libraries directly. Binaries can link these libraries for their own wiring.
+`wamn-env` uses the HTTPS client in `wamn-identity-client` to request NATS account and user signing.
 
 The authentication crate owns token checks, authorization reads, route authentication, and project administration. The identity crate owns sessions, passwords, account OAuth, service principals, workload identity, platform identity, logins, and NATS signing. The connection crate owns runtime credential reads and connection OAuth token refresh. The control service owns connection administration.
 
