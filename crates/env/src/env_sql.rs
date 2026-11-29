@@ -1,26 +1,16 @@
 //! Registry statements for environment lifecycle operations.
 
-/// Record the applied CDC reader configuration and keep its original creation time.
-/// Parameters follow the insert column order.
+/// Record the first CDC reader registration for the active deployment.
 pub fn upsert_event_reader_sql() -> &'static str {
-    "INSERT INTO registry.event_reader \
-       (org, project, env, publication, schema, slot, stream, \
-        replication_secret_name, replication_secret_namespace) \
-     SELECT p.org, p.project, p.env, $4, $5, $6, $7, $8, $9 \
+    "INSERT INTO registry.event_reader (org, project, env) \
+     SELECT p.org, p.project, p.env \
      FROM registry.project_env p WHERE p.org = $1 AND p.project = $2 AND p.env = $3 AND p.active \
-     ON CONFLICT (org, env, project) DO UPDATE SET \
-       publication = EXCLUDED.publication, schema = EXCLUDED.schema, \
-       slot = EXCLUDED.slot, stream = EXCLUDED.stream, \
-       replication_secret_name = EXCLUDED.replication_secret_name, \
-       replication_secret_namespace = EXCLUDED.replication_secret_namespace, \
-       updated_at = now()"
+     ON CONFLICT (org, env, project) DO NOTHING"
 }
 
-/// Read what `recover-capture-gap` needs of one CDC reader registration
-/// (`wamn-59z6`). Params: `$1` org, `$2` project, `$3` env. Returns the capture position,
-/// `stream`, and `created_at`, the start of a gap on a stream with no CDC event.
+/// Read the active reader's registration time for recovery when the stream has no CDC event.
 pub fn select_event_reader_origin_sql() -> &'static str {
-    "SELECT r.slot, r.stream, r.created_at \
+    "SELECT r.created_at \
      FROM registry.event_reader r JOIN registry.project_env p USING (org, env, project) \
      WHERE r.org = $1 AND r.project = $2 AND r.env = $3 AND p.active"
 }

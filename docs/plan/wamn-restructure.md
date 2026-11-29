@@ -406,7 +406,7 @@ Next: the restructure ends. The review work in the Claude Doc "wamn review" foll
 - Control links wash-runtime for good. Control parses addresses with the stock `AllowedHost` (`crates/http/src/wasm_authority.rs:8`, called from `services/control/src/platform.rs:139` and `services/control/src/control_route/integration.rs:139`). Ruling Q-A refuses a copy, and the no-upstream rule refuses a split.
 - The full journey run (Epics 15 and 16) on fresh kind clusters did not run on the crates of Epics 17 to 21.
 - OAuth locks. Closed by E5.15 (0488c2172, owner ruling 2026-11-27). The callback and the generation writes both lock the connection first (`services/control/src/control_route/oauth_authorization.rs::claim_callback`, `services/control/src/connections/administration.rs`), so the opposite lock order is gone. OAuth refresh and the callback hold a lease in `platform.oauth_token.refresh_lease_until`, not a database guard, and call the provider with no connection checked out (`crates/connection/src/project_connections/oauth.rs::OAuthLease`).
-- wamn-env reads files with std::fs (`crates/env/src/env/document/file.rs::EnvFile::compile`, `crates/env/src/env/write.rs::host_group`). It turns on the tokio features fs, process and signal (`crates/env/Cargo.toml`). No production code uses them.
+- wamn-env reads files with std::fs (`crates/env/src/env/document/file.rs::EnvFile::compile`). It turns on the tokio features fs, process and signal (`crates/env/Cargo.toml`). No production code uses them.
 
 # Part 2: Review log
 

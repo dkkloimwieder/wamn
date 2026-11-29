@@ -63,22 +63,12 @@ pub async fn configure(
                 None,
             )
             .await?;
-            // The runtime operator defaults the group to one replica.
-            let replicas = if host_values["placement"]["replicas"].is_null() {
-                1
-            } else {
-                u32::try_from(
-                    host_values["placement"]["replicas"]
-                        .as_u64()
-                        .context("invalid host replica count")?,
-                )?
-            };
             for (project, instance) in projects.iter().zip(reserved) {
                 let connection =
                     connection_for(&project.triple(), &instance, &platform.cluster.namespace);
                 let database = crate::platform_env::database_values(
                     &connection,
-                    replicas,
+                    1,
                     sizing.clone(),
                     &settings,
                 )?;
@@ -187,7 +177,7 @@ async fn configure_project(
         &capture,
         &image,
         &platform.nats_url,
-        platform.registry_token_metadata,
+        platform.packages.registry_token_metadata,
     );
     values["cdcReader"]["natsPublicKey"] = cdc_key.into();
     let paused = lock.has_capture_gap(triple).await?;
@@ -254,14 +244,8 @@ async fn configure_project(
                 println!("stopping {removed} (release {release})");
                 super::drain::stop(platform, project_lock, &triple.env, &removed, &release).await?;
             }
-            lock.save_deployment(
-                triple,
-                &document.configuration(),
-                &publication,
-                &schemas,
-                &capture,
-            )
-            .await?;
+            lock.save_deployment(triple, &document.configuration())
+                .await?;
             Ok(())
         },
     )

@@ -1038,41 +1038,15 @@ CREATE TRIGGER project_env_membership_require_active
     FOR EACH ROW EXECUTE FUNCTION identity.require_active_project_env();
 
 -- ---------------------------------------------------------------------------
--- Event readers — the CDC capture registrations (D19 v3, wamn-l5i9.9). One row
--- per project-env with CDC enabled: the publication + failover replication slot
--- the reader streams from (the `wamn_cdc_…` Postgres objects the
--- environment provisioning creates), the JetStream stream envelopes
--- land in (one stream per organization, project, and environment), and a
--- REFERENCE to the reader's
--- replication-credential Secret (`wamn-cdc-<org>--<project>--<env>`).
---
--- INVARIANT 2 (no credentials, R8b): `replication_secret_name` (+ optional
--- namespace) is a reference only — the replication credential is its own tier
--- ABOVE the wamn_app query credential, and its material lives in a K8s Secret,
--- never here. Keyed by the identity triple; FK to the project-env it captures
--- through the same project-env identity. Reserving a new generation clears its
--- previous registration. The reader configuration comes from a mounted JSON
--- file. Control uses the active deployment's registration to locate the
--- source stream and slot during recovery.
---
--- `schema` records the application schemas covered by the publication.
--- Environment provisioning owns that declaration. The reader does not read
--- registrations or compare the publication shape. Control stops the reader
--- for capture recovery and restarts it after resynchronization.
+-- Each project deployment records its first CDC reader registration time.
+-- Recovery uses this time if the source stream holds no CDC event.
+-- Reserving a new deployment generation clears the previous registration.
 -- ---------------------------------------------------------------------------
 CREATE TABLE registry.event_reader (
-    org                          text NOT NULL,
-    project                      text NOT NULL,
-    env                          text NOT NULL,
-    publication                  text NOT NULL,
-    schema                       text[],
-    slot                         text NOT NULL,
-    stream                       text NOT NULL,
-    replication_secret_name      text NOT NULL,
-    replication_secret_namespace text,
-    enabled                      boolean NOT NULL DEFAULT true,
-    created_at                   timestamptz NOT NULL DEFAULT now(),
-    updated_at                   timestamptz NOT NULL DEFAULT now(),
+    org        text NOT NULL,
+    project    text NOT NULL,
+    env        text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (org, env, project),
     FOREIGN KEY (org, env, project)
         REFERENCES registry.project_env (org, env, project) ON DELETE RESTRICT

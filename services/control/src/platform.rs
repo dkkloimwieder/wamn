@@ -210,8 +210,7 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
     files.materialize_system(database).await?;
     let mut release = None;
     let result = async {
-        let mut platform = config.platform(database, &api.namespace)?;
-        platform.database_files = Some(std::sync::Arc::new(files));
+        let platform = config.platform(database, &api.namespace, files)?;
         crate::write_kubeconfig(
             std::path::Path::new(crate::WORKER_KUBECONFIG),
             &api.namespace,

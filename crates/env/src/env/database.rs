@@ -35,13 +35,6 @@ pub struct PendingCaptureGap<'a> {
 }
 
 #[derive(Debug)]
-pub struct CaptureRegistration {
-    pub name: String,
-    pub stream: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug)]
 pub struct CaptureStatus {
     pub reason: String,
     pub confirmed: Option<String>,
@@ -52,7 +45,6 @@ pub struct ConnectionBinding {
     pub id: String,
     pub integration_type: String,
     pub parameters: serde_json::Value,
-    pub generation: i64,
     pub target: String,
     pub authority: Option<String>,
 }
