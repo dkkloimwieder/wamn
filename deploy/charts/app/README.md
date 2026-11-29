@@ -26,4 +26,4 @@ Each release with wasm integration authorities or bound host HTTP connections ad
 The deploy resolves each authority to its explicit TCP port or the default socket port for its scheme.
 For a host HTTP connection, `connectionPorts` holds the ports of its primary authority and its OAuth `token_authority`.
 Policies add up across releases and Helm removes a release's policy on uninstall.
-The public IPv4 rule excludes fixed private and special-use ranges. wash-runtime enforces each integration's `allowedHosts`.
+The app chart receives the fixed IPv4 exclusions from the platform. wash-runtime enforces each integration's `allowedHosts`.

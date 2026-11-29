@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use wamn_kubernetes::Target;
+use wamn_kubernetes::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
 use wamn_registry::EnvApps;
 use wamn_registry::Triple;
 
@@ -112,11 +113,11 @@ pub(crate) fn release_annotations(
             .and_then(|values| values.get(key))
             .map(String::as_str)
     };
-    let package_digest = annotation("wamn.package-digest")
+    let package_digest = annotation(PACKAGE_DIGEST_ANNOTATION)
         .context("application workload has no package digest")?
         .parse()
         .context("invalid application workload package digest")?;
-    let revision = annotation("wamn.release-revision")
+    let revision = annotation(RELEASE_REVISION_ANNOTATION)
         .context("application workload has no Helm revision")?
         .parse()
         .context("invalid application workload Helm revision")?;

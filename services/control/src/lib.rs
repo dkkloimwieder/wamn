@@ -31,6 +31,7 @@ use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
 use wamn_identity_client::users::UserClient;
+use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
 use writer::Writer;
 
@@ -64,6 +65,7 @@ pub struct Configuration {
     pub registry_token_metadata: bool,
     #[serde(default)]
     pub oci_ca_paths: Vec<PathBuf>,
+    pub workload_network: WorkloadNetwork,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
 }
 
@@ -134,6 +136,7 @@ impl Configuration {
             package_artifact_base: Some(package_base),
             identity_issuer: self.identity_issuer.clone(),
             nats_url: self.nats_url.clone(),
+            workload_network: self.workload_network.clone(),
             oauth_encryption: self.oauth_encryption.clone(),
         })
     }

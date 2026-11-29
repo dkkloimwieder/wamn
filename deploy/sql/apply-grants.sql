@@ -2,10 +2,7 @@
 DO $apply_connect$ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_apply', current_database());
 END $apply_connect$;
-GRANT USAGE ON SCHEMA registry, identity, catalog, platform, wamn_authority TO wamn_apply;
-GRANT INSERT ON platform.tx_identity TO wamn_apply;
-GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), wamn_authority.current_principal_id(),
-    wamn_authority.current_role(), wamn_authority.current_app() TO wamn_apply;
+GRANT USAGE ON SCHEMA registry, identity, catalog TO wamn_apply;
 GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(), registry.login_principal(uuid) TO wamn_apply;
 GRANT SELECT ON registry.org, registry.project_env,
     registry.target, identity.org_role, identity.project_role,

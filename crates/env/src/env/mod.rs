@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use wamn_kubernetes::Target;
+use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, bundle::SelectedChart};
 
 use crate::database_files::DatabaseFiles;
@@ -52,6 +53,8 @@ pub struct Platform {
     pub identity_issuer: String,
     /// The shared in-cluster NATS endpoint.
     pub nats_url: String,
+    /// Network settings from the platform chart.
+    pub workload_network: WorkloadNetwork,
     /// Provider for the host's OAuth wrapping key.
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
 }

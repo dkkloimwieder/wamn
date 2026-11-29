@@ -1042,7 +1042,7 @@ The platform chart denies ingress by default and allows the specific callers of 
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
-The rule excludes fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
+The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 
 ## Kubernetes credentials
 

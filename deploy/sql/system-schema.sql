@@ -22,8 +22,8 @@
 -- RECORD HISTORY: stamped registry and identity relations carry created_at,
 -- created_by, updated_at, and updated_by as NOT NULL columns, and a
 -- wamn_record_history_stamp trigger that calls wamn_history.stamp_row(). An applier
--- installs deploy/sql/record-history.sql first. The SYSTEM_SCHEMA_SQL
--- composition in wamn-platform-install carries it. The system database owner,
+-- installs record history first. The system schema renderer in
+-- wamn-platform-install includes it. The system database owner,
 -- wamn_system, owns its record history helpers. Every write to these relations
 -- binds a transaction principal. The identity issuer binds wamn:identity-service
 -- for service writes. Provisioning binds wamn:provisioning. Logged relations
@@ -772,15 +772,7 @@ CREATE INDEX platform_event_command_id ON provisioning.platform_event (command_i
 CREATE INDEX platform_event_org_env_occurred_at ON provisioning.platform_event (org, env, occurred_at);
 CREATE INDEX platform_event_org_project_occurred_at ON provisioning.platform_event (org, project, occurred_at);
 
-CREATE FUNCTION provisioning.reject_immutable_row_change() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    RAISE EXCEPTION USING
-        ERRCODE = '55000',
-        MESSAGE = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME || ' is immutable';
-END
-$$;
-REVOKE ALL ON FUNCTION provisioning.reject_immutable_row_change() FROM PUBLIC;
+-- Include reject-immutable-row-change.sql for provisioning.
 CREATE TRIGGER platform_event_immutable
     BEFORE UPDATE OR DELETE ON provisioning.platform_event
     FOR EACH ROW EXECUTE FUNCTION provisioning.reject_immutable_row_change();

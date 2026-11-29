@@ -1,8 +1,6 @@
 {{- define "env.namespace" -}}
 {{- required "Set namespace." .Values.namespace -}}
 {{- end -}}
-
-
 {{- define "env.httpPort" -}}
-9191
+{{- required "Set workloadNetwork.hostHttpPort." .Values.workloadNetwork.hostHttpPort -}}
 {{- end -}}

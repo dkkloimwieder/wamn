@@ -5,7 +5,7 @@ import { Button, FieldError } from "@wfe/components/fields";
 import { TableView, type ColumnPresentation, type CustomCellProps } from "@wfe/generator";
 import type { Outcome } from "@wamn/web-runtime";
 import type { UserListResult } from "./control-client";
-import { value } from "./outcome";
+import { errorMessage, value } from "./outcome";
 
 export function createLoad() {
   const [trouble, setTrouble] = createSignal<string>();
@@ -18,7 +18,7 @@ export function createLoad() {
     let cancelled = false;
     const current = () => active() && !cancelled;
     void untrack(() => load(current)).catch((error: unknown) => {
-      if (current()) setTrouble(String(error));
+      if (current()) setTrouble(errorMessage(error));
     });
     return () => {
       cancelled = true;
@@ -37,7 +37,7 @@ export function createWrite({ active, setTrouble }: ReturnType<typeof createLoad
       value(await invoke());
       await refresh();
     } catch (error) {
-      if (active()) setTrouble(String(error));
+      if (active()) setTrouble(errorMessage(error));
     } finally {
       if (active()) setPending(false);
     }
@@ -97,7 +97,7 @@ export function createServerPage<Row, Cursor = NonNullable<ListPage["next_cursor
       setTotal(result.total);
       return result;
     } catch (failure) {
-      if (current === generation) setError(String(failure));
+      if (current === generation) setError(errorMessage(failure));
       throw failure;
     } finally {
       if (current === generation) setPending(false);
@@ -147,7 +147,7 @@ export function Records<Row>(props: {
     try {
       await props.refresh();
     } catch (error) {
-      setTrouble(String(error));
+      setTrouble(errorMessage(error));
     } finally {
       setRefreshing(false);
     }
@@ -222,11 +222,14 @@ export function Records<Row>(props: {
       },
     ]),
   );
+  const pagingMessage = () => {
+    const message = props.paging?.error();
+    return message === trouble() ? undefined : message;
+  };
   return (
     <>
-      <Show when={props.paging ? props.paging.error() : trouble()}>
-        {(text) => <FieldError role="alert">{text()}</FieldError>}
-      </Show>
+      <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={pagingMessage()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <TableView
         description={{
           id: props.id,

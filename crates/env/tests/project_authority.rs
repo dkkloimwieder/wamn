@@ -38,7 +38,7 @@ const APP_GENERATION_PASSWORD: &str = "test-owned-app-generation-password";
 fn app_schema_sql() -> String {
     format!(
         "\nDROP SCHEMA IF EXISTS catalog CASCADE;\n{}\n{}",
-        wamn_env::project_setup::CATALOG_SCHEMA_SQL,
+        wamn_env::project_setup::catalog_schema_sql(),
         include_str!("../../../deploy/sql/app-schema.sql")
     )
 }

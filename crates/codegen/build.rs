@@ -46,6 +46,7 @@ fn main() {
         "../scalar/src",
         "../number-pattern/src",
         "../postgres/src/package_migrations.rs",
+        "../postgres/src/transaction_identity.rs",
         "../role/src",
         "../identity-protocol/src",
         "../../deploy/sql/record-history.sql",

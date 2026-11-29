@@ -1,5 +1,5 @@
 -- Package and release facts carry the four NOT NULL record history stamps.
--- Their triggers use wamn_history.stamp_row(), installed by CATALOG_SCHEMA_SQL.
+-- Their triggers use wamn_history.stamp_row(), which the catalog bootstrap installs.
 -- Package application binds wamn:apply-package. Connection and workflow
 -- administration bind the caller and the sealed operation. The history tables
 -- below retain row changes for unlimited time.

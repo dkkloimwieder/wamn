@@ -7,6 +7,7 @@ use std::path::Path;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_env::project_setup::ensure_project_roles_sql;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_postgres::record_history_sql;
 
 const APP_GENERATION_PASSWORD: &str = "test-owned-app-generation-password";
 const OTHER_APP_PASSWORD: &str = "other-test-app-password";
@@ -18,16 +19,9 @@ fn deploy_dir() -> std::path::PathBuf {
 fn app_schema_sql() -> String {
     format!(
         "\nDROP SCHEMA IF EXISTS catalog CASCADE;\n{}\n{}",
-        wamn_env::project_setup::CATALOG_SCHEMA_SQL,
+        wamn_env::project_setup::catalog_schema_sql(),
         include_str!("../../../deploy/sql/app-schema.sql")
     )
-}
-
-/// The platform stamp function that every applier installs before
-/// `deploy/sql/app-schema.sql`.
-fn record_history_sql() -> String {
-    std::fs::read_to_string(deploy_dir().join("sql/record-history.sql"))
-        .expect("read deploy/sql/record-history.sql")
 }
 
 /// The `wamn_app` record history grants that every project applier installs
@@ -628,7 +622,7 @@ const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 
 fn install_history_probe(url: &str) {
     let mut script = ensure_project_roles_sql().to_owned();
-    script.push_str(wamn_env::project_setup::CATALOG_SCHEMA_SQL);
+    script.push_str(wamn_env::project_setup::catalog_schema_sql());
     script.push_str(wamn_env::project_setup::APP_SCHEMA_SQL);
     write!(
         script,
@@ -922,7 +916,7 @@ END $$;
 COMMIT;
 ",
         wamn_env::project_setup::ensure_project_roles_sql(),
-        wamn_env::project_setup::CATALOG_SCHEMA_SQL,
+        wamn_env::project_setup::catalog_schema_sql(),
         wamn_env::project_setup::APP_SCHEMA_SQL,
         include_str!("../../../deploy/sql/run-state.sql"),
         include_str!("../../../deploy/sql/run-queue.sql"),

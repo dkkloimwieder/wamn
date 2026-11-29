@@ -8,10 +8,11 @@ use sqlx::Row as _;
 
 use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role};
 use wamn_postgres::database::ConnectionConfig;
+use wamn_postgres::grant_identity_surface_sql;
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_registry::platform_domain::PlatformDomain;
 
-use crate::{CONTROL_BOOTSTRAP_SQL, sql};
+use crate::{CONTROL_PORTABLE_STORE_SQL, apply_grants_sql, sql, system_schema_sql};
 
 const IDENTITY_ISSUER_GRANTS_SQL: &str =
     include_str!("../../../deploy/sql/identity-issuer-grants.sql");
@@ -61,11 +62,17 @@ async fn finalize(client: &mut Client, platform_domain: &PlatformDomain) -> anyh
         .execute(&mut *transaction)
         .await
         .context("assume the control owner to finalize system provisioning")?;
-    sqlx::raw_sql(IDENTITY_ISSUER_GRANTS_SQL)
-        .execute(&mut *transaction)
-        .await
-        .context("grant the identity issuer surface")?;
-    sqlx::raw_sql(crate::apply::APPLY_GRANTS_SQL)
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        [
+            IDENTITY_ISSUER_GRANTS_SQL,
+            &grant_identity_surface_sql(wamn_role::IDENTITY_ISSUER_ROLE),
+        ]
+        .concat(),
+    ))
+    .execute(&mut *transaction)
+    .await
+    .context("grant the identity issuer surface")?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(apply_grants_sql()))
         .execute(&mut *transaction)
         .await
         .context("grant the apply surface")?;
@@ -237,16 +244,22 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
                 .await
                 .map(drop)
                 .context("assume the control owner")?;
-            for stage in CONTROL_BOOTSTRAP_SQL {
-                sqlx::raw_sql(sqlx::AssertSqlSafe((stage).to_string()))
+            for stage in [system_schema_sql(), CONTROL_PORTABLE_STORE_SQL] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(stage))
                     .execute(&mut *admin)
                     .await
                     .map(drop)
                     .context("install the control store")?;
             }
-            sqlx::raw_sql(SYSTEM_READER_GRANTS_SQL)
-                .execute(&mut *admin)
-                .await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(
+                [
+                    SYSTEM_READER_GRANTS_SQL,
+                    &grant_identity_surface_sql(wamn_role::SYSTEM_READER_ROLE),
+                ]
+                .concat(),
+            ))
+            .execute(&mut *admin)
+            .await?;
         }
         sqlx::raw_sql("COMMIT")
             .execute(&mut *admin)
