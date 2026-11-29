@@ -1,6 +1,6 @@
 //! Project schema initialization and workload grants.
 
-use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
@@ -32,23 +32,33 @@ pub fn grant_workload_login_sql(
         escape_identifier(role.as_str())
     );
     if family == WorkloadRoleFamily::Platform {
-        write!(
-            grants,
-            "INSERT INTO platform.login_principal(login,principal_id) VALUES ({login}, '{principal}') ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id;",
-            login = escape_literal(role.as_str()),
-            principal = wamn_identity_protocol::PlatformComponent::Executor.principal_id(),
-        )
-        .expect("string write");
+        grants.push_str(&login_principal_sql(
+            role,
+            wamn_identity_protocol::PlatformComponent::Executor.principal_id(),
+        ));
     }
     if family == WorkloadRoleFamily::Migration {
-        write!(
-            grants,
-            "ALTER DEFAULT PRIVILEGES FOR ROLE {} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
-            escape_identifier(role.as_str())
-        )
-        .expect("string write");
+        grants.push_str(&revoke_default_function_execute_sql(&escape_identifier(
+            role.as_str(),
+        )));
     }
     grants
+}
+
+pub(crate) fn login_principal_sql(
+    login: &wamn_role::LoginName,
+    principal: wamn_principal::PrincipalId,
+) -> String {
+    format!(
+        "INSERT INTO platform.login_principal(login,principal_id) VALUES ({login}, '{principal}') ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id;",
+        login = escape_literal(login.as_str()),
+    )
+}
+
+pub(crate) fn revoke_default_function_execute_sql(quoted_login: &str) -> String {
+    format!(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_login} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;"
+    )
 }
 
 /// Grant the host's platform work and retention within one project database.
@@ -97,7 +107,10 @@ pub const CATALOG_SCHEMA_SQL: &str = concat!(
 
 /// Create shared project roles before selecting the database owner.
 pub fn ensure_project_roles_sql() -> &'static str {
-    include_str!("../../../deploy/sql/project-roles.sql")
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        wamn_postgres::ensure_acl_roles_sql(&[APP_ROLE, wamn_role::PLATFORM_ROLE])
+    });
+    &SQL
 }
 
 pub fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {

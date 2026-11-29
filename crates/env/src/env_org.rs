@@ -11,8 +11,6 @@ use wamn_registry::EnvStatus;
 
 const ENV_IN_PROJECT_SQL: &str = wamn_identity::identity_sql::ENV_IN_PROJECT_SQL;
 
-const CREATE_PROJECT_SQL: &str = crate::env_sql::IDENTITY_PLATFORM_SRC_ORG_CREATE_PROJECT_SQL;
-
 /// Create an org-level project definition. An existing project is refused.
 pub async fn create_project(
     client: &mut sqlx::PgConnection,
@@ -32,14 +30,10 @@ pub async fn create_project(
         ));
     }
     lock_org_memberships(client, org).await?;
-    let created = sqlx::query(CREATE_PROJECT_SQL)
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .execute(&mut *client)
+    let created = crate::registry::deployment::record_project(client, org, project)
         .await
-        .map(|result| result.rows_affected())
         .map_err(|error| database_error(&error))?;
-    if created == 0 {
+    if !created {
         return Err(IdentityError::refused(
             IdentityErrorType::Conflict,
             IdentityRefusal::ProjectExists,
@@ -49,30 +43,31 @@ pub async fn create_project(
     Ok(())
 }
 
-const ORG_PROJECT_ENVS_SQL: &str = crate::env_sql::IDENTITY_PLATFORM_SRC_ORG_ORG_PROJECT_ENVS_SQL;
-
 /// Active project deployments of `org`, optionally limited to one project.
 pub async fn org_project_envs(
     client: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     project: Option<&wamn_registry::ProjectId>,
 ) -> Result<Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>, IdentityError> {
-    sqlx::query_as::<_, (String, String)>(ORG_PROJECT_ENVS_SQL)
-        .bind(org.as_str())
-        .bind(project.map(wamn_registry::ProjectId::as_str))
-        .fetch_all(&mut *client)
-        .await
-        .and_then(|rows| {
-            rows.into_iter()
-                .map(|(project, env)| {
-                    Ok((
-                        wamn_postgres::decode_text(project, 0)?,
-                        wamn_postgres::decode_text(env, 1)?,
-                    ))
-                })
-                .collect()
-        })
-        .map_err(|error| database_error(&error))
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT project, env FROM registry.project_env \
+    WHERE org = $1 AND active AND ($2::text IS NULL OR project = $2) ORDER BY project, env",
+    )
+    .bind(org.as_str())
+    .bind(project.map(wamn_registry::ProjectId::as_str))
+    .fetch_all(&mut *client)
+    .await
+    .and_then(|rows| {
+        rows.into_iter()
+            .map(|(project, env)| {
+                Ok((
+                    wamn_postgres::decode_text(project, 0)?,
+                    wamn_postgres::decode_text(env, 1)?,
+                ))
+            })
+            .collect()
+    })
+    .map_err(|error| database_error(&error))
 }
 
 /// Resolve the named environment for a status change within the project.
@@ -100,8 +95,6 @@ pub async fn status_envs(
     Ok(vec![env.clone()])
 }
 
-const ENV_STATUS_SQL: &str = crate::env_sql::IDENTITY_PLATFORM_SRC_ORG_ENV_STATUS_SQL;
-
 /// Write the status of the named environments of one project of `org`.
 /// The control routes read them with [`status_envs`] first.
 pub async fn set_env_status(
@@ -111,7 +104,8 @@ pub async fn set_env_status(
     envs: &[wamn_registry::EnvName],
     status: EnvStatus,
 ) -> Result<(), IdentityError> {
-    sqlx::query(ENV_STATUS_SQL)
+    sqlx::query("UPDATE registry.env SET active = $4 \
+    WHERE org = $1 AND env = ANY($3) AND EXISTS (SELECT FROM registry.project_env p WHERE p.org=$1 AND p.env=registry.env.env AND p.project=$2 AND p.active)")
         .bind(org.as_str())
         .bind(project.as_str())
         .bind(

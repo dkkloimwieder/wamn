@@ -63,9 +63,9 @@ pub async fn write_connection_service(
     project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     subject: &str,
     display_name: &str,
-) -> anyhow::Result<PrincipalId> {
+) -> Result<PrincipalId, ServiceError> {
     let domain = platform_domain(system).await?;
-    Ok(write_service(project, &domain, subject, display_name).await?)
+    write_service(project, &domain, subject, display_name).await
 }
 
 /// Issue a token for an active service in the current project transaction.

@@ -1,7 +1,8 @@
 //! Explicit environment provisioning, shared credentials, and CDC resources.
 //! Application activation reads these resources without creating or reconciling them.
 
-use crate::env_sql_effects::{self, PostgresSession};
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::Context as _;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use super::document::EnvDocument;
 /// Remove one project's runtime access and wait until its credentials are unmounted.
 pub(super) async fn suspend_project(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     triple: &Triple,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<()> {
@@ -33,14 +34,14 @@ pub(super) async fn suspend_project(
     )
     .await?;
     upgrade_host(platform, &triple.org, &triple.env, &values).await?;
-    let connection = system.connection(triple).await?;
+    let connection = env_sql_effects::connection(system, triple).await?;
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs(120);
     let mut next_check = started;
     loop {
         let pods = timeout_at(deadline, async {
             sleep_until(next_check).await;
-            super::analyse::read_pods(platform, &name).await
+            platform.cluster.host_pods(&name).await
         })
         .await
         .context("project still has active runtime resources")??;
@@ -99,16 +100,16 @@ pub(super) async fn upgrade_host(
 
 pub(super) async fn read_host_values(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
     reserved: &[&str],
     excluded: Option<&ProjectId>,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<Value> {
-    let (projects, drain_bound_seconds) = system
-        .host_projects(org, env, reserved, excluded, drain_bound_seconds)
-        .await?;
+    let (projects, drain_bound_seconds) =
+        env_sql_effects::host_projects(system, org, env, reserved, excluded, drain_bound_seconds)
+            .await?;
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
     }
@@ -118,7 +119,7 @@ pub(super) async fn read_host_values(
     let mut eligible = Map::new();
     for project in projects {
         let triple = Triple::new(org.clone(), env.clone(), project);
-        let connection = system.connection(&triple).await?;
+        let connection = env_sql_effects::connection(system, &triple).await?;
         eligible.insert(
             triple.project.to_string(),
             host_project_values(&triple, &connection)?,
@@ -217,11 +218,13 @@ pub fn host_values(
 /// Read every installed baseline, independent of the selected application release.
 async fn installed_manifests(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     document: &EnvDocument,
 ) -> anyhow::Result<Vec<wamn_component_policy::PackageManifest>> {
-    let owner = system.connection(&document.triple()).await?.to_json()?;
-    let installed = env_sql_effects::installed_packages(&owner)
+    let owner = env_sql_effects::connection(system, &document.triple())
+        .await?
+        .to_json()?;
+    let installed = env_sql_effects::installed_packages_in_database(&owner)
         .await
         .context("read the installed packages")?;
     Ok(super::stage::open(platform, installed)
@@ -252,7 +255,7 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
 /// Resolve the schemas already recorded in the project database.
 pub(super) async fn publication_schemas(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     document: &EnvDocument,
 ) -> anyhow::Result<Vec<wamn_package::canonical_name::CanonicalName>> {
     Ok(installed_manifests(platform, system, document)

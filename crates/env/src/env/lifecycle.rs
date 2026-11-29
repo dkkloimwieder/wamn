@@ -1,13 +1,14 @@
 //! Authenticated environment configuration through installer-owned resources.
-use super::database::{DatabaseConnection, LifecycleLock};
+use super::database::DatabaseConnection;
 use super::{
     Platform,
     document::{EnvDocument, EnvFile},
     ensure as resources,
 };
-use crate::env_sql_effects::{self, PostgresSession};
+use crate::env_sql_effects;
 use crate::provision_project_env::workload;
 use crate::registry::configuration;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use wamn_platform_install as installer;
@@ -21,7 +22,7 @@ pub async fn configure(
     disposable: Option<bool>,
 ) -> anyhow::Result<()> {
     super::runtime::resolve_platform(platform)?;
-    let lock = env_sql_effects::lock_env(
+    let lock = LifecycleLock::open(
         DatabaseConnection::Direct(&platform.system_database_url),
         &document.org,
         &document.env,
@@ -45,24 +46,16 @@ pub async fn configure(
                 .iter()
                 .map(|project| project.settings.project.as_str())
                 .collect();
-            let reserved = lock.session.reserve(&projects, disposable).await?;
-            let count = lock
-                .session
-                .project_count(&first.settings.org, &first.settings.env)
-                .await?;
+            let reserved = env_sql_effects::reserve(&lock, &projects, disposable).await?;
+            let count =
+                env_sql_effects::project_count(&lock, &first.settings.org, &first.settings.env)
+                    .await?;
             super::broker::configure(platform, &first.settings.org, &first.settings.env, count)
                 .await?;
             let (org, env) = (&first.settings.org, &first.settings.env);
-            let mut host_values = resources::read_host_values(
-                platform,
-                &lock.session,
-                org,
-                env,
-                &project_names,
-                None,
-                None,
-            )
-            .await?;
+            let mut host_values =
+                resources::read_host_values(platform, &lock, org, env, &project_names, None, None)
+                    .await?;
             for (project, instance) in projects.iter().zip(reserved) {
                 let connection =
                     connection_for(&project.triple(), &instance, &platform.cluster.namespace);
@@ -79,7 +72,7 @@ pub async fn configure(
                     &instance,
                     &connection,
                     database,
-                    &lock.session,
+                    &lock,
                 )
                 .await
                 .with_context(|| {
@@ -132,10 +125,12 @@ async fn configure_project(
     instance: &wamn_registry::instance_suffix::InstanceSuffix,
     connection: &ConnectionConfig,
     mut values: Value,
-    lock: &PostgresSession,
+    lock: &LifecycleLock,
 ) -> anyhow::Result<()> {
     let triple = &document.triple();
-    let unconfigured = lock.read_configuration(triple).await?.is_none();
+    let unconfigured = env_sql_effects::read_locked_configuration(lock, triple)
+        .await?
+        .is_none();
     let owner = connection.to_json()?;
     let cluster = name::project_cluster(&connection.database);
     let schemas = if unconfigured {
@@ -180,7 +175,7 @@ async fn configure_project(
         platform.packages.registry_token_metadata,
     );
     values["cdcReader"]["natsPublicKey"] = cdc_key.into();
-    let paused = lock.has_capture_gap(triple).await?;
+    let paused = env_sql_effects::capture_gap_open(lock, triple).await?;
     values["cdcReader"]["pause"] = paused.into();
     // Wait for the database first because the reader needs the slot created below.
     installer::env::validate_project_env(&triple.org, &triple.project, &triple.env)?;
@@ -204,11 +199,10 @@ async fn configure_project(
         },
         triple,
         async |project_lock| {
-            project_lock
-                .initialize_project(&connection.database, unconfigured)
+            env_sql_effects::initialize_project(project_lock, &connection.database, unconfigured)
                 .await?;
-            lock.fill(&owner, triple, &platform.identity_issuer).await?;
-            project_lock.grant_workload(&connections).await?;
+            env_sql_effects::fill(lock, &owner, triple, &platform.identity_issuer).await?;
+            env_sql_effects::grant_workload(project_lock, &connections).await?;
             if !schemas.is_empty() {
                 platform.prepare_database(&capture).await?;
                 env_sql_effects::prepare_cdc(
@@ -233,7 +227,9 @@ async fn configure_project(
             // Refuse before any uninstall, so no removed application stops alone.
             let mut unfinished = Vec::new();
             for (app, _) in &removed {
-                unfinished.extend(project_lock.unfinished(&triple.env, Some(app)).await?);
+                unfinished.extend(
+                    env_sql_effects::unfinished_runs(project_lock, &triple.env, Some(app)).await?,
+                );
             }
             ensure!(
                 unfinished.is_empty(),
@@ -244,8 +240,7 @@ async fn configure_project(
                 println!("stopping {removed} (release {release})");
                 super::drain::stop(platform, project_lock, &triple.env, &removed, &release).await?;
             }
-            lock.save_deployment(triple, &document.configuration())
-                .await?;
+            env_sql_effects::save_deployment(lock, triple, &document.configuration()).await?;
             Ok(())
         },
     )

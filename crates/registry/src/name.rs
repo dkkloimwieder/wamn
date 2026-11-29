@@ -62,14 +62,14 @@ pub fn nats_user_inbox(public_key: &str) -> String {
 }
 
 /// The Secret in the environment namespace holding an environment-scoped NATS user.
-pub fn env_nats_secret(org: &crate::OrgId, env: &crate::EnvName, kind: &str) -> String {
-    format!("wamn-nats-{kind}-{}", env_host_name(org, env))
+pub fn env_nats_secret(org: &crate::OrgId, env: &crate::EnvName, purpose: &str) -> String {
+    format!("wamn-nats-{purpose}-{}", env_host_name(org, env))
 }
 
 /// The Secret in the environment namespace holding a project-scoped NATS user.
-pub fn project_nats_secret(target: &crate::Triple, kind: &str) -> String {
+pub fn project_nats_secret(target: &crate::Triple, purpose: &str) -> String {
     format!(
-        "wamn-nats-{kind}-{}",
+        "wamn-nats-{purpose}-{}",
         project_env_resource_name(&target.org, &target.project, &target.env)
     )
 }
@@ -151,6 +151,11 @@ pub fn project_cluster(database: &str) -> String {
         "wamn-pg-{}",
         &hex::encode(sha256(database.as_bytes()))[..32]
     )
+}
+
+/// The server CA Secret for a project cluster.
+pub fn project_server_ca(cluster: &str) -> String {
+    format!("{cluster}-ca")
 }
 
 /// The project primary service in its environment namespace.

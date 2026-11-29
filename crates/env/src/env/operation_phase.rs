@@ -1,5 +1,7 @@
 //! Coordinate the project Job and the env Job that owns its lifecycle lock.
 
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -10,10 +12,7 @@ use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::Triple;
 
 use super::{
-    Platform, capture_gap,
-    database::{DatabaseConnection, LifecycleLock},
-    ensure as host,
-    worker::Operation,
+    Platform, capture_gap, database::DatabaseConnection, ensure as host, worker::Operation,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -176,7 +175,7 @@ impl<'a> Phase<'a> {
     async fn serve_locked(
         &self,
         platform: &Platform,
-        system: &crate::env_sql_effects::PostgresSession,
+        system: &LifecycleLock,
         triple: &Triple,
         operation: Operation,
     ) -> anyhow::Result<()> {
@@ -251,7 +250,7 @@ impl<'a> Phase<'a> {
                 }
                 Step::SyncCapture => {
                     async {
-                        let paused = system.has_capture_gap(triple).await?;
+                        let paused = env_sql_effects::capture_gap_open(system, triple).await?;
                         capture_gap::set_paused(platform, triple, paused).await
                     }
                     .await

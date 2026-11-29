@@ -89,9 +89,9 @@ common::journey! {
         let direct = Routes {
             endpoint: format!("http://{}", forward.address),
             host: wamn_registry::name::service_host(
-                &wamn_env::app_chart::plan::workload_name(&wamn_env::release_chart::release_name(
+                &wamn_env::app_chart::plan::workload_name(&wamn_registry::resource_names::app_release_name(
                     &env.triple.org, &env.triple.project, &env.triple.env, &FIXTURE.parse()?,
-                )?),
+                )),
                 namespace,
             ),
             bearer: edge.bearer.clone(),
