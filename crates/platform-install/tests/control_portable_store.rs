@@ -76,7 +76,7 @@ async fn control_portable_store_enforces_the_current_record_on_postgres() {
          END $database$;\n\
          SET ROLE wamn_system;\n",
     );
-    script.push_str(include_str!("../../../deploy/sql/record-history.sql"));
+    script.push_str(&wamn_postgres::record_history_sql());
     script.push_str(STORE_SQL);
     script.push_str("\nRESET ROLE;\n");
     psql_ok(&url, "apply the control portable store", &script);

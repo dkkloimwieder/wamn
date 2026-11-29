@@ -1,6 +1,6 @@
 //! Install an org and invite its first owner.
 
-use std::{net::IpAddr, path::Path};
+use std::{net::IpAddr, num::NonZeroU16, path::Path};
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,14 @@ pub use crate::platform_registry::registry_configuration;
 
 /// The ConfigMap with the public system database CA in each org and env namespace.
 pub const SYSTEM_DATABASE_CA: &str = "wamn-pg-ca";
+
+/// Network settings shared by the platform, environment, and application charts.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkloadNetwork {
+    pub host_http_port: NonZeroU16,
+    pub excluded_ipv4_ranges: Vec<String>,
+}
 
 /// The cluster provider named by the platform chart.
 #[derive(Debug, Copy, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -126,6 +134,8 @@ pub fn org_values(
     let registry = field(inputs, "registry")?;
     let pod_registry = provider.pod_registry(inputs)?;
     let registry_egress = registry_destinations(inputs)?;
+    let workload_network: WorkloadNetwork = serde_json::from_str(field(inputs, "workloadNetwork")?)
+        .context("decode workloadNetwork from wamn-org-inputs")?;
     let oauth_encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
@@ -154,6 +164,7 @@ pub fn org_values(
                 "chart": app_chart,
                 "pod_registry": pod_registry,
                 "registry_token_metadata": provider == Provider::Gcp,
+                "workload_network": workload_network,
                 "oauth_encryption": oauth_encryption,
             },
         },

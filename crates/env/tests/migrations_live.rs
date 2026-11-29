@@ -29,7 +29,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     sqlx::raw_sql(wamn_env::project_setup::ensure_project_roles_sql())
         .execute(&mut admin)
         .await?;
-    sqlx::raw_sql(wamn_env::project_setup::CATALOG_SCHEMA_SQL)
+    sqlx::raw_sql(wamn_env::project_setup::catalog_schema_sql())
         .execute(&mut admin)
         .await?;
     sqlx::raw_sql(wamn_env::project_setup::APP_SCHEMA_SQL)

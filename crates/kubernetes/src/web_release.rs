@@ -26,6 +26,12 @@ use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 /// The chart-owned Service annotation with the route and its pinned browser assets.
 pub const WEB_RELEASE_ANNOTATION: &str = "wamn.dev/web-release";
 
+/// The workload annotation with the application package digest.
+pub const PACKAGE_DIGEST_ANNOTATION: &str = "wamn.package-digest";
+
+/// The workload annotation with the Helm revision that rendered the live content.
+pub const RELEASE_REVISION_ANNOTATION: &str = "wamn.release-revision";
+
 /// The provisioner-owned label that assigns an org to a namespace.
 pub const ROUTE_ORG_LABEL: &str = "wamn.dev/org-name";
 

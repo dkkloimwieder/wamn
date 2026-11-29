@@ -28,7 +28,7 @@ pub async fn system(url: &str) {
         wamn_env::project_setup::ensure_project_roles_sql(),
         &owner,
         "SET ROLE wamn_system",
-        wamn_platform_install::SYSTEM_SCHEMA_SQL,
+        wamn_platform_install::system_schema_sql(),
         wamn_platform_install::CONTROL_PORTABLE_STORE_SQL,
         "RESET ROLE",
     ] {

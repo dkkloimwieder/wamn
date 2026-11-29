@@ -12,7 +12,7 @@ spec:
             matchLabels: {wamn.dev/org-workloads: "true"}
           podSelector:
             matchLabels: {wasmcloud.com/name: hostgroup}
-      ports: [{port: 9191, protocol: TCP}]
+      ports: [{port: {{ .Values.workloadNetwork.hostHttpPort }}, protocol: TCP}]
     - to:
         - namespaceSelector:
             matchLabels: {wamn.dev/org: "true"}

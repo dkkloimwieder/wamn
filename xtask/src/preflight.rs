@@ -394,6 +394,8 @@ async fn render(
     let inbox = name::nats_user_inbox(STAND_IN_NATS_KEY);
     let nats_url = wamn_platform_install::org::field(control, "nats_url")?;
     let identity_issuer = wamn_platform_install::org::field(control, "identity_issuer")?;
+    let workload_network =
+        wamn_platform_install::org::WorkloadNetwork::deserialize(&control["workload_network"])?;
     let insecure_registry = registry_uses_http(registry, Some(&pod_registry));
     let host_values = host::host_values(
         org_id,
@@ -407,6 +409,7 @@ async fn render(
         )]),
         nats_url,
         identity_issuer,
+        workload_network.host_http_port,
         registry_token_metadata,
         insecure_registry,
         &[],
@@ -510,6 +513,7 @@ async fn render(
         &integration_base,
         &component_base,
     )?;
+    app_values["workloadNetwork"] = serde_yaml::to_value(&workload_network)?;
     operation::use_pod_registry(chart, &mut app_values, Some(&pod_registry))?;
     let app_file = directory.join("app-values.yaml");
     std::fs::write(&app_file, serde_yaml::to_string(&app_values)?)?;

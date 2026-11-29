@@ -32,3 +32,4 @@ hostInterfaces: []
 
 # Shared environment host selected by the application workload.
 hostGroup: ""
+workloadNetwork: {}

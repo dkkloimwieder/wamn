@@ -250,6 +250,7 @@ pub(super) async fn app(
                         integration_base,
                         component_base,
                     )?;
+                    values["workloadNetwork"] = serde_yaml::to_value(&platform.workload_network)?;
                     let pod_registry = platform.pod_registry.as_ref();
                     use_pod_registry(chart, &mut values, pod_registry)?;
                     for image in write::workload_images(&values, chart)? {

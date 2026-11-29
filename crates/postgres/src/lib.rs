@@ -31,8 +31,8 @@ pub use sql_error::{connection_lost, map_pg_error, postgres_error_detail};
 
 mod transaction_identity;
 pub use transaction_identity::{
-    BoundIdentity, TransactionIdentity, bind_transaction_identity, prepare_identity,
-    transaction_identity_sql,
+    BoundIdentity, TransactionIdentity, bind_transaction_identity, grant_identity_surface_sql,
+    prepare_identity, record_history_sql, transaction_identity_sql,
 };
 
 mod checkout;

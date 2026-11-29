@@ -16,6 +16,8 @@ Environment and project releases supply the policy rules for their host groups, 
 `wamn org create` creates and uses `wamn-helm-<org>` as the Helm release namespace.
 Environment workers store their release records in their own Helm namespace.
 Set `control.image` and `control.configuration` to deploy the org's control service and render its settings file. Pass the platform's `global.identityIssuer` and `global.nats.schedulerUrl` as `identity_issuer` and `nats_url`.
+For a direct Helm install, read `data.workloadNetwork` from the platform's `wamn-org-inputs` ConfigMap.
+Decode its JSON and set the resulting object as `control.configuration.workload_network`.
 The control API route uses `<org>.<base>`. The `wamn org create` command reads the domain and provider from `wamn-org-inputs`.
 On kind, the org release owns an Ingress and a Certificate in `hosts`.
 The certificate covers `<org>.<base>` and `*.<org>.<base>`. The shared `wamn-edge-ca` Issuer signs it.

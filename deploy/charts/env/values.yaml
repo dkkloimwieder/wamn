@@ -4,6 +4,7 @@ env: ""
 hostName: ""
 serviceAccount: ""
 image: ""
+workloadNetwork: {}
 placement:
   replicas: 1
 drainBoundSeconds: null

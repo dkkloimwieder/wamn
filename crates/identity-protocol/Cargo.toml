@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-sha2.workspace = true
 url.workspace = true
 wamn-role.workspace = true
 wamn-registry.workspace = true

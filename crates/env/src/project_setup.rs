@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_postgres::{grant_identity_surface_sql, record_history_sql};
 
 /// Idempotently create or harden one stable workload ACL role as NOLOGIN.
 pub fn ensure_workload_acl_role_sql(family: WorkloadRoleFamily) -> String {
@@ -63,20 +64,19 @@ pub(crate) fn revoke_default_function_execute_sql(quoted_login: &str) -> String 
 
 /// Grant the host's platform work and retention within one project database.
 pub fn grant_platform_surface_sql() -> String {
+    let identity = grant_identity_surface_sql(wamn_role::PLATFORM_ROLE);
     let role = escape_identifier(wamn_role::PLATFORM_ROLE);
     format!(
-        "GRANT USAGE ON SCHEMA platform, catalog, wamn_run, wamn_history, wamn_authority TO {role}; \
+        "GRANT USAGE ON SCHEMA catalog, wamn_run, wamn_history TO {role}; \
          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA platform, catalog, wamn_run TO {role}; \
+         {identity} \
          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA platform, catalog, wamn_run TO {role}; \
          GRANT SELECT, INSERT, UPDATE ON wamn_history.pruning_watermark TO {role}; \
-         REVOKE ALL ON platform.login_principal FROM {role}; \
          GRANT EXECUTE ON FUNCTION platform.prune_tx_identity() TO {role}; \
          REVOKE DELETE ON platform.pat, platform.role FROM {role}; \
          REVOKE UPDATE, DELETE ON platform.connection_event FROM {role}; \
          REVOKE INSERT, UPDATE, DELETE ON platform.connection_event_type, platform.connection_event_outcome FROM {role}; \
          REVOKE DELETE ON wamn_run.run FROM {role}; \
-         GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), wamn_authority.current_principal_id(), \
-           wamn_authority.current_role(), wamn_authority.current_app() TO {role}; \
          GRANT EXECUTE ON FUNCTION wamn_history.row_image(record), \
            wamn_history.timestamptz_image(timestamptz) TO {role};",
     )
@@ -87,23 +87,28 @@ pub fn grant_platform_surface_sql() -> String {
 ///
 /// Every relation it creates carries a stamp trigger that calls
 /// `wamn_history.stamp_row()`, so the applier installs
-/// `deploy/sql/record-history.sql` first. `CATALOG_SCHEMA_SQL` carries that
-/// file, so an applier that applied the catalog schema already holds it
-/// (`wamn-0h0g.9.15`).
+/// the record history schema first. The catalog bootstrap includes it.
 pub const APP_SCHEMA_SQL: &str = concat!(
     include_str!("../../../deploy/sql/app-schema.sql"),
     include_str!("../../../deploy/sql/definer-privileges.sql"),
 );
 
 /// Complete catalog bootstrap for a fresh project database.
-pub const CATALOG_SCHEMA_SQL: &str = concat!(
-    include_str!("../../../deploy/sql/catalog-schema-prefix.sql"),
-    include_str!("../../../deploy/sql/reject-immutable-row-change.sql"),
-    include_str!("../../../deploy/sql/record-history.sql"),
-    include_str!("../../../deploy/sql/record-history-app-grants.sql"),
-    include_str!("../../../deploy/sql/catalog-schema.sql"),
-    include_str!("../../../deploy/sql/definer-privileges.sql"),
-);
+pub fn catalog_schema_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        [
+            include_str!("../../../deploy/sql/catalog-schema-prefix.sql"),
+            &include_str!("../../../deploy/sql/reject-immutable-row-change.sql")
+                .replace("__SCHEMA__", "catalog"),
+            &record_history_sql(),
+            include_str!("../../../deploy/sql/record-history-app-grants.sql"),
+            include_str!("../../../deploy/sql/catalog-schema.sql"),
+            include_str!("../../../deploy/sql/definer-privileges.sql"),
+        ]
+        .concat()
+    });
+    &SQL
+}
 
 /// Create shared project roles before selecting the database owner.
 pub fn ensure_project_roles_sql() -> &'static str {
@@ -166,7 +171,7 @@ pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<
         .await?;
     if !present {
         for sql in [
-            CATALOG_SCHEMA_SQL,
+            catalog_schema_sql(),
             APP_SCHEMA_SQL,
             include_str!("../../../deploy/sql/run-state.sql"),
             include_str!("../../../deploy/sql/run-queue.sql"),

@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use wamn_app::app_config::{APP_CONFIG, AppConfig};
 use wamn_digest::Digest;
 use wamn_kubernetes::helm::require_app_service_route;
+use wamn_kubernetes::web_release::RELEASE_REVISION_ANNOTATION;
 use wamn_registry::AppName;
 use wamn_registry::Triple;
 
@@ -47,7 +48,7 @@ pub(super) async fn target(
         for document in serde_yaml::Deserializer::from_slice(&manifest) {
             let workload = Value::deserialize(document)?;
             if workload["kind"] == "WorkloadDeployment" && workload["metadata"]["name"] == name {
-                let revision = workload["metadata"]["annotations"]["wamn.release-revision"]
+                let revision = workload["metadata"]["annotations"][RELEASE_REVISION_ANNOTATION]
                     .as_str()
                     .context("rollback candidate has no content revision")?
                     .parse::<u32>()?;

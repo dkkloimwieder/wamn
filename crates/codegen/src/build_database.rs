@@ -21,9 +21,9 @@ use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::generate::AuthoredSql;
 use crate::history::RelationColumn;
 use wamn_postgres::package_migrations::migrator;
+use wamn_postgres::record_history_sql;
 use wamn_postgres::{connect, database_configuration, identity, pool};
 
-const RECORD_HISTORY_SQL: &str = include_str!("../../../deploy/sql/record-history.sql");
 const RECORD_HISTORY_APP_GRANTS_SQL: &str =
     include_str!("../../../deploy/sql/record-history-app-grants.sql");
 
@@ -334,7 +334,7 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
     .execute(client)
     .await
     .context("create the application role")?;
-    sqlx::raw_sql(RECORD_HISTORY_SQL)
+    sqlx::raw_sql(AssertSqlSafe(record_history_sql()))
         .execute(client)
         .await
         .context("apply record-history.sql")?;
