@@ -2,15 +2,13 @@
 //!
 //! A plain wash-runtime host, with no cluster host and no NATS, holds the
 //! engine, the two route plugins over the edge authenticator and delivery, the
-//! edge's operation host, and an ingress. The composed entry from the bundle
-//! runs as its own workload. The application loads once as a native
-//! application. When the configuration names a device, the device loop calls
+//! edge's operation host, and an ingress. The bundle's pinned ingress guest
+//! runs as its own workload. The application loads once as a native application. When the configuration names a device, the device loop calls
 //! the same delivery, and when it names a forward, the forward sends each
 //! stored sample on. The
 //! status socket beside the run-state file answers what the edge holds.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,7 +51,6 @@ const INGRESS_WORKLOAD: &str = "ingress";
 #[derive(Debug)]
 pub struct EdgeHost {
     host: Arc<Host>,
-    addr: SocketAddr,
     stopping: tokio::sync::watch::Sender<bool>,
     device: Option<DeviceLoop>,
     forward: Option<Forward>,
@@ -66,31 +63,6 @@ pub struct EdgeHost {
 }
 
 impl EdgeHost {
-    /// The address the ingress is bound to.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    /// The samples of the device loop.
-    pub fn samples(&self) -> &SampleStore {
-        &self.samples
-    }
-
-    /// The device loop, when the configuration names a device.
-    pub fn device(&self) -> Option<&DeviceLoop> {
-        self.device.as_ref()
-    }
-
-    /// The forward, when the configuration names one.
-    pub fn forward(&self) -> Option<&Forward> {
-        self.forward.as_ref()
-    }
-
-    /// The status socket, beside the run-state file.
-    pub fn status_socket(&self) -> &Path {
-        &self.status_socket
-    }
-
     /// Refuse new requests and frames, let the device call in flight finish,
     /// drop a forward in flight, then stop the host and its workloads. The
     /// platform key makes the repeat of a dropped forward harmless. Returns
@@ -105,7 +77,6 @@ impl EdgeHost {
             status,
             status_socket,
             closed,
-            ..
         } = self;
         let _ = stopping.send(true);
         if let Err(error) = status.await {
@@ -129,17 +100,16 @@ impl EdgeHost {
     }
 }
 
-/// The memory cap of one guest memory on the box (docs/history/edge.md 4.9).
+/// The cap for each linear memory on the edge.
 const EDGE_MEMORY_CAP_BYTES: usize = 256 << 20;
 /// The number of route requests used to size the device engine's allocator slots.
 const EDGE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(4).expect("four is not zero");
 /// The compile cache directory, beside the run-state file.
 const COMPILE_CACHE_DIR: &str = "compile-cache";
 
-/// The engine of the box, with its own memory budgets instead of the cloud
-/// host's. Each caller takes a pool slot for each core module that it
-/// starts: a route request starts the ingress and every component of the
-/// release, and the device loop starts the components. The pool holds
+/// Each caller uses one pool entry for each core module that it starts.
+/// A route request starts the ingress and every release component.
+/// The device loop starts the release components. The pool holds
 /// [`EDGE_POOL_SIZE`] route requests and the device loop.
 fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime::engine::Engine> {
     let ingress = core_instances_of_component(release.ingress())
@@ -170,7 +140,7 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
     )
 }
 
-/// The compile cache of the box, an absolute path beside `db`.
+/// The absolute compile cache path beside `db`.
 fn compile_cache_dir(db: &Path) -> anyhow::Result<PathBuf> {
     let db = std::path::absolute(db).context("resolve the run-state file path")?;
     Ok(db
@@ -303,7 +273,6 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     );
     Ok(EdgeHost {
         host,
-        addr,
         stopping,
         device,
         forward,
@@ -383,7 +352,7 @@ impl HostPlugin for NatsTraps {
     }
 }
 
-/// The composed entry's workload, with its bytes from the bundle.
+/// The standalone ingress workload, with its bytes from the bundle.
 fn ingress_workload(release: &EdgeRelease, route_host: &str) -> WorkloadStartRequest {
     let mut handler = WitInterface::from("wasi:http/handler@0.3.0");
     handler

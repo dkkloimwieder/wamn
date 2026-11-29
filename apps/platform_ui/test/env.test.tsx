@@ -199,13 +199,13 @@ describe("Environment", () => {
   it.each(["", "/workloads", "/live-releases"])(
     "refuses an environment address outside the project admin's view: %s",
     async (path) => {
-      const session = identity(true, undefined, {
+      const session = identity(true, {
         org_admin: false,
         projects: [{ project: "widgets", project_admin: true }],
       });
       window.history.pushState({}, "", `/${CONTROL}/projects/other/dev${path}`);
       vi.stubGlobal("fetch", session.fetch);
-      render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+      render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
       await screen.findByRole("link", { name: "Go to audience home" });
       {
         const observed = session.state.calls;

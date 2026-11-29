@@ -2,7 +2,9 @@ pub(super) mod plan;
 pub use plan::{
     app_dependency_permissions, composes_integration, deploy_runtime_schema, parse_package,
 };
-use plan::{pin_runtime_schemas, project_components, project_routes, validate_request};
+use plan::{
+    project_components, project_routes, validate_integration_permissions, validate_request,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -325,13 +327,6 @@ pub fn deployment_routes(
     Ok(routes)
 }
 
-/// An unpublished release assembled for an edge bundle.
-#[derive(Debug)]
-pub struct AssembledRelease {
-    pub published: PublishedRelease,
-    pub components: Vec<AdmittedComponent>,
-}
-
 /// Assemble an edge release from compiled package documents and admitted components.
 pub fn assemble_release(
     args: &PublishReleaseRequest,
@@ -340,7 +335,7 @@ pub fn assemble_release(
     route_contracts: &RouteContracts,
     admissions: &[crate::component_admission::ComponentAdmission],
     palette: &[crate::palette::PaletteComponent],
-) -> anyhow::Result<AssembledRelease> {
+) -> anyhow::Result<PublishedRelease> {
     let attachments = resolve_route_methods(authored, route_contracts)?;
     let packages = args.packages.iter().cloned().collect::<BTreeSet<_>>();
     ensure!(
@@ -386,27 +381,7 @@ pub fn assemble_release(
     if !palette.is_empty() {
         published = seal_release(&published.manifest)?;
     }
-    let mut components: Vec<AdmittedComponent> = admissions
-        .iter()
-        .map(crate::component_admission::ComponentAdmission::facts)
-        .filter(|fact| {
-            published
-                .manifest
-                .components
-                .iter()
-                .any(|component| component.descriptor.component_digest == fact.component_digest)
-        })
-        .cloned()
-        .collect();
-    components.extend(
-        palette
-            .iter()
-            .map(|component| component.facts.component.clone()),
-    );
-    Ok(AssembledRelease {
-        published,
-        components,
-    })
+    Ok(published)
 }
 
 pub fn publish_release_with_package_manifests(
@@ -426,15 +401,15 @@ pub fn publish_release_with_package_manifests(
         package_manifests,
         &mut components,
     )?;
+    validate_integration_permissions(&components, package_manifests)?;
     let route_attachments = wamn_edge_document::route_attachments(request.attachments.clone());
 
     let projected = ServingManifest {
-        composed_entry: None,
         format_version: SERVING_MANIFEST_FORMAT_VERSION,
         release: ServingRelease {
             packages: request.packages.clone(),
         },
-        components: pin_runtime_schemas(components, package_manifests)?,
+        components,
         routes,
         attachments: route_attachments,
         // Every application release serves the fixed application administration
@@ -581,7 +556,6 @@ fn validate_release_package_manifests(
 
 #[cfg(test)]
 mod tests {
-    use super::plan::app_runtime_schema;
     use super::*;
     use crate::test_support::closure_component;
     use wamn_test_infrastructure::publish::source_manifest;
@@ -1014,19 +988,30 @@ mod tests {
         let mut manifest = source_manifest();
         manifest.custom_operations.clear();
         manifest.internal_relations.clear();
+        let manifests = BTreeMap::new();
         for model in manifest.models.values_mut() {
             model.schema = "own_schema".parse().unwrap();
         }
-        app_runtime_schema(&manifest, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(
+            deploy_runtime_schema(&manifest, &manifests)
+                .unwrap()
+                .as_deref(),
+            Some("own_schema")
+        );
         for model in manifest.models.values_mut() {
             model.schema = "base_schema".parse().unwrap();
             model.owner = "base_package".parse().unwrap();
         }
-        app_runtime_schema(&manifest, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(
+            deploy_runtime_schema(&manifest, &manifests)
+                .unwrap()
+                .as_deref(),
+            Some("base_schema")
+        );
         let mut extra = manifest.models.values().next().unwrap().clone();
         extra.schema = "other_schema".parse().unwrap();
         manifest.models.insert("other".parse().unwrap(), extra);
-        assert!(app_runtime_schema(&manifest, &BTreeMap::new(), &BTreeSet::new()).is_err());
+        assert!(deploy_runtime_schema(&manifest, &manifests).is_err());
     }
 
     /// The rule is selected by the projected environment marker and by nothing

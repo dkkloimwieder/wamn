@@ -144,25 +144,6 @@ pub(crate) async fn set_project_status(
     Ok(result.rows_affected() != 0)
 }
 
-/// Check that the current transaction can read project role principals.
-///
-/// # Errors
-/// Returns an error if the rows cannot be read or a principal cannot be decoded.
-pub(crate) async fn check_project_roles(
-    connection: &mut PgConnection,
-    org: &OrgId,
-    project: &ProjectId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT principal_id FROM identity.project_role WHERE org=$1 AND project=$2",
-    )
-    .bind(org.as_str())
-    .bind(project.as_str())
-    .fetch_all(connection)
-    .await?;
-    Ok(())
-}
-
 /// Read the current principal state after acquiring any required principal lock.
 ///
 /// # Errors

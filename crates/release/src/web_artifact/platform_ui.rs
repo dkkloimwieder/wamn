@@ -86,11 +86,10 @@ pub(super) fn read_metadata(tar: &[u8]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use wamn_test_infrastructure::publish::artifact_fixture;
-    use wamn_test_infrastructure::scratch::ScratchRoot;
 
     #[test]
     fn publication_is_deterministic_and_contains_only_ui_files_and_metadata() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let first = scratch.path().join("first");
         let second = scratch.path().join("second");
         artifact_fixture(&first, false);

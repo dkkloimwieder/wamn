@@ -60,7 +60,7 @@ spec:
               drop: [ALL]
           image: {{ .Values.control.image | quote }}
           resources: {{- toYaml .Values.control.resources | nindent 12 }}
-          args: [--settings, /etc/wamn/control/settings.json, platform]
+          args: [platform]
           ports: [{name: http, containerPort: 8080}]
           env:
             - {name: DOCKER_CONFIG, value: /credentials/registry}

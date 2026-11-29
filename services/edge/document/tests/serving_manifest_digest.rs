@@ -16,10 +16,6 @@ use wamn_package::{
     parse_attachment_auth_policy,
 };
 
-mod format_three_vector {
-    include!("fixtures/release_manifest_format_three_vector.rs");
-}
-
 const COMPONENT_A: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const COMPONENT_B: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 const DEFINITION: &str = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
@@ -135,7 +131,6 @@ fn admit(
         format_version: SERVING_MANIFEST_FORMAT_VERSION,
         release,
         components,
-        composed_entry: None,
         routes,
         attachments: route_attachments(attachments),
         host_routes: BTreeSet::new(),
@@ -170,20 +165,6 @@ fn manifest() -> ServingManifest {
         )]),
     )
     .expect("the fixture manifest is valid")
-}
-
-#[test]
-fn the_format_three_vector_refuses_with_its_version() {
-    let error = ServingManifest::from_canonical_bytes(format_three_vector::CANONICAL_BYTES)
-        .expect_err("the reader refuses the frozen format-3 bytes");
-    assert!(
-        matches!(
-            &error,
-            CatalogIdentityError::UnsupportedServingManifestVersion { requested }
-                if requested == "3"
-        ),
-        "the format-3 bytes refuse with their version, not an unknown field: {error:?}"
-    );
 }
 
 #[test]
@@ -280,101 +261,5 @@ fn malformed_authentication_lists_are_refused_by_parser_and_release_reader() {
                 attachment_id: "widget-get-http".parse().unwrap(),
             })
         );
-    }
-}
-
-/// A provider and a consumer, where `package` owns the component that exports
-/// `export`.
-///
-/// The owning package id is a parameter rather than the export's namespace,
-/// because production does not tie the two together: a component that exports
-/// the platform interface `wamn:node/handler@0.2.0` carries the application's own
-/// package id, as the fixture of `crates/release/src/publish_release.rs` shows
-/// with `http-request` under `"package-id":"orders"`. Deriving the id from the
-/// namespace produced the reserved id `wamn`, which is not a manifest any
-/// publisher can publish.
-fn operation_provider_manifest(
-    package: &wamn_package::PackageName,
-    export: &str,
-    version: &str,
-) -> ServingManifest {
-    let operation = AdmittedComponentOperation {
-        host_transaction: false,
-        input_ports: Vec::new(),
-        output_ports: Vec::new(),
-        parameters: Vec::new(),
-        registered_operation: None,
-        committed_result_schema: None,
-    };
-    admit(
-        ServingRelease {
-            packages: BTreeSet::from([
-                PackageCoordinate::new(package.clone(), version.parse().unwrap()).unwrap(),
-                PackageCoordinate::new("consumer".parse().unwrap(), "1.0.0".parse().unwrap())
-                    .unwrap(),
-            ]),
-        },
-        BTreeSet::from([
-            project(
-                package.clone(),
-                version,
-                "provider",
-                "0.1.0",
-                COMPONENT_A,
-                BTreeMap::from([(
-                    export.parse().unwrap(),
-                    AdmittedComponentOperation {
-                        // Registered only when `package` owns the export's
-                        // namespace, which is the rule
-                        // `validate_canonical_operation_for_package` enforces. A
-                        // platform interface is exported as a palette operation,
-                        // and a palette operation carries no registered
-                        // operation.
-                        registered_operation: export
-                            .starts_with(&format!("{package}:"))
-                            .then(|| export.parse().unwrap()),
-
-                        ..operation.clone()
-                    },
-                )]),
-            ),
-            project(
-                "consumer".parse().unwrap(),
-                "1.0.0",
-                "consumer",
-                "0.1.0",
-                COMPONENT_B,
-                BTreeMap::from([("consumer:entry/run@1.0.0".parse().unwrap(), operation)]),
-            ),
-        ]),
-        BTreeSet::new(),
-        BTreeMap::new(),
-    )
-    .expect("one provider and one consumer form a valid manifest")
-}
-
-#[test]
-fn duplicate_export_only_interfaces_are_admitted() {
-    // The platform interface is exported by an application component under the
-    // application's own package id, the shape a published manifest carries.
-    for (package, export, version) in [
-        ("orders", "wamn:node/handler@0.2.0", "0.1.0"),
-        ("provider", "provider:entry/run@1.0.0", "1.0.0"),
-    ] {
-        let mut candidate = operation_provider_manifest(&package.parse().unwrap(), export, version);
-        let mut other = candidate
-            .components
-            .iter()
-            .find(|component| component.descriptor.component == "provider")
-            .expect("fixture provider")
-            .clone();
-        other.descriptor.component = "another-provider".parse().unwrap();
-        other.descriptor.component_digest = COMPONENT_B.parse().unwrap();
-        let operation = other.descriptor.operations.get_mut(export).unwrap();
-        operation.registered_operation = None;
-        assert!(candidate.components.insert(other));
-        let (admitted, _) = ServingManifest::from_canonical_bytes(&candidate.canonical_bytes())
-            .expect("the host can address duplicate export-only interfaces directly");
-        assert_eq!(admitted, candidate);
     }
 }

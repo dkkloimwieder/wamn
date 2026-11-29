@@ -1,19 +1,16 @@
 import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
-import { AUD, identity, input, open, signIn } from "./fixtures";
+import { identity, input, open, signIn } from "./fixtures";
 
 describe("identity pages", () => {
-  it.each(["/", "/invite", "/recover", "/reset", `/${AUD}/pallets`])(
-    "uses EntryPanel without breadcrumbs at %s",
-    async (path) => {
-      open(path, identity(false).fetch);
-      const email = await screen.findByLabelText("Email");
-      expect(screen.getByRole("main").contains(email)).toBe(true);
-      expect(screen.getByRole("heading")).toBeTruthy();
-      expect(screen.queryByRole("navigation", { name: "Platform location" })).toBeNull();
-    },
-  );
+  it.each(["/", "/invite", "/recover", "/reset"])("uses EntryPanel without breadcrumbs at %s", async (path) => {
+    open(path, identity(false).fetch);
+    const email = await screen.findByLabelText("Email");
+    expect(screen.getByRole("main").contains(email)).toBe(true);
+    expect(screen.getByRole("heading")).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Platform location" })).toBeNull();
+  });
   it("posts the invitation code of the address and the password to enroll, then opens sign in", async () => {
     const seen: { url: string; body: unknown }[] = [];
     const fetch = (url: string | URL | Request, init?: RequestInit) => {
@@ -88,31 +85,6 @@ describe("identity pages", () => {
       expect(observed).toHaveProperty(["0", "body", "password"], "a long password string");
     }
   });
-
-  it("asks for the password on a screen address with no session, and shows that screen after it", async () => {
-    const { fetch } = identity(false);
-    open(`/${AUD}/products`, fetch);
-    await signIn();
-    expect(await screen.findByText("products screen")).toBeDefined();
-    await waitFor(() => expect(window.location.pathname).toBe(`/${AUD}/products`));
-  });
-
-  it("signs out, and asks for the password on the same address", async () => {
-    const { state, fetch } = identity(true);
-    open(`/${AUD}/pallets`, fetch);
-    await screen.findByText("pallets screen");
-    flush();
-    fireEvent.keyDown(screen.getByRole("button", { name: "User menu" }), { key: "Enter" });
-    fireEvent.keyDown(await screen.findByRole("menuitem", { name: "Sign out" }), { key: "Enter" });
-    expect(await screen.findByLabelText("Password")).toBeDefined();
-    expect(screen.queryByText("pallets screen")).toBeNull();
-    expect(state.signedIn).toBe(false);
-    await waitFor(() => expect(window.location.pathname).toBe(`/${AUD}/pallets`));
-    await signIn();
-    await screen.findByText("pallets screen");
-    expect(state.calls.filter((call) => call.includes("permission/mine"))).toHaveLength(2);
-  });
-
 });
 
 describe("identity refusals", () => {
@@ -164,16 +136,6 @@ describe("identity refusals", () => {
     const alert = await screen.findByRole("alert");
     expect(Number(alert.textContent?.match(/\d+/)?.[0])).toBe(401);
     expect(fetch).toHaveBeenCalledWith("/password/session", expect.anything());
-  });
-
-  it("shows renewal failure on the same screen address", async () => {
-    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 503 }));
-    open(`/${AUD}/pallets`, fetch);
-    const alert = await screen.findByRole("alert");
-    expect(Number(alert.textContent?.match(/\d+/)?.[0])).toBe(503);
-    expect(screen.getByLabelText("Password")).toBeDefined();
-    expect(window.location.pathname).toBe(`/${AUD}/pallets`);
-    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("does not navigate when a disposed password form finishes", async () => {

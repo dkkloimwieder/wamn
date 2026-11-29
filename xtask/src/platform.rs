@@ -13,7 +13,7 @@ use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
 
 pub(crate) const BUILDER: &str = "wamn-platform";
-pub(crate) const IMAGES: [&str; 5] = ["host", "control", "ctl", "identity", "edge-web"];
+pub(crate) const IMAGES: [&str; 4] = ["host", "control", "identity", "edge-web"];
 const GUESTS: [(&str, &str, GuestTarget); 2] = [
     ("ingress", "ingress", GuestTarget::WasiP2),
     ("workflow-service", "workflow", GuestTarget::WasiP3),
@@ -91,7 +91,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_context(|| format!("create Buildx builder {BUILDER}"))?;
     }
     let components = tempfile::tempdir()?;
-    let mut palette_pins = std::collections::BTreeMap::new();
+    let mut palette_files = std::collections::BTreeSet::new();
     if !args.stamp_only {
         // Platform guests use the same component build and validation path as packages.
         for (package, image, target) in GUESTS {
@@ -102,13 +102,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         for component in wamn_build::palette::build(&root, &EngineComponentAdmission).await? {
             let bytes = std::fs::read(&component.file)?;
-            std::fs::write(
-                components.path().join(format!(
-                    "{}.wasm",
-                    component.declaration.component_digest.hex()
-                )),
-                &bytes,
-            )?;
+            let file = format!("{}.wasm", component.declaration.component_digest.hex());
+            std::fs::write(components.path().join(&file), &bytes)?;
+            palette_files.insert(file);
             let repository = format!("{}/wamn/palette/{}", args.registry, component.name);
             let reference = format!("{repository}:{version}");
             wash_runtime::oci::push_component(
@@ -124,27 +120,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 )])),
             )
             .await?;
-            let digest = inspect(&root, &reference).await?;
-            palette_pins.insert(
-                component.name,
-                serde_json::json!({
-                    "artifact": format!("{repository}@{digest}"),
-                    "descriptor": component.declaration,
-                }),
-            );
-        }
-        let palette_directory = components.path().join("palette");
-        std::fs::create_dir(&palette_directory)?;
-        std::fs::write(
-            palette_directory.join(wamn_package::PALETTE_FILE),
-            wamn_digest::canonical_json_bytes(&serde_json::to_value(&palette_pins)?),
-        )?;
-        for pin in palette_pins.values() {
-            let digest = pin["descriptor"]["component-digest"]
-                .as_str()
-                .context("palette digest missing")?;
-            let name = format!("{}.wasm", digest.trim_start_matches("sha256:"));
-            std::fs::copy(components.path().join(&name), palette_directory.join(name))?;
         }
         if ui {
             write_ui_openapi(&root)?;
@@ -179,19 +154,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 &format!("type=registry,ref={cache},mode=max"),
                 "--build-arg",
                 &format!("WAMN_CHECKOUT_KEY={}", &key.hex()[..16]),
-                "--build-context",
-                &format!("components={}", components.path().display()),
             ]);
             // The version manager and Docker consume the same pinned downloads.
-            for name in ["helm", "kcl"] {
-                let pin = &pins["tools"][format!("http:{name}")];
-                for (field, suffix) in [("url", "URL"), ("checksum", "CHECKSUM")] {
-                    let value = pin[field].as_str().context("missing tool download pin")?;
-                    command.args([
-                        "--build-arg",
-                        &format!("{}_{suffix}={value}", name.to_uppercase()),
-                    ]);
-                }
+            let pin = &pins["tools"]["http:helm"];
+            for (field, argument) in [("url", "HELM_URL"), ("checksum", "HELM_CHECKSUM")] {
+                let value = pin[field].as_str().context("missing Helm download pin")?;
+                command.args(["--build-arg", &format!("{argument}={value}")]);
             }
             command.arg(".");
             process::execute(&mut command).await?;
@@ -245,13 +213,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 wash_runtime::oci::OciPullPolicy::Always,
             )
             .await?;
-            std::fs::write(
-                components
-                    .path()
-                    .join(format!("{}.wasm", descriptor.component_digest.hex())),
-                bytes,
-            )?;
-            palette_pins.insert(name, serde_json::json!({"artifact": format!("{repository}@{digest}"), "descriptor": descriptor}));
+            let file = format!("{}.wasm", descriptor.component_digest.hex());
+            std::fs::write(components.path().join(&file), bytes)?;
+            palette_files.insert(file);
         }
     }
 
@@ -342,26 +306,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         },
         &args.out,
     )?;
-    let path = stamped.join("values.yaml");
-    let mut values: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    for (name, reference) in images {
-        values["platform"][if name == "edge-web" { "edge" } else { name }]["image"] =
-            reference.into();
-    }
-    std::fs::write(path, serde_yaml::to_string(&values)?)?;
     release_chart::bundle::prepare_payload(&root, &stamped)?;
+    let control_image = images.remove("control").context("control image")?;
     let path = stamped.join("platform/platform/values.yaml");
     let mut platform: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    platform["identity"]["image"] = values["platform"]["identity"]["image"].take();
-    platform["edge"]["image"] = values["platform"]["edge"]["image"].take();
-    platform["systemSql"]["image"] = values["platform"]["control"]["image"]
-        .as_str()
-        .context("control image")?
-        .into();
+    platform["identity"]["image"] = images.remove("identity").context("identity image")?.into();
+    platform["edge"]["image"] = images.remove("edge-web").context("edge web image")?.into();
+    platform["systemSql"]["image"] = control_image.as_str().into();
     std::fs::write(path, serde_yaml::to_string(&platform)?)?;
     let path = stamped.join("platform/org/values.yaml");
     let mut org: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    org["control"]["image"] = values["platform"]["control"]["image"].take();
+    org["control"]["image"] = control_image.into();
     org["control"]["platformUi"] = serde_json::to_value(ui_digest)?;
     std::fs::write(path, serde_yaml::to_string(&org)?)?;
     println!("{}", stamped.display());
@@ -369,18 +324,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         components.path().join("ingress.wasm"),
         args.out.join("ingress.wasm"),
     )?;
-    for pin in palette_pins.values() {
-        let digest = pin["descriptor"]["component-digest"]
-            .as_str()
-            .context("palette descriptor has no component digest")?;
-        let name = format!("{}.wasm", digest.trim_start_matches("sha256:"));
-        std::fs::copy(components.path().join(&name), args.out.join(name))?;
-    }
-    if !palette_pins.is_empty() {
-        std::fs::write(
-            args.out.join("palette.json"),
-            wamn_digest::canonical_json_bytes(&serde_json::to_value(palette_pins)?),
-        )?;
+    for file in palette_files {
+        std::fs::copy(components.path().join(&file), args.out.join(file))?;
     }
     process::run(
         &root,

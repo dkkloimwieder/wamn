@@ -504,7 +504,6 @@ mod tests {
     use wamn_test_infrastructure::publish::{
         Server, WEB_MANIFEST, artifact_fixture, fixture_registry,
     };
-    use wamn_test_infrastructure::scratch::ScratchRoot;
 
     use super::{
         RegistryWebArtifacts, WEB_MANIFEST_FILE, WebArtifactReader as _, WebPushDisposition,
@@ -534,7 +533,7 @@ mod tests {
         (record, compiled)
     }
 
-    fn write_build(scratch: &ScratchRoot, record: &Fingerprint, compiled: &[u8]) -> PathBuf {
+    fn write_build(scratch: &tempfile::TempDir, record: &Fingerprint, compiled: &[u8]) -> PathBuf {
         let package = scratch.path().join("apps/web_fixture");
         fs::create_dir_all(package.join("web")).unwrap();
         fs::write(package.join("web/package.json"), r#"{"version":"0.2.0"}"#).unwrap();
@@ -547,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_refuses_a_manifest_that_differs_from_the_finished_build() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, mut compiled) = build_fixture(Some("@wamn/web-fixture-client"));
         compiled.push(b' ');
         let package = write_build(&scratch, &record, &compiled);
@@ -559,7 +558,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_refuses_a_package_without_a_client() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, compiled) = build_fixture(None);
         let package = write_build(&scratch, &record, &compiled);
         let _error = build_web_artifact(&package, wamn_build::build_web_client)
@@ -570,7 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_refuses_a_missing_or_empty_web_version_and_names_package_json() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, compiled) = build_fixture(Some("@wamn/web-fixture-client"));
         let package = write_build(&scratch, &record, &compiled);
         let path = package.join("web/package.json");
@@ -589,7 +588,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_rebuilds_changed_web_source_without_changing_the_build_fingerprint() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, compiled) = build_fixture(Some("@wamn/web-fixture-client"));
         let package = write_build(&scratch, &record, &compiled);
         let source = package.join("web");
@@ -666,7 +665,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[test]
     fn web_pack_and_pull_refuse_a_missing_or_empty_web_version() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let path = scratch.path().join(WEB_MANIFEST_FILE);
         let mut metadata: serde_json::Value =
@@ -694,7 +693,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[test]
     fn web_pack_refuses_noncanonical_metadata_missing_index_and_links() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("artifact");
         artifact_fixture(&root, false);
         let metadata = fs::read(root.join(WEB_MANIFEST_FILE)).unwrap();
@@ -716,7 +715,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[tokio::test]
     async fn web_pull_reads_verified_metadata_by_digest_without_writes() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         let server = Server::start(vec![
@@ -726,7 +725,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
             (200, packed.tar.clone()),
         ])
         .await;
-        let registry = fixture_registry(&scratch, &server);
+        let registry = fixture_registry(scratch.path(), &server);
         let artifacts = RegistryWebArtifacts(&registry);
         let (first, _) = artifacts.read_web(&packed.digest).await.unwrap();
         let (second, _) = artifacts.read_web(&packed.digest).await.unwrap();
@@ -737,7 +736,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[tokio::test]
     async fn web_pull_refuses_absence_and_manifest_or_layer_digest_mismatches() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         for (responses, digest, _reason) in [
@@ -754,7 +753,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
             ),
         ] {
             let server = Server::start(responses).await;
-            let _error = RegistryWebArtifacts(&fixture_registry(&scratch, &server))
+            let _error = RegistryWebArtifacts(&fixture_registry(scratch.path(), &server))
                 .read_web(&digest)
                 .await
                 .unwrap_err()
@@ -787,11 +786,11 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[tokio::test]
     async fn web_push_accepts_the_same_digest_without_writes() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         let server = Server::start(vec![(200, packed.manifest.clone())]).await;
-        let result = push_web_artifact(&packed, &fixture_registry(&scratch, &server))
+        let result = push_web_artifact(&packed, &fixture_registry(scratch.path(), &server))
             .await
             .unwrap();
         assert_eq!(result.disposition, WebPushDisposition::AlreadyPresent);
@@ -808,7 +807,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[tokio::test]
     async fn web_push_refuses_a_conflicting_publication() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         fs::write(scratch.path().join("dist/index.html"), "other").unwrap();
@@ -822,7 +821,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
                 .unwrap()
         );
         let server = Server::start(vec![(200, packed.manifest.clone())]).await;
-        let _error = push_web_artifact(&changed, &fixture_registry(&scratch, &server))
+        let _error = push_web_artifact(&changed, &fixture_registry(scratch.path(), &server))
             .await
             .unwrap_err()
             .to_string();

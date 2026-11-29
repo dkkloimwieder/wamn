@@ -4,8 +4,8 @@ use std::path::Path;
 
 use wamn_oci::integration;
 
-fn fixture() -> wamn_test_infrastructure::scratch::ScratchRoot {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+fn fixture() -> tempfile::TempDir {
+    let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/integration");
     std::fs::create_dir_all(root.join("integrations/fixture/src")).unwrap();

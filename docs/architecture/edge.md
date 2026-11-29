@@ -8,7 +8,6 @@ Claims use the partition, stable operation reference and caller key. The partiti
 A completed key returns its stored result. A changed input under that key is a conflict.
 An unfinished claim returns `in-progress` for 30 seconds, then `outcome-unknown`. Unfinished claims expire after 30 days.
 The device stores each sample and its completed outcome in one transaction. A refused device call stores no sample.
-The edge refuses the old generic intent database shape.
 Operators resolve refused samples through a local decision type. There is no intent listing or resolution command.
 
 ## Status

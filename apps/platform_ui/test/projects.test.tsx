@@ -101,7 +101,7 @@ describe("Projects and Project", () => {
   });
 
   it("lists only control.mine projects for a project admin without calling project.list", async () => {
-    const session = identity(true, undefined, {
+    const session = identity(true, {
       org_admin: false,
       projects: [
         { project: "widgets", project_admin: true },
@@ -110,7 +110,7 @@ describe("Projects and Project", () => {
     });
     window.history.pushState({}, "", `/${CONTROL}/projects`);
     vi.stubGlobal("fetch", session.fetch);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+    render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
     await within(await screen.findByRole("table", { name: "Projects" })).findByRole(
       "link",
       { name: "widgets" },
@@ -146,7 +146,7 @@ describe("Projects and Project", () => {
         : session.fetch(url, init);
     window.history.pushState({}, "", `/${CONTROL}`);
     vi.stubGlobal("fetch", fetch);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+    render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
     await screen.findByRole("heading", { name: "Control" });
     expect(window.location.pathname).toBe(`/${CONTROL}`);
     fireEvent.click(screen.getByRole("link", { name: "All projects" }));
@@ -180,7 +180,7 @@ describe("Projects and Project", () => {
     };
     window.history.pushState({}, "", `/${CONTROL}/projects`);
     vi.stubGlobal("fetch", fetch);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+    render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
     await screen.findByRole("table", { name: "Projects" });
     fireEvent.click(screen.getByRole("button", { name: "Create project" }));
     await screen.findByRole("heading", { name: "Create project" });
@@ -214,7 +214,7 @@ describe("Projects and Project", () => {
         : session.fetch(url, init);
     window.history.pushState({}, "", `/${CONTROL}/create-project`);
     vi.stubGlobal("fetch", fetch);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+    render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
     await screen.findByRole("heading", { name: "Create project" });
     const location = within(screen.getByRole("navigation", { name: "Platform location" }));
     expect(location.getByRole("link", { name: "PROJECTS" })).toBeTruthy();
@@ -320,7 +320,7 @@ describe("Project member", () => {
     async (action) => {
       const principalId = "12345678-1234-4000-8000-000000000001";
       let removed = false;
-      const session = identity(true, undefined, {
+      const session = identity(true, {
         org_admin: false,
         projects: [{ project: "widgets", project_admin: true }],
       });
@@ -365,7 +365,7 @@ describe("Project member", () => {
       };
       window.history.pushState({}, "", `/${CONTROL}/projects/widgets/members/${principalId}`);
       vi.stubGlobal("fetch", fetch);
-      render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+      render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
       fireEvent.click(await screen.findByRole("button", { name: action }));
       await screen.findByRole("table", { name: "Members" });
       expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members`);
@@ -382,7 +382,7 @@ describe("Project member", () => {
     const principalId = "12345678-1234-4000-8000-000000000001";
     let envs = ["dev"];
     const writes: unknown[] = [];
-    const session = identity(true, undefined, {
+    const session = identity(true, {
       org_admin: false,
       projects: [{ project: "widgets", project_admin: true }],
     });
@@ -421,7 +421,7 @@ describe("Project member", () => {
     };
     window.history.pushState({}, "", `/${CONTROL}/projects/widgets/members`);
     vi.stubGlobal("fetch", fetch);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
+    render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
     fireEvent.click(await screen.findByRole("link", { name: "Alex" }));
     const table = await screen.findByRole("table", { name: "Memberships for alex@example.invalid" });
     expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members/${principalId}`);

@@ -7,9 +7,10 @@
 //! operation's relations, and writes the JSON to the package's
 //! [`output_root`]. The
 //! author states none of them. Consumers read that file, while authored
-//! publication facts come from the compiled operation description. Every
-//! package under `apps/` authors `wamn.k`, and the repository policy lint
-//! refuses a root `wamn.json` there. Unpacked artifacts retain their compiled `generated/wamn.json`.
+//! publication facts come from the compiled operation description.
+//! Every package under `apps/` authors `wamn.k`.
+//! `compile_authored_manifest` refuses an authored `wamn.json` beside `wamn.k`.
+//! Unpacked artifacts retain their compiled `generated/wamn.json`.
 
 #[cfg(test)]
 use std::fs;

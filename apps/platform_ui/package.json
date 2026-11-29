@@ -3,9 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": {
-    ".": "./src/index.ts"
-  },
   "scripts": {
     "openapi": "pnpm --workspace-root exec cargo xtask platform-ui-openapi",
     "generate:clients": "pnpm run openapi && openapi-ts",
@@ -13,12 +10,6 @@
     "test": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && vitest run",
     "build": "pnpm run openapi && pnpm run build:platform",
     "build:platform": "openapi-ts && pnpm --workspace-root run wfe:build && vite build"
-  },
-  "wamn": {
-    "clients": [
-      "wamn_control",
-      "wamn_control_org"
-    ]
   },
   "dependencies": {
     "@wfe/components": "workspace:*",
@@ -32,12 +23,12 @@
   "devDependencies": {
     "@hey-api/openapi-ts": "0.99.0",
     "@solidjs/testing-library": "1.0.0-beta.3",
+    "@solidjs/vite-plugin": "3.0.0-next.50",
     "@types/d3-shape": "3.1.8",
     "@types/node": "^24.19.1",
     "jsdom": "^30.1.2",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vite": "^8.3.3",
-    "vitest": "^5.0.3",
-    "@wamn/vite": "workspace:*"
+    "vitest": "^5.0.3"
   }
 }

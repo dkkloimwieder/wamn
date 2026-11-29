@@ -597,7 +597,7 @@ pub(crate) mod tests {
         let postgres = start_postgres().await.unwrap();
         let issuer = "https://password-fixture.invalid";
         let (mut admin, url, _) = demo_members(&postgres, issuer, &[]).await;
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let key = scratch.path().join("envelope-key");
         std::fs::OpenOptions::new()
             .create_new(true)
@@ -777,7 +777,7 @@ pub(crate) mod tests {
         )
         .await;
         let [alice, bob] = <[_; 2]>::try_from(members).unwrap();
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let key = scratch.path().join("envelope-key");
         std::fs::OpenOptions::new()
             .create_new(true)

@@ -4,7 +4,6 @@ use serde_json::json;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_platform_install::release_chart::{self, ImageSet, bundle};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 use super::{Binding, EnvDocument, release_values, workload_images};
 
@@ -28,16 +27,10 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
             bytes_sha256(b"workflow")
         ),
     };
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let chart = scratch.path().join("chart");
     release_chart::stamp(&repository.join("deploy/charts/app"), &image_set, &chart)?;
-    let defaults = chart.join("values.yaml");
-    let mut values: serde_json::Value = serde_yaml::from_slice(&std::fs::read(&defaults)?)?;
-    for name in ["ctl", "control", "identity", "edge"] {
-        values["platform"][name]["image"] = json!(image_set.host);
-    }
-    std::fs::write(defaults, serde_yaml::to_string(&values)?)?;
     bundle::prepare_payload(&repository, &chart)?;
     let chart = bundle::select(&chart)?;
 

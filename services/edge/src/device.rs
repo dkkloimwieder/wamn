@@ -9,7 +9,7 @@
 //! `value` as the sample, in the transaction that completes its claim.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use anyhow::Context as _;
 use chrono::{SecondsFormat, Utc};
@@ -32,14 +32,7 @@ pub struct DeviceLoop {
 }
 
 impl DeviceLoop {
-    /// The frames that the loop dropped since start: empty, not UTF-8, or
-    /// longer than `max_frame`. A count above zero shows a misconfigured
-    /// device.
-    pub fn dropped_frames(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
-    }
-
-    /// The counter of [`Self::dropped_frames`], for the status.
+    /// The dropped frame counter for the status socket.
     pub(crate) fn dropped_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.dropped)
     }

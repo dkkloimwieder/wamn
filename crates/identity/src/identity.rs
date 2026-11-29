@@ -18,7 +18,6 @@ use sqlx::postgres::PgRow as Row;
 use sqlx::types::Uuid;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType};
 use wamn_identity_protocol::{PrincipalId, records::UserAccount};
-use wamn_role::RoleName;
 
 use wamn_authentication::identity_error::database_error;
 
@@ -50,8 +49,6 @@ const DISABLE_PRINCIPAL_SQL: &str = "UPDATE identity.principal \
 const ASSIGN_PROJECT_ROLE_SQL: &str = "INSERT INTO identity.project_role \
     (principal_id, org, project, role) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
-const SELECT_PROJECT_ROLES_SQL: &str = "SELECT role FROM identity.project_role \
-    WHERE principal_id = $1 AND org = $2 AND project = $3 ORDER BY role";
 const GRANT_PROJECT_ENV_MEMBERSHIP_SQL: &str = "INSERT INTO identity.project_env_membership \
     (principal_id, org, project, env) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
@@ -158,32 +155,6 @@ async fn write_project_role(
         .map(|result| result.rows_affected())
         .map_err(|error| database_error(&error))?;
     Ok(())
-}
-
-/// Read a principal's role slugs in stable lexical order for one project.
-pub async fn project_roles(
-    client: &mut sqlx::PgConnection,
-    principal_id: &PrincipalId,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-) -> Result<Vec<RoleName>, IdentityError> {
-    let rows = sqlx::query(SELECT_PROJECT_ROLES_SQL)
-        .bind(Uuid::from(*principal_id))
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .fetch_all(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?;
-    decode_project_roles(rows)
-}
-
-fn decode_project_roles(rows: Vec<Row>) -> Result<Vec<RoleName>, IdentityError> {
-    rows.into_iter()
-        .map(|row| {
-            let role: String = row.try_get(0).map_err(|error| database_error(&error))?;
-            Ok(role.parse()?)
-        })
-        .collect()
 }
 
 /// Grant a user principal membership in one registered project-environment.

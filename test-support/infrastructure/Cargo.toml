@@ -14,15 +14,11 @@ wamn-package.workspace = true
 wamn-identity-protocol.workspace = true
 
 rustix.workspace = true
-hmac = { workspace = true }
-sha2 = { workspace = true }
 wamn-postgres.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "json"] }
 wamn-digest.workspace = true
-wamn-kubernetes = { workspace = true }
 anyhow = { workspace = true }
 async-nats = { workspace = true, features = ["jetstream", "server_2_10"] }
-base64 = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }
 rcgen = { workspace = true }
@@ -44,7 +40,3 @@ url = { workspace = true }
 
 [lints]
 workspace = true
-
-[[bin]]
-name = "http-fixture"
-path = "http-fixture/server.rs"

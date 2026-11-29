@@ -139,7 +139,8 @@ async fn execute(
                 &app,
                 match operation {
                     Operation::Deploy => {
-                        chart = (platform.select_chart)(&platform.chart)?;
+                        chart =
+                            wamn_platform_install::release_chart::bundle::select(&platform.chart)?;
                         integration_base = format!("{platform_origin}/wamn/integrations");
                         (_, component_base) = wamn_registry::org_artifact_bases(org_origin);
                         operation::App::Deploy {
@@ -284,7 +285,7 @@ pub async fn execute_task(
                 "operation has no environment phase"
             );
             let triple = Triple::new(org.clone(), env, project);
-            let chart = (platform.select_chart)(&platform.chart)?;
+            let chart = wamn_platform_install::release_chart::bundle::select(&platform.chart)?;
             platform.chart = chart.directory().to_owned();
             let coordinate = wamn_registry::name::project_env_resource_name(
                 &triple.org,

@@ -181,8 +181,7 @@ The writes are the functions of [`wamn_authentication::administration`](../../cr
 `permission.grant` writes one permission row. A row the serving release does not serve grants nothing.
 An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
 The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
-The administration screens in the [platform UI](../../apps/platform_ui/README.md) call these routes through the TypeScript client and write no database directly.
-The role screen reads operations from `permission.list`, and the user screen reads roles from `user.list` and permissions from `permission.list`.
+Use the `wamn` role commands to manage application roles, user assignments, and permissions.
 The control lists `project.list`, `user.list`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
 Either member starts paging. `limit` accepts integers from 1 through 100 and defaults to 100 in paging mode.
 Explicit nulls refuse. A request with neither member returns every row.
@@ -237,8 +236,8 @@ Each start route returns a Kubernetes Job name.
 The service submits Jobs through the shared runner. Control and its workers append lifecycle events to the system database under the same command ID and caller.
 [Deployment routes](../operations/deployment.md#application-and-schema-operations) defines inputs, credential target, deadlines, and result bounds.
 
-The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its clients from their OpenAPI documents.
-Both route sets serve `user.list` and use separate client modules.
+The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its org client from the control OpenAPI document.
+Both route sets serve `user.list`.
 
 The native control service has no application release or guest connection.
 `wamn-control` serves it for one org.
@@ -1127,14 +1126,13 @@ The runtime tests read the cases in `web/runtime/test/classification-cases.json`
 A request type declares writable members, because a caller builds a request and a form library writes into it. A result type keeps its own read only.
 Descriptions state no route or navigation. The application decides what to open.
 
-The [platform UI](../../apps/platform_ui/README.md) owns the shared Solid 2 shell.
+The [platform UI](../../apps/platform_ui/README.md) owns the Solid 2 shell for the org console.
 Its [package](../../apps/platform_ui/package.json) uses wfe components, forms, and generator descriptions.
 
 The [shell](../../apps/platform_ui/src/shell.tsx) reuses `web/runtime` for the cookie session and transport.
-Each application supplies its route table, grouped into sections. The generator emits no navigation list.
+The console supplies its route table, grouped into sections.
 Each screen, route, and action names its operation through a generated route constant.
-The shell reads `permission.mine` for an application session and `control.mine` for a control session.
-It filters screens and actions by those permissions. An application administrator sees every application operation.
+The shell reads `control.mine` and filters screens and actions by the user's org and project access.
 This filtering controls presentation. The server remains the authority for each request.
 
 The [address owner](../../apps/platform_ui/src/address.ts) keeps the audience in the first path segment and the record keys in later segments.
@@ -1143,7 +1141,6 @@ The shell fills action paths from the address parameters.
 Reloading a screen renews its cookie session without browser storage. A screen without a session asks for the password at that address.
 The host root uses the org from `/config.json` to sign in. It opens the landing page after sign-in.
 A member opens an app from that page. An org administrator can open the org console from the chooser or empty page.
-A pasted application address uses the same org audience for login and renewal.
 
 The [page components](../../apps/platform_ui/src/page.tsx) wrap dashboards in wfe `Theme` and `DashboardShell` at viewport height.
 Sign-in, landing, invitation, recovery, reset, and no-access pages use standalone `EntryPanel` pages.
@@ -1154,8 +1151,6 @@ An audience with no available screens keeps its dashboard header and links to th
 The [left pane](../../apps/platform_ui/src/control-navigation.tsx) follows the hierarchy organization > project > environment.
 Its context switcher searches sibling choices and returns to the parent. Expandable groups expose the projects and environments that the caller administers.
 The address controls the context across direct links, reloads, and browser history.
-The [application layout](../../apps/platform_ui/src/layout.tsx) adds role context with Permissions and Users links.
-The [administration routes](../../apps/platform_ui/src/administration.tsx) expose Roles, Users, and Permissions overview according to held operations.
 
 The dashboard header carries breadcrumbs, the links that show the current location, and the User menu with Sign out.
 [Layout](../../apps/platform_ui/src/layout.tsx) renders every breadcrumb as literal ALL CAPS text, including record names.
@@ -1191,11 +1186,10 @@ Toolbar actions and form buttons also keep text.
 The platform UI shell runs on `@wfe/shell` at the wfe commit `fdeaacc55e5e6582ee4d117e656c1d29a7be8b84`.
 [Layout](../../apps/platform_ui/src/layout.tsx) binds the accepted audience and page through `defineShell` and `ShellView`.
 Its header override keeps the literal ALL CAPS breadcrumbs and User menu without another heading or audience selector.
-Its navigation override keeps the organization, project, and environment hierarchy and the application role context.
+Its navigation override keeps the organization, project, and environment hierarchy.
 An empty audience sets `navigation={false}` to omit the pane and its toggle.
 The application owns addresses, permission filtering, and page actions.
 
-The shell calls the release under `/api` through its [transport](../../apps/platform_ui/src/shell.tsx).
 The platform UI calls `/api/wamn_control` on the org's control host.
 Its [deployment](../operations/deployment.md#platform-ui-files) owns the edge routing and the org-only configuration.
 

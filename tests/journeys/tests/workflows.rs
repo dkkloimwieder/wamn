@@ -13,7 +13,6 @@ use common::host::{FIXTURE as APP, FIXTURE_PACKAGE, fixture};
 use common::request;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 const LIST: &str = "platform-fixture:widget/list@2.1.3";
 const ISSUE: &str = "platform-fixture:number/issue@2.1.3";
@@ -44,7 +43,7 @@ fn issue(key: &str) -> Value {
 
 struct Workflows<'a> {
     app: &'a App,
-    scratch: ScratchRoot,
+    scratch: tempfile::TempDir,
 }
 
 impl Workflows<'_> {
@@ -115,7 +114,7 @@ common::journey! {
         let app = App::prepare(&fixture(), APP).await?;
         let workflows = Workflows {
             app: &app,
-            scratch: ScratchRoot::create()?,
+            scratch: tempfile::tempdir()?,
         };
         // The Schedule and Data change entries give an entry output that no operation
         // export accepts, so their calls refuse; the contract is the admitted run.

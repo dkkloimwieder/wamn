@@ -118,7 +118,7 @@ fn run(
 
 #[test]
 fn route_denials_and_failed_jobs_exit_nonzero() -> anyhow::Result<()> {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let digest = (format!("sha256:{}", "a".repeat(64)))
         .parse::<wamn_digest::Digest>()
         .unwrap();
@@ -159,7 +159,7 @@ fn assert_refuses(command: &mut Command, expected: &str) -> anyhow::Result<()> {
 
 #[test]
 fn env_data_deletion_confirmation_without_terminal() -> anyhow::Result<()> {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     for (confirmation, expected) in [
         (&[][..], "data deletion requires a terminal confirmation"),
         (
@@ -190,7 +190,7 @@ fn env_data_deletion_confirmation_without_terminal() -> anyhow::Result<()> {
 
 #[test]
 fn schema_reset_confirmation_without_terminal() -> anyhow::Result<()> {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     for (confirmation, expected) in [
         (&[][..], "schema reset requires a terminal confirmation"),
         (

@@ -15,7 +15,6 @@ use tokio::time::Instant;
 use wamn_http_client::HttpClient;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, Triple, name};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 use super::{App, CALLER_ROLE, Env, Org, PROJECT, Routes, failure, run};
 
@@ -50,13 +49,13 @@ pub struct OtherEnv<'a> {
     org: &'a Org,
     pub triple: Triple,
     pub file: std::path::PathBuf,
-    _scratch: ScratchRoot,
+    _scratch: tempfile::TempDir,
 }
 
 impl<'a> OtherEnv<'a> {
     /// Write the file for a non-production environment and run `wamn env apply`.
     pub async fn apply(org: &'a Org, env: &str, app: &str) -> anyhow::Result<Self> {
-        let scratch = ScratchRoot::create()?;
+        let scratch = tempfile::tempdir()?;
         let file = scratch.path().join("env.yaml");
         std::fs::write(
             &file,
@@ -106,7 +105,7 @@ pub async fn wamn(org: &Org, args: &[&str]) -> anyhow::Result<String> {
 /// Return its principal and the routes that carry its token.
 pub async fn caller(app: &App, name: &str) -> anyhow::Result<(PrincipalId, Routes)> {
     let env = &app.env;
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let secret = scratch.path().join("caller.json");
     let triple = &env.triple;
     let mut command = env.org.command();

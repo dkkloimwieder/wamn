@@ -715,7 +715,7 @@ The deployed capture owner sets replican identity from the installed published p
 The development loop reconciles it directly from local source on each activation.
 Captured tables use REPLICA IDENTITY FULL so that events include the old row.
 
-The configure Job reads the replica count and duplicate window from the installed event policy.
+The configure Job uses one stream replica and a 120-second duplicate detection window.
 It compares an existing stream with the source declaration before it starts the reader.
 The release chart scopes application access to the project stream and the `evt.<org>.<env>.<project>.>` subjects. See [broker accounts and retention](../architecture/platform-services.md#events).
 
@@ -784,7 +784,7 @@ Deployment needs no source checkout, pnpm installation, or local UI output.
 Kind keeps an empty web bucket and selects no platform UI.
 
 The control root is `https://<org>.<base>`, where `<base>` is the platform chart's `platformDomain`.
-The org chart runs `wamn-control --settings /etc/wamn/control/settings.json platform` in the org namespace.
+The org chart runs `wamn-control platform` in the org namespace.
 The native service has no route guest or application release.
 The control Service selects that Deployment.
 Local platform deployment installs control without a UI upload. GCP integration for public control access remains unfinished.

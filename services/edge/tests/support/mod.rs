@@ -1,6 +1,6 @@
 //! The release bundle of `apps/edge_device` that the edge tests share.
 //!
-//! Each test binary builds the bundle once. `cargo xtask prepare-tests`
+//! Each test process builds the bundle once. `cargo xtask prepare-tests`
 //! builds both inputs and prints their variables: `WAMN_EDGE_DEVICE_COMPONENT`
 //! is the built `edge_device` component, and `WAMN_INGRESS_COMPONENT` is the
 //! route guest, which must match its pin.
@@ -11,16 +11,21 @@
     reason = "each test binary uses part of the shared fixtures"
 )]
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use serde_json::Value;
 use wamn_digest::bytes_sha256;
-use wamn_edge::config::{EdgeConfig, HttpConfig, ReleaseConfig, StoreConfig, TargetConfig};
-use wamn_edge::serve::{EdgeHost, serve};
+use wamn_edge::read_status;
 use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
 use wamn_edge_document::edge_bundle::{
-    BUNDLE_FILE_NAME, BUNDLE_FORMAT, COMPONENTS_FILE_NAME, EdgeBundle, EdgeGrants,
-    GRANTS_FILE_NAME, INGRESS_FILE_NAME, local_component_path,
+    BUNDLE_FILE_NAME, BUNDLE_FORMAT, EdgeBundle, EdgeGrants, GRANTS_FILE_NAME, INGRESS_FILE_NAME,
+    local_component_path,
 };
 use wamn_package::PackageCoordinate;
 use wamn_release::publish_release::PublishReleaseRequest;
@@ -103,19 +108,16 @@ fn build_bundle() -> PathBuf {
             .expect("edge_device coordinate"),
         ],
     };
-    let assembled = release
+    let published = release
         .assemble(&request, &package, &admission)
         .expect("assemble edge_device");
-    let manifest = &assembled.published.canonical_bytes;
-    let components = serde_json::to_vec(&assembled.components).expect("encode component facts");
-    let permissions = assembled
-        .published
+    let manifest = &published.canonical_bytes;
+    let permissions = published
         .manifest
         .attachments
         .values()
         .filter_map(|attachment| {
-            assembled
-                .published
+            published
                 .manifest
                 .components
                 .iter()
@@ -138,7 +140,6 @@ fn build_bundle() -> PathBuf {
     assert_eq!(&bytes_sha256(&device), admission.component_digest());
     fs::create_dir(&out).expect("create the bundle directory");
     fs::write(out.join(RELEASE_MANIFEST_FILE_NAME), manifest).expect("write manifest");
-    fs::write(out.join(COMPONENTS_FILE_NAME), &components).expect("write component facts");
     fs::write(out.join(GRANTS_FILE_NAME), &grants).expect("write grants");
     fs::write(out.join(INGRESS_FILE_NAME), &ingress).expect("write the route guest");
     fs::write(
@@ -149,7 +150,6 @@ fn build_bundle() -> PathBuf {
     let bundle = serde_json::to_vec(&EdgeBundle {
         format: BUNDLE_FORMAT,
         manifest: bytes_sha256(manifest),
-        components: bytes_sha256(&components),
         grants: bytes_sha256(&grants),
         ingress: bytes_sha256(&ingress),
     })
@@ -166,33 +166,98 @@ fn prepared(name: &str) -> PathBuf {
     )
 }
 
-/// The configuration of the edge over the bundle in `directory`, with no
-/// device.
-pub fn config(directory: &Path, digest: wamn_digest::Digest) -> EdgeConfig {
-    EdgeConfig {
-        target: TargetConfig {
-            org: ORG.parse().unwrap(),
-            project: PROJECT.parse().unwrap(),
-            env: ENV.parse().unwrap(),
-        },
-        release: ReleaseConfig {
-            dir: directory.to_owned(),
-            digest,
-        },
-        store: StoreConfig {
-            db: directory.join("edge.db"),
-        },
-        http: HttpConfig {
-            route_host: HOST.into(),
-            listen: "127.0.0.1:0".parse().expect("address"),
-        },
-        device: None,
-        forward: None,
+/// The longest wait for one step of the child.
+pub const STEP: Duration = Duration::from_secs(60);
+
+/// A pseudo-terminal pair: the controller that the test writes, and the path
+/// of the device that the edge reads.
+pub fn pseudo_terminal() -> (File, PathBuf) {
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+        .expect("open a pseudo-terminal");
+    grantpt(&controller).expect("grant the device");
+    unlockpt(&controller).expect("unlock the device");
+    let device = ptsname(&controller, Vec::new())
+        .expect("name the device")
+        .into_string()
+        .expect("the device name is UTF-8");
+    (File::from(controller), PathBuf::from(device))
+}
+
+/// The running edge, observed through its status interface.
+pub struct Edge {
+    child: Child,
+    db: PathBuf,
+}
+
+impl Edge {
+    pub async fn start(config: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
+            .arg("--config")
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start wamn-edge");
+        let mut edge = Self {
+            child,
+            db: config
+                .parent()
+                .expect("configuration directory")
+                .join("edge.db"),
+        };
+        edge.wait_for(|_| true).await;
+        edge
+    }
+
+    pub async fn wait_for(&mut self, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + STEP;
+        loop {
+            assert!(
+                self.child.try_wait().expect("read child status").is_none(),
+                "edge exited before reaching the requested state"
+            );
+            if let Ok(Ok(value)) = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                read_status(&self.db),
+            )
+            .await
+                && done(&value)
+            {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "edge did not reach the requested state"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Ask the edge to stop and wait for it to close the run-state file.
+    pub async fn stop(mut self) {
+        kill_process(Pid::from_child(&self.child), Signal::INT).expect("interrupt wamn-edge");
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("read child status") {
+                assert!(status.success(), "the edge exited with {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "the edge did not stop");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Stop the child as a power loss stops the device.
+    pub fn kill(mut self) {
+        self.child.kill().expect("kill wamn-edge");
+        self.child.wait().expect("reap wamn-edge");
     }
 }
 
-pub async fn start(config: EdgeConfig) -> EdgeHost {
-    Box::pin(serve(config))
-        .await
-        .expect("the edge serves its bundle")
+impl Drop for Edge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

@@ -74,7 +74,7 @@ pub(super) async fn suspend_project(
         let Some(grace) = grace else {
             return Ok(());
         };
-        // Allow time for the pod list to reflect shutdown, as in drain::wait_stopped.
+        // Allow time for the pod list to reflect shutdown.
         deadline = deadline.max(started + Duration::from_secs(grace.saturating_add(15)));
         next_check = Instant::now() + Duration::from_secs(2);
     }
@@ -240,10 +240,6 @@ async fn installed_manifests(
 
 /// Provision the project source stream through its environment account.
 pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyhow::Result<()> {
-    let events = platform
-        .events
-        .as_ref()
-        .context("event stream policy is absent")?;
     let broker = super::broker::job_user(
         platform,
         &triple.org,
@@ -253,7 +249,12 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
     .await?;
     platform
         .broker
-        .provision(&platform.nats_url, &broker, triple, events)
+        .provision(
+            &platform.nats_url,
+            &broker,
+            triple,
+            &wamn_event::deploy_broker::EventBroker::default(),
+        )
         .await
 }
 

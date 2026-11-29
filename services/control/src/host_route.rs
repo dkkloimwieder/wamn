@@ -19,10 +19,10 @@ use wamn_app::native_routes::{DeliveryError, DeliveryOutcome, resolve_authorized
 use wamn_identity_client::users::UserClient;
 use wamn_package::canonical_name::CanonicalName;
 
-use crate::Writer;
 use crate::control_route::{ControlRoutes, Refusal, control_page, oauth_authorization, parse};
 use crate::execution::Execution;
 use crate::paging::Order;
+use crate::writer::Writer;
 
 mod landing;
 
@@ -30,19 +30,19 @@ mod landing;
 mod tests;
 
 /// The control routes of one org, through its `control` login.
-pub struct HostRouteHandlers {
+pub(crate) struct HostRouteHandlers {
     /// The `control` login for reads.
-    pub control: sqlx::PgPool,
+    pub(crate) control: sqlx::PgPool,
     /// A second `control` login that holds one write transaction at a
     /// time, so a read never runs inside a write.
-    pub writer: Writer,
+    pub(crate) writer: Writer,
     /// The identity adapter for user management.
-    pub identity: Option<UserClient>,
+    pub(crate) identity: Option<UserClient>,
     /// The configured identity issuer address used for project user rows.
-    pub issuer: String,
+    pub(crate) issuer: String,
     /// The `wamn_platform` login of each project environment.
     pub(crate) logins: Arc<crate::project_login::ProjectLogins>,
-    pub org: wamn_registry::OrgId,
+    pub(crate) org: wamn_registry::OrgId,
 }
 
 impl fmt::Debug for HostRouteHandlers {
@@ -55,7 +55,7 @@ impl fmt::Debug for HostRouteHandlers {
 }
 
 /// Serves the native Control route set.
-pub struct HostRouteDelivery {
+pub(crate) struct HostRouteDelivery {
     registry_token_metadata: bool,
     operation_jobs: Option<wamn_kubernetes_client::kubernetes_api::KubernetesApi>,
     worker: Option<wamn_kubernetes::job::Worker>,
@@ -78,7 +78,7 @@ impl fmt::Debug for HostRouteDelivery {
 
 impl HostRouteDelivery {
     /// Serve the native Control route set.
-    pub fn new(handlers: HostRouteHandlers) -> Self {
+    pub(crate) fn new(handlers: HostRouteHandlers) -> Self {
         Self {
             handlers,
             operation_jobs: None,
@@ -92,7 +92,7 @@ impl HostRouteDelivery {
     }
 
     /// Authenticate the native control endpoint with its org session authority.
-    pub fn with_control_authenticator(
+    pub(crate) fn with_control_authenticator(
         mut self,
         authenticator: Arc<wamn_authentication::route_authentication::ControlRouteAuthenticator>,
     ) -> Self {
@@ -119,7 +119,7 @@ impl HostRouteDelivery {
     }
 
     /// Carry the host's registry credential choice into operation Jobs.
-    pub fn with_registry_token_metadata(mut self, enabled: bool) -> Self {
+    pub(crate) fn with_registry_token_metadata(mut self, enabled: bool) -> Self {
         self.registry_token_metadata = enabled;
         self
     }
@@ -131,13 +131,13 @@ impl HostRouteDelivery {
     }
 
     /// The installer supplies one pinned worker image and component configuration.
-    pub fn with_worker(mut self, worker: wamn_kubernetes::job::Worker) -> Self {
+    pub(crate) fn with_worker(mut self, worker: wamn_kubernetes::job::Worker) -> Self {
         self.worker = Some(worker);
         self
     }
 
     /// Use the process-owned Kubernetes client for operation Jobs.
-    pub fn with_operation_jobs(
+    pub(crate) fn with_operation_jobs(
         mut self,
         api: wamn_kubernetes_client::kubernetes_api::KubernetesApi,
     ) -> Self {
@@ -284,7 +284,7 @@ fn request_element(payload: &str, attachment: &HostAttachment) -> Option<(Option
 }
 
 impl HostRouteDelivery {
-    pub async fn deliver(
+    pub(crate) async fn deliver(
         &self,
         id: &CanonicalName,
         payload: &str,

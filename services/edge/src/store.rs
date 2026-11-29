@@ -63,7 +63,7 @@ pub enum Claim {
 }
 
 impl EdgeStore {
-    /// Open the file exclusively. Existing generic intent files are refused.
+    /// Open the file exclusively.
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let ownership = std::fs::File::options()
@@ -101,12 +101,6 @@ impl EdgeStore {
             .await
             .context("open edge storage")?;
         let mut connection = pool.acquire().await?;
-        let old: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'intents')",
-        )
-        .fetch_one(&mut *connection)
-        .await?;
-        anyhow::ensure!(!old, "old edge storage is not supported");
         sqlx::raw_sql(SCHEMA).execute(&mut *connection).await?;
         drop(connection);
         Ok(Self {
@@ -355,7 +349,7 @@ mod tests {
         let samples = SampleStore::open(reopened.clone()).await.unwrap();
         let pending = samples.pending(10).await.unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].claim, id);
+        assert_eq!(pending[0].sample_key, "key");
         assert_eq!(pending[0].body["reading"].as_f64(), Some(12.5));
         drop(samples);
         drop(reopened);

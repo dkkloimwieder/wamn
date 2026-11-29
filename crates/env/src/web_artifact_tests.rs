@@ -2,13 +2,12 @@ use object_store::memory::InMemory;
 use wamn_release::web_artifact::upload::upload_web_to_store;
 use wamn_release::web_artifact::{RegistryWebArtifacts, pack_web_artifact};
 use wamn_test_infrastructure::publish::{Server, artifact_fixture, fixture_registry};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 #[tokio::test]
 async fn two_envs_with_the_same_web_digest_share_one_completed_upload() {
     use crate::env::document::EnvDocument;
 
-    let scratch = ScratchRoot::create().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
     artifact_fixture(scratch.path(), false);
     let packed = pack_web_artifact(scratch.path()).unwrap();
     let server = Server::start(vec![
@@ -18,7 +17,7 @@ async fn two_envs_with_the_same_web_digest_share_one_completed_upload() {
         (200, packed.tar.clone()),
     ])
     .await;
-    let registry = fixture_registry(&scratch, &server);
+    let registry = fixture_registry(scratch.path(), &server);
     let first: EnvDocument = serde_json::from_value(serde_json::json!({
         "org": "acme", "project": "web-fixture", "env": "dev", "target": "dev", "revocation_seconds":60,
         "apps": {"fixture": {"client": {"package": "web_fixture", "web": packed.digest}}}}))
