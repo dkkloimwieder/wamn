@@ -89,9 +89,8 @@ async fn transaction<'connection>(
     Ok(transaction)
 }
 
-/// Apply `deploy/sql/app-schema.sql` to a test database and assert the live,
-/// DB-enforced behavior, as the superuser (the harness prepares project-targeted
-/// App generations).
+/// Apply `deploy/sql/app-schema.sql` as the test database superuser.
+/// Make sure that PostgreSQL enforces project isolation.
 #[tokio::test]
 #[ignore = "requires: docker, bin:psql"]
 async fn app_schema_applies_and_enforces_isolation_on_postgres() {
@@ -357,8 +356,8 @@ WITH connection AS (
   VALUES ('fixture', 'http', 'api_key', uuidv7(), 1, uuidv7())
   RETURNING id
 ), credential AS (
-  INSERT INTO platform.credential (connection_id, store, ref, version)
-  SELECT id, 'k8s', 'fixture-store', 'fixture-version' FROM connection
+  INSERT INTO platform.credential (connection_id, ref, version)
+  SELECT id, 'fixture-store', 'fixture-version' FROM connection
   RETURNING id, connection_id
 )
 INSERT INTO platform.connection_generation (connection_id, generation, credential_id)
@@ -626,7 +625,7 @@ CREATE TABLE public.history_probe (
     updated_at timestamptz NOT NULL,
     updated_by uuid NOT NULL REFERENCES platform."user" (id) ON DELETE RESTRICT
 );
-SELECT wamn_history.create_history_table('public', 'history_probe', false);
+SELECT wamn_history.create_history_table('public', 'history_probe');
 CREATE TRIGGER history_stamp BEFORE INSERT OR UPDATE ON public.history_probe
     FOR EACH ROW EXECUTE FUNCTION wamn_history.stamp_row(
         'created_at', 'created_by', 'updated_at', 'updated_by');
@@ -761,7 +760,7 @@ async fn history_refuses_unattributed_or_invalid_writes_atomically() {
         &format!(
             r"
 CREATE TABLE public.keyless_history_probe (id integer);
-SELECT wamn_history.create_history_table('public', 'keyless_history_probe', false);
+SELECT wamn_history.create_history_table('public', 'keyless_history_probe');
 CREATE TRIGGER history_log AFTER INSERT ON public.keyless_history_probe
     FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.history_probe TO wamn_app;
@@ -847,8 +846,8 @@ async fn history_tables_keep_the_entry_shape_and_reject_truncated_names() {
     run(
         url,
         r"
-SELECT wamn_history.create_history_table('public', 'history_probe', false);
-SELECT wamn_history.create_history_table('public', repeat('r', 31), false);
+SELECT wamn_history.create_history_table('public', 'history_probe');
+SELECT wamn_history.create_history_table('public', repeat('r', 31));
 
 DO $$ BEGIN
     ASSERT EXISTS (
@@ -882,12 +881,12 @@ DO $$ BEGIN
         WHERE conrelid = ('public.' || repeat('r', 31) || '_history')::regclass
           AND conname = repeat('r', 31) || '_history_transaction_id_not_null');
     BEGIN
-        PERFORM wamn_history.create_history_table('public', repeat('r', 32), false);
+        PERFORM wamn_history.create_history_table('public', repeat('r', 32));
         ASSERT false, 'overlong derived identifier';
     EXCEPTION WHEN invalid_parameter_value THEN NULL;
     END;
     BEGIN
-        PERFORM wamn_history.create_history_table('public', repeat('é', 16), false);
+        PERFORM wamn_history.create_history_table('public', repeat('é', 16));
         ASSERT false, 'overlong multibyte derived identifier';
     EXCEPTION WHEN invalid_parameter_value THEN NULL;
     END;

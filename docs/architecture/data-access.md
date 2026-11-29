@@ -739,7 +739,6 @@ An entry has these columns:
 
 - `position`: the per-row position, a `bigint` identity value that the function allocates under the row lock. Positions rise for each row, and gaps are allowed.
 - `id` identifies the entry. PostgreSQL generates it with `uuidv7()`. A table that shows these entries uses it as the row key.
-- `project_id`: the project of the row, only in a legacy history table under a project base grants.
 - `row_key`: a JSONB object of the primary key columns.
 - `type`: `insert`, `update`, or `delete`.
 - `operation`: the source of the write, from `(wamn_authority.current_identity()).operation`.
@@ -1042,7 +1041,10 @@ The host replaces that file ID with a signed URL after the operation returns. Th
 The roles that hold the operation can read the private file through that result.
 The optional `lifetime_seconds` accepts 1 through 900 and defaults to 900. Signed URLs last at most 15 minutes.
 GCS uses IAM `signBlob` with the pod identity and stores no signing key.
-The host reads the S3 credential through the `wamn-connection` reader. The reader uses `wamn-kubernetes-client` to read the value from a project Secret. Each write names the environment coordinate. The database accepts only `k8s` references.
+The host reads the S3 credential through the `wamn-connection` reader.
+The reader uses `wamn-kubernetes-client` to read the value from a project Secret.
+Control selects Kubernetes to store the credential. Each write names the environment coordinate.
+PostgreSQL stores the credential reference in `ref` and its version in `version`.
 Reads and deletes use the bucket and prefix of the recorded generation.
 
 Public exposure requires the optional `cdn_host` store parameter.

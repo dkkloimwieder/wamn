@@ -1,10 +1,7 @@
--- Run-queue storage schema (5.14). The durable dispatch queue that co-transacts
--- with the 5.7 run state: `run_queue` (one row per run waiting to be, or being,
--- dispatched). Postgres owns durability (`FOR UPDATE SKIP LOCKED` lease + run
--- state share one durability domain). The host polls due work and leases rows.
--- A run lease lets another replica recover abandoned work.
+-- The host writes the run state and its queue entry in one transaction.
+-- The host selects expired leases with FOR UPDATE SKIP LOCKED.
 -- Run persistence lives in crates/plugin/src/run_store.
--- The host grants the first lease during admission. The service takes expired leases.
+-- The host grants the first lease during admission.
 --
 -- Project provisioning applies this schema after app-schema.sql seeds the project
 -- principals and run-state.sql creates the run table.
@@ -13,24 +10,19 @@
 -- project. FORCE RLS requires the protected caller row, and table grants
 -- select the host roles that can use it.
 --
--- TARGET: the SKIP LOCKED queue + write-ahead + single-owner leases + janitor +
--- reconciliation. Every row shares one project-global FIFO ordered by
--- `(available_at, run_id)`. Runs have no event ordering guarantee.
+-- The host selects queue entries in `(available_at, run_id)` order.
+-- Runs have no event ordering guarantee.
 -- The CDC reader publishes row events through JetStream to workflow admission.
 
 -- ---------------------------------------------------------------------------
--- run_queue: one row per pending/in-flight run. `available_at` conditions visibility
--- (future = a queue-parked/backed-off run); a live `lease_expires_at` marks a
--- row a replica currently owns, and once it expires another replica may recover
--- it (crash-safe failover). `attempts` counts expired lease recovers and releases
--- for unavailable credentials or pools. Operator parks and wakes are free.
--- Both causes share `max_attempts`. A credential release at the limit fails the
--- run with `retry-exhausted`. An exhausted expired lease ends the run with
--- `infrastructure-failure` after the janitor grace period. Credential releases
--- back off from one second, doubled per attempt, with up to 20 percent jitter.
--- `queue::MAX_RETRY_BACKOFF_MS` caps the full delay at five minutes.
--- A queue entry prevents deletion of its run. The host removes the queue
--- entry explicitly when it finishes the run. Run status lives on `run` (5.7).
+-- The queue holds one entry per run that waits for dispatch or is active.
+-- `available_at` records the enqueue time for ordering.
+-- When a lease expires, another replica can recover it.
+-- `attempts` counts attempts to recover an expired lease.
+-- The host ends the run with `infrastructure-failure` when the lease is past
+-- its grace period and `attempts` is at least `max_attempts`.
+-- A queue entry prevents deletion of its run.
+-- The host removes the entry when it finishes the run.
 -- ---------------------------------------------------------------------------
 CREATE TABLE wamn_run.run_queue (
     created_at timestamptz NOT NULL,
@@ -45,13 +37,11 @@ CREATE TABLE wamn_run.run_queue (
     available_at     timestamptz NOT NULL DEFAULT now(),
     lease_owner      text,
     lease_expires_at timestamptz,
-    -- Queue-owned executor authority (§9.5). Every lease/recover increments the
-    -- generation; executor mutations join on owner + generation.
+    -- Each new lease increments the generation.
+    -- Executor updates match the lease owner and generation.
     lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0),
     attempts         int  NOT NULL DEFAULT 0,
-    -- Backoff cap: crates/plugin/src/run_store/queue.rs.
     max_attempts     int  NOT NULL DEFAULT 20,
-    enqueued_at      timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id),
     FOREIGN KEY (run_id) REFERENCES wamn_run.run (run_id) ON DELETE RESTRICT
 );
@@ -59,10 +49,8 @@ CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON wamn_run.run_queue
     FOR EACH ROW EXECUTE FUNCTION wamn_history.stamp_row(
         'created_at', 'created_by', 'updated_at', 'updated_by');
--- The lease scan: visible rows in dispatch order, filtered on lease liveness.
--- `run_id` completes the ordering prefix, so the exact
--- `ORDER BY available_at, run_id` is index-supported;
--- `lease_expires_at` remains the trailing in-index filter column.
+-- The index orders the lease scan by `available_at` and `run_id`.
+-- The scan filters on `lease_expires_at`.
 CREATE INDEX run_queue_leasable ON wamn_run.run_queue
     (available_at, run_id, lease_expires_at);
 ALTER TABLE wamn_run.run_queue ENABLE ROW LEVEL SECURITY;

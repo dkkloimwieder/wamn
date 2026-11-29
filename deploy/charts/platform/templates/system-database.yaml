@@ -122,10 +122,6 @@ spec:
       selector:
         matchLabels:
           app.kubernetes.io/component: wamn-system-sql
-    - name: pg-minimum-client
-      selector:
-        matchLabels:
-          app.kubernetes.io/component: pg-minimum-client
   postgresql:
     pg_hba:
       - hostssl {{ $database }} {{ $system.identityRole.name }} all cert
@@ -136,8 +132,7 @@ spec:
       - hostssl {{ $database }} postgres ${podselector:platform-sql-jobs} cert
       - hostssl postgres postgres ${podselector:system-sql} cert
       - hostssl {{ $database }} {{ $system.migrationRole.name }} ${podselector:system-sql} cert
-      - hostssl wamn_pg_minimum postgres ${podselector:pg-minimum-client} cert
-      - hostssl postgres,wamn_pg_minimum postgres 127.0.0.1/32 cert
+      - hostssl postgres postgres 127.0.0.1/32 cert
       - host all +wamn_control,+wamn_apply,{{ $poolers.authRole }} all reject
       - host all postgres,{{ $system.migrationRole.name }} all reject
       - hostssl all all all scram-sha-256
