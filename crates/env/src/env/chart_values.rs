@@ -2,6 +2,7 @@
 
 use crate::app_chart::plan::{release_name, workload_name};
 use serde_json::{Value, json};
+use wamn_event::reader::CDC_PUBLISH;
 use wamn_platform_install::{org::SYSTEM_DATABASE_CA, provision_org::APPLY_SECRET};
 use wamn_registry::{Triple, name};
 
@@ -70,5 +71,5 @@ pub fn publication_values(
 ) -> Value {
     json!({"publication":{"name":name,"cluster":cluster,"org":triple.org,"project":triple.project,"env":triple.env,
         "database":name::project_env_database_name(&triple.org,&triple.project,&triple.env,instance),
-        "schemas":schemas,"publish":wamn_event::reader::CDC_PUBLISH}})
+        "schemas":schemas,"publish":CDC_PUBLISH}})
 }

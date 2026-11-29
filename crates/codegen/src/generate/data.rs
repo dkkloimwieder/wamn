@@ -105,28 +105,47 @@ pub(super) fn emit_model_data(
     let rows = api.operation_rows.iter().map(|row| rust_ident(&row.name));
     let permissions = compiled.operations.iter().map(|(action, facts)| {
         let name = permission_constant(*action);
-        let value = facts.request.permission.as_str();
+        let value = facts.validated.declaration.permission.as_str();
         quote!(const #name: &str = #value;)
     });
-    let handlers = compiled.operations.iter().map(|(action, facts)| {
-        let operation = facts.request;
-        match action {
-            CrudAction::Get => emit_get(model_name, &row, table),
-            CrudAction::Query => {
-                emit_query(model_name, &model_type, table, operation, compiled.feed)
+    let handlers = compiled
+        .operations
+        .iter()
+        .map(|(action, facts)| {
+            let operation = facts.validated.declaration;
+            match action {
+                CrudAction::Get => Ok(emit_get(model_name, &row, table)),
+                CrudAction::Query => emit_query(
+                    model_name,
+                    &model_type,
+                    table,
+                    facts.validated,
+                    compiled.feed,
+                ),
+                CrudAction::Create => emit_create(
+                    model_name,
+                    &row,
+                    table,
+                    operation,
+                    api,
+                    compiled.number.as_ref(),
+                ),
+                CrudAction::Update => emit_update(
+                    model_name,
+                    &row,
+                    table,
+                    operation,
+                    facts.validated.revision()?,
+                ),
+                CrudAction::Delete => Ok(emit_delete(
+                    model_name,
+                    &model_type,
+                    table,
+                    facts.validated.revision()?,
+                )),
             }
-            CrudAction::Create => emit_create(
-                model_name,
-                &row,
-                table,
-                operation,
-                api,
-                compiled.number.as_ref(),
-            ),
-            CrudAction::Update => emit_update(model_name, &row, table, operation),
-            CrudAction::Delete => emit_delete(model_name, &model_type, table, operation),
-        }
-    });
+        })
+        .collect::<Result<Vec<_>, GenerateError>>()?;
     let source = quote! {
         #[allow(unused_imports)]
         use wamn_guest::data_access::{Direction, Invalid, Page, cursor, feed, scalar};
@@ -206,7 +225,7 @@ fn emit_create(
     operation: &OperationDeclaration,
     api: &WamnApi,
     number: Option<&(&str, &SourceName, wamn_number_pattern::Pattern)>,
-) -> TokenStream {
+) -> Result<TokenStream, GenerateError> {
     let accessor = api
         .accessors
         .iter()
@@ -217,12 +236,16 @@ fn emit_create(
     let id_argument = client_id.then(|| quote!(id,));
     let parse_id = client_id
         .then(|| quote!(let id = scalar::uuid(id).map_err(|Invalid| Error::invalid("id"))?;));
-    let parameters = operation.writable_fields.iter().map(|field| {
-        let column = table.column(field).expect("validation resolved the column");
-        let name = rust_ident(field);
-        let ty = request_type(column.column_type());
-        quote!(#name: Option<#ty>)
-    });
+    let parameters = operation
+        .writable_fields
+        .iter()
+        .map(|field| {
+            let column = table.column(field)?;
+            let name = rust_ident(field);
+            let ty = request_type(column.column_type());
+            Ok(quote!(#name: Option<#ty>))
+        })
+        .collect::<Result<Vec<_>, GenerateError>>()?;
     let values = operation
         .writable_fields
         .iter()
@@ -234,12 +257,16 @@ fn emit_create(
         .map(|field| rust_ident(field))
         .collect::<Vec<_>>();
     let refuse = statement_error(CrudAction::Create, &constraints(CrudAction::Create));
-    let allocate_number = number.map(|(field, sequence, pattern)| {
-        let keys = pattern.fields().into_iter().map(|name| {
-            let column = table.column(name).expect("validation resolved the pattern field");
-            let value = key_text(column.column_type(), &rust_ident(name), column.nullable());
-            quote!((#name, #value))
-        });
+    let allocate_number = if let Some((field, sequence, pattern)) = number {
+        let keys = pattern
+            .fields()
+            .into_iter()
+            .map(|name| {
+                let column = table.column(name)?;
+                let value = key_text(column.column_type(), &rust_ident(name), column.nullable());
+                Ok(quote!((#name, #value)))
+            })
+            .collect::<Result<Vec<_>, GenerateError>>()?;
         let sequence = sequence.as_str();
         let target = rust_ident(field);
         let call = quote! {
@@ -247,10 +274,12 @@ fn emit_create(
                 .await.map_err(#refuse)?;
         };
         arguments.push(target);
-        call
-    });
+        Some(call)
+    } else {
+        None
+    };
     let doc = format!(" `{model}.create`: create one row in the transaction the host began");
-    quote! {
+    Ok(quote! {
         #[doc = #doc]
         /// for the operation.
         ///
@@ -264,7 +293,7 @@ fn emit_create(
             #allocate_number
             sql::create(transaction, #id_argument #(#arguments),*).await.map_err(#refuse)
         }
-    }
+    })
 }
 
 fn key_text(ty: SqlValueType, value: &Ident, nullable: bool) -> TokenStream {
@@ -315,29 +344,14 @@ fn emit_update(
     row: &Ident,
     table: &super::operations::ModelShape<'_>,
     operation: &OperationDeclaration,
-) -> TokenStream {
-    let revision = operation
-        .revision_field
-        .as_deref()
-        .expect("update validation requires a revision field");
-    let revision_type = table
-        .column(revision)
-        .expect("the revision field is a column")
-        .column_type();
-    let revision_rust = request_type(revision_type);
-    let expected = rust_ident(&["expected_", revision].concat());
-    let expected_value = widen(revision_type, quote!(#expected));
-    let observed = rust_ident(&["observed_", revision].concat());
-    let observed_value = widen(
-        revision_type,
-        quote!(row.#observed.ok_or_else(Error::internal)?),
-    );
+    revision: &super::Column,
+) -> Result<TokenStream, GenerateError> {
     let (id_type, parse_id, id, not_found) = key_request(table);
     let mut parameters = TokenStream::new();
     let mut body = TokenStream::new();
     let mut arguments = TokenStream::new();
     for field in &operation.writable_fields {
-        let column = table.column(field).expect("validation resolved the column");
+        let column = table.column(field)?;
         let name = rust_ident(field);
         let path = ["change.", field].concat();
         let present = rust_ident(&[field, "_present"].concat());
@@ -359,7 +373,7 @@ fn emit_update(
         });
         arguments.extend(quote!(, #present, #name));
     }
-    let members = table.columns.iter().map(|column| {
+    let members = table.columns().iter().map(|column| {
         let name = rust_ident(column.name());
         if column.nullable() {
             quote!(#name: row.#name)
@@ -369,10 +383,10 @@ fn emit_update(
     });
     let refuse = statement_error(CrudAction::Update, &constraints(CrudAction::Update));
     let doc = format!(" `{model}.update`: change one row at the revision the caller last read.");
-    let updated = sql::OUTCOME_UPDATED;
-    let not_found_outcome = sql::OUTCOME_NOT_FOUND;
-    let conflict = sql::OUTCOME_CONCURRENCY_CONFLICT;
-    quote! {
+    let success = quote!(Ok(#row { #(#members),* }));
+    let (revision_rust, expected, outcome) =
+        revision_outcome(revision, sql::OUTCOME_UPDATED, &success, &not_found);
+    Ok(quote! {
         #[doc = #doc]
         ///
         /// # Errors
@@ -383,45 +397,23 @@ fn emit_update(
             #parse_id
             #body
             let row = sql::update(transaction, #id, #expected #arguments).await.map_err(#refuse)?;
-            match row.outcome.as_deref() {
-                Some(#updated) => Ok(#row { #(#members),* }),
-                Some(#not_found_outcome) => Err(#not_found),
-                Some(#conflict) => Err(Error::conflict(#expected_value, #observed_value)),
-                _ => Err(Error::internal()),
-            }
+            #outcome
         }
-    }
+    })
 }
 
 fn emit_delete(
     model: &SourceName,
     model_type: &str,
     table: &super::operations::ModelShape<'_>,
-    operation: &OperationDeclaration,
+    revision: &super::Column,
 ) -> TokenStream {
-    let revision = operation
-        .revision_field
-        .as_deref()
-        .expect("delete validation requires a revision field");
-    let revision_type = table
-        .column(revision)
-        .expect("the revision field is a column")
-        .column_type();
-    let revision_rust = request_type(revision_type);
-    let expected = rust_ident(&["expected_", revision].concat());
-    let expected_value = widen(revision_type, quote!(#expected));
-    let observed = rust_ident(&["observed_", revision].concat());
-    let observed_value = widen(
-        revision_type,
-        quote!(row.#observed.ok_or_else(Error::internal)?),
-    );
     let (id_type, parse_id, id, not_found) = key_request(table);
     let refuse = statement_error(CrudAction::Delete, &constraints(CrudAction::Delete));
     let doc = format!(" `{model}.delete`: delete one row at the revision the caller last read.");
     let row = rust_ident(&[model_type, "DeleteRow"].concat());
-    let deleted = sql::OUTCOME_DELETED;
-    let not_found_outcome = sql::OUTCOME_NOT_FOUND;
-    let conflict = sql::OUTCOME_CONCURRENCY_CONFLICT;
+    let (revision_rust, expected, outcome) =
+        revision_outcome(revision, sql::OUTCOME_DELETED, &quote!(Ok(row)), &not_found);
     quote! {
         #[doc = #doc]
         ///
@@ -431,14 +423,34 @@ fn emit_delete(
         pub async fn delete(transaction: &mut wamn_guest::postgres_statements::Transaction, id: #id_type, #expected: #revision_rust) -> Result<#row, Error> {
             #parse_id
             let row = sql::delete(transaction, #id, #expected).await.map_err(#refuse)?;
-            match row.outcome.as_deref() {
-                Some(#deleted) => Ok(row),
-                Some(#not_found_outcome) => Err(#not_found),
-                Some(#conflict) => Err(Error::conflict(#expected_value, #observed_value)),
-                _ => Err(Error::internal()),
-            }
+            #outcome
         }
     }
+}
+
+fn revision_outcome(
+    revision: &super::Column,
+    success_literal: &str,
+    success: &TokenStream,
+    not_found: &TokenStream,
+) -> (TokenStream, Ident, TokenStream) {
+    let ty = revision.column_type();
+    let revision_rust = request_type(ty);
+    let expected = rust_ident(&["expected_", revision.name()].concat());
+    let observed = rust_ident(&["observed_", revision.name()].concat());
+    let expected_value = widen(ty, quote!(#expected));
+    let observed_value = widen(ty, quote!(row.#observed.ok_or_else(Error::internal)?));
+    let not_found_outcome = sql::OUTCOME_NOT_FOUND;
+    let conflict = sql::OUTCOME_CONCURRENCY_CONFLICT;
+    let outcome = quote! {
+        match row.outcome.as_deref() {
+            Some(#success_literal) => #success,
+            Some(#not_found_outcome) => Err(#not_found),
+            Some(#conflict) => Err(Error::conflict(#expected_value, #observed_value)),
+            _ => Err(Error::internal()),
+        }
+    };
+    (revision_rust, expected, outcome)
 }
 
 fn direction_tokens(direction: wamn_package::manifest::CursorDirection) -> TokenStream {
@@ -452,14 +464,12 @@ fn emit_query(
     model: &SourceName,
     model_type: &str,
     table: &super::operations::ModelShape<'_>,
-    operation: &OperationDeclaration,
+    facts: &super::validation::ValidatedAction<'_>,
     feed: bool,
-) -> TokenStream {
+) -> Result<TokenStream, GenerateError> {
+    let operation = facts.declaration;
     let row = rust_ident(&[model_type, if feed { "FeedRow" } else { "Row" }].concat());
-    let pagination = operation
-        .pagination
-        .as_ref()
-        .expect("query validation requires pagination");
+    let pagination = facts.pagination()?;
     let tie_breaker = rust_ident(&pagination.tie_breaker.field);
     let id_type = cursor_key_type(table.key.column_type());
 
@@ -492,13 +502,16 @@ fn emit_query(
         binds.extend(quote!(let search = input.search;));
         arguments.extend(quote!(search,));
     }
-    let feed_split = feed.then(|| quote!(let (feed_cursor, rows) = feed_page(rows)?;));
+    let feed_split = feed.then(|| {
+        let live_row = model_live_row(table, model_type);
+        quote!(let (feed_cursor, rows) = feed::page::<_, _, #id_type>(MODEL, rows, |row| row.feed_cursor, #live_row)?;)
+    });
     let feed_wrap = feed.then(|| quote!(.map(|page| page.with_feed_cursor(feed_cursor))));
-    let arms = query_variants(operation).into_iter().map(|(field, direction)| {
+    let arms = query_variants(operation, pagination).into_iter().map(|(field, direction)| {
         let direction_name = sql::direction_name(direction);
         let direction = direction_tokens(direction);
         let function = rust_ident(&["query_", field, "_", direction_name].concat());
-        let key_column = table.column(field).expect("validation resolved the sort field");
+        let key_column = table.column(field)?;
         let key_type = cursor_key_type(key_column.column_type());
         let key_member = rust_ident(if feed && field == "row_version" { "model_row_version" } else { field });
         let encode = if key_column.nullable() {
@@ -506,7 +519,7 @@ fn emit_query(
         } else {
             quote!(cursor::id::encode_with_id(#field, #direction, &row.#key_member, &row.#tie_breaker))
         };
-        quote! {
+        Ok(quote! {
             (#field, #direction) => {
                 let (cursor_key, cursor_id) = match input.cursor.as_deref() {
                     Some(encoded) => {
@@ -521,8 +534,8 @@ fn emit_query(
                 #feed_split
                 Page::new(rows, input.limit, |row| { #encode.map_err(|Invalid| Error::internal()) }) #feed_wrap
             }
-        }
-    });
+        })
+    }).collect::<Result<Vec<_>, GenerateError>>()?;
     let default_field = &pagination.default_sort.field;
     let default_direction = direction_tokens(pagination.default_sort.direction);
     let range = operation
@@ -538,7 +551,7 @@ fn emit_query(
     let query_doc = format!(" `{model}.query`: one keyset page in the requested sort.");
     let permission = permission_constant(CrudAction::Query);
     let feed = feed.then(|| emit_feed(model, model_type, table, &binds, &arguments));
-    quote! {
+    Ok(quote! {
         #range
         #[doc = #input_doc]
         #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -574,7 +587,7 @@ fn emit_query(
             }
         }
         #feed
-    }
+    })
 }
 
 /// Emit the page helper and the change feed read.
@@ -585,70 +598,21 @@ fn emit_feed(
     binds: &TokenStream,
     arguments: &TokenStream,
 ) -> TokenStream {
-    let key = table.key;
-    let id_type = cursor_key_type(key.column_type());
-    let id = if key == KeyType::Uuid {
-        quote!(id: id.clone())
-    } else {
-        quote!(id)
-    };
+    let id_type = cursor_key_type(table.key.column_type());
+    let live_row = model_live_row(table, model_type);
+    let columns = change_columns();
     let input = if binds.is_empty() {
         quote!(_input)
     } else {
         quote!(input)
     };
-    let members = table.columns.iter().map(|column| {
-        let name = rust_ident(column.name());
-        let member = if column.name() == "row_version" {
-            rust_ident("model_row_version")
-        } else {
-            rust_ident(column.name())
-        };
-        if column.name() == "id" {
-            quote!(id,)
-        } else if column.nullable() {
-            quote!(#member: $row.#name,)
-        } else {
-            quote!(#member: $row.#name.ok_or_else(Error::internal)?,)
-        }
-    });
     let model_name = model.as_str();
     let row = rust_ident(&[model_type, "FeedRow"].concat());
-    let query_row = rust_ident(&[model_type, "QueryFeedRow"].concat());
     let input_doc = format!(" The feed part of a `{model}.query` request, after its operation");
     let changes_doc = format!(" `{model}.query` with a feed part: the rows that changed in the");
     quote! {
         /// The model name a feed cursor carries.
         const MODEL: &str = #model_name;
-        /// The model row of one row of a feed statement, or `None` for the row
-        /// that only carries the snapshot.
-        macro_rules! live_row {
-            ($row:expr, $version:expr) => {
-                match $row.id {
-                    None => None,
-                    Some(id) => Some(#row {
-                        row_version: $version,
-                        #(#members)*
-                    }),
-                }
-            };
-        }
-        /// The rows of one list page, and the cursor its change feed starts from.
-        fn feed_page(rows: Vec<sql::#query_row>) -> Result<(String, Vec<#row>), Error> {
-            let mut end = None;
-            let mut page = Vec::with_capacity(rows.len());
-            for row in rows {
-                let row_version = row.feed_cursor.ok_or_else(Error::internal)?;
-                end = Some(row_version);
-                if let Some(data) = live_row!(row, row_version) {
-                    page.push(data);
-                }
-            }
-            let transaction = end.ok_or_else(Error::internal)?;
-            let cursor = feed::id::encode::<#id_type>(MODEL, &feed::id::Cursor { transaction, after: None })
-                .map_err(|Invalid| Error::internal())?;
-            Ok((cursor, page))
-        }
         #[doc = #input_doc]
         /// filled the limit.
         #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -665,36 +629,48 @@ fn emit_feed(
         ///
         /// [`Error`] carrying the literal the operation contract declares.
         pub async fn changes(connection: &mut Connection, #input: QueryInput, part: FeedInput) -> Result<feed::id::Changes<#row, #id_type>, Error> {
-            let cursor = part.cursor.as_deref().map(|encoded| feed::id::decode::<#id_type>(encoded, MODEL))
-                .transpose().map_err(|Invalid| Error::invalid("cursor"))?;
+            let (cursor_transaction, cursor_id) = feed::position::<#id_type>(MODEL, part.cursor.as_deref())?;
             #binds
-            let (cursor_transaction, cursor_id) = match cursor {
-                Some(cursor) => (Some(cursor.transaction), cursor.after),
-                None => (None, None),
-            };
             let rows = sql::changes(connection, #arguments cursor_transaction, cursor_id, part.limit + 1)
                 .await.map_err(|error| query_statement(&error))?;
-            let mut end = None;
-            let mut changed = Vec::with_capacity(rows.len());
-            for row in rows {
-                if row.expired == Some(true) {
-                    return Err(Error::cursor_expired());
-                }
-                let row_version = row.feed_end.ok_or_else(Error::internal)?;
-                end = Some(row_version);
-                let (Some(id), Some(transaction)) = (row.change_id, row.change_transaction) else {
-                    continue;
-                };
-                let present = row.present == Some(true);
-                let data = live_row!(row, row_version).filter(|_| present);
-                let change = feed::id::Change { #id, row_version, data };
-                changed.push(feed::id::Changed { transaction, id, change });
-            }
-            let end = end.ok_or_else(Error::internal)?;
-            feed::id::Changes::new(MODEL, part.cursor.as_deref(), end, changed, part.limit)
-                .map_err(|Invalid| Error::internal())
+            feed::changes(MODEL, part.cursor.as_deref(), part.limit, rows, #columns, #live_row)
         }
     }
+}
+
+fn model_live_row(table: &super::operations::ModelShape<'_>, model_type: &str) -> TokenStream {
+    let row_type = rust_ident(&[model_type, "FeedRow"].concat());
+    let members = table
+        .columns()
+        .iter()
+        .filter(|column| column.name() != "id")
+        .map(|column| {
+            let name = rust_ident(column.name());
+            let member = if column.name() == "row_version" {
+                rust_ident("model_row_version")
+            } else {
+                name.clone()
+            };
+            if column.nullable() {
+                quote!(#member: row.#name,)
+            } else {
+                quote!(#member: row.#name.ok_or_else(Error::internal)?,)
+            }
+        });
+    quote!(|row, row_version| {
+        let Some(id) = row.id else { return Ok(None); };
+        Ok(Some(#row_type { id, row_version, #(#members)* }))
+    })
+}
+
+pub(super) fn change_columns() -> TokenStream {
+    quote!(|row| feed::ChangeColumns {
+        end: row.feed_end,
+        expired: row.expired,
+        id: row.change_id.take(),
+        transaction: row.change_transaction,
+        present: row.present,
+    })
 }
 
 /// Emit the data index and the package's sequences.
@@ -702,32 +678,10 @@ pub(super) fn emit_package_data(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &PackageManifest,
 ) -> Result<(), GenerateError> {
-    let mut models = manifest
-        .models
-        .iter()
-        .filter(|(_, model)| !model.operations.is_empty())
-        .peekable();
-    let mut feeds = manifest
-        .custom_operations
-        .iter()
-        .filter(|(_, operation)| operation.feed == Some(true))
-        .peekable();
-    if models.peek().is_none() && feeds.peek().is_none() && manifest.sequences.is_empty() {
+    let modules = package_modules(manifest, "operations", "feed");
+    if modules.is_empty() && manifest.sequences.is_empty() {
         return Ok(());
     }
-    let models = models.map(|(name, _)| {
-        let doc = format!(" The generated `{name}` operations.");
-        let path = format!("{name}.rs");
-        let name = rust_ident(name.as_str());
-        quote!(#[doc = #doc] pub mod #name { include!(#path); })
-    });
-    let feeds = feeds.map(|(name, _)| {
-        let stem = wamn_package::manifest::custom_artifact_stem(name);
-        let doc = format!(" The authored `{name}` feed.");
-        let path = format!("{stem}.rs");
-        let module = rust_ident(&stem);
-        quote!(#[doc = #doc] pub mod #module { include!(#path); })
-    });
     let sequences = if manifest.sequences.is_empty() {
         None
     } else {
@@ -748,11 +702,43 @@ pub(super) fn emit_package_data(
         HEADER,
         quote! {
             pub use wamn_guest::data_access::error;
-            #(#models)*
-            #(#feeds)*
+            #modules
             #sequences
         },
     )
+}
+
+pub(super) fn package_modules(
+    manifest: &PackageManifest,
+    model_description: &str,
+    feed_description: &str,
+) -> TokenStream {
+    let module = |stem: &str, doc: String| {
+        let path = format!("{stem}.rs");
+        let name = rust_ident(stem);
+        quote!(#[doc = #doc] pub mod #name { include!(#path); })
+    };
+    let models = manifest
+        .models
+        .iter()
+        .filter(|(_, model)| !model.operations.is_empty())
+        .map(|(name, _)| {
+            module(
+                name.as_str(),
+                format!(" The generated `{name}` {model_description}."),
+            )
+        });
+    let feeds = manifest
+        .custom_operations
+        .iter()
+        .filter(|(_, operation)| operation.feed == Some(true))
+        .map(|(name, _)| {
+            module(
+                &wamn_package::manifest::custom_artifact_stem(name),
+                format!(" The authored `{name}` {feed_description}."),
+            )
+        });
+    quote!(#(#models)* #(#feeds)*)
 }
 
 fn emit_sequences(manifest: &PackageManifest) -> TokenStream {

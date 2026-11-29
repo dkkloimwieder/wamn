@@ -159,7 +159,6 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
             &config.registry,
             &config.platform_registry,
             task,
-            wamn_http::wasm_authority::wasm_authority_port,
             &mut release,
         )
         .await

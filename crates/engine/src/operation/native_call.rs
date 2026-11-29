@@ -1,21 +1,8 @@
-//! Shared node results and context values for native dispatch.
+//! Encode the node context for native dispatch.
 
 use wash_runtime::wasmtime::component::Val;
 
 use super::node_types;
-
-#[derive(Debug)]
-pub enum NativeOutcome {
-    Json(Result<node_types::Emission, node_types::NodeError>),
-}
-
-impl NativeOutcome {
-    pub fn into_json(self) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
-        match self {
-            Self::Json(value) => Ok(value),
-        }
-    }
-}
 
 /// The node context supplied with a typed operation argument.
 pub fn context_value(context: node_types::NodeContext) -> Val {

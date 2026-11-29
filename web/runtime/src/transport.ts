@@ -91,7 +91,7 @@ function reported(reason: string, document: unknown): Outcome<JsonValue> {
 /**
  * Turn one reply into one outcome of the submitted intent.
  *
- * `requestId` is the identity the caller wrote into the item it sent. The
+ * `requestId` is the identity the client wrote into the item it sent. The
  * release echoes it, and a reply that does not carry it back establishes
  * nothing about this submission. It is `null` for a read, which carries no
  * request identity: its one outcome matches its one item by position, and an

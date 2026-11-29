@@ -2,7 +2,8 @@
 use crate::{ServingManifest, ServingRoute};
 use wamn_package::{AttachmentAuthPolicy, OperationType, parse_attachment_auth_policy};
 use wamn_routes::http_route_data::{
-    BandStart, EtagInputs, EtagType, ReadLimits, Relation, RouteDefinition,
+    BandStart, EtagInputs, EtagType, PageLimit, PageLimitType, ReadLimits, Relation,
+    RouteDefinition,
 };
 
 const ADAPTER_GOVERNED_BYTES: u64 = u32::MAX as u64;
@@ -61,13 +62,7 @@ pub fn route_definition(
             let properties = &request_element_schema["properties"];
             let filter = &properties["filter"];
             ReadLimits {
-                page_minimum: properties["limit"]["minimum"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok()),
-                page_maximum: properties["limit"]["maximum"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .map(|n| n.min(50_000)),
+                page_limit: page_limit(&properties["limit"]),
                 band_starts: filter["properties"]
                     .as_object()
                     .into_iter()
@@ -124,6 +119,41 @@ pub fn route_definition(
         cache_control: (!signs_files)
             .then_some(operation.type_)
             .and_then(|type_| read_cache_control(type_, parse_attachment_auth_policy(auth_policy))),
+    })
+}
+
+fn page_limit(schema: &serde_json::Value) -> Option<PageLimit> {
+    let bound = |name: &str| {
+        schema[name]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    let minimum = bound("minimum");
+    let maximum = bound("maximum").map(|value| value.min(50_000));
+    if minimum.is_none() && maximum.is_none() {
+        return None;
+    }
+    let wire_type = schema.get("type");
+    let has_type = |name: &str| {
+        wire_type.is_some_and(|type_| {
+            type_ == name
+                || type_
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|type_| type_ == name))
+        })
+    };
+    let wire_type = if wire_type.is_none() || has_type("integer") {
+        PageLimitType::Integer
+    } else if has_type("string") {
+        PageLimitType::DecimalString
+    } else {
+        return None;
+    };
+    Some(PageLimit {
+        minimum,
+        maximum,
+        wire_type,
+        nullable: has_type("null"),
     })
 }
 
@@ -184,7 +214,10 @@ mod tests {
                 &digest,
             )
             .unwrap();
-            assert_eq!(route.read_limits.unwrap().page_maximum, Some(maximum));
+            assert_eq!(
+                route.read_limits.unwrap().page_limit.unwrap().maximum,
+                Some(maximum)
+            );
         }
     }
 }

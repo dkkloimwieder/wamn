@@ -6,8 +6,9 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
+use wamn_package::manifest::AuthoredManifest;
 use wamn_schema::ir::CatalogIr;
 
 use crate::describe::DescribedStatement;
@@ -31,7 +32,7 @@ pub(crate) struct Evidence {
 
 pub(crate) fn inputs(
     root: &Path,
-    authored: &Value,
+    authored: &AuthoredManifest,
     bases: &[wamn_component_policy::PackageManifest],
     output_root: &Path,
 ) -> Result<Digest> {
@@ -70,27 +71,20 @@ pub(crate) fn inputs(
         .collect::<Vec<_>>();
     // Catalog selection and verification scaffolding come from KCL. The
     // resulting SQL corpus supplies the keys for every statement description.
-    let models = authored["models"]
-        .as_object()
-        .context("models declaration")?
+    let models = authored
+        .models
         .iter()
         .map(|(name, model)| {
             (
                 name,
-                [
-                    &model["schema"],
-                    &model["table"],
-                    &model["owner"],
-                    &model["audit_log"],
-                ],
+                (&model.schema, &model.table, &model.owner, &model.audit_log),
             )
         })
         .collect::<BTreeMap<_, _>>();
     let internal = authored
-        .get("internal_relations")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|relations| relations.values().map(|relation| &relation["table"]))
+        .internal_relations
+        .values()
+        .map(|relation| &relation.table)
         .collect::<Vec<_>>();
     let value = json!([
         crate::build::GENERATOR_ID,
@@ -98,7 +92,7 @@ pub(crate) fn inputs(
         sqlx,
         migrations,
         base_schemas,
-        &authored["package"]["id"],
+        &authored.package.id,
         models,
         internal,
     ]);

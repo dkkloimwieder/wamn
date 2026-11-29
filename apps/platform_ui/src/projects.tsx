@@ -1,9 +1,9 @@
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Icon } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { createServerPage, Records } from "./records";
+import { createLoad, createServerPage, Records } from "./records";
 import { createForm } from "@wfe/form";
 import {
   control,
@@ -22,7 +22,7 @@ import { value } from "./outcome";
 import { ControlHome } from "./control-home";
 import { Environment } from "./env";
 import { envSegment } from "./address";
-import type { ScreenProps, ShellSection } from "./shell";
+import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 function Projects(props: ScreenProps): JSX.Element {
   const page = createServerPage<{ name: string; state?: string; project_admin?: boolean }>(async (input) => {
@@ -107,7 +107,7 @@ function CreateProject(props: ScreenProps): JSX.Element {
     validate: (snapshot) => (snapshot.project.trim() ? {} : { form: "Enter a project name." }),
     onSubmit: async (snapshot, context) => {
       try {
-        value(await project.create(props.transport, [{ request_id: crypto.randomUUID(), value: snapshot }]));
+        value(await project.create(props.transport, [snapshot]));
         if (!context.signal.aborted) props.open("projects?created=1");
         return { ok: true };
       } catch (error) {
@@ -150,19 +150,15 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
   const [members, setMembers] = createSignal<readonly MemberListResultMembers[]>([]);
   const [missing, setMissing] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
-  const [trouble, setTrouble] = createSignal<string>();
+  const { active, trouble, setTrouble, run } = createLoad();
   const [pending, setPending] = createSignal(false);
-  let active = true;
   let refreshGeneration = 0;
-  onCleanup(() => {
-    active = false;
-  });
   const refresh = async () => {
     const current = ++refreshGeneration;
     setTrouble(undefined);
     if (props.holds(project.list.route.operation)) {
       const found = value(await project.list(props.transport, [{}])).projects.find((entry) => entry.name === name());
-      if (!active || current !== refreshGeneration) return;
+      if (!active() || current !== refreshGeneration) return;
       setMissing(!found);
       if (!found) return;
       setState(found.state);
@@ -179,7 +175,7 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
       // The environment lookup needs the complete set, even beyond page one.
       if (props.params.env) {
         const listed = value(await envRoutes.list(props.transport, [{ project: name() }])).envs;
-        if (!active || current !== refreshGeneration) return;
+        if (!active() || current !== refreshGeneration) return;
         if (!listed.some((env) => env.name === props.params.env)) {
           setMissing(true);
           return;
@@ -192,7 +188,7 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
         envRoutes.list(props.transport, [{ project: name() }]),
         member.list(props.transport, [memberFilter()]),
       ]);
-      if (!active || current !== refreshGeneration) return;
+      if (!active() || current !== refreshGeneration) return;
       if ([envs, people].some((result) => result.status === "refused" && result.code === "project_not_found")) {
         setMissing(true);
         return;
@@ -204,21 +200,18 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
       }
       setMembers(value(people).members);
     }
-    if (active && current === refreshGeneration) setLoaded(true);
+    if (active() && current === refreshGeneration) setLoaded(true);
   };
   createEffect(
     () => [props.transport, props.params.project, props.params.env, props.params.principal, props.table],
     () => {
-      let current = true;
       envPage.reset();
       memberPage.reset();
       setMissing(false);
       setLoaded(false);
-      void refresh().catch((error: unknown) => {
-        if (active && current) setTrouble(String(error));
-      });
+      const cancel = run(refresh);
       return () => {
-        current = false;
+        cancel();
         refreshGeneration++;
       };
     },
@@ -230,11 +223,11 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
     try {
       value(await invoke());
       await refresh();
-      if (active && !missing() && props.params.principal && !selectedMember()) props.open(`${base()}/members`);
+      if (active() && !missing() && props.params.principal && !selectedMember()) props.open(`${base()}/members`);
     } catch (error) {
-      if (active) setTrouble(String(error));
+      if (active()) setTrouble(String(error));
     } finally {
-      if (active) setPending(false);
+      if (active()) setPending(false);
     }
   };
   const selectedMember = () => members().find((entry) => entry.principal_id === props.params.principal);
@@ -258,7 +251,7 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
                 onClick={() =>
                   void write(() =>
                     (state() === "active" ? project.deactivate : project.activate)(props.transport, [
-                      { request_id: crypto.randomUUID(), value: { project: name() } },
+                      { project: name() },
                     ]),
                   )
                 }
@@ -366,10 +359,7 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
                     onClick={() =>
                       void write(() =>
                         (current().project_admin ? projectAdmin.revoke : projectAdmin.grant)(props.transport, [
-                          {
-                            request_id: crypto.randomUUID(),
-                            value: { project: name(), principal_id: current().principal_id },
-                          },
+                          { project: name(), principal_id: current().principal_id },
                         ]),
                       )
                     }
@@ -414,10 +404,7 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
                         onClick={() =>
                           void write(() =>
                             member.revoke(props.transport, [
-                              {
-                                request_id: crypto.randomUUID(),
-                                value: { project: name(), env: cell.row, principal_id: current().principal_id },
-                              },
+                              { project: name(), env: cell.row, principal_id: current().principal_id },
                             ]),
                           )
                         }
@@ -436,34 +423,75 @@ function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Eleme
   );
 }
 
+export const projectPages = {
+  list: {
+    path: "projects",
+    label: "Projects",
+    operation: control.mine.route.operation,
+    component: Projects,
+    scroll: "content",
+  },
+  create: {
+    path: "create-project",
+    label: "Create project",
+    operation: project.create.route.operation,
+    component: CreateProject,
+  },
+  detail: {
+    path: "projects/:project",
+    operation: member.list.route.operation,
+    component: Project,
+  },
+  environments: {
+    path: "projects/:project/envs",
+    label: "Environments",
+    operation: envRoutes.list.route.operation,
+    component: (props) => <Project {...props} table="envs" />,
+    scroll: "content",
+  },
+  members: {
+    path: "projects/:project/members",
+    label: "Members",
+    operation: member.list.route.operation,
+    component: (props) => <Project {...props} table="members" />,
+    scroll: "content",
+  },
+  environment: {
+    path: "projects/:project/:env",
+    operation: envRoutes.status.route.operation,
+    component: Environment,
+  },
+  workloads: {
+    path: "projects/:project/:env/workloads",
+    label: "Workloads",
+    operation: envRoutes.status.route.operation,
+    component: (props) => <Environment {...props} table="workloads" />,
+    scroll: "content",
+  },
+  liveReleases: {
+    path: "projects/:project/:env/live-releases",
+    label: "Live releases",
+    operation: envRoutes.status.route.operation,
+    component: (props) => <Environment {...props} table="live-releases" />,
+    scroll: "content",
+  },
+  environmentMembers: {
+    path: "projects/:project/:env/members",
+    label: "Members",
+    operation: member.list.route.operation,
+    component: (props) => <Project {...props} table="members" />,
+    scroll: "content",
+  },
+} satisfies Record<string, ShellRoute>;
+
 export const controlSections: readonly ShellSection[] = [
   {
-    label: "Projects",
-    screens: [
-      {
-        path: "projects",
-        label: "Projects",
-        operation: control.mine.route.operation,
-        component: Projects,
-        scroll: "content",
-      },
-    ],
+    label: projectPages.list.label,
+    screens: [projectPages.list],
     routes: [
       { path: "", operation: control.mine.route.operation, component: ControlHome },
-      {
-        path: "projects/:project/envs",
-        label: "Environments",
-        operation: envRoutes.list.route.operation,
-        component: (props) => <Project {...props} table="envs" />,
-        scroll: "content",
-      },
-      {
-        path: "projects/:project/members",
-        label: "Members",
-        operation: member.list.route.operation,
-        component: (props) => <Project {...props} table="members" />,
-        scroll: "content",
-      },
+      projectPages.environments,
+      projectPages.members,
       {
         path: "projects/:project/members/grant",
         label: "Grant membership",
@@ -483,44 +511,17 @@ export const controlSections: readonly ShellSection[] = [
           />
         ),
       },
-      {
-        path: "create-project",
-        label: "Create project",
-        operation: project.create.route.operation,
-        component: CreateProject,
-      },
+      projectPages.create,
       {
         path: "projects/:project/members/:principal",
         operation: member.list.route.operation,
         component: Project,
         scroll: "content",
       },
-      {
-        path: "projects/:project",
-        operation: member.list.route.operation,
-        component: Project,
-      },
-      {
-        path: "projects/:project/:env/workloads",
-        label: "Workloads",
-        operation: envRoutes.status.route.operation,
-        component: (props) => <Environment {...props} table="workloads" />,
-        scroll: "content",
-      },
-      {
-        path: "projects/:project/:env/live-releases",
-        label: "Live releases",
-        operation: envRoutes.status.route.operation,
-        component: (props) => <Environment {...props} table="live-releases" />,
-        scroll: "content",
-      },
-      {
-        path: "projects/:project/:env/members",
-        label: "Members",
-        operation: member.list.route.operation,
-        component: (props) => <Project {...props} table="members" />,
-        scroll: "content",
-      },
+      projectPages.detail,
+      projectPages.workloads,
+      projectPages.liveReleases,
+      projectPages.environmentMembers,
       {
         path: "projects/:project/:env/members/grant",
         label: "Grant membership",
@@ -549,11 +550,7 @@ export const controlSections: readonly ShellSection[] = [
         component: Project,
         scroll: "content",
       },
-      {
-        path: "projects/:project/:env",
-        operation: envRoutes.status.route.operation,
-        component: Environment,
-      },
+      projectPages.environment,
     ],
   },
 ];

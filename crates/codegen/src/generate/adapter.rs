@@ -7,13 +7,14 @@ use super::BTreeMap;
 use super::operations::{CustomDescription, ModelDescription, ModelOperation, ModelShape};
 use super::rust_source::{check_column_name, insert_rust, rust_ident};
 use super::typed_exports::{emit_error_mapper, emit_export_adapter, emit_row_adapter};
-use super::wit::{access_error_literal, crud_is_keyed, custom_is_keyed, detail_name, model_column};
+use super::wit::{access_error_literal, crud_is_keyed, custom_is_keyed, detail_name};
 use wamn_package::client_fields::FieldIr;
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, OperationDeclaration,
     OperationErrorDetailDeclaration, OperationErrorDetailKey, rust_type_identifier,
 };
+use wamn_package::manifest::{ENVELOPE, PAGE_LIMIT};
 use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from operation declarations; do not edit.\n";
@@ -23,7 +24,7 @@ pub(super) fn emit_model_adapters(
     compiled: &ModelDescription<'_>,
 ) -> Result<(), GenerateError> {
     let model_name = compiled.name;
-    for column in compiled.shape.columns {
+    for column in compiled.shape.columns() {
         check_column_name(model_name.as_str(), column.name())?;
     }
     for (action, facts) in &compiled.operations {
@@ -34,7 +35,7 @@ pub(super) fn emit_model_adapters(
                 action.as_str()
             ),
             HEADER,
-            emit_model_export(*action, compiled, facts),
+            emit_model_export(*action, compiled, facts)?,
         )?;
     }
     Ok(())
@@ -58,17 +59,19 @@ fn emit_model_export(
     action: CrudAction,
     compiled: &ModelDescription<'_>,
     facts: &ModelOperation<'_>,
-) -> TokenStream {
+) -> Result<TokenStream, GenerateError> {
     let name = rust_type_identifier(action.as_str());
     let mut source = support();
     let validation = emit_crud_validation(
         action,
         &compiled.shape,
-        facts.request,
+        facts.validated.declaration,
         &facts.result.fields,
         compiled.min_lengths,
-    );
-    if !validation.is_empty() || (action == CrudAction::Query && facts.request.limit.is_some()) {
+    )?;
+    if !validation.is_empty()
+        || (action == CrudAction::Query && facts.validated.declaration.limit.is_some())
+    {
         source.extend(invalid_detail(
             &facts.refusals[&AccessOperationErrorLiteral::InvalidInput],
         ));
@@ -81,14 +84,19 @@ fn emit_model_export(
     ));
     if action == CrudAction::Query {
         source.extend(emit_query_limit(
-            facts.request,
+            facts.validated.declaration,
             compiled.feed,
             &facts.refusals,
         ));
         source.extend(query_export());
     } else {
         let item = rust_ident(&[&name, "Item"].concat());
-        source.extend(export_prelude(&item, 1, 100, crud_is_keyed(action)));
+        source.extend(export_prelude(
+            &item,
+            ENVELOPE.minimum,
+            ENVELOPE.maximum,
+            crud_is_keyed(action),
+        ));
         source.extend(emit_handler(&name, crud_is_keyed(action)));
         source.extend(emit_export_adapter(&name, false, action.changes_records()));
     }
@@ -105,10 +113,10 @@ fn emit_model_export(
             .refusals
             .iter()
             .map(|(code, detail)| (access_error_literal(*code), detail)),
-        facts.revision,
+        facts.validated.revision.map(super::Column::column_type),
         &facts.guarded_fields,
     ));
-    source
+    Ok(source)
 }
 
 fn support() -> TokenStream {
@@ -208,10 +216,10 @@ fn emit_mutation_validation(
     fields: &[ContractFieldDeclaration],
     min_lengths: &BTreeMap<String, u32>,
     create: bool,
-) -> TokenStream {
+) -> Result<TokenStream, GenerateError> {
     let mut source = TokenStream::new();
     for field in &operation.writable_fields {
-        let column = model_column(table, field);
+        let column = table.column(field)?;
         let name = rust_ident(field);
         let (access, path) = if create {
             (quote!(request.#name), field.to_owned())
@@ -253,7 +261,7 @@ fn emit_mutation_validation(
             });
         }
     }
-    source
+    Ok(source)
 }
 
 fn emit_crud_validation(
@@ -262,7 +270,7 @@ fn emit_crud_validation(
     operation: &OperationDeclaration,
     fields: &[ContractFieldDeclaration],
     min_lengths: &BTreeMap<String, u32>,
-) -> TokenStream {
+) -> Result<TokenStream, GenerateError> {
     let mut body = TokenStream::new();
     if (matches!(
         action,
@@ -282,11 +290,11 @@ fn emit_crud_validation(
             fields,
             min_lengths,
             action == CrudAction::Create,
-        ));
+        )?);
     }
     if action == CrudAction::Query {
         for filter in &operation.filters {
-            let column = model_column(table, &filter.field);
+            let column = table.column(&filter.field)?;
             let name = rust_ident(&filter.field);
             let path = ["filter.", &filter.field].concat();
             if let Some(condition) = scalar_refusal(column.column_type().as_str(), &quote!(value)) {
@@ -321,7 +329,7 @@ fn emit_crud_validation(
             }
         }
     }
-    body
+    Ok(body)
 }
 
 fn emit_normalizer(request: &Ident, error: &TokenStream, validation: &TokenStream) -> TokenStream {
@@ -416,7 +424,9 @@ fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> Tok
                 .input
                 .envelope
                 .as_ref()
-                .map_or((1, 100), |bounds| (bounds.minimum, bounds.maximum))
+                .map_or((ENVELOPE.minimum, ENVELOPE.maximum), |bounds| {
+                    (bounds.minimum, bounds.maximum)
+                })
         };
         let item = rust_ident(&[&name, "Item"].concat());
         source.extend(export_prelude(&item, min, max, custom_is_keyed(operation)));
@@ -465,6 +475,9 @@ fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> Tok
 fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
     let operation = compiled.declaration;
     let mut source = TokenStream::new();
+    let minimum = Literal::u32_unsuffixed(PAGE_LIMIT.minimum);
+    let maximum = Literal::u32_unsuffixed(PAGE_LIMIT.maximum);
+    let default = Literal::u32_unsuffixed(PAGE_LIMIT.default);
     if operation.lists.is_some()
         && let Some(field) = compiled
             .request
@@ -473,12 +486,12 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
         && matches!(field.type_name.as_str(), "int32" | "int64")
     {
         let check = if field.required && !field.nullable {
-            quote!(!(1..=100).contains(&request.limit))
+            quote!(!(#minimum..=#maximum).contains(&request.limit))
         } else {
             quote!(
                 request
                     .limit
-                    .is_some_and(|limit| !(1..=100).contains(&limit))
+                    .is_some_and(|limit| !(#minimum..=#maximum).contains(&limit))
             )
         };
         source.extend(quote!(if #check { return Err(invalid("limit")); }));
@@ -486,8 +499,8 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
     if operation.feed == Some(true) {
         source.extend(quote! {
             if let Some(part) = &mut request.feed {
-                let limit = *part.limit.get_or_insert(100);
-                if !(1..=100).contains(&limit) { return Err(invalid("feed.limit")); }
+                let limit = *part.limit.get_or_insert(#default);
+                if !(#minimum..=#maximum).contains(&limit) { return Err(invalid("feed.limit")); }
             }
         });
     }

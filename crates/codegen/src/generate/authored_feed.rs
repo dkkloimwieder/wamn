@@ -1,7 +1,9 @@
 //! Authored feeding reads use the generated snapshot and cursor contract.
 
+use proc_macro2::Literal;
 use quote::quote;
 use std::collections::BTreeMap;
+use wamn_package::manifest::PAGE_LIMIT;
 use wamn_scalar::SqlValueType;
 
 use super::rust::projected_rust_type;
@@ -27,9 +29,9 @@ pub(super) fn prepare_sql(
     catalog: &CatalogIr,
     name: &wamn_package::local_operation::LocalOperation,
     operation: &CustomOperationDeclaration,
-) -> Option<CustomOperationDeclaration> {
+) -> Result<Option<CustomOperationDeclaration>, GenerateError> {
     if operation.feed != Some(true) {
-        return None;
+        return Ok(None);
     }
     let source = operation
         .feed_source
@@ -71,7 +73,7 @@ pub(super) fn prepare_sql(
                 key,
                 &fields,
                 statement.parameters.len() + 1,
-            ),
+            )?,
         ),
     ] {
         corpus.insert(path.clone(), text.into_bytes());
@@ -157,7 +159,7 @@ pub(super) fn prepare_sql(
             .collect(),
         },
     );
-    Some(prepared)
+    Ok(Some(prepared))
 }
 
 pub(super) fn emit(
@@ -253,11 +255,13 @@ fn emit_data(
     } else {
         quote!(input)
     };
-    let (row_id, change_id) = if key_type == SqlValueType::Uuid {
-        (quote!(row.change_id.clone()), quote!(id.clone()))
-    } else {
-        (quote!(row.change_id), quote!(id))
-    };
+    let live_row = quote!(|row, row_version| {
+        if row.#key.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Row { #(#members)* row_version }))
+    });
+    let columns = super::data::change_columns();
     let include = format!("../wamn/{stem}.rs");
     let source = quote! {
         #[allow(unused_imports)]
@@ -276,10 +280,6 @@ fn emit_data(
         pub struct FeedInput { pub cursor: Option<String>, pub limit: i64 }
         #[derive(Debug)]
         pub enum Output { Page { rows: Vec<Row>, cursor: String }, Changes(feed::id::Changes<Row, #id_type>) }
-        macro_rules! live_row { ($row:expr, $version:expr) => {{
-            let row = $row;
-            if row.#key.is_none() { None } else { Some(Row { #(#members)* row_version: $version }) }
-        }}; }
         /// Run the authored page or its changes in one statement.
         ///
         /// # Errors
@@ -289,33 +289,12 @@ fn emit_data(
             #(#binds)*
             let refusal = |error| Error::from_statement(&error, &Constraints::NONE, PERMISSION);
             if let Some(part) = part {
-                let cursor = part.cursor.as_deref().map(|encoded| feed::id::decode::<#id_type>(encoded, QUERY)).transpose().map_err(|Invalid| Error::invalid("cursor"))?;
-                let (transaction, after) = cursor.map_or((None, None), |cursor| (Some(cursor.transaction), cursor.after));
+                let (transaction, after) = feed::position::<#id_type>(QUERY, part.cursor.as_deref())?;
                 let rows = sql::feed_changes(connection, #args transaction, after, part.limit + 1).await.map_err(refusal)?;
-                let mut end = None;
-                let mut changed = Vec::with_capacity(rows.len());
-                for row in rows {
-                    if row.expired == Some(true) { return Err(Error::cursor_expired()); }
-                    let version = row.feed_end.ok_or_else(Error::internal)?;
-                    end = Some(version);
-                    if let (Some(id), Some(transaction)) = (#row_id, row.change_transaction) {
-                        let present = row.present == Some(true);
-                        let data = live_row!(row, version).filter(|_| present);
-                        let change = feed::id::Change { id: #change_id, row_version: version, data };
-                        changed.push(feed::id::Changed { transaction, id, change });
-                    }
-                }
-                return feed::id::Changes::new(QUERY, part.cursor.as_deref(), end.ok_or_else(Error::internal)?, changed, part.limit).map(Output::Changes).map_err(|Invalid| Error::internal());
+                return feed::changes(QUERY, part.cursor.as_deref(), part.limit, rows, #columns, #live_row).map(Output::Changes);
             }
             let rows = sql::feed_page(connection, #args).await.map_err(refusal)?;
-            let mut end = None;
-            let mut result = Vec::with_capacity(rows.len());
-            for row in rows {
-                let version = row.feed_cursor.ok_or_else(Error::internal)?;
-                end = Some(version);
-                if let Some(row) = live_row!(row, version) { result.push(row); }
-            }
-            let cursor = feed::id::encode::<#id_type>(QUERY, &feed::id::Cursor { transaction: end.ok_or_else(Error::internal)?, after: None }).map_err(|Invalid| Error::internal())?;
+            let (cursor, result) = feed::page::<_, _, #id_type>(QUERY, rows, |row| row.feed_cursor, #live_row)?;
             Ok(Output::Page { rows: result, cursor })
         }
     };
@@ -329,6 +308,7 @@ fn emit_component(
     compiled: &super::operations::CustomDescription<'_>,
     key_type: SqlValueType,
 ) -> Result<(), GenerateError> {
+    let default_limit = Literal::u32_unsuffixed(PAGE_LIMIT.default);
     let operation = compiled.declaration;
     let stem = custom_artifact_stem(name);
     let (group, local) = name.as_str().split_once('.').expect("validated operation");
@@ -395,7 +375,7 @@ fn emit_component(
         pub(crate) mod operation { use super::contract; include!(#include); }
         pub(crate) async fn handle(connection: &mut Connection, request: contract::#request) -> Result<contract::#result, contract::#error> {
             let input = model::Input { #(#inputs)* };
-            let part = request.feed.map(|part| model::FeedInput { cursor: part.cursor, limit: i64::from(part.limit.unwrap_or(100)) });
+            let part = request.feed.map(|part| model::FeedInput { cursor: part.cursor, limit: i64::from(part.limit.unwrap_or(#default_limit)) });
             let output = model::read(connection, input, part).await.map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))?;
             Ok(match output {
                 model::Output::Page { rows, cursor } => contract::#result::Page(contract::#page { item: #page_rows, next_cursor: None, cursor }),

@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import appOpenApi from "../../target/wamn/platform_ui/app.openapi.json";
 import controlOpenApi from "../../target/wamn/platform_ui/control.openapi.json";
 import { Shell } from "../src/shell";
+// Load the layout before the first render.
+import "../src/layout";
 import { controlSections } from "../src/projects";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 

@@ -12,7 +12,7 @@ use crate::policy::EdgeFacts;
 pub mod native_call;
 pub mod native_workload;
 
-use native_call::{NativeInput, NativeInvocation, NativeOutcome, invoke_raw};
+use native_call::{NativeInput, NativeInvocation, invoke_raw};
 use native_workload::NativeApp;
 
 use wamn_engine::operation::{ambient_cli, json, next_scope, node_types};
@@ -50,15 +50,14 @@ pub async fn invoke_operation(
         + Duration::from_millis(call.deadline_ms).min(wamn_app::MAX_HOST_CALL_DURATION);
     tokio::time::timeout_at(deadline, call_export(app, call))
         .await
-        .context("native operation deadline elapsed")??
-        .into_json()
+        .context("native operation deadline elapsed")?
 }
 
 /// Run one export under the call's deadline with the call's JSON as input.
 async fn call_export(
     app: &Arc<NativeApp>,
     call: OperationCall<'_>,
-) -> anyhow::Result<NativeOutcome> {
+) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(call.deadline_ms);
     tokio::time::timeout_at(deadline, async {
         let id = app

@@ -1181,12 +1181,12 @@ fn generated_errors_exclude_only_stamp_principal_keys() {
     });
     let package = run(&catalog, &manifest, &QUERY_SOURCES).unwrap();
     for operation in ["gadget.create", "gadget.update", "gadget.delete"] {
-        let foreign_keys = package.operations[operation].errors["cases"]
-            .as_array()
-            .unwrap()
+        let foreign_keys = package.operations[operation]
+            .errors
+            .cases
             .iter()
-            .filter(|case| case["literal"] == "foreign_key_violation")
-            .map(|case| case["constraint"].as_str().unwrap())
+            .filter(|case| case.literal == "foreign_key_violation")
+            .map(|case| case.constraint.as_deref().unwrap())
             .collect::<Vec<_>>();
         if operation == "gadget.delete" {
             assert!(foreign_keys.is_empty(), "{operation}: {foreign_keys:?}");

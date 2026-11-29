@@ -42,11 +42,11 @@ pub fn sealed_operation_reference(sealed: &str) -> &str {
 pub struct OperationDescription {
     pub operation: OperationContract,
     #[serde(default)]
-    pub input: serde_json::Value,
+    pub input: crate::operation_contract::InputDeclaration,
     #[serde(default)]
-    pub result: serde_json::Value,
+    pub result: Option<crate::manifest::CustomOperationResultDeclaration>,
     #[serde(default)]
-    pub errors: serde_json::Value,
+    pub errors: crate::operation_contract::ErrorContract,
 }
 
 /// Build facts for one exported operation. Each consumer borrows this view.
@@ -67,15 +67,15 @@ pub struct OperationContract {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
-    pub lists: Option<serde_json::Value>,
+    pub lists: Option<crate::manifest::ListDeclaration>,
     #[serde(default)]
     pub sync: bool,
     #[serde(default)]
-    pub result: Option<String>,
+    pub result: Option<crate::manifest::ResultClass>,
     #[serde(default)]
     pub transaction: Option<String>,
     #[serde(default)]
-    pub idempotent_by: Option<serde_json::Value>,
+    pub idempotent_by: Option<crate::manifest::CommandIdempotence>,
     #[serde(default)]
     pub relations: Vec<serde_json::Value>,
     #[serde(default)]
