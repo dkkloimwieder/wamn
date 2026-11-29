@@ -17,8 +17,11 @@ serde.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "sync"] }
 wamn-codegen.workspace = true
+wamn-connection-type.workspace = true
 wamn-digest.workspace = true
 wamn-env.workspace = true
+wamn-oci.workspace = true
+wamn-oci-reference.workspace = true
 wamn-registry.workspace = true
 wamn-release.workspace = true
 tracing.workspace = true
@@ -30,7 +33,6 @@ wasm-encoder = { workspace = true, features = ["wasmparser"] }
 rustix.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "time"] }
 [dev-dependencies]
-wamn-oci.workspace = true
 wat = "=1.254.2"
 [lints]
 workspace = true

@@ -736,7 +736,6 @@ pub struct PatRevokeRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlatformSchemaRequest {
-    pub target: String,
     pub projects: Value,
     #[schemars(schema_with = "nullable::<String>")]
     pub org: Option<String>,

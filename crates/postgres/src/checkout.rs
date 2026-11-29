@@ -72,7 +72,7 @@ impl WamnPostgres {
         let options = crate::connect_options(&cfg.database_url).await?;
         let timeout = cfg.statement_timeout_ms.to_string();
         let size = u32::try_from(match class {
-            AuthorityClass::GuestSql | AuthorityClass::DynamicSql => cfg.guest_pool_max_size,
+            AuthorityClass::GuestSql => cfg.guest_pool_max_size,
             AuthorityClass::Platform => cfg.platform_pool_max_size,
         })?;
         Ok(PgPoolOptions::new()
@@ -188,15 +188,6 @@ impl WamnPostgres {
     /// after `wamn-0h0g.22.6` the guest's project comes from
     /// `current_user`, so the credential IS the project authority and the
     /// connection cannot be selected without knowing which project it is for.
-    pub async fn checkout_dynamic(
-        &self,
-        project: &wamn_registry::ProjectId,
-        project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> Result<(Object, Arc<ProjectPool>), CheckoutError> {
-        self.checkout_class(AuthorityClass::DynamicSql, project, Some(project_env_key))
-            .await
-    }
-
     pub async fn checkout_guest(
         &self,
         project: &wamn_registry::ProjectId,
@@ -208,10 +199,7 @@ impl WamnPostgres {
 
     /// acquire a connection reserved for host-owned platform work.
     ///
-    /// The class is REQUIRED because the platform lifecycle serves three
-    /// distinct authorities (`wamn-0h0g.22.14`). Making the caller name which
-    /// one is what stops executor-platform work and callable-HTTP admission
-    /// sharing a pooled session.
+    /// The class must be [`AuthorityClass::Platform`].
     /// `project_env_key` is deliberately absent: platform credentials are bound to the
     /// project environment, not to a project. The remaining relation with a
     /// settable identity is `wamn_run.run_queue`. The host injects that identity,
@@ -226,7 +214,7 @@ impl WamnPostgres {
         // without the test. Guest-sql is not a platform authority, and a
         // caller asking for platform work under it is a bug that must fail
         // closed rather than quietly draw a guest credential for host work.
-        if matches!(class, AuthorityClass::GuestSql | AuthorityClass::DynamicSql) {
+        if class == AuthorityClass::GuestSql {
             tracing::error!(
                 project = %project,
                 "wamn:postgres: guest-sql is not a platform authority; refusing the checkout"

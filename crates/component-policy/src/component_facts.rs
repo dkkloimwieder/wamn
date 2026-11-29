@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use wamn_package::{
     ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, ComponentDeclaration,
-    ComponentParameterDeclaration, ComponentPortDeclaration, PackageCoordinate,
-    PackageIdentityError, validate_canonical_operation_for_package,
+    ComponentParameterDeclaration, ComponentPortDeclaration, PackageIdentityError,
+    validate_canonical_operation_for_package,
 };
 
 /// Every connection type. A new variant does not compile until it is listed.
@@ -21,33 +21,6 @@ const CONNECTION_TYPES: [ComponentConnectionType; 2] = [
     ComponentConnectionType::Blobstore,
 ];
 
-/// Separate the package identity used for admission from the deployment target.
-pub fn split_target(
-    declaration: ComponentDeclaration<ComponentPackageCoordinate>,
-) -> (ComponentDeclaration, ComponentPackageCoordinate) {
-    let package = PackageCoordinate::new(
-        declaration.target.package_id.clone(),
-        declaration.target.package_version.clone(),
-    )
-    .expect("valid package coordinate");
-    let ComponentDeclaration {
-        target,
-        component,
-        interface_version,
-        operations,
-        connections,
-    } = declaration;
-    (
-        ComponentDeclaration {
-            target: package,
-            component,
-            interface_version,
-            operations,
-            connections,
-        },
-        target,
-    )
-}
 fn validate_alias(alias: &ComponentConnectionAlias) -> Result<(), ComponentFactError> {
     let name = match alias {
         ComponentConnectionAlias::Name(name) => name,
@@ -190,9 +163,8 @@ pub struct AdmittedComponentParameter {
 
 /// One authority leaving the host, with the provenance that shows it.
 ///
-/// Effects are a projection of the closure, never a second declaration: an
-/// author cannot declare fewer effects than the closure reaches, and an empty
-/// list is the positive statement that the occurrence is pure.
+/// The list records all effects that the component and its composed bases can
+/// reach. An empty list means that the component has no effects.
 ///
 /// An effect comes from this component's own audited imports, and
 /// `interfaces` names them. A composed base is inside these bytes, so its
@@ -808,7 +780,7 @@ fn has_remote_ref(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wamn_package::{ComponentOperationDeclaration, ConnectionMode};
+    use wamn_package::{ComponentOperationDeclaration, ConnectionMode, PackageCoordinate};
 
     use super::*;
 

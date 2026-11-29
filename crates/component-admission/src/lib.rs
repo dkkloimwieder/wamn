@@ -15,8 +15,6 @@ use wash_runtime::engine::Engine;
 use wash_runtime::wasmtime::component::Component;
 use wash_runtime::wasmtime::component::types::ComponentItem;
 
-/// The async contract for generic nodes. Application operations also support async.
-pub const ASYNC_HANDLER_OPERATION: &str = "wamn:node/async-handler@0.2.0";
 const HANDLER_SIGNATURE: &str =
     "wamn:node/handler@0.2.0::run(node-context, string) -> result<emission, node-error>";
 
@@ -560,6 +558,7 @@ mod tests {
     use super::*;
 
     const OPERATION: &str = "wamn:node/handler@0.2.0";
+    const ASYNC_HANDLER_OPERATION: &str = "wamn:node/async-handler@0.2.0";
 
     // Every node component imports this: the handler signature is written in
     // terms of the ABI's own types, so the import is structural, carries no

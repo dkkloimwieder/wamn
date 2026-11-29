@@ -1,4 +1,4 @@
-//! A platform-published release loaded from a local directory.
+//! An edge release loaded from a local bundle directory.
 //!
 //! The bundle directory holds these files.
 //!
@@ -60,9 +60,8 @@ impl fmt::Debug for EdgeRelease {
 }
 
 impl EdgeRelease {
-    /// Load the bundle in `directory` whose `edge-release.json` has
-    /// `bundle_digest`, and read every component body once. `target` is the
-    /// project_env_key and environment of the device, from its configuration.
+    /// Load the local bundle whose `edge-release.json` matches `bundle_digest`.
+    /// Read each component once and use the project's environment from `target`.
     pub async fn load(
         directory: &Path,
         bundle_digest: &wamn_digest::Digest,

@@ -53,7 +53,7 @@ async fn admission_stamps_every_bucket_as_the_platform_principal() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn password_exchange_requires_current_org_membership() {
     use std::io::Write as _;
 
@@ -63,9 +63,8 @@ async fn password_exchange_requires_current_org_membership() {
     use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure};
     use wamn_test_infrastructure::identity as fixture;
 
-    let postgres = start_postgres().await.unwrap();
-    let database = fixture::system(&postgres).await;
-    let mut admin = wamn_postgres::connect(database.as_str()).await.unwrap();
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let mut admin = system.admin().await.unwrap();
     let owner = PlatformComponent::Provisioning.principal_id();
     let org = "session-test".parse().unwrap();
     let email = "alice@example.invalid";
@@ -88,13 +87,7 @@ async fn password_exchange_requires_current_org_membership() {
     let invitation = password::issue_invitation(&mut admin, &owner, &principal)
         .await
         .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-    ))
-    .execute(&mut admin)
-    .await
-    .unwrap();
-    let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
+    let mut client = system.admin().await.unwrap();
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut client)
         .await
@@ -218,24 +211,19 @@ async fn password_exchange_requires_current_org_membership() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn concurrent_issuer_connections_share_the_account_limit() {
-    let postgres = start_postgres().await.unwrap();
-    let database = wamn_test_infrastructure::identity::system(&postgres).await;
-    let mut admin = wamn_postgres::connect(database.as_str()).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-    ))
-    .execute(&mut admin)
-    .await
-    .unwrap();
-
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let mut admin = system.admin().await.unwrap();
+    let database =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let limit = 5;
     let mut jobs = tokio::task::JoinSet::new();
     for _ in 0..8 {
-        let url = database.to_string();
+        let url = database.clone();
         jobs.spawn(async move {
-            let mut connection = wamn_postgres::connect(&url).await.unwrap();
+            let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
             sqlx::raw_sql("SET ROLE wamn_identity_issuer")
                 .execute(&mut connection)
                 .await

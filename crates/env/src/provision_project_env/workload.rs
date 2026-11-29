@@ -49,7 +49,6 @@ pub fn configuration_values(
         "app.json".into(),
         json!({
             "compiled":login(WorkloadRoleFamily::App)?,
-            "dynamic":login(WorkloadRoleFamily::Query)?,
         })
         .to_string()
         .into(),

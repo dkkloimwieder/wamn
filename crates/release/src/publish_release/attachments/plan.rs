@@ -39,16 +39,6 @@ pub fn merge_package_attachment_documents(
 ///
 /// The release names no route host (R1): a route is its path and method, and
 /// the host configuration and the http workload's `config.host` name the host.
-pub fn resolve_route_methods(
-    authored: &BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
-    route_contracts: &RouteContracts,
-) -> Result<
-    BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
-    PublishManifestError,
-> {
-    resolve_owned_route_methods(authored.clone(), route_contracts)
-}
-
 pub fn resolve_owned_route_methods(
     mut resolved: BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
     route_contracts: &RouteContracts,

@@ -136,7 +136,7 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     script.push_str(&record_history_app_grants_sql());
     script.push_str(&app_schema_sql());
     script.push('\n');
-    // Seed one environment with known users, roles, a key and a setting.
+    // Seed one environment with known users, roles, and permissions.
     // The fixture writes as U1, its test principal, whose row stamps itself.
     writeln!(
         script,
@@ -147,13 +147,12 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
            ('{U3}','https://fixture.example','{U3}','user','u3@t2');\n\
          INSERT INTO platform.role (name) VALUES ('admin'),('clerk');\n\
          INSERT INTO platform.user_role (user_id, role_name) VALUES ('{U2}','admin');\n\
-         INSERT INTO platform.permission (role_name, permission) VALUES ('clerk','platform-fixture:widget/get');\n\
-         INSERT INTO platform.setting (target_type, target_id, key, value) VALUES ('user','{U1}','display.theme','\"dark\"'::jsonb);"
+         INSERT INTO platform.permission (role_name, permission) VALUES ('clerk','platform-fixture:widget/get');"
     )
     .expect("writing to a String cannot fail");
 
     script.push_str("COMMIT;\n");
-    // Each generation reads the users, roles and settings of its database.
+    // Each generation reads the users, roles, and permissions of its database.
     writeln!(
         script,
         "BEGIN;\n\
@@ -164,7 +163,6 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
            ASSERT (SELECT count(*) FROM platform.role)=2, 't1 sees its roles';\n\
            ASSERT (SELECT count(*) FROM platform.user_role)=1, 't1 sees its grant';\n\
            ASSERT (SELECT count(*) FROM platform.permission)=1, 't1 sees its permission';\n\
-           ASSERT (SELECT count(*) FROM platform.setting)=1, 't1 sees the setting of the database';\n\
          END $$;\n\
          COMMIT;"
     )
@@ -338,7 +336,6 @@ BEGIN
         AND tgfoid = 'wamn_history.log_row_change()'::regprocedure
     ), format('%I.%I', source.schemaname, source.tablename);
   END LOOP;
-  ASSERT NOT has_table_privilege('wamn_query', 'platform.pat_history', 'SELECT');
 END $$;
 
 BEGIN;
@@ -417,8 +414,6 @@ async fn platform_relations_log_every_row_change_on_postgres() {
            ('{U1}', 'admin'), ('{U3}', 'admin');\n\
          INSERT INTO platform.permission (role_name, permission) VALUES \
            ('auditor', 'platform-fixture:widget/get');\n\
-         INSERT INTO platform.setting (target_type, target_id, key, value) VALUES \
-           ('org', 'acme', 'display.theme', '\"dark\"');\n\
          COMMIT;\n\
          BEGIN;\n\
          INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U2}'::uuid,'','fixture','{CHANGE}');\n\
@@ -426,11 +421,9 @@ async fn platform_relations_log_every_row_change_on_postgres() {
          UPDATE platform.role SET description = 'administrators' WHERE name = 'admin';\n\
          UPDATE platform.user_role SET role_name = 'auditor' WHERE user_id = '{U3}';\n\
          UPDATE platform.permission SET permission = 'platform-fixture:widget/list';\n\
-         UPDATE platform.setting SET value = '\"light\"';\n\
          COMMIT;\n\
          BEGIN;\n\
          INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U3}'::uuid,'','fixture','{REMOVE}');\n\
-         DELETE FROM platform.setting;\n\
          UPDATE platform.\"user\" SET active = false WHERE id = '{U1}';\n\
          UPDATE platform.role SET active = false WHERE name = 'auditor';\n\
          DELETE FROM platform.user_role WHERE user_id = '{U1}' OR role_name = 'auditor';\n\
@@ -445,7 +438,6 @@ async fn platform_relations_log_every_row_change_on_postgres() {
         ("role", 2, 1, 0),
         ("user_role", 2, 0, 2),
         ("permission", 1, 0, 1),
-        ("setting", 1, 1, 1),
     ] {
         let key_change = updated == 0;
         let deactivated = u32::from(matches!(table, "user" | "role"));
@@ -482,8 +474,6 @@ async fn platform_relations_log_every_row_change_on_postgres() {
         ASSERT EXISTS (SELECT FROM platform.role_history WHERE type = 'update'
             AND operation = '{REMOVE}' AND changed_by = '{U3}'
             AND row_key ->> 'name' = 'auditor' AND before -> 'active' = 'true'::jsonb AND after -> 'active' = 'false'::jsonb);
-        ASSERT EXISTS (SELECT FROM platform.setting_history WHERE type = 'update'
-            AND before ->> 'value' = 'dark' AND after ->> 'value' = 'light');
         ASSERT EXISTS (SELECT FROM platform.user_role_history WHERE type = 'delete'
             AND operation = '{CHANGE}' AND row_key ->> 'user_id' = '{U3}' AND row_key ->> 'role_name' = 'admin');
         ASSERT EXISTS (SELECT FROM platform.user_role_history WHERE type = 'insert'

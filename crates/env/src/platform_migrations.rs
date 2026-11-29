@@ -137,17 +137,15 @@ pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<
             crate::project_setup::APP_SCHEMA_SQL,
             include_str!("../../../deploy/sql/run-state.sql"),
             include_str!("../../../deploy/sql/run-queue.sql"),
+            crate::project_setup::ensure_project_roles_sql(),
         ] {
             sqlx::raw_sql(sql).execute(&mut *tx).await?;
         }
-        for surface in [
-            crate::project_setup::grant_dynamic_sql_surface_sql(),
+        sqlx::raw_sql(sqlx::AssertSqlSafe(
             crate::project_setup::grant_platform_surface_sql(),
-        ] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(surface))
-                .execute(&mut *tx)
-                .await?;
-        }
+        ))
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(!present)

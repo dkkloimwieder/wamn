@@ -485,7 +485,7 @@ async fn render(
         .collect();
     let manifests = BTreeMap::from([(package, manifest)]);
     let platform_registry = wamn_platform_install::org::field(control, "platform_registry")?;
-    let integration_base = format!("{platform_registry}/wamn/integrations");
+    let integration_base = wamn_registry::integration_artifact_base(platform_registry);
     let (_, component_base) = wamn_registry::org_artifact_bases(registry);
     let mut app_values = wamn_env::env::write::release_values(
         &document,

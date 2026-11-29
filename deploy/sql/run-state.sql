@@ -99,10 +99,7 @@ CREATE TABLE wamn_run.run (
     graph_hash     text,
     input_json      jsonb,
     result_json     jsonb,
-    deadline_adjustments_json jsonb,
     state_json      jsonb,
-    admission_context_version text NOT NULL DEFAULT '0.1'
-        CHECK (admission_context_version = '0.1'),
     idempotency_key text,
     terminal_reason text,
     fail_type       text CHECK (fail_type IN ('terminal', 'retry-exhausted', 'invalid-input',
@@ -161,7 +158,7 @@ CREATE INDEX run_event_root ON wamn_run.run (event_root_run_id)
 ALTER TABLE wamn_run.run ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wamn_run.run FORCE ROW LEVEL SECURITY;
 CREATE POLICY run_identity ON wamn_run.run
-    TO wamn_app, wamn_query
+    TO wamn_app
     USING ((SELECT wamn_authority.current_role()) IS NOT NULL)
     WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL);
 CREATE POLICY run_platform ON wamn_run.run

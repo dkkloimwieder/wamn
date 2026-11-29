@@ -238,9 +238,9 @@ CREATE TRIGGER external_system_name_immutable BEFORE UPDATE OF name ON platform.
 
 GRANT USAGE ON SCHEMA platform TO wamn_app;
 GRANT SELECT ON platform.external_system, platform.connection, platform.connection_generation TO wamn_app;
-REVOKE ALL ON platform.credential, platform.oauth_token, platform.oauth_authorization FROM wamn_app, wamn_query;
+REVOKE ALL ON platform.credential, platform.oauth_token, platform.oauth_authorization FROM wamn_app;
 REVOKE ALL ON platform.connection_event, platform.connection_event_type,
-    platform.connection_event_outcome FROM wamn_app, wamn_query;
+    platform.connection_event_outcome FROM wamn_app;
 GRANT SELECT ON platform.connection_event, platform.connection_event_type,
     platform.connection_event_outcome TO wamn_platform;
 GRANT INSERT ON platform.connection_event TO wamn_platform;
@@ -358,7 +358,7 @@ BEGIN
         EXECUTE format('ALTER TABLE catalog.%I ENABLE ROW LEVEL SECURITY', relation_name);
         EXECUTE format('ALTER TABLE catalog.%I FORCE ROW LEVEL SECURITY', relation_name);
         EXECUTE format(
-            'CREATE POLICY %I ON catalog.%I TO wamn_app, wamn_query USING ((SELECT wamn_authority.current_role()) IS NOT NULL) WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL)',
+            'CREATE POLICY %I ON catalog.%I TO wamn_app USING ((SELECT wamn_authority.current_role()) IS NOT NULL) WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL)',
             relation_name || '_identity', relation_name
         );
         EXECUTE format(

@@ -31,21 +31,9 @@ async fn app_mutations_require_row_security_in_each_database() {
                  JOIN pg_catalog.pg_class c ON c.oid=mutation.relation \
                  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace \
                  JOIN pg_catalog.pg_roles granted_role ON granted_role.oid=mutation.role_oid \
-                 WHERE granted_role.rolname::text = ANY($1) ORDER BY 1,2",
+                 WHERE granted_role.rolname::text = $1 ORDER BY 1,2",
         )
-        .bind(
-            wamn_identity_protocol::workload_role::WorkloadRoleFamily::ALL
-                .into_iter()
-                .filter(|family| {
-                    matches!(
-                        family,
-                        wamn_identity_protocol::workload_role::WorkloadRoleFamily::App
-                            | wamn_identity_protocol::workload_role::WorkloadRoleFamily::Query
-                    )
-                })
-                .map(wamn_identity_protocol::workload_role::WorkloadRoleFamily::acl_role)
-                .collect::<Vec<_>>(),
-        )
+        .bind(wamn_identity_protocol::workload_role::WorkloadRoleFamily::App.acl_role())
         .fetch_all(&mut *client)
         .await
         .expect("read author SQL mutation privileges");

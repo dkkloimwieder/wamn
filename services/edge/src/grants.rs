@@ -1,4 +1,4 @@
-//! The permissions of each edge role from the release bundle.
+//! Read edge role permissions from the local bundle's `grants.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
