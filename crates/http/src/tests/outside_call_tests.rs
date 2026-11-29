@@ -27,7 +27,6 @@ fn facts() -> ConnectionFacts {
     let database = Arc::new(pools);
     let org = "acme".parse().unwrap();
     ConnectionFacts::new(
-        Arc::default(),
         Arc::new(ConnectionCredentials::for_org(&org, None)),
         &database,
         &"acme--dev--erp".parse().unwrap(),

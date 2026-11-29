@@ -441,4 +441,32 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn stream_names_keep_all_declared_coordinates_distinct() {
+        assert_ne!(
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"receiving".parse().unwrap(),
+                &"dev".parse().unwrap()
+            ),
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"wms".parse().unwrap(),
+                &"dev".parse().unwrap()
+            )
+        );
+        assert_ne!(
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"receiving".parse().unwrap(),
+                &"dev".parse().unwrap()
+            ),
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"receiving".parse().unwrap(),
+                &"prod".parse().unwrap()
+            )
+        );
+    }
 }

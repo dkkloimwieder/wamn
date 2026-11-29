@@ -42,7 +42,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/platform-install` | `wamn-platform-install`: chart installation and system and org database bootstrap |
 | `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client and credential Secret storage |
 | `crates/kubernetes` | `wamn-kubernetes`: deployment resources, Helm releases, and Job execution |
-| `crates/broker` | `wamn-broker`: NATS connections, streams, and shared memory buckets |
+| `crates/broker` | `wamn-broker`: NATS connections and event streams |
 | `crates/event` | `wamn-event`: event records, source identity, and CDC reader configuration |
 | `crates/component-policy` | `wamn-component-policy`: import admission and platform import declarations |
 | `crates/build` | `wamn-build` owns package builds, overlay and base composition, source publication, and watched deployment |

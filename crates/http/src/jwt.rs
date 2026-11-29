@@ -45,47 +45,17 @@ pub(super) fn request(
     material: Option<&str>,
     now: i64,
 ) -> Result<Oauth2Request, ConnectionError> {
-    build_request(parameters, material, now).map_err(|_| ConnectionError::CredentialUnavailable)
-}
+    use ConnectionError::CredentialUnavailable;
 
-// Fixed source text keeps private values out of error diagnostics.
-#[derive(Debug)]
-struct Error {
-    operation: &'static str,
-    source: &'static str,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "OAuth assertion {} failed: {}",
-            self.operation, self.source
-        )
-    }
-}
-
-impl std::error::Error for Error {}
-
-fn failure(operation: &'static str, source: &'static str) -> Error {
-    Error { operation, source }
-}
-
-fn build_request(
-    parameters: &serde_json::Value,
-    material: Option<&str>,
-    now: i64,
-) -> Result<Oauth2Request, Error> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Credential {
         private_key: String,
     }
-    let parameters: Parameters = serde_json::from_value(parameters.clone())
-        .map_err(|_| failure("parameters", "invalid shape"))?;
-    let credential: Credential =
-        serde_json::from_str(material.ok_or_else(|| failure("credential", "missing"))?)
-            .map_err(|_| failure("credential", "invalid shape"))?;
+    let parameters: Parameters =
+        serde_json::from_value(parameters.clone()).map_err(|_| CredentialUnavailable)?;
+    let credential: Credential = serde_json::from_str(material.ok_or(CredentialUnavailable)?)
+        .map_err(|_| CredentialUnavailable)?;
     let pem = Zeroizing::new(credential.private_key);
     let scope = (!parameters.scopes.is_empty()).then(|| {
         parameters.scopes.join(match parameters.scope_separator {
@@ -103,12 +73,10 @@ fn build_request(
     let random = SystemRandom::new();
     // A fresh 256-bit identifier keeps assertions distinct even within one second.
     let mut nonce = [0_u8; 32];
-    random
-        .fill(&mut nonce)
-        .map_err(|_| failure("jti", "random source unavailable"))?;
+    random.fill(&mut nonce).map_err(|_| CredentialUnavailable)?;
     let mut claims = serde_json::json!({
         "iss": parameters.client_id, "aud": parameters.token_url,
-        "iat": now, "exp": now.checked_add(300).ok_or_else(|| failure("expiry", "clock out of range"))?,
+        "iat": now, "exp": now.checked_add(300).ok_or(CredentialUnavailable)?,
         "jti": URL_SAFE_NO_PAD.encode(nonce),
     });
     if let Some(scope) = &scope {
@@ -118,9 +86,9 @@ fn build_request(
         Algorithm::RS256 | Algorithm::PS256 => EncodingKey::from_rsa_pem(pem.as_bytes()),
         Algorithm::ES256 => EncodingKey::from_ec_pem(pem.as_bytes()),
     }
-    .map_err(|_| failure("key", "invalid PEM or algorithm mismatch"))?;
-    let assertion = jsonwebtoken::encode(&header, &claims, &key)
-        .map_err(|_| failure("signature", "key or signing refused"))?;
+    .map_err(|_| CredentialUnavailable)?;
+    let assertion =
+        jsonwebtoken::encode(&header, &claims, &key).map_err(|_| CredentialUnavailable)?;
     Oauth2Request::assertion(
         parameters.client_id,
         parameters.token_url,
@@ -128,7 +96,7 @@ fn build_request(
         scope,
         assertion,
     )
-    .map_err(|_| failure("request", "invalid OAuth endpoint or client"))
+    .map_err(|_| CredentialUnavailable)
 }
 
 #[cfg(test)]

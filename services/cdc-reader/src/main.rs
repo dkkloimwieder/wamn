@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
     let bytes = std::fs::read(&cli.settings)
         .with_context(|| format!("read reader settings {}", cli.settings.display()))?;
     let settings: Settings = serde_json::from_slice(&bytes).context("decode reader settings")?;
-    let stream = wamn_event::stream_name(&settings.org, &settings.project, &settings.env);
+    let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
     let database = settings.database.to_json()?;
     let token = CancellationToken::new();
     let signalled = token.clone();

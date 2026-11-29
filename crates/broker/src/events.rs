@@ -2,10 +2,9 @@
 
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::{self, AckPolicy, DeliverPolicy, pull};
+use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 use async_nats::jetstream::stream::{self, Compression, RetentionPolicy, StorageType};
-use wamn_event::stream_subjects;
-use wamn_registry::Triple;
+use wamn_registry::{Triple, name};
 
 /// One event batch holds at most four MiB.
 pub const EVENT_MAX_PULL_BYTES: i64 = 4 * 1024 * 1024;
@@ -20,8 +19,12 @@ pub fn source_stream_config(
     duplicate_window: Duration,
 ) -> stream::Config {
     stream::Config {
-        name: wamn_event::stream_name(&target.org, &target.project, &target.env),
-        subjects: vec![stream_subjects(&target.org, &target.project, &target.env)],
+        name: name::stream_name(&target.org, &target.project, &target.env),
+        subjects: vec![name::stream_subjects(
+            &target.org,
+            &target.project,
+            &target.env,
+        )],
         storage: StorageType::File,
         num_replicas: replicas,
         retention: RetentionPolicy::Limits,
@@ -35,15 +38,6 @@ pub fn source_stream_config(
         max_message_size: -1,
         compression: Some(Compression::None),
         ..Default::default()
-    }
-}
-
-/// The native application's delivery policy, used for declaration and validation.
-pub(crate) fn app_consumer_config(durable: &str, filter: &str) -> pull::Config {
-    pull::Config {
-        max_deliver: -1,
-        max_waiting: 64,
-        ..event_consumer_config(durable, filter, Duration::from_secs(30), 5)
     }
 }
 
@@ -158,91 +152,10 @@ pub fn stream_config_matches(expected: &stream::Config, actual: &stream::Config)
         && *persist_mode == actual.persist_mode
 }
 
-/// Compare the fields wamn sets in the declared consumer.
-///
-/// [`event_consumer_config`] builds every declared consumer. The broker
-/// owns every field it leaves at its default, and a newer broker may fill
-/// them in, for example NATS 2.11 and later add `_nats.*` metadata keys.
-/// The destructure names every field, so a new upstream field needs a decision.
-pub fn consumer_config_matches(expected: &pull::Config, actual: &consumer::Config) -> bool {
-    let pull::Config {
-        durable_name,
-        name,
-        description: _,
-        deliver_policy,
-        ack_policy,
-        ack_wait,
-        max_deliver,
-        filter_subject,
-        filter_subjects: _,
-        replay_policy: _,
-        rate_limit: _,
-        sample_frequency: _,
-        max_waiting,
-        max_ack_pending,
-        headers_only: _,
-        max_batch,
-        max_bytes,
-        max_expires: _,
-        inactive_threshold: _,
-        num_replicas: _,
-        memory_storage: _,
-        metadata: _,
-        backoff: _,
-        priority_policy: _,
-        priority_groups: _,
-        pause_until: _,
-    } = expected;
-    *durable_name == actual.durable_name
-        && *name == actual.name
-        && *deliver_policy == actual.deliver_policy
-        && *ack_policy == actual.ack_policy
-        && *ack_wait == actual.ack_wait
-        && *max_deliver == actual.max_deliver
-        && *filter_subject == actual.filter_subject
-        && *max_waiting == actual.max_waiting
-        && *max_ack_pending == actual.max_ack_pending
-        && *max_batch == actual.max_batch
-        && *max_bytes == actual.max_bytes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_nats::jetstream::consumer::IntoConsumerConfig;
     use async_nats::jetstream::stream::{DiscardPolicy, Republish, Source, SubjectTransform};
-
-    #[test]
-    fn native_application_consumers_require_the_declared_delivery_policy() {
-        let target = Triple::new(
-            "acme".parse().unwrap(),
-            "dev".parse().unwrap(),
-            "widgets".parse().unwrap(),
-        );
-        let config = app_consumer_config("app_sales_eu_order", "evt.acme.dev.widgets.order.>");
-        crate::streams::validate_inputs(
-            &target,
-            1,
-            Duration::from_secs(120),
-            std::slice::from_ref(&config),
-        )
-        .unwrap();
-        for changed in [
-            pull::Config {
-                ack_wait: Duration::ZERO,
-                ..config.clone()
-            },
-            pull::Config {
-                max_waiting: 1,
-                ..config
-            },
-        ] {
-            assert!(
-                crate::streams::validate_inputs(&target, 1, Duration::from_secs(120), &[changed])
-                    .is_err()
-            );
-        }
-    }
 
     #[test]
     fn source_comparison_refuses_foreign_inputs_and_changed_delivery_policy() {
@@ -323,89 +236,6 @@ mod tests {
         ];
         for actual in changed {
             assert!(!stream_config_matches(&expected, &actual), "{actual:?}");
-        }
-    }
-
-    #[test]
-    fn consumer_comparison_ignores_broker_fields_and_refuses_changed_wamn_fields() {
-        let expected = event_consumer_config(
-            "mat_t_pkg_r1",
-            "evt.acme.dev.widgets.widget.>",
-            Duration::from_secs(30),
-            5,
-        );
-        let stored = expected.clone().into_consumer_config();
-        assert!(consumer_config_matches(&expected, &stored));
-        let broker_filled = consumer::Config {
-            metadata: [
-                ("_nats.level", "3"),
-                ("_nats.req.level", "0"),
-                ("_nats.ver", "2.12.8"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect(),
-            description: Some("operator note".into()),
-            num_replicas: 3,
-            memory_storage: true,
-            inactive_threshold: Duration::from_secs(5),
-            max_expires: Duration::from_secs(5),
-            replay_policy: consumer::ReplayPolicy::Original,
-            headers_only: true,
-            backoff: vec![Duration::from_secs(1)],
-            priority_policy: consumer::PriorityPolicy::Overflow,
-            priority_groups: vec!["broker".into()],
-            ..stored.clone()
-        };
-        assert!(consumer_config_matches(&expected, &broker_filled));
-        let changed = [
-            consumer::Config {
-                durable_name: Some("foreign".into()),
-                ..stored.clone()
-            },
-            consumer::Config {
-                name: Some("foreign".into()),
-                ..stored.clone()
-            },
-            consumer::Config {
-                ack_policy: AckPolicy::None,
-                ..stored.clone()
-            },
-            consumer::Config {
-                deliver_policy: DeliverPolicy::New,
-                ..stored.clone()
-            },
-            consumer::Config {
-                ack_wait: Duration::from_secs(1),
-                ..stored.clone()
-            },
-            consumer::Config {
-                max_deliver: -1,
-                ..stored.clone()
-            },
-            consumer::Config {
-                filter_subject: "evt.acme.dev.billing.>".into(),
-                ..stored.clone()
-            },
-            consumer::Config {
-                max_waiting: 512,
-                ..stored.clone()
-            },
-            consumer::Config {
-                max_ack_pending: 1000,
-                ..stored.clone()
-            },
-            consumer::Config {
-                max_batch: 0,
-                ..stored.clone()
-            },
-            consumer::Config {
-                max_bytes: 0,
-                ..stored
-            },
-        ];
-        for actual in changed {
-            assert!(!consumer_config_matches(&expected, &actual), "{actual:?}");
         }
     }
 }
