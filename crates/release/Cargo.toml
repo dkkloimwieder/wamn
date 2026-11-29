@@ -31,9 +31,6 @@ wit-parser.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 futures-util.workspace = true
 wamn-build.workspace = true
-wamn-component-admission.workspace = true
-wamn-fixture-package.workspace = true
-http.workspace = true
 tempfile.workspace = true
 wamn-test-infrastructure.workspace = true
 wit-component = { workspace = true, features = ["dummy-module"] }

@@ -31,7 +31,7 @@ The control host checks the org and project flags for its own routes. An edge de
 The [status routes](#host-run-routes) of the control host write the row.
 
 An attachment with auth policy `none` or `signature` has no principal, so it cannot write.
-If the reachable graph of an anonymous attachment holds a registered operation or a transactional statement, [release publish](../../crates/release/src/publish_release/components.rs) refuses it.
+[Route deployment](../../crates/release/src/publish_release.rs) refuses an anonymous attachment to a registered operation or an operation that begins a host transaction.
 
 An authored attachment selects signature authentication with `{"modes":["signature"],"header":"X-Signature","credential":"<handle>"}` in its `auth-policy`.
 The host resolves the handle under its own project through `WamnCredentials`.
@@ -47,7 +47,7 @@ After verification, delivery follows the same JSON mapping and intent rules as a
 Signature authentication adds no timestamp or replay window.
 
 The method of a route follows from the type of its operation, and no author writes it.
-Publish writes GET for a route to a `get`, `query` or `projection` operation, and POST for every other route and every graph.
+Deployment uses GET for a route to a `get`, `query` or `projection` operation. It uses POST for other routes.
 A GET carries exactly one request item in its query string.
 The router reads its bounded body for authentication, but takes the operation input from the query string.
 Each top-level member is one parameter, and its value is the compact JSON text of the member.
@@ -89,18 +89,18 @@ The guest interface stays unchanged.
 A host-run route is a route that the host answers with a fixed handler instead of a component.
 It follows the same rules for routing, credentials, browser request checks and operation grants.
 The fixed route sets live in [`wamn-routes`](../../crates/routes/src/host_route.rs) and are built with the platform.
-A serving manifest names the sets it serves in `host-routes`, and it leaves the member out when the list is empty.
+An edge serving manifest names the sets it serves in `host-routes` and leaves out the member when the list is empty.
 The native route table declares its package id `wamn_control`, its version and its route prefixes in [`host_route.rs`](../../crates/routes/src/host_route.rs).
 A host route derives its sealed operation id, its path and its attachment id from those constants, as generation does for a package operation.
 For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wamn_control/permission/mine`, with the attachment id `wamn-control-permission-mine-http`.
 
 There are two sets.
-Release publish writes the set `app` into every application release.
+The application host serves the `app` set.
 Its routes admit a PAT or a session and read the project environment database of the release.
 The control serving root serves only the set `control`, whose routes admit a browser session only.
 Native ingress serves the control routes directly. Control loads no HTTP guest.
 Control roots have no release record.
-Publish refuses an authored attachment under `/wamn_control/`.
+Deployment refuses an authored attachment under `/wamn_control/`.
 
 [`HostRouteDelivery` in the host](../../services/host/src/host/host_route.rs) serves the application route set of the loaded release.
 [`HostRouteDelivery` in control](../../services/control/src/host_route.rs) serves the control route set.
@@ -251,7 +251,7 @@ A `get` of a model with no revision column has no strong ETag, and the generated
 A `query` or `projection` has a weak ETag from the manifest digest, declared relation names, and the current WAL position.
 A `query` with its feed part has a weak ETag from the manifest digest and the `next_cursor` it returns. It reads no WAL position, and it runs before the host compares the tag.
 The [model version source](data-access.md#model-versions) covers commits from every host and can also change after unrelated writes.
-Publish writes the relations and the revision field into the serving manifest route from the generated contract, and a history table stands for its model relation.
+Deployment reads the relations and revision field from the compiled operation contract. A history table stands for its model relation.
 The router forwards `If-None-Match` on a GET, and the host compares it with the weak comparison.
 For a list, the host applies the operation grant and reads the WAL position.
 On a matching ETag, it answers not-modified without running the read.
@@ -315,7 +315,7 @@ Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
 Sample refusals have their own local operator decision. The generic intent resolution commands are removed.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
-Publish writes the key field (`idempotency`) into the serving manifest route.
+Deployment reads the key field (`idempotency`) from the compiled operation contract.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
 It preserves scalar spelling and array order. A retry with changed input is an idempotency conflict.
 

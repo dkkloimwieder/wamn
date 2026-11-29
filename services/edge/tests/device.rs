@@ -1,8 +1,7 @@
 //! The device loop reads frames from a pseudo-terminal, the virtual serial
 //! port of spec 4.10, and stores one sample for each frame.
 //!
-//! The support module builds the `apps/edge_device` bundle, as for the route
-//! tests.
+//! `support::bundle` copies the committed bundle fixture.
 
 mod support;
 

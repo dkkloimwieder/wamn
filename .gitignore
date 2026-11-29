@@ -13,6 +13,7 @@ __pycache__/
 /target
 /apps/target
 *.wasm
+!/services/edge/tests/fixtures/edge-device/*.wasm
 # The wamn build output of a test fixture package
 **/target/wamn/
 

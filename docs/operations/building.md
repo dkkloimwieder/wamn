@@ -105,14 +105,12 @@ The build refuses a guest that does not match its pin.
 If you change the router on purpose, write its new digest to `apps/guests/ingress/ingress.wasm.sha256`.
 A plain `cargo build` bypasses the source view, so its bytes can depend on the checkout path.
 Use the component builder when you update a pin.
-The release publisher also needs the pinned `ingress` guest.
 The platform build copies it to `ingress.wasm` in the output directory.
-For edge bundle tests, set `WAMN_INGRESS_COMPONENT` to the built guest.
 
 The workload guest `ingress` belongs to no package.
 
 The platform build publishes the pinned route component without an application or dispatcher.
-The publisher uses the same route bytes for each application release.
+Applications on the platform share the pinned route guest.
 Control endpoints run natively and need no HTTP guest artifact.
 The build leaves standard WASI imports unchanged. The host supplies their empty application context.
 

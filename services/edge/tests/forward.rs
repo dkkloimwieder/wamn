@@ -2,12 +2,9 @@
 //! during the forward (spec 4.10). A PAT that the platform refuses stops the
 //! forward after `credential_bound` failures in a row.
 //!
-//! The test runs the `wamn-edge` binary as a child with a configuration file,
-//! a pseudo-terminal as its device, and an HTTPS platform in the test that
-//! tests the device PAT and applies each key once. It uses the
-//! `apps/edge_device` bundle that the support module builds, as the route tests
-//! do. The live test sends
-//! to a real platform route instead, and needs its address, PAT and authority.
+//! The test runs `wamn-edge` with a configuration file and a pseudo-terminal
+//! as its device. An HTTPS server in the test checks the device PAT and applies
+//! each key once. `support::bundle` copies the committed bundle fixture.
 
 mod support;
 

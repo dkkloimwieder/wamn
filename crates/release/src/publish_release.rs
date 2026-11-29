@@ -1,105 +1,31 @@
-pub(super) mod plan;
-pub use plan::{
-    app_dependency_permissions, composes_integration, deploy_runtime_schema, parse_package,
-};
-use plan::{
-    project_components, project_routes, validate_integration_permissions, validate_request,
-};
+//! Prepare route and workload facts for deployment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, ensure};
 
-use wamn_component_policy::AdmittedComponent;
-use wamn_edge_document::{
-    SERVING_MANIFEST_FORMAT_VERSION, ServingComponent, ServingManifest, ServingRelation,
-    ServingRelease, ServingRoute,
-};
-use wamn_package::{ComponentConnection, OperationType, PackageCoordinate, ServingAttachment};
+use wamn_component_policy::AdmittedComponentOperation;
+use wamn_edge_document::{ServingRelation, ServingRoute};
+use wamn_package::{OperationType, PackageCoordinate, ServingAttachment};
 use wamn_routes::exposure::{
     HttpRoute as AuthoredHttpRoute, canonical_http_route_template, normalize_http_route,
 };
 
 mod attachments;
-mod components;
 mod package_sources;
 
-pub use attachments::{merge_package_attachment_documents, resolve_route_methods};
-use components::{resolve_component_dependency_closure, resolve_route_component};
+pub use attachments::merge_package_attachment_documents;
+use attachments::plan::resolve_owned_route_methods;
 pub use package_sources::route_contracts;
-
-/// Inputs owned by the release publisher.
-#[derive(Debug)]
-pub struct PublishReleaseManifest<'a> {
-    pub org: &'a wamn_registry::OrgId,
-    pub project: &'a wamn_registry::ProjectId,
-    pub env: &'a wamn_registry::EnvName,
-    pub packages: &'a BTreeSet<PackageCoordinate>,
-    pub attachments: &'a BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
-    /// Local development can use rebuilt dependencies after target validation.
-    /// Published construction always requires the declared dependency digests.
-    pub env_is_disposable: bool,
-}
-
-impl PublishReleaseManifest<'_> {
-    /// The composed environment key derived from the environment coordinate.
-    pub fn project_env_key(&self) -> wamn_registry::ProjectEnvKey {
-        wamn_registry::project_env_key(self.org, self.project, self.env)
-    }
-}
-
-/// How a release matches a declared dependency to an admitted component fact.
-///
-/// `Declared` is the durable rule: a publish names the exact bytes it depends
-/// on, and the digest pinned in the authored manifest IS that declaration.
-///
-/// `Built` is the development rule, ruled 2026-09-08 on wamn-10yt.48. A
-/// disposable target rebuilt the base from the same tree in the same run, so
-/// the base it built is the honest dependency and the declared digest names
-/// bytes that no longer exist. Matching by coordinate and operation there costs
-/// nothing, because the run built both halves. A durable publish keeps
-/// demanding the exact bytes, as it must.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DependencyDigestRule {
-    Declared,
-    Built,
-}
-
-impl DependencyDigestRule {
-    /// The rule a target's projected environment marker selects.
-    pub const fn for_env(disposable: bool) -> Self {
-        if disposable {
-            Self::Built
-        } else {
-            Self::Declared
-        }
-    }
-
-    /// Whether a fact must carry the digest the declaration named.
-    pub const fn matches_declared_digest(self) -> bool {
-        matches!(self, Self::Declared)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PublishedRelease {
-    pub manifest: ServingManifest,
-    pub digest: wamn_digest::Digest,
-    pub canonical_bytes: Vec<u8>,
-}
 
 pub const RELEASE_MANIFEST_REFUSAL: &str = "release-manifest-mint-refused";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishManifestErrorType {
-    Release,
     PackageManifest,
-    Component,
-    OperationDependency,
     UnauthenticatedRegisteredOperation,
     UnauthenticatedWrite,
-    ClosureConflict,
     Document,
     DuplicateAttachmentId,
 }
@@ -107,13 +33,9 @@ pub enum PublishManifestErrorType {
 impl PublishManifestErrorType {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Release => "release",
             Self::PackageManifest => "package-manifest",
-            Self::Component => "component",
-            Self::OperationDependency => "operation-dependency",
             Self::UnauthenticatedRegisteredOperation => "unauthenticated-registered-operation",
             Self::UnauthenticatedWrite => "unauthenticated-write",
-            Self::ClosureConflict => "closure-conflict",
             Self::Document => "document",
             Self::DuplicateAttachmentId => "duplicate-attachment-id",
         }
@@ -145,19 +67,6 @@ impl PublishManifestError {
             type_,
             detail: detail.into(),
             source: Some(Box::new(source)),
-        }
-    }
-
-    /// Preserve an adapter failure as the source for this release refusal.
-    pub fn with_anyhow_source(
-        type_: PublishManifestErrorType,
-        detail: impl Into<String>,
-        source: anyhow::Error,
-    ) -> Self {
-        Self {
-            type_,
-            detail: detail.into(),
-            source: Some(source.into()),
         }
     }
 
@@ -220,26 +129,7 @@ impl RouteContract {
     }
 }
 
-/// Inputs of one application release publication.
-#[derive(Debug)]
-pub struct PublishReleaseRequest {
-    /// Organization in the declared environment coordinate.
-    pub org: wamn_registry::OrgId,
-    pub project: wamn_registry::ProjectId,
-    /// Environment the release is published for.
-    pub env: wamn_registry::EnvName,
-    /// Available exact coordinates for the declared application packages.
-    pub packages: Vec<PackageCoordinate>,
-}
-
-impl PublishReleaseRequest {
-    /// The composed environment key derived from the environment coordinate.
-    pub fn project_env_key(&self) -> wamn_registry::ProjectEnvKey {
-        wamn_registry::project_env_key(&self.org, &self.project, &self.env)
-    }
-}
-
-/// Build ingress routes from the deployed package closure and its admitted exports.
+/// Build ingress routes from deployed packages and their admitted exports.
 pub fn deployment_routes(
     packages: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
     contracts: &RouteContracts,
@@ -262,7 +152,7 @@ pub fn deployment_routes(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let attachments = merge_package_attachment_documents(documents)?;
-    let attachments = attachments::plan::resolve_owned_route_methods(attachments, contracts)?;
+    let attachments = resolve_owned_route_methods(attachments, contracts)?;
     let workflow_prefix = wamn_routes::workflow_http_prefix(app);
     let mut routes = Vec::with_capacity(attachments.len());
     for (id, attachment) in attachments {
@@ -288,7 +178,7 @@ pub fn deployment_routes(
         let policy = wamn_package::parse_attachment_auth_policy(&attachment.auth_policy)
             .with_context(|| format!("attachment {id} has an invalid auth policy"))?;
         if policy.has_no_caller() {
-            components::refuse_anonymous_reach(&id, export, operation.as_str())?;
+            refuse_anonymous_reach(&id, export, operation.as_str())?;
         }
         let contract = contracts
             .get(&(attachment.package_id.clone(), operation.clone()))
@@ -327,277 +217,193 @@ pub fn deployment_routes(
     Ok(routes)
 }
 
-/// Assemble an edge release from compiled package documents and admitted components.
-pub fn assemble_release(
-    args: &PublishReleaseRequest,
-    authored: &BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
-    package_manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
-    route_contracts: &RouteContracts,
-    admissions: &[crate::component_admission::ComponentAdmission],
-    palette: &[crate::palette::PaletteComponent],
-) -> anyhow::Result<PublishedRelease> {
-    let attachments = resolve_route_methods(authored, route_contracts)?;
-    let packages = args.packages.iter().cloned().collect::<BTreeSet<_>>();
-    ensure!(
-        packages.len() == args.packages.len(),
-        "local candidate repeats a package"
-    );
-    let request = PublishReleaseManifest {
-        org: &args.org,
-        project: &args.project,
-        env: &args.env,
-        packages: &packages,
-        attachments: &attachments,
-        env_is_disposable: true,
-    };
-    let mut release_components = ReleaseComponents::default();
-    for admission in admissions {
-        let fact = admission.facts();
-        ensure!(
-            fact.target.project_env_key == args.project_env_key()
-                && packages
-                    .iter()
-                    .any(|package| package.package_id() == &fact.target.package_id
-                        && package.package_version() == &fact.target.package_version),
-            "local admission is outside package membership"
-        );
-        release_components.insert(fact.clone(), admission.descriptor().connections)?;
-    }
-    let mut published = publish_release_with_package_manifests(
-        &request,
-        &release_components,
-        package_manifests,
-        route_contracts,
-    )?;
-    for component in palette {
-        published
-            .manifest
-            .components
-            .insert(ServingComponent::project(
-                &component.facts.component,
-                components::palette_connections(&component.facts.connections, package_manifests),
-            ));
-    }
-    if !palette.is_empty() {
-        published = seal_release(&published.manifest)?;
-    }
-    Ok(published)
-}
-
-pub fn publish_release_with_package_manifests(
-    request: &PublishReleaseManifest<'_>,
-    component_facts: &ReleaseComponents,
-    package_manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
-    route_contracts: &RouteContracts,
-) -> Result<PublishedRelease, PublishManifestError> {
-    validate_request(request)?;
-    validate_release_package_manifests(request, package_manifests)?;
-
-    let mut components = project_components(component_facts)?;
-    let routes = project_routes(
-        request,
-        route_contracts,
-        component_facts,
-        package_manifests,
-        &mut components,
-    )?;
-    validate_integration_permissions(&components, package_manifests)?;
-    let route_attachments = wamn_edge_document::route_attachments(request.attachments.clone());
-
-    let projected = ServingManifest {
-        format_version: SERVING_MANIFEST_FORMAT_VERSION,
-        release: ServingRelease {
-            packages: request.packages.clone(),
-        },
-        components,
-        routes,
-        attachments: route_attachments,
-        // Every application release serves the fixed application administration
-        // routes (docs/architecture/execution.md#host-run-routes).
-        host_routes: BTreeSet::from([wamn_routes::HostRouteSet::App]),
-    };
-    seal_release(&projected)
-}
-
-fn seal_release(projected: &ServingManifest) -> Result<PublishedRelease, PublishManifestError> {
-    let canonical_bytes = projected.canonical_bytes();
-    let (manifest, digest) =
-        ServingManifest::from_canonical_bytes(&canonical_bytes).map_err(|error| {
-            PublishManifestError::with_source(
-                PublishManifestErrorType::Document,
-                "the release does not project a deliverable serving manifest",
-                error,
-            )
-        })?;
-    Ok(PublishedRelease {
-        manifest,
-        digest,
-        canonical_bytes,
-    })
-}
-
-/// The admitted components of the release packages: the facts of each package
-/// by `(package_id, package_version)`, and the declared connections of each
-/// component by `(package_id, component)`. Together they are the descriptors
-/// the release carries.
-#[derive(Debug, Default)]
-pub struct ReleaseComponents {
-    facts: BTreeMap<
-        (
-            wamn_package::PackageName,
-            wamn_package::package_version::PackageVersion,
-        ),
-        Vec<AdmittedComponent>,
-    >,
-    connections: BTreeMap<
-        (
-            wamn_package::PackageName,
-            wamn_package::canonical_name::CanonicalName,
-        ),
-        Vec<ComponentConnection>,
-    >,
-}
-
-impl ReleaseComponents {
-    /// Add one admitted component and its connections. A package names each
-    /// component once.
-    pub fn insert(
-        &mut self,
-        fact: AdmittedComponent,
-        connections: Vec<ComponentConnection>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            self.connections
-                .insert(
-                    (fact.target.package_id.clone(), fact.component.clone()),
-                    connections,
-                )
-                .is_none(),
-            "package {}@{} names component {} twice",
-            fact.target.package_id,
-            fact.target.package_version,
-            fact.component
-        );
-        self.facts
-            .entry((
-                fact.target.package_id.clone(),
-                fact.target.package_version.clone(),
-            ))
-            .or_default()
-            .push(fact);
-        Ok(())
-    }
-
-    /// The declared connections of `fact`.
-    fn connections(
-        &self,
-        fact: &AdmittedComponent,
-    ) -> Result<Vec<ComponentConnection>, PublishManifestError> {
-        self.connections
-            .get(&(fact.target.package_id.clone(), fact.component.clone()))
-            .cloned()
-            .ok_or_else(|| {
-                PublishManifestError::new(
-                    PublishManifestErrorType::Component,
-                    format!(
-                        "component {:?} of package {:?} has no descriptor",
-                        fact.component, fact.target.package_id
-                    ),
-                )
-            })
-    }
-}
-
-/// Bind release behavior and ownership to its verified package manifests.
-fn validate_release_package_manifests(
-    request: &PublishReleaseManifest<'_>,
-    package_manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
+/// Refuse an anonymous attachment that reaches a registered operation or an
+/// operation that begins a host transaction.
+fn refuse_anonymous_reach(
+    attachment_id: &wamn_package::canonical_name::CanonicalName,
+    operation: &AdmittedComponentOperation,
+    site: &str,
 ) -> Result<(), PublishManifestError> {
-    let expected_package_ids = request
-        .packages
-        .iter()
-        .map(PackageCoordinate::package_id)
-        .collect::<BTreeSet<_>>();
-    let presented_package_ids = package_manifests.keys().collect::<BTreeSet<_>>();
-    if presented_package_ids != expected_package_ids {
+    if let Some(operation) = operation.registered_operation.as_ref() {
         return Err(PublishManifestError::new(
-            PublishManifestErrorType::PackageManifest,
+            PublishManifestErrorType::UnauthenticatedRegisteredOperation,
             format!(
-                "release package manifests must exactly match membership; expected={expected_package_ids:?}, presented={presented_package_ids:?}; supply one exact wamn.json per release package"
+                "attachment {attachment_id:?} reaches registered operation \
+                 {operation:?} at {site}; set auth-policy modes = \
+                 [{mode:?}]",
+                mode = wamn_package::PAT_AUTHENTICATION_MODE,
             ),
         ));
     }
-    for package in request.packages {
-        let coordinate = format!("{}@{}", package.package_id(), package.package_version());
-        let manifest = package_manifests
-            .get(package.package_id())
-            .ok_or_else(|| {
-                PublishManifestError::new(
-                    PublishManifestErrorType::PackageManifest,
-                    format!(
-                        "package {coordinate} has no presented manifest; supply the exact wamn.json from the verified artifact"
-                    ),
-                )
-            })?;
-        if &manifest.package.id != package.package_id()
-            || &manifest.package.version != package.package_version()
-        {
-            return Err(PublishManifestError::new(
-                PublishManifestErrorType::PackageManifest,
-                format!(
-                    "package {coordinate} is paired with manifest {}@{}; supply the exact wamn.json from the verified artifact",
-                    manifest.package.id, manifest.package.version
-                ),
-            ));
-        }
+    if operation.host_transaction {
+        return Err(PublishManifestError::new(
+            PublishManifestErrorType::UnauthenticatedWrite,
+            format!(
+                "attachment {attachment_id:?} reaches an operation that begins a host \
+                 transaction at {site}; set auth-policy modes = [{mode:?}]",
+                mode = wamn_package::PAT_AUTHENTICATION_MODE,
+            ),
+        ));
     }
     Ok(())
+}
+
+/// Parse one exact `PACKAGE_ID@PACKAGE_VERSION` package coordinate.
+pub fn parse_package(value: &str) -> Result<PackageCoordinate, String> {
+    let (package_id, package_version) = value
+        .rsplit_once('@')
+        .ok_or_else(|| "expected PACKAGE_ID@PACKAGE_VERSION".to_owned())?;
+    PackageCoordinate::new(
+        package_id
+            .parse()
+            .map_err(|error: wamn_package::ParsePackageNameError| error.to_string())?,
+        package_version
+            .parse::<wamn_package::package_version::PackageVersion>()
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn has_base_exports<'a>(
+    dependency: &wamn_package::manifest::BaseDependencyRequirement,
+    mut operations: impl Iterator<Item = &'a wamn_package::canonical_name::CanonicalName>,
+) -> bool {
+    let prefix = format!("{}:", dependency.package.as_str().replace('_', "-"));
+    let version = format!("@{}", dependency.version);
+    operations.any(|name| name.as_str().starts_with(&prefix) && name.as_str().ends_with(&version))
+}
+
+fn runtime_schema<'a>(
+    manifest: &'a wamn_component_policy::PackageManifest,
+    manifests: &'a BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
+    composes: impl Fn(&wamn_package::manifest::BaseDependencyRequirement) -> bool,
+) -> anyhow::Result<Option<String>> {
+    let mut members = vec![manifest];
+    for dependency in manifest
+        .base_dependencies
+        .values()
+        .filter(|dependency| composes(dependency))
+    {
+        members.push(
+            manifests
+                .get(&dependency.package)
+                .with_context(|| format!("missing base manifest {}", dependency.package))?,
+        );
+    }
+    let schemas = members
+        .into_iter()
+        .flat_map(|manifest| {
+            manifest
+                .models
+                .values()
+                .map(|model| model.schema.as_str())
+                .chain(
+                    manifest
+                        .internal_relations
+                        .values()
+                        .map(|relation| relation.schema.as_str()),
+                )
+                .chain(manifest.custom_operations.values().flat_map(|operation| {
+                    operation
+                        .relations
+                        .iter()
+                        .map(|relation| relation.schema.as_str())
+                }))
+        })
+        .collect::<BTreeSet<_>>();
+    match schemas.into_iter().collect::<Vec<_>>().as_slice() {
+        [] if manifest.declares_no_sql() => Ok(None),
+        [schema] => Ok(Some((*schema).to_owned())),
+        _ => anyhow::bail!(
+            "one runtime schema is required for package {}",
+            manifest.package.id
+        ),
+    }
+}
+
+fn deployed_exports(
+    manifest: &wamn_component_policy::PackageManifest,
+) -> impl Iterator<Item = &wamn_package::canonical_name::CanonicalName> {
+    manifest
+        .deploy
+        .iter()
+        .flat_map(|deploy| deploy.components.values())
+        .flat_map(|component| component.descriptor.operations.keys())
+}
+
+/// Return whether the deployed package composes the integration base.
+pub fn composes_integration(manifest: &wamn_component_policy::PackageManifest) -> bool {
+    manifest.base_dependencies.values().any(|dependency| {
+        dependency.package.as_str() == "wamn_integration"
+            && has_base_exports(dependency, deployed_exports(manifest))
+    })
+}
+
+/// Derive the workload schema from its admitted exports and its composed packages.
+pub fn deploy_runtime_schema(
+    manifest: &wamn_component_policy::PackageManifest,
+    manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
+) -> anyhow::Result<Option<String>> {
+    runtime_schema(manifest, manifests, |dependency| {
+        has_base_exports(dependency, deployed_exports(manifest))
+    })
+}
+
+/// Resolve the declared dependency permissions of an integration application.
+/// Use the manifests of the packages in the deployment.
+pub fn app_dependency_permissions(
+    manifest: &wamn_component_policy::PackageManifest,
+    manifests: &BTreeMap<&wamn_package::PackageName, &wamn_component_policy::PackageManifest>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut permissions = BTreeSet::new();
+    for dependency in manifest.base_dependencies.values() {
+        for operation in &dependency.operations {
+            let base = manifests
+                .get(&dependency.package)
+                .with_context(|| format!("missing dependency manifest {}", dependency.package))?;
+            ensure!(
+                base.package.version == dependency.version,
+                "dependency {} version differs from the release",
+                dependency.package
+            );
+            let registered = base
+                .custom_operations
+                .get(operation)
+                .map(|operation| operation.permission().is_some())
+                .or_else(|| {
+                    base.models
+                        .values()
+                        .flat_map(|model| model.operations.values())
+                        .find(|declared| declared.permission == *operation)
+                        .map(|_| true)
+                })
+                .with_context(|| {
+                    format!(
+                        "declared dependency {}:{operation} is absent from the release",
+                        dependency.package
+                    )
+                })?;
+            if registered {
+                let canonical =
+                    wamn_package::manifest::canonical_operation_identity(&base.package, operation)?;
+                permissions.insert(
+                    canonical
+                        .as_str()
+                        .split_once('@')
+                        .expect("canonical operation has a version")
+                        .0
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(permissions)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::closure_component;
     use wamn_test_infrastructure::publish::source_manifest;
-
-    #[test]
-    fn one_app_release_has_one_digest_across_envs() {
-        let manifest = source_manifest();
-        let packages = BTreeSet::from([PackageCoordinate::new(
-            manifest.package.id.clone(),
-            manifest.package.version.clone(),
-        )
-        .unwrap()]);
-        let manifests: BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest> =
-            BTreeMap::from([(manifest.package.id.clone(), manifest)]);
-        let publish = |env| {
-            let request = PublishReleaseManifest {
-                org: &"acme".parse().unwrap(),
-                project: &"apps".parse().unwrap(),
-                env,
-                packages: &packages,
-                attachments: &BTreeMap::new(),
-                env_is_disposable: false,
-            };
-            let mut component = closure_component("source_fixture", None);
-            component.target.package_id = "source_fixture".parse().unwrap();
-            component.target.project_env_key = request.project_env_key();
-            let mut components = ReleaseComponents::default();
-            components.insert(component, Vec::new()).unwrap();
-            publish_release_with_package_manifests(
-                &request,
-                &components,
-                &manifests,
-                &BTreeMap::new(),
-            )
-            .unwrap()
-        };
-        let staging_env = "staging".parse().unwrap();
-        let production_env = "production".parse().unwrap();
-        let staging = publish(&staging_env);
-        let production = publish(&production_env);
-        assert_eq!(staging.digest, production.digest);
-    }
 
     fn refresh_definition_hash(attachment: &mut ServingAttachment) {
         attachment.definition_hash = wamn_digest::canonical_json_sha256(&attachment.definition);
@@ -652,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn package_attachment_documents_merge_into_one_release() {
+    fn package_attachment_documents_preserve_owners() {
         let base = BTreeMap::from([
             (
                 "first".parse().unwrap(),
@@ -685,34 +491,13 @@ mod tests {
                 "/observed/get",
             ),
         )]);
+        let expected = base.iter().chain(&overlay).collect::<BTreeMap<_, _>>();
         let authored = merge_package_attachment_documents(vec![
-            (PathBuf::from("source/attachments.json"), base),
-            (PathBuf::from("observer/attachments.json"), overlay),
+            (PathBuf::from("source/attachments.json"), base.clone()),
+            (PathBuf::from("observer/attachments.json"), overlay.clone()),
         ])
         .expect("distinct package attachment identities merge");
-        assert_eq!(authored.len(), 3);
-        assert_eq!(
-            authored
-                .values()
-                .filter(|attachment| attachment.package_id == "source_fixture".parse().unwrap())
-                .count(),
-            2
-        );
-        assert_eq!(
-            authored
-                .values()
-                .filter(|attachment| attachment.package_id == "observer_fixture".parse().unwrap())
-                .count(),
-            1
-        );
-        let resolved = resolve_route_methods(&authored, &fixture_route_contracts(&authored))
-            .expect("merged routes resolve");
-        assert!(
-            resolved
-                .values()
-                .all(|attachment| attachment.definition["route"].get("host").is_none()),
-            "a release names no route host"
-        );
+        assert_eq!(authored.iter().collect::<BTreeMap<_, _>>(), expected);
     }
 
     #[test]
@@ -750,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn package_attachment_route_collisions_use_the_existing_governor() {
+    fn package_attachment_documents_refuse_route_collisions() {
         let first = package_http_attachment(
             "first-http",
             &"source_fixture".parse().unwrap(),
@@ -776,14 +561,15 @@ mod tests {
             ),
         ])
         .expect("distinct attachment identities merge before route validation");
-        let error = resolve_route_methods(&authored, &fixture_route_contracts(&authored))
+        let contracts = fixture_route_contracts(&authored);
+        let error = resolve_owned_route_methods(authored, &contracts)
             .expect_err("canonical route collisions remain refused after package merging");
 
         assert_eq!(error.error_type(), PublishManifestErrorType::Document);
     }
 
     #[test]
-    fn release_publish_writes_no_route_host_and_refuses_an_authored_one() {
+    fn route_resolution_refuses_authored_hosts() {
         let definition = serde_json::json!({
             "id": "fixture-http",
             "type": "http",
@@ -801,7 +587,8 @@ mod tests {
         };
         let authored = BTreeMap::from([("fixture-http".parse().unwrap(), attachment)]);
 
-        let resolved = resolve_route_methods(&authored, &fixture_route_contracts(&authored))
+        let contracts = fixture_route_contracts(&authored);
+        let resolved = resolve_owned_route_methods(authored.clone(), &contracts)
             .expect("a routed release needs no route host");
         assert!(
             resolved["fixture-http"].definition["route"]
@@ -825,15 +612,14 @@ mod tests {
                 .get_mut("fixture-http")
                 .expect("the attachment exists"),
         );
-        let package_host =
-            resolve_route_methods(&package_authored, &fixture_route_contracts(&authored))
-                .expect_err("package content cannot author a hostname");
+        let package_host = resolve_owned_route_methods(package_authored, &contracts)
+            .expect_err("package content cannot author a hostname");
         assert_eq!(
             package_host.error_type(),
             PublishManifestErrorType::Document
         );
 
-        let mut extra_route_field = authored.clone();
+        let mut extra_route_field = authored;
         extra_route_field
             .get_mut("fixture-http")
             .expect("the attachment exists")
@@ -843,28 +629,13 @@ mod tests {
                 .get_mut("fixture-http")
                 .expect("the attachment exists"),
         );
-        let extra = resolve_route_methods(&extra_route_field, &fixture_route_contracts(&authored))
+        let extra = resolve_owned_route_methods(extra_route_field, &contracts)
             .expect_err("package route schema admits only a path");
         assert_eq!(extra.error_type(), PublishManifestErrorType::Document);
-
-        let mut colliding = authored;
-        let first = colliding
-            .get_mut("fixture-http")
-            .expect("the attachment exists");
-        first.definition["route"]["path"] = serde_json::json!("/widget/{id}");
-        refresh_definition_hash(first);
-        let mut second = first.clone();
-        second.definition["id"] = serde_json::json!("fixture-http-alias");
-        second.definition["route"]["path"] = serde_json::json!("/widget/{widget_id}");
-        refresh_definition_hash(&mut second);
-        colliding.insert("fixture-http-alias".parse().unwrap(), second);
-        let collision = resolve_route_methods(&colliding, &fixture_route_contracts(&colliding))
-            .expect_err("one release cannot carry ambiguous route templates");
-        assert_eq!(collision.error_type(), PublishManifestErrorType::Document);
     }
 
     #[test]
-    fn release_publish_writes_the_method_from_the_operation_type() {
+    fn route_resolution_uses_the_operation_type() {
         let route = |id: &str, operation: &str, path: &str| {
             let attachment = package_http_attachment(
                 id,
@@ -927,28 +698,22 @@ mod tests {
             )
         })
         .collect();
-        let resolved =
-            resolve_route_methods(&authored, &types).expect("every route resolves a method");
-        for (id, method) in [
-            ("get-http", http::Method::GET),
-            ("query-http", http::Method::GET),
-            ("load-http", http::Method::GET),
-            ("update-http", http::Method::POST),
-            ("record-http", http::Method::POST),
-            ("graph-http", http::Method::POST),
-        ] {
+        let resolved = resolve_owned_route_methods(authored.clone(), &types)
+            .expect("every route resolves a method");
+        for (id, attachment) in &authored {
+            let contract = &types[&(attachment.package_id.clone(), attachment.operation.clone())];
+            let method = match contract.type_ {
+                OperationType::Get | OperationType::Query | OperationType::Projection => "GET",
+                _ => "POST",
+            };
             assert_eq!(
-                resolved[id].definition["route"]["method"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<http::Method>()
-                    .unwrap(),
-                method,
+                resolved[id].definition["route"]["method"].as_str(),
+                Some(method),
                 "{id}"
             );
         }
 
-        let unknown = resolve_route_methods(&authored, &BTreeMap::new())
+        let unknown = resolve_owned_route_methods(authored.clone(), &BTreeMap::new())
             .expect_err("a route to an operation with no contract type refuses");
         assert_eq!(
             unknown.error_type(),
@@ -961,26 +726,9 @@ mod tests {
             .expect("the attachment exists");
         get.definition["route"]["method"] = serde_json::json!("GET");
         refresh_definition_hash(get);
-        let refusal = resolve_route_methods(&authored_method, &types)
+        let refusal = resolve_owned_route_methods(authored_method, &types)
             .expect_err("an authored method refuses");
         assert_eq!(refusal.error_type(), PublishManifestErrorType::Document);
-    }
-
-    /// A package directory whose `descriptors/` holds the canonical descriptor
-    /// of `fact` with one connection, as an unpacked artifact holds it.
-    fn dependency_manifest(digest: &wamn_digest::Digest) -> wamn_component_policy::PackageManifest {
-        let mut document: serde_json::Value =
-            serde_json::from_str(wamn_test_infrastructure::publish::SOURCE_MANIFEST)
-                .expect("the repository package manifest parses as JSON");
-        document["base_dependencies"] = serde_json::json!({
-            "base": {
-                "package": "base",
-                "version": "1.0.0",
-                "digest": digest,
-                "operations": ["stock.record_widget"]
-            }
-        });
-        serde_json::from_value(document).expect("the dependency fixture manifest parses")
     }
 
     #[test]
@@ -1012,196 +760,5 @@ mod tests {
         extra.schema = "other_schema".parse().unwrap();
         manifest.models.insert("other".parse().unwrap(), extra);
         assert!(deploy_runtime_schema(&manifest, &manifests).is_err());
-    }
-
-    /// The rule is selected by the projected environment marker and by nothing
-    /// else. wamn-10yt.38 writes that marker; this pins the mapping so an
-    /// operator switch cannot be added without failing here.
-    #[test]
-    fn the_projected_env_marker_selects_the_dependency_rule() {
-        assert_eq!(
-            DependencyDigestRule::for_env(false),
-            DependencyDigestRule::Declared
-        );
-        assert_eq!(
-            DependencyDigestRule::for_env(true),
-            DependencyDigestRule::Built
-        );
-        assert!(DependencyDigestRule::Declared.matches_declared_digest());
-        assert!(!DependencyDigestRule::Built.matches_declared_digest());
-    }
-
-    /// The manifest of package `id`@`version` with one base pinned at
-    /// `digest`.
-    fn pinning_manifest(
-        id: &wamn_package::PackageName,
-        version: &str,
-        base: (&wamn_package::PackageName, &str),
-        digest: &wamn_digest::Digest,
-    ) -> wamn_component_policy::PackageManifest {
-        let mut document = serde_json::to_value(dependency_manifest(digest))
-            .expect("the dependency fixture manifest serializes");
-        document["package"] = serde_json::json!({"id": id, "version": version});
-        document["base_dependencies"]["base"]["package"] = serde_json::json!(base.0);
-        document["base_dependencies"]["base"]["version"] = serde_json::json!(base.1);
-        serde_json::from_value(document).expect("the pinning manifest parses")
-    }
-
-    #[test]
-    fn base_dependencies_expand_the_exact_release_closure_and_refuse_cycles() {
-        let base_operation: wamn_package::registered_operation::RegisteredOperation =
-            "base:stock/record-widget@1.0.0".parse().unwrap();
-        let overlay_operation: wamn_package::registered_operation::RegisteredOperation =
-            "overlay:stock/record-widget@3.0.0".parse().unwrap();
-        let mut base = closure_component("base-component", Some(&base_operation));
-        base.target.package_id = "base".parse().unwrap();
-        let mut overlay = closure_component("overlay-component", Some(&overlay_operation));
-        overlay.target.package_id = "overlay".parse().unwrap();
-        overlay.target.package_version = "3.0.0".parse().unwrap();
-        overlay.component_digest = (format!("sha256:{}", "b".repeat(64)))
-            .parse::<wamn_digest::Digest>()
-            .unwrap();
-        let roots = BTreeMap::from([("entry".parse().unwrap(), overlay.clone())]);
-        let facts: BTreeMap<
-            (
-                wamn_package::PackageName,
-                wamn_package::package_version::PackageVersion,
-            ),
-            Vec<AdmittedComponent>,
-        > = BTreeMap::from([
-            (
-                ("base".parse().unwrap(), "1.0.0".parse().unwrap()),
-                vec![base.clone()],
-            ),
-            (
-                ("overlay".parse().unwrap(), "3.0.0".parse().unwrap()),
-                vec![overlay.clone()],
-            ),
-        ]);
-        let manifests: BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest> =
-            BTreeMap::from([(
-                "overlay".parse().unwrap(),
-                pinning_manifest(
-                    &"overlay".parse().unwrap(),
-                    "3.0.0",
-                    (&"base".parse().unwrap(), "1.0.0"),
-                    &base.component_digest,
-                ),
-            )]);
-
-        let closure = resolve_component_dependency_closure(
-            &roots,
-            &facts,
-            &manifests,
-            DependencyDigestRule::Declared,
-        )
-        .expect("the pinned base expands the release component closure");
-        assert_eq!(closure.len(), 2);
-        assert!(closure.contains(&base));
-        assert!(closure.contains(&overlay));
-        let projected = ServingComponent::project(&overlay, Vec::new());
-        assert_eq!(
-            projected.descriptor.operations[overlay_operation.as_str()]
-                .registered_operation
-                .as_ref(),
-            Some(&overlay_operation),
-            "the overlay entry requires its own permission alone"
-        );
-
-        let mut cyclic = manifests;
-        cyclic.insert(
-            "base".parse().unwrap(),
-            pinning_manifest(
-                &"base".parse().unwrap(),
-                "1.0.0",
-                (&"overlay".parse().unwrap(), "3.0.0"),
-                &overlay.component_digest,
-            ),
-        );
-        let error = resolve_component_dependency_closure(
-            &roots,
-            &facts,
-            &cyclic,
-            DependencyDigestRule::Declared,
-        )
-        .expect_err("a base dependency cycle was accepted");
-        assert_eq!(
-            error.error_type(),
-            PublishManifestErrorType::OperationDependency
-        );
-    }
-
-    /// wamn-10yt.48 at the closure: an author edits a base package, the built
-    /// digest moves, and the overlay's authored pin still names the old bytes.
-    /// A durable release refuses that; a disposable target built both halves
-    /// from this same tree, so it resolves the base by coordinate.
-    #[test]
-    fn a_disposable_target_expands_a_closure_whose_pinned_base_digest_moved() {
-        let base_operation: wamn_package::registered_operation::RegisteredOperation =
-            "base:stock/record-widget@1.0.0".parse().unwrap();
-        let overlay_operation: wamn_package::registered_operation::RegisteredOperation =
-            "overlay:stock/record-widget@3.0.0".parse().unwrap();
-        let mut base = closure_component("base-component", Some(&base_operation));
-        base.target.package_id = "base".parse().unwrap();
-        let mut overlay = closure_component("overlay-component", Some(&overlay_operation));
-        overlay.target.package_id = "overlay".parse().unwrap();
-        overlay.target.package_version = "3.0.0".parse().unwrap();
-        overlay.component_digest = (format!("sha256:{}", "b".repeat(64)))
-            .parse::<wamn_digest::Digest>()
-            .unwrap();
-        let stale_pin = (format!("sha256:{}", "d".repeat(64)))
-            .parse::<wamn_digest::Digest>()
-            .unwrap();
-        assert_ne!(stale_pin, base.component_digest);
-        let roots = BTreeMap::from([("entry".parse().unwrap(), overlay.clone())]);
-        let facts: BTreeMap<
-            (
-                wamn_package::PackageName,
-                wamn_package::package_version::PackageVersion,
-            ),
-            Vec<AdmittedComponent>,
-        > = BTreeMap::from([
-            (
-                ("base".parse().unwrap(), "1.0.0".parse().unwrap()),
-                vec![base.clone()],
-            ),
-            (
-                ("overlay".parse().unwrap(), "3.0.0".parse().unwrap()),
-                vec![overlay.clone()],
-            ),
-        ]);
-        let manifests: BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest> =
-            BTreeMap::from([(
-                "overlay".parse().unwrap(),
-                pinning_manifest(
-                    &"overlay".parse().unwrap(),
-                    "3.0.0",
-                    (&"base".parse().unwrap(), "1.0.0"),
-                    &stale_pin,
-                ),
-            )]);
-
-        let refusal = resolve_component_dependency_closure(
-            &roots,
-            &facts,
-            &manifests,
-            DependencyDigestRule::Declared,
-        )
-        .expect_err("a durable release still demands the pinned bytes");
-        assert_eq!(
-            refusal.error_type(),
-            PublishManifestErrorType::OperationDependency
-        );
-
-        let closure = resolve_component_dependency_closure(
-            &roots,
-            &facts,
-            &manifests,
-            DependencyDigestRule::Built,
-        )
-        .expect("a disposable target expands the closure it just built");
-        assert_eq!(closure.len(), 2);
-        assert!(closure.contains(&base));
-        assert!(closure.contains(&overlay));
     }
 }
