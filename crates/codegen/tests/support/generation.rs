@@ -183,6 +183,7 @@ pub(super) fn manifest() -> Value {
                 "schema": "inventory",
                 "table": "gadget",
                 "owner": "platform_gadget",
+                "default_sort": {"field": "status", "direction": "descending"},
                 "server_owned_fields": [
                     "part_code", "status", "row_version"
                 ],
@@ -198,7 +199,7 @@ pub(super) fn manifest() -> Value {
                         "permission": "gadget.query",
 
                         "authored_sql": {
-                            "default": "query/open_gadget.sql",
+                            "default": "query/open_gadget_by_status_descending.sql",
                             "variants": [
                                 {"field": "part_code", "direction": "ascending", "path": "query/open_gadget_by_part_code_ascending.sql"},
                                 {"field": "part_code", "direction": "descending", "path": "query/open_gadget_by_part_code_descending.sql"},
@@ -217,7 +218,6 @@ pub(super) fn manifest() -> Value {
                             "directions": ["ascending", "descending"]
                         },
                         "pagination": {
-                            "default_sort": {"field": "created_at", "direction": "ascending"},
                             "tie_breaker": {"field": "id"}
                         },
                         "limit": {

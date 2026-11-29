@@ -10,7 +10,7 @@ manifest.Package {
         base_fixture = {
             package = "platform_fixture"
             version = "2.1.3"
-            digest = "sha256:862701de361b1255d7d5338f2de1554a7172ad8cacd5c4e6bf498abdd58e8f43"
+            digest = "sha256:57095ffe34c5a0c5ae10d73845cd39505a6ebe9dba2a8af573e46ea45cef0215"
             operations = ["widget.archive"]
         }
     }
@@ -18,6 +18,7 @@ manifest.Package {
         numbered_label = manifest.Model("numbered_label", "inventory") {
             table = "numbered_label"
             owner = "platform_fixture"
+            default_sort = {field = "created_at", direction = "ascending"}
             server_owned_fields = ["number", "edit_version"]
             operations: {
                 create: {writable_fields = ["stock_id"], result = "one"}
@@ -27,6 +28,7 @@ manifest.Package {
         widget = manifest.Model("widget", "inventory") {
             table = "widget"
             owner = "platform_fixture"
+            default_sort = {field = "created_at", direction = "ascending"}
             field_owners = {overlay_note = "platform_fixture_overlay"}
             server_owned_fields = ["edit_version"]
             operations: {

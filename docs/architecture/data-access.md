@@ -101,6 +101,7 @@ The generator compares those choices with the schema and SQL. It does not replac
 | --- | --- |
 | `package.id`, `package.version` | WAMN package identity. Cargo names an artifact and does not determine this coordinate. Retain. |
 | `models.*.schema`, `.table`, `.owner` | Application relation selection and package ownership. PostgreSQL supplies the selected relation's schema. Retain selection and ownership. |
+| `models.*.default_sort.field`, `.direction` | Each model declares the default sort for its query. The compiler retains it on the model and uses it to generate the query contract. |
 | `server_owned_fields` | The application selects fields that clients cannot write. Generation marks `created_at`, `created_by`, `updated_at` and `updated_by` as server-owned when the table has them. Generation refuses a list that names one of these columns. |
 | `enum_fields` | The compiler reads each text column's allowed values from PostgreSQL `CHECK` constraints of the form `CHECK (column IN ('a', ...))`. |
 | `min_lengths` | Application value policy: the fewest characters that a text column holds after a trim. The generated typed export refuses a shorter value with `invalid_input` on its field. The author writes `CHECK (char_length(btrim(<column>)) >= <n>)` in a migration, and generation refuses the model without it. That CHECK is the database guard and never the answer, so no operation contract lists it. Retain. |
@@ -109,7 +110,7 @@ The generator compares those choices with the schema and SQL. It does not replac
 | Create `values` | Application value policy for a new record: the subset of an `enum_fields` list that a create accepts. The generated input contract states it, and states the model list for every other enum field, so a client and the generated route schema offer only those values. Retain. |
 | CRUD `error_details` | Generator-owned error vocabulary and details, derived from operation type and applicable database constraints. Remove from authored input. |
 | `authored_sql.default`, `.variants[].field`, `.direction`, `.path` | Application selection of exact SQL for each supported ordering of a query that generation cannot write: one that joins, aggregates with `GROUP BY`, or windows with `OVER`. SQL files own statement bytes. Generation writes every variant of a query that its model's table alone answers from the declared filters, search and sort, and refuses `authored_sql` whose every variant reads only that table. Retain mappings for the others. |
-| `filters[].field`, `sort.fields`, `.directions`, `pagination.default_sort`, `.tie_breaker`, `limit.default`, `.minimum`, `.maximum` | Application query bounds and selection. Retain within supported generator rules. |
+| `filters[].field`, `sort.fields`, `.directions`, `pagination.tie_breaker`, `limit.default`, `.minimum`, `.maximum` | Application query bounds and selection. Retain within supported generator rules. |
 | `filters[].match` | Application match mode of one filter. `exact` is the default and the contract leaves it unstated. `contains` and `prefix` match a part or the start of a text field with no `enum_fields` list. `range` takes one object with an optional inclusive `min` and `max`, on an int32, float64, numeric or timestamptz field. `is_null` takes one boolean on a nullable field: true keeps the empty rows. Generation refuses a mode on any other field. The generated query SQL implements the mode, and authored query SQL must implement the mode that its filter declares. Retain. |
 | `filters[].required`, `filters[].default.last_days` | Application band of a query. Only a `range` filter on a timestamptz field can be required, and only a required filter has a default of at least one day. A read without the band reads the last `last_days` days, as of the statement. A read that sends the band states its `min`, and a band with no default is always sent. Retain. |
 | `search.fields` | Application text fields of a query's server search. The request member `search` is one non-empty string, and a row matches if any field contains it in any case. Generation refuses a field that is not text, a repeated field, and an empty list. The search binds after the filters and before the cursor. Retain. |
@@ -229,6 +230,10 @@ The manifest member `routes` sets how a generated route is published:
 - `id_prefix` starts each attachment id. It defaults to none, which gives `<model>-<action>-http`.
 
 A query that names an undeclared sort refuses with `invalid_input` on the field `sort`.
+When the request omits the sort, the query uses the model's default sort.
+If the query declares selectable sorts, they must include the model's default field and direction.
+The sort field must be non-null and have a type that the cursor supports.
+The default authored SQL file must match the default field and direction.
 
 Guests send SQL text and parameter values through `wamn:postgres@0.4.0`.
 The `statements` interface lends the host operation transaction through `operation-transaction()`.
@@ -453,8 +458,9 @@ Post-commit work uses the [event path](platform-services.md#events).
 
 A generated query returns its page as one result: its rows, and the keyset cursor that continues the read.
 For a cursor, SQL compares the sort field and ID as one row, so a matching index starts at that cursor.
-`wamn build` requires a `(field, id)` index for every allowed sort field, including the default.
-It reads indexes across all package migrations and refuses a missing index with the operation, table, and exact `CREATE INDEX` line.
+`wamn build` looks for a `(field, id)` index for each allowed sort field.
+When the sort field is `id`, its primary-key index suffices.
+For a missing index, the build warns and gives the operation, table, and exact `CREATE INDEX` line.
 Its typed `run` export returns the page. The host converts it to a JSON outcome and retains the WAL position.
 The generated `query` action declares a `limit` that defaults to 100 and accepts 1 to 100.
 The query's typed export fills the default and refuses a limit below 1.
@@ -1233,8 +1239,9 @@ A numeric scale-only change, such as `1.0` to `1.00`, is therefore a change that
 
 Keyset pagination uses `id` as the total-order tie-breaker in the primary sort direction.
 Descending order reverses the compound order.
-Cursor timestamps use UTC RFC 3339 with exactly six fractional digits.
-Cursor numerics preserve their PostgreSQL scale.
+Cursor timestamps use UTC with exactly six fractional digits.
+Years outside the RFC 3339 range carry a sign, as in `+10000-01-01T00:00:00.000000Z`.
+Cursor numerics preserve their PostgreSQL scale. They also carry `NaN`, `Infinity`, and `-Infinity`.
 
 Constraint and ordinary-index names follow this pattern unless an explicit shorter name is required:
 

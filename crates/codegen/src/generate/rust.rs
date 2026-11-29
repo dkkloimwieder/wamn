@@ -202,7 +202,7 @@ pub(super) fn wamn_api(
                 let query_row = feed_rows
                     .first()
                     .map_or_else(|| model_row.clone(), |row| row.name.clone());
-                for (index, (field, direction)) in query_variants(operation, facts.pagination()?)
+                for (index, (field, direction)) in query_variants(operation, &model.default_sort)
                     .into_iter()
                     .enumerate()
                 {

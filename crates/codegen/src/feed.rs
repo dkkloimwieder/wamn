@@ -741,6 +741,7 @@ mod tests {
             "package": {"id": "fixture", "version": "1.0.0"},
             "models": (["line", "orders", "item"].into_iter().map(|name| (name, json!({
                 "schema": "app", "table": name, "owner": "fixture", "operations": {},
+                "default_sort": {"field": "id", "direction": "ascending"},
                 "audit_log": {"columns": [], "retention": "P30D"}
             }))).collect::<BTreeMap<_, _>>()),
             "connections": {}, "components": {},

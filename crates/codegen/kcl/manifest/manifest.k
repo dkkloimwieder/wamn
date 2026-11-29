@@ -2,10 +2,9 @@
 The schema module of a package manifest (docs/plan/manifest-authoring.md).
 
 A package's wamn.k imports this module, and the generator compiles wamn.k to
-generated/wamn.json. Each schema lists its keys in the order of the manifest
-reader in crates/package/src/manifest/. The compiler fills omitted request
-bounds, including bounds set to None. For other optional keys, None omits
-the key from the compiled JSON.
+generated/wamn.json. The manifest reader is in crates/package/src/manifest/.
+The compiler fills omitted request bounds, including bounds set to None.
+For other optional keys, None omits the key from the compiled JSON.
 
 The author states a fact once (docs/architecture/data-access.md#manifest-declarations). The SQL
 owns what a statement reads and writes, so no schema here has a relations key:
@@ -160,8 +159,7 @@ schema TieBreaker:
     field: str
 
 schema Pagination:
-    default_sort: SortKey
-    tie_breaker: TieBreaker
+    tie_breaker: TieBreaker = {field = "id"}
 
 schema Limit:
     default: int
@@ -192,10 +190,7 @@ schema Get(Operation):
 schema Query(Operation):
     feed?: bool
     display_field?: str
-    pagination = Pagination {
-        default_sort = {field = "created_at", direction = "ascending"}
-        tie_breaker = {field = "id"}
-    }
+    pagination = Pagination {}
 
 schema Create(Operation):
     """The create operation of a model."""
@@ -235,6 +230,7 @@ schema Model[name: str, schema_name: str]:
     $schema: str = schema_name
     table: str
     owner: str
+    default_sort: SortKey
     field_owners?: {str:str}
     constraint_owners?: {str:str}
     # Server-owned fields other than the stamps, which come from the table.

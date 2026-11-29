@@ -189,7 +189,7 @@ mod tests {
         fs::create_dir_all(output.join("component")).unwrap();
         fs::write(output.join("wamn.json"), serde_json::to_vec(&serde_json::json!({
             "package": {"id": "package", "version": "1.0.0"},
-            "models": {"thing": {"schema": "data", "table": "thing", "owner": "package", "audit_log": {"columns": [], "retention": "none"}, "operations": {"get": {"permission": "thing.get", "result": "one"}}}},
+            "models": {"thing": {"schema": "data", "table": "thing", "owner": "package", "default_sort": {"field": "id", "direction": "ascending"}, "audit_log": {"columns": [], "retention": "none"}, "operations": {"get": {"permission": "thing.get", "result": "one"}}}},
             "connections": {}, "components": {"component": {}}
         })).unwrap()).unwrap();
         fs::write(output.join("component/thing.rs"), "pub mod get { pub async fn default_handle(request: contract::GetRequest) -> contract::GetResult { let _row = model::Row; let _error: Option<Error> = None; request } }").unwrap();
