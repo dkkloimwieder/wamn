@@ -36,17 +36,6 @@ pub fn gcs(container: &str) -> anyhow::Result<StoreClient> {
     })
 }
 
-/// Resolve the storage provider for a configured integration.
-pub fn provider(
-    integration_type: &wamn_registry::integration_code::IntegrationCode,
-) -> anyhow::Result<BlobstoreProvider> {
-    match integration_type.as_str() {
-        "s3" => Ok(BlobstoreProvider::S3),
-        "gcs" => Ok(BlobstoreProvider::Gcs),
-        _ => anyhow::bail!("not a storage integration"),
-    }
-}
-
 /// Build the S3 client for one binding.
 ///
 /// The secret enters HERE and nowhere else: it is handed straight to the
@@ -109,12 +98,12 @@ pub async fn health(
 ) -> anyhow::Result<()> {
     use object_store::list::{PaginatedListOptions, PaginatedListStore};
 
-    let bound = BlobstoreDefinition::parse_for(parameters, provider(integration_type)?)?;
+    let bound = BlobstoreDefinition::parse_for(parameters, integration_type)?;
     let prefix = object_store::path::Path::parse(&bound.prefix)?;
-    let store: Arc<dyn PaginatedListStore> = match bound.provider {
+    let store: Arc<dyn PaginatedListStore> = match &bound.provider {
         BlobstoreProvider::Gcs => build_gcs_store(&bound.container)?,
-        BlobstoreProvider::S3 => build_s3_store(
-            bound.endpoint.as_deref().expect("validated s3 endpoint"),
+        BlobstoreProvider::S3 { endpoint } => build_s3_store(
+            endpoint,
             &bound.container,
             credential.ok_or_else(|| anyhow::anyhow!("storage credential unavailable"))?,
         )?,

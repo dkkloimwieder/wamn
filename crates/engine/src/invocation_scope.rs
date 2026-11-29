@@ -112,21 +112,6 @@ impl InvocationScopes {
         ))
     }
 
-    /// Observe host-owned authority without exposing registry records.
-    pub fn any<T: 'static>(&self, predicate: impl Fn(&T) -> bool) -> bool {
-        self.records
-            .read()
-            .expect("invocation scopes lock poisoned")
-            .values()
-            .any(|record| {
-                record
-                    .authorities
-                    .get(&TypeId::of::<T>())
-                    .and_then(|authority| authority.downcast_ref::<T>())
-                    .is_some_and(&predicate)
-            })
-    }
-
     /// Populate host-owned workload facts before execution.
     pub fn update<T: Default + Any + Send + Sync, R>(
         &self,
@@ -290,13 +275,6 @@ impl InvocationScopes {
                 record.workload.as_deref() != Some(workload) && !scope.starts_with(workload)
             });
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.records
-            .read()
-            .expect("invocation scopes lock poisoned")
-            .is_empty()
-    }
 }
 
 /// Revokes the complete record on completion or cancellation.
@@ -345,8 +323,8 @@ mod tests {
                 InvocationTrace::capture(),
             )
             .unwrap();
-        assert!(scopes.any::<RoutingScope>(|_| true));
+        assert_eq!(scopes.read("request", |_: &RoutingScope| ()), Some(()));
         drop(lifetime);
-        assert!(!scopes.any::<RoutingScope>(|_| true));
+        assert_eq!(scopes.read("request", |_: &RoutingScope| ()), None);
     }
 }

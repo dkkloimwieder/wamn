@@ -23,23 +23,171 @@ use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wasmtime_wasi_http::WasiBody;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{AuthenticatedCaller, CredentialType, Header, RoutePolicy};
 use wamn_blobstore::client::ObjectStorage;
-use wamn_blobstore::file_route::{
-    DeleteRequest, ExposeRequest, Exposure, FileConnection, FileError, FileExposure, FileInsert,
-    FileRecord, FileRefusal, FileRequest, UploadQuery, failed, refused, valid_media_type,
+use wamn_blobstore::files::{
+    FileStorageError, FileStorageErrorType, MAX_URL_LIFETIME, StoredFiles,
 };
-use wamn_blobstore::files::{MAX_URL_LIFETIME, StoredFiles};
 use wamn_engine::ingress::IngressRouting;
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::WamnPostgres;
+use wamn_registry::AppName;
 
-use crate::file_catalog;
-use crate::file_connections::RegistryFileConnections;
+use crate::file_catalog::{self, FileExposure, FileInsert, FileRecord};
+use crate::file_connections::{FileConnection, RegistryFileConnections};
+
+/// Exposure stored in the platform file catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Exposure {
+    Private,
+    App,
+    Public,
+}
+
+impl Exposure {
+    pub(crate) fn literal(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::App => "app",
+            Self::Public => "public",
+        }
+    }
+}
+
+/// Refusals defined by the file operation contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRefusal {
+    InvalidInput,
+    PermissionDenied,
+    NotFound,
+    Private,
+    BindingRefused,
+    Referenced,
+    CdnHostRequired,
+}
+
+impl FileRefusal {
+    fn code(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::PermissionDenied => "permission_denied",
+            Self::NotFound => "file_not_found",
+            Self::Private => "file_private",
+            Self::BindingRefused => "binding_refused",
+            Self::Referenced => "file_referenced",
+            Self::CdnHostRequired => "cdn_host_required",
+        }
+    }
+    fn status(self) -> u16 {
+        match self {
+            Self::InvalidInput => 400,
+            Self::PermissionDenied | Self::Private | Self::BindingRefused => 403,
+            Self::NotFound => 404,
+            Self::Referenced | Self::CdnHostRequired => 409,
+        }
+    }
+}
+
+/// A file failure with the input field, refusal, and original cause.
+#[derive(Debug)]
+pub struct FileError {
+    pub refusal: Option<FileRefusal>,
+    pub field: &'static str,
+    source: Option<anyhow::Error>,
+}
+
+impl FileError {
+    /// Retain the underlying failure for a declared refusal.
+    pub(crate) fn with_source(mut self, source: impl Into<anyhow::Error>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.source {
+            Some(error) => write!(f, "file {} failed: {error}", self.field),
+            None => write!(f, "file {} refused: {:?}", self.field, self.refusal),
+        }
+    }
+}
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(std::convert::AsRef::as_ref)
+    }
+}
+pub(crate) fn refused(refusal: FileRefusal, field: &'static str) -> FileError {
+    FileError {
+        refusal: Some(refusal),
+        field,
+        source: None,
+    }
+}
+pub(crate) fn failed(field: &'static str, source: impl Into<anyhow::Error>) -> FileError {
+    FileError {
+        refusal: None,
+        field,
+        source: Some(source.into()),
+    }
+}
+impl From<FileStorageError> for FileError {
+    fn from(error: FileStorageError) -> Self {
+        let refusal = match error.type_ {
+            FileStorageErrorType::NotFound => Some(FileRefusal::NotFound),
+            FileStorageErrorType::Refused => Some(FileRefusal::BindingRefused),
+            FileStorageErrorType::Body => Some(FileRefusal::InvalidInput),
+            FileStorageErrorType::Backend | FileStorageErrorType::Deadline => None,
+        };
+        Self {
+            refusal,
+            field: "binding",
+            source: Some(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRequest {
+    app: AppName,
+    file_id: Uuid,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteRequest {
+    app: AppName,
+    file_id: Uuid,
+    binding: CanonicalName,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposeRequest {
+    app: AppName,
+    file_id: Uuid,
+    binding: CanonicalName,
+    exposure: Exposure,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadQuery {
+    binding: CanonicalName,
+    name: String,
+}
+
+pub(crate) fn valid_media_type(value: &str) -> bool {
+    !value.is_empty()
+        && value.is_ascii()
+        && !value.bytes().any(|byte| byte < 32 || byte == 127)
+        && value.contains('/')
+}
 
 /// File handlers of one released application environment.
 pub struct FileRoutes {

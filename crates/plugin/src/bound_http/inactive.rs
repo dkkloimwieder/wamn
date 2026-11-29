@@ -5,7 +5,6 @@ use uuid::Uuid;
 use wamn_app::app_config::{
     AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
 };
-use wamn_blobstore::file_route::{FileError, FileRefusal};
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Response as HttpResponse};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::connection_facts::ConnectionCache as _;
@@ -16,6 +15,7 @@ use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, W
 use wamn_registry::Triple;
 
 use super::{AppBinding, ConnectionError, ConnectionHttp, InvocationScopes, Request};
+use crate::blobstore::file_route::{FileError, FileRefusal};
 use crate::file_connections::RegistryFileConnections;
 use crate::host_policy::CONNECTION_HOST_POLICY;
 

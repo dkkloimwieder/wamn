@@ -8,15 +8,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use wamn_gcp_metadata::{InvalidToken, Metadata};
 
-/// Stable classification of a refused registry credential file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegistryCredentialsErrorType {
-    /// The projected credential file or the metadata server could not be read.
-    Unreadable,
-    /// The file did not carry a valid entry for the expected registry.
-    Rejected,
-}
-
 #[derive(Debug)]
 enum RegistryCredentialsErrorSource {
     Io(std::io::Error),
@@ -46,7 +37,6 @@ enum CredentialOrigin {
 /// Contextual refusal from the registry credential boundary.
 #[derive(Debug)]
 pub struct RegistryCredentialsError {
-    type_: RegistryCredentialsErrorType,
     origin: CredentialOrigin,
     registry: Box<str>,
     refusal: &'static str,
@@ -54,19 +44,8 @@ pub struct RegistryCredentialsError {
 }
 
 impl RegistryCredentialsError {
-    /// Stable refusal class for startup and command boundaries.
-    pub fn error_type(&self) -> RegistryCredentialsErrorType {
-        self.type_
-    }
-
-    /// Stable literal naming the rejected invariant.
-    pub fn refusal(&self) -> &'static str {
-        self.refusal
-    }
-
     fn unreadable(path: &Path, registry: &str, source: std::io::Error) -> Self {
         Self {
-            type_: RegistryCredentialsErrorType::Unreadable,
             origin: CredentialOrigin::File(path.to_owned()),
             registry: registry.into(),
             refusal: "registry-credentials-unreadable",
@@ -76,7 +55,6 @@ impl RegistryCredentialsError {
 
     fn malformed(path: &Path, registry: &str, source: serde_json::Error) -> Self {
         Self {
-            type_: RegistryCredentialsErrorType::Rejected,
             origin: CredentialOrigin::File(path.to_owned()),
             registry: registry.into(),
             refusal: "registry-credentials-malformed",
@@ -86,7 +64,6 @@ impl RegistryCredentialsError {
 
     fn rejected(path: &Path, registry: &str, refusal: &'static str) -> Self {
         Self {
-            type_: RegistryCredentialsErrorType::Rejected,
             origin: CredentialOrigin::File(path.to_owned()),
             registry: registry.into(),
             refusal,
@@ -96,12 +73,10 @@ impl RegistryCredentialsError {
 
     fn metadata(
         registry: &str,
-        type_: RegistryCredentialsErrorType,
         refusal: &'static str,
         source: Option<RegistryCredentialsErrorSource>,
     ) -> Self {
         Self {
-            type_,
             origin: CredentialOrigin::MetadataServer,
             registry: registry.into(),
             refusal,
@@ -291,11 +266,6 @@ pub async fn read_metadata_registry_credentials(
         let incomplete = token.is_some_and(|error| error.incomplete);
         RegistryCredentialsError::metadata(
             registry,
-            if malformed || incomplete {
-                RegistryCredentialsErrorType::Rejected
-            } else {
-                RegistryCredentialsErrorType::Unreadable
-            },
             if malformed {
                 "registry-token-metadata-malformed"
             } else if incomplete {
@@ -312,35 +282,4 @@ pub async fn read_metadata_registry_credentials(
         username: "oauth2accesstoken".into(),
         password: token.as_ref().into(),
     })
-}
-
-/// Where a registry source gets the credential of each pull.
-#[derive(Clone, PartialEq, Eq)]
-pub enum RegistryCredentialSource {
-    /// One credential, read once from a projected Docker config file.
-    Fixed(RegistryCredentials),
-    /// An access token from the shared metadata service.
-    MetadataServer,
-}
-
-impl RegistryCredentialSource {
-    /// The credential for one pull from `registry`.
-    pub async fn credentials(
-        &self,
-        registry: &str,
-    ) -> Result<RegistryCredentials, RegistryCredentialsError> {
-        match self {
-            Self::Fixed(credentials) => Ok(credentials.clone()),
-            Self::MetadataServer => read_metadata_registry_credentials(registry).await,
-        }
-    }
-}
-
-impl fmt::Debug for RegistryCredentialSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fixed(credentials) => formatter.debug_tuple("Fixed").field(credentials).finish(),
-            Self::MetadataServer => formatter.write_str("MetadataServer"),
-        }
-    }
 }

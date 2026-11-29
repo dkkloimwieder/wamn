@@ -339,7 +339,7 @@ A digest prefix is refused.
 A line that starts with `-` shows the value in the first artifact, and a line that starts with `+` shows the value in the second.
 Identical documents print nothing.
 Both commands inspect the registry directly. The project database records the digest of each installed package.
-They test each layer against its digest.
+The OCI client makes sure that each layer matches its digest.
 They accept these registry flags: `--artifact-base`, `--registry-auth-file`, `--insecure-registry` and `--oci-ca-path`.
 
 ```bash

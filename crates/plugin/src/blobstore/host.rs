@@ -40,7 +40,7 @@ use std::sync::Arc;
 use wamn_authority::EffectOutcome;
 use wamn_blobstore::binding::BindingError;
 use wamn_blobstore::intake::MAX_OBJECT_BYTES;
-use wamn_blobstore::store::{BackendErrorType, BoundContainer, StoreError};
+use wamn_blobstore::store::{BoundContainer, ObjectErrorType, StoreError};
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::wasmtime::component::{Accessor, Resource};
 
@@ -399,10 +399,10 @@ fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
         StoreError::NoSuchObject => EffectOutcome::Responded,
         StoreError::ResponseLost(_) => EffectOutcome::ResponseLost,
         StoreError::Backend(backend) => match backend.type_ {
-            BackendErrorType::NotFound
-            | BackendErrorType::AccessDenied
-            | BackendErrorType::AlreadyExists => EffectOutcome::Responded,
-            BackendErrorType::Timeout | BackendErrorType::Other => EffectOutcome::EffectUncertain,
+            ObjectErrorType::NotFound
+            | ObjectErrorType::AccessDenied
+            | ObjectErrorType::AlreadyExists => EffectOutcome::Responded,
+            ObjectErrorType::Timeout | ObjectErrorType::Other => EffectOutcome::EffectUncertain,
         },
     }
 }

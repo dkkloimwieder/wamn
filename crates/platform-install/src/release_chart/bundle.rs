@@ -13,8 +13,6 @@ use serde_json::Value;
 use super::{POD_REGISTRY, pod_registry_reference};
 use crate::platform_registry::require_image_digest;
 
-const PRE_RENAME_CHART_VERSION: &str = "0.1.143";
-
 /// A prepared platform chart validated before provider setup.
 #[derive(Debug)]
 pub struct SelectedChart {
@@ -177,15 +175,10 @@ pub fn select(
 
 fn require_chart_version<'a>(metadata: &'a Value, name: &str) -> anyhow::Result<&'a str> {
     ensure!(metadata["name"] == name, "expected chart {name}");
-    let version = metadata["version"]
+    metadata["version"]
         .as_str()
         .filter(|version| !version.trim().is_empty())
-        .with_context(|| format!("chart {name} has no version"))?;
-    ensure!(
-        version != PRE_RENAME_CHART_VERSION,
-        "unsupported chart {name} version {version}"
-    );
-    Ok(version)
+        .with_context(|| format!("chart {name} has no version"))
 }
 
 fn read_yaml(file: &Path) -> anyhow::Result<Value> {
@@ -336,17 +329,6 @@ mod tests {
         }
         assert!(selected.image("runner").is_err());
         assert!(selected.image("unknown").is_err());
-    }
-
-    #[test]
-    fn selection_refuses_the_previous_env_chart_version() {
-        let chart = prepared_chart();
-        select(chart.path(), None, &[]).unwrap();
-        let path = chart.path().join("platform/env/Chart.yaml");
-        let mut metadata = read_yaml(&path).unwrap();
-        metadata["version"] = "0.1.143".into();
-        std::fs::write(&path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        assert!(select(chart.path(), None, &[]).is_err());
     }
 
     #[test]

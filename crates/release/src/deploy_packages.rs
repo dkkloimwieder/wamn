@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, ensure};
 use wamn_oci::package_artifact::{
-    PackageRegistry, Repository, registry_credentials::RegistryCredentialSource,
+    PackageRegistry, Repository, registry_credentials::read_metadata_registry_credentials,
 };
 
 /// Registry connection inputs supplied by the operation worker.
@@ -20,11 +20,7 @@ impl DeployPackages {
     pub async fn repository(&self, base: &str) -> anyhow::Result<PackageRegistry> {
         let credentials = if self.registry_token_metadata {
             let base = wamn_oci_reference::parse_component_artifact_base(base)?;
-            Some(
-                RegistryCredentialSource::MetadataServer
-                    .credentials(base.registry())
-                    .await?,
-            )
+            Some(read_metadata_registry_credentials(base.registry()).await?)
         } else {
             None
         };

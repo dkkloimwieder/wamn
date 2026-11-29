@@ -32,7 +32,9 @@ mod workflow;
 
 use wamn_authentication::authorization::Authorization;
 use wamn_authentication::route_authentication::{EnvStatusReader, PlatformRouteAuthenticator};
-use wamn_engine::engine::{DEFAULT_CORE_INSTANCES, build_engine_with_host_memory};
+use wamn_engine::engine::{
+    DEFAULT_CORE_INSTANCES, MEMORY_CAP_BYTES, build_engine_with_host_memory,
+};
 use wamn_engine::ingress::IngressRouting;
 use wamn_identity_client::nats::sign_host_user;
 use wamn_identity_protocol::nats::SignHostUser;
@@ -135,11 +137,11 @@ pub struct HostArgs {
     #[arg(long = "max-guest-memory", env = "WASH_HOST_MAX_GUEST_MEMORY")]
     pub max_guest_memory: Option<String>,
 
-    /// Largest linear memory a guest may allocate.
+    /// Largest linear memory a guest can allocate.
     #[arg(
         long = "default-heap-memory",
         env = "WASH_DEFAULT_HEAP_MEMORY",
-        default_value = "256MiB"
+        default_value_t = MEMORY_CAP_BYTES.to_string()
     )]
     pub default_heap_memory: String,
 

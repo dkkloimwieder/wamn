@@ -7,13 +7,13 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use wash_runtime::engine::guest_memory::GuestMemoryMode;
-pub use wash_runtime::engine::host_memory::HostMemoryBudgets;
+use wash_runtime::engine::host_memory::HostMemoryBudgets;
 use wash_runtime::engine::{Engine, WasmProposal};
 use wash_runtime::host::egress_policy::EgressAddressPolicy;
 use wash_runtime::host::quota::PolicyMeters;
 use wash_runtime::sockets::policy::{EgressMode, SocketPolicy};
 
-/// Platform heap ceiling (S1 acceptance: 256 MiB, enforced).
+/// Default ceiling for each guest linear memory.
 ///
 /// This becomes `HostMemoryBudgets::default_heap_memory`, which wasmCloud
 /// installs as the pooling allocator's `max_memory_size`. It bounds each
@@ -70,7 +70,7 @@ pub fn core_instances_of_component(component_bytes: &[u8]) -> anyhow::Result<u32
 }
 
 /// WAMN's compiled default host-memory configuration.
-pub fn default_host_memory_budgets() -> HostMemoryBudgets {
+fn default_host_memory_budgets() -> HostMemoryBudgets {
     host_memory_budgets(MEMORY_CAP_BYTES, DEFAULT_CORE_INSTANCES)
         .expect("compiled host-memory defaults are nonzero and fit in u64")
 }
@@ -106,7 +106,7 @@ fn host_socket_policy(egress_mode: EgressMode) -> SocketPolicy {
 }
 
 /// Build the platform engine with an explicit host-level socket policy.
-pub fn build_engine_with_socket_policy(
+fn build_engine_with_socket_policy(
     proposals: &[WasmProposal],
     socket_policy: SocketPolicy,
 ) -> anyhow::Result<Engine> {

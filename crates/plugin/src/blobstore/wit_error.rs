@@ -24,7 +24,7 @@
 
 use super::bindings::wasmcloud::blobstore::types::Error as WitError;
 use wamn_blobstore::intake::IntakeError;
-use wamn_blobstore::store::{BackendError, BackendErrorType, StoreError};
+use wamn_blobstore::store::{BackendError, ObjectErrorType, StoreError};
 
 /// Translate a store failure into the contract's error variant.
 ///
@@ -49,11 +49,11 @@ pub fn to_wit(error: &StoreError) -> WitError {
 
 fn backend_to_wit(error: &BackendError) -> WitError {
     match error.type_ {
-        BackendErrorType::NotFound => WitError::NoSuchObject,
-        BackendErrorType::AccessDenied => WitError::AccessDenied,
-        BackendErrorType::AlreadyExists => WitError::ContainerAlreadyExists,
-        BackendErrorType::Timeout => WitError::Timeout,
-        BackendErrorType::Other => WitError::Other(error.to_string()),
+        ObjectErrorType::NotFound => WitError::NoSuchObject,
+        ObjectErrorType::AccessDenied => WitError::AccessDenied,
+        ObjectErrorType::AlreadyExists => WitError::ContainerAlreadyExists,
+        ObjectErrorType::Timeout => WitError::Timeout,
+        ObjectErrorType::Other => WitError::Other(error.to_string()),
     }
 }
 
@@ -138,7 +138,7 @@ mod tests {
         ));
         assert!(matches!(
             to_wit(&StoreError::Backend(BackendError::new(
-                BackendErrorType::NotFound,
+                ObjectErrorType::NotFound,
                 "gone"
             ))),
             WitError::NoSuchObject
@@ -149,7 +149,7 @@ mod tests {
     fn a_denied_backend_is_access_denied() {
         assert!(matches!(
             to_wit(&StoreError::Backend(BackendError::new(
-                BackendErrorType::AccessDenied,
+                ObjectErrorType::AccessDenied,
                 "no"
             ))),
             WitError::AccessDenied
