@@ -72,12 +72,7 @@ impl WamnBlobstore {
                 .ok_or_else(|| anyhow::anyhow!("no connection mode"))?;
             let id = binding.connection_id.parse()?;
             self.storage
-                .container(
-                    &context.connections,
-                    id,
-                    &binding.integration_type,
-                    read_only,
-                )
+                .container(&context.connections, id, read_only)
                 .await
         }
         .await;

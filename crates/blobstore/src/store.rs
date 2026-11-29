@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use wamn_connection::connection_facts::ConnectionFacts;
 use wamn_connection::connection_memory::ConnectionStatus;
-use wamn_storage::store::{ObjectError, ObjectErrorKind, ObjectPath, Objects};
+pub use wamn_storage::store::ObjectErrorType;
+use wamn_storage::store::{ObjectError, ObjectPath, Objects};
 
 use crate::confinement::{self, KeyRefusal};
 use crate::intake::IntakeError;
@@ -74,26 +75,16 @@ pub struct ObjectHead {
     pub last_modified_unix_nanos: u64,
 }
 
-/// The backend outcomes used in guest errors and effect traces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendErrorType {
-    NotFound,
-    AccessDenied,
-    AlreadyExists,
-    Timeout,
-    Other,
-}
-
 /// An object storage failure with its original cause.
 #[derive(Debug)]
 pub struct BackendError {
-    pub type_: BackendErrorType,
+    pub type_: ObjectErrorType,
     source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 impl BackendError {
     pub fn new(
-        type_: BackendErrorType,
+        type_: ObjectErrorType,
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> Self {
         Self {
@@ -116,13 +107,7 @@ impl std::error::Error for BackendError {
 }
 
 fn backend(error: ObjectError) -> StoreError {
-    let type_ = match error.kind() {
-        ObjectErrorKind::NotFound => BackendErrorType::NotFound,
-        ObjectErrorKind::AccessDenied => BackendErrorType::AccessDenied,
-        ObjectErrorKind::AlreadyExists => BackendErrorType::AlreadyExists,
-        ObjectErrorKind::Timeout => BackendErrorType::Timeout,
-        ObjectErrorKind::Other => BackendErrorType::Other,
-    };
+    let type_ = error.type_();
     StoreError::Backend(BackendError::new(type_, error.into_source()))
 }
 
@@ -130,13 +115,24 @@ fn backend(error: ObjectError) -> StoreError {
 ///
 /// The bucket is fixed by the binding — this type never names another — and
 /// every key is resolved under `prefix`.
-#[derive(Clone)]
 pub struct BoundContainer {
     pub(super) store: Objects,
-    container: String,
-    prefix: String,
+    container: Arc<str>,
+    prefix: Arc<str>,
     read_only: bool,
     authority: ConnectionAuthority,
+}
+
+impl Clone for BoundContainer {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            container: Arc::clone(&self.container),
+            prefix: Arc::clone(&self.prefix),
+            read_only: self.read_only,
+            authority: self.authority.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -163,8 +159,8 @@ impl BoundContainer {
     /// Bind a component to one container and prefix.
     pub(super) fn new(
         store: Objects,
-        container: impl Into<String>,
-        prefix: impl Into<String>,
+        container: impl Into<Arc<str>>,
+        prefix: impl Into<Arc<str>>,
         authority: ConnectionAuthority,
     ) -> Self {
         Self {
@@ -444,8 +440,8 @@ mod tests {
             source: "denied".into(),
         };
         for (error, expected) in [
-            (missing, BackendErrorType::NotFound),
-            (denied, BackendErrorType::AccessDenied),
+            (missing, ObjectErrorType::NotFound),
+            (denied, ObjectErrorType::AccessDenied),
         ] {
             let StoreError::Backend(error) = backend(error.into()) else {
                 panic!("expected a backend error");
