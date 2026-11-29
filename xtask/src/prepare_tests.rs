@@ -29,7 +29,6 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     let mut pending = VecDeque::new();
     for path in apps(root)? {
         let source = wamn_build::prepare_source(&path)
-            .await
             .with_context(|| format!("read application {}", path.display()))?;
         pending.push_back(source);
     }

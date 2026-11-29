@@ -42,8 +42,6 @@ enum Task {
     },
     /// Run the two NetSuite operator workflows with private credentials.
     NetsuiteLive(netsuite::Args),
-    /// Install the pinned KCL CLI.
-    InstallKcl,
     /// Build complete package artifacts.
     BuildPackage {
         #[arg(required = true)]
@@ -121,10 +119,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
         Task::SubmodulePins { main_ref } => submodule_pins::run(&root, &main_ref),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
-        Task::InstallKcl => {
-            println!("{}", wamn_build::kcl::install(&root).await?.display());
-            Ok(())
-        }
         Task::BuildPackage {
             packages,
             database_url,

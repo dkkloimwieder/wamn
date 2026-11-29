@@ -10,7 +10,7 @@
 import { describe, expect, test } from "vitest";
 
 import { createTransport } from "@wamn/web-runtime";
-import { recordTransport } from "./record-transport";
+import { fetchWithBearer, recordTransport } from "./record-transport";
 import { permission, role, user, userRole } from "../src/app-client";
 
 // The package has no Node types, and the test reads only its environment.
@@ -26,7 +26,8 @@ const READ = "session-test:purchase/read";
 const WRITE = "session-test:purchase/write";
 
 describe.skipIf(baseUrl === undefined)("the generated control client", () => {
-  const as = (credential: string | undefined) => createTransport({ baseUrl: baseUrl ?? "", credential });
+  const as = (credential: string | undefined) =>
+    createTransport({ baseUrl: baseUrl ?? "", fetch: fetchWithBearer(credential) });
   let request = 0;
   const requestId = () => `control-client-${(request += 1)}`;
 

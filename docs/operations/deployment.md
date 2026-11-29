@@ -36,19 +36,18 @@ tar -xOzf deploy/charts/platform/charts/runtime-operator-2.12.3.tgz \
 ## Local platform
 
 Use Docker, kind 0.33.0, Helm, kubectl, OpenSSL, and the pinned KCL compiler on the deployment host.
-Install the pinned kind binary with `mise install` from the repository root. [Tool installation](building.md#repository-tasks-and-tools)
+Run `mise install` from the repository root to install the pinned kind and KCL binaries.
+Make sure that `kcl` is on `PATH`. [Tool installation](building.md#repository-tasks-and-tools)
 Keep registry, database, and broker credentials outside committed files.
 Certificate subjects must match the endpoint names that their clients verify.
 
 Set `CARGO_TARGET_DIR` before you build. [Checkout setup](building.md#building)
 Build the `wamn` command in debug mode.
 Add `$CARGO_TARGET_DIR/debug` to `PATH`.
-`cargo xtask install-kcl` installs the pinned KCL compiler under `.tools/kcl/`.
 
 ```bash
 cargo build --locked --offline -p wamn-cli
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
-cargo xtask install-kcl
 ```
 
 From the source checkout, create the local cluster and OCI registry.
@@ -537,7 +536,6 @@ Session advisory locks exclude concurrent schema operations across commits.
 ## Existing application operations
 
 Use an explicitly selected cluster, namespace, and environment for the commands below.
-[Repository delivery commands](delivery.md) describe the publication and release-selection interfaces.
 [Components](../architecture/components.md) defines their artifact boundary.
 
 ### Project integrations and environment connections

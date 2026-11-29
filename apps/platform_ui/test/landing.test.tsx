@@ -43,7 +43,7 @@ function mount(apps: App[], choice: Choice | null, options: { host?: string; adm
       page={page}
       navigate={navigate}
       aud={CONTROL}
-      transport={createTransport({ baseUrl: "/api", cookie: true, fetch: fetcher })}
+      transport={createTransport({ baseUrl: "/api", fetch: fetcher })}
       orgAdmin={options.admin ?? false}
       signOut={signOut}
       openApp={openApp}

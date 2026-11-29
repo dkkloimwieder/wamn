@@ -350,7 +350,7 @@ async fn drain_frames<I: ReplicationInput>(
                         &args.target.org,
                         &args.target.project,
                         &args.target.env,
-                        envelope.entity_segment(),
+                        &envelope.entity,
                         row.op,
                     );
                     let id = msg_id(&args.target.project, &args.target.env, &envelope.identity);

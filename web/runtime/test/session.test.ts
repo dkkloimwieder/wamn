@@ -1,19 +1,11 @@
 /**
- * The cookie session: the carrier each transport mode sends, the login calls,
- * and the keeper that renews the session over a fake clock.
+ * The transport sends the session cookie. The login calls and session keeper use the same session.
  */
 
 import { describe, expect, it } from "vitest";
 
-import {
-  keepSession,
-  renew,
-  signIn,
-  signOut,
-  type Clock,
-  type SessionState,
-} from "../src/session.js";
-import { createTransport, type BearerOptions, type CookieOptions, type TransportOptions } from "../src/transport.js";
+import { keepSession, renew, signIn, signOut, type Clock, type SessionState } from "../src/session.js";
+import { createTransport } from "../src/transport.js";
 import type { ResponseContract } from "../src/wire.js";
 
 /** One call that a stub fetch saw. */
@@ -36,25 +28,13 @@ function stubFetch(replies: Array<() => Response>): {
   return { fetch, seen };
 }
 
-function headersOf(call: Seen | undefined): { [name: string]: string } {
-  return (call?.init.headers ?? {}) as { [name: string]: string };
-}
-
 function bodyOf(call: Seen | undefined): unknown {
   return JSON.parse(String(call?.init.body));
 }
 
-describe("the transport carrier", () => {
+describe("the session transport", () => {
   const contract: ResponseContract = {
-    resultClass: "one",
-    partialSchema: null,
     errors: [],
-    replay: null,
-    direct: true,
-    type: "get",
-    transaction: "implicit",
-    reads: [],
-    writes: null,
   };
   const request = {
     operation: "platform-fixture:widget/get@1.0.0",
@@ -65,25 +45,11 @@ describe("the transport carrier", () => {
   };
   const completed = (): Response => new Response('[{"request_id":"r1","value":{"id":"a"}}]', { status: 200 });
 
-  async function send(
-    options: Omit<BearerOptions, "baseUrl"> | Omit<CookieOptions, "baseUrl">,
-  ): Promise<Seen | undefined> {
+  it("lets the browser send the session cookie", async () => {
     const stub = stubFetch([completed]);
-    const transport = createTransport({
-      ...options,
-      baseUrl: "https://example.test",
-      fetch: stub.fetch,
-    } as TransportOptions);
-    {
-      const observed = await transport.invoke(request);
-      expect(observed).toHaveProperty(["status"], "completed");
-      expect(observed).toHaveProperty(["value", "id"], "a");
-    }
-    return stub.seen[0];
-  }
-
-  it("lets the browser carry the session in cookie mode", async () => {
-    const call = await send({ cookie: true });
+    const transport = createTransport({ baseUrl: "https://example.test", fetch: stub.fetch });
+    await transport.invoke(request);
+    const call = stub.seen[0];
     expect(call?.init.credentials).toBe("include");
     const headers = new Headers(call?.init.headers);
     expect(headers.get("content-type")).toBe("application/json");
@@ -91,34 +57,10 @@ describe("the transport carrier", () => {
     expect(headers.has("x-wamn-csrf")).toBe(false);
   });
 
-  it("sends the bearer token and no cookies in bearer mode", async () => {
-    const call = await send({ credential: "token" });
-    expect(call?.init.credentials).toBeUndefined();
-    {
-      const observed = headersOf(call);
-      expect(observed).toHaveProperty(["content-type"], "application/json");
-      expect(observed).toHaveProperty(["authorization"], "Bearer token");
-    }
-  });
-
-  it("sends no credential when a bearer caller holds none", async () => {
-    const call = await send({});
-    expect(new Headers(call?.init.headers).has("authorization")).toBe(false);
-    expect(call?.init.credentials).toBeUndefined();
-    {
-      const observed = headersOf(call);
-      expect(observed).toHaveProperty(["content-type"], "application/json");
-    }
-  });
-
   it("sends a read as a GET with its one item in the query and no body", async () => {
-    const stub = stubFetch([
-      () => new Response('[{"value":{"id":"a"}}]', { status: 200 }),
-      () => new Response('[{"request_id":"r1","value":{"id":"a"}}]', { status: 200 }),
-    ]);
+    const stub = stubFetch([() => new Response('[{"value":{"id":"a"}}]', { status: 200 })]);
     const transport = createTransport({
       baseUrl: "https://example.test",
-      cookie: true,
       fetch: stub.fetch,
     });
     const read = { ...request, method: "GET", items: [{ id: "a" }] };
@@ -131,12 +73,11 @@ describe("the transport carrier", () => {
     expect(call?.url).toBe("https://example.test/widget/get?id=%22a%22");
     expect(call?.init.method).toBe("GET");
     expect(call?.init.body).toBeUndefined();
+    expect(call?.init.cache).toBe("no-store");
     expect(call?.init.credentials).toBe("include");
     expect(new Headers(call?.init.headers).has("authorization")).toBe(false);
     const headers = new Headers(call?.init.headers);
     expect(headers.has("content-type")).toBe(false);
-    // A read carries no request identity, so an outcome with one matches nothing.
-    expect((await transport.invoke(read)).status).toBe("uncertain");
   });
 
   it("refuses to send a read with more than one item", async () => {

@@ -25,7 +25,6 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     let mut packages = BTreeMap::new();
     for path in crate::prepare_tests::apps(root)? {
         let source = wamn_build::prepare_source(&path)
-            .await
             .with_context(|| format!("read application {}", path.display()))?;
         let id = source.package().id.clone();
         let output =

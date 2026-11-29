@@ -34,7 +34,6 @@ impl DeploymentBroker for NatsDeployment {
             triple,
             policy.stream_replicas,
             Duration::from_secs(policy.dup_window_secs),
-            &[],
         )
         .await
     }

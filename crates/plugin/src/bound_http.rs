@@ -200,9 +200,6 @@ impl ConnectionHttp {
         if !matches!(first.status, 401 | 403) {
             return Ok(first);
         }
-        facts
-            .oauth_tokens()
-            .remove(&(id, answer.fact.active_generation));
         let fresh = facts
             .read_again(&id)
             .await
@@ -236,14 +233,7 @@ impl ConnectionHttp {
             )
             .await;
         match result {
-            Ok((response, _)) => {
-                if matches!(response.status, 401 | 403) {
-                    facts
-                        .oauth_tokens()
-                        .remove(&(id, fresh.fact.active_generation));
-                }
-                Ok(response)
-            }
+            Ok((response, _)) => Ok(response),
             Err(_) if rejected_token.is_some() => Ok(first),
             Err(error) => Err(error),
         }

@@ -226,7 +226,6 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   const sections = props.mount === undefined ? (props.controlSections ?? []) : props.sections;
   const transport = createTransport({
     baseUrl: props.mount === undefined ? API_BASE : `${props.mount}api`,
-    cookie: true,
   });
   let active = true;
   let generation = 0;

@@ -73,7 +73,7 @@ pub(super) async fn recover_capture_gap(
     let database = project_env_database_name(&args.org, &args.project, &args.env, instance);
 
     let registered_at = system.capture_registration(&triple).await?;
-    let stream = wamn_event::stream_name(&triple.org, &triple.project, &triple.env);
+    let stream = wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
     let (status, mut admin) =
         env_sql_effects::inspect_capture(admin_database_url, &database, &replication_name, &triple)
             .await?;

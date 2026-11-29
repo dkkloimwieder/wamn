@@ -1,52 +1,10 @@
 //! Shared OAuth token refresh with per-connection leases.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::connection_credentials::ConnectionCredentials;
 use wamn_envelope::encryption::Envelope;
-
-pub type CacheKey = (uuid::Uuid, i64);
-
-#[derive(Default)]
-pub struct Cache {
-    entries: Mutex<Entries>,
-}
-
-#[derive(Default)]
-struct Entries {
-    tokens: HashMap<CacheKey, (String, Instant)>,
-}
-
-impl Cache {
-    pub fn get(&self, key: &CacheKey) -> Option<String> {
-        self.entries
-            .lock()
-            .expect("OAuth token cache lock")
-            .tokens
-            .get(key)
-            .filter(|(_, deadline)| Instant::now() < *deadline)
-            .map(|(token, _)| token.clone())
-    }
-
-    pub fn remove(&self, key: &CacheKey) {
-        self.entries
-            .lock()
-            .expect("OAuth token cache lock")
-            .tokens
-            .remove(key);
-    }
-
-    pub fn retain_generation(&self, id: uuid::Uuid, generation: Option<i64>) {
-        let mut entries = self.entries.lock().expect("OAuth token cache lock");
-        entries
-            .tokens
-            .retain(|(connection, active), _| *connection != id || generation == Some(*active));
-    }
-}
 
 /// JSON encrypted in oauth_token.ciphertext, also used by authorization callbacks.
 #[derive(Serialize, Deserialize)]
@@ -201,12 +159,6 @@ where
         generation: request.generation,
         source,
     })?
-}
-
-impl std::fmt::Debug for Cache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cache").finish_non_exhaustive()
-    }
 }
 
 impl std::fmt::Debug for Fetched {

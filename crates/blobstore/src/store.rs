@@ -428,7 +428,6 @@ pub(crate) mod test_binding {
                 .unwrap(),
         );
         let facts = wamn_connection::connection_facts::ConnectionFacts::new(
-            Arc::default(),
             Arc::new(
                 wamn_connection::connection_credentials::ConnectionCredentials::for_org(
                     &"acme".parse().unwrap(),
