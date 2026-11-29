@@ -136,7 +136,7 @@ pub(super) fn emit_package_publication(
         attachments.insert(
             id,
             json!({
-                "type": "http", "package-id": manifest.package.id, "component": component,
+                "package-id": manifest.package.id, "component": component,
                 "operation": identity, "registered-operation": identity,
                 "definition-hash": wamn_digest::canonical_json_sha256(&definition),
                 "definition": definition, "auth-policy": {"modes": modes},
@@ -513,7 +513,6 @@ mod tests {
         )]);
         let authored = serde_json::to_vec(&json!({
             "package": {"id": "example", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "example_access", "state": "satisfied"},
             "models": {"record": {
                 "schema": "app", "table": "record", "owner": "example",
                 "audit_log": {"columns": ["created_at"], "retention": "unlimited"},

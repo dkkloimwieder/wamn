@@ -6,14 +6,15 @@ use wit_encoder::{
 };
 
 use super::{BTreeMap, Column, insert_bytes};
+use wamn_package::manifest::OperationErrorDetailKey;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, CustomOperationDeclaration,
     OperationDeclaration, OperationErrorDetailDeclaration, ResultClass,
 };
-use wamn_package::manifest::{FilterMatch, OperationErrorDetailKey};
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
+use wamn_package::schema::FilterMatch;
 
 pub(super) const CRUD_REQUEST_ELEMENTS_MINIMUM: u32 = 1;
 pub(super) const CRUD_REQUEST_ELEMENTS_MAXIMUM: u32 = 100;

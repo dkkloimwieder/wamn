@@ -163,9 +163,9 @@ impl EdgeOperation {
             .manifest()
             .attachment(caller.attachment_id())
             .context("device attachment is missing")?;
-        let wamn_package::AttachmentTarget::Route { operation, .. } = attachment.target();
+        let operation = &attachment.route().operation;
         let authorized = self
-            .authorize(Some(caller), operation, true)
+            .authorize(Some(caller), operation.clone(), true)
             .map_err(|error| anyhow::anyhow!("device admission refused: {error:?}"))?;
         let mut body = input[0].clone();
         body.as_object_mut()

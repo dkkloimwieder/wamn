@@ -1,8 +1,6 @@
 //! Project the release's application routes for publication.
 use crate::{ServingManifest, ServingRoute};
-use wamn_package::{
-    AttachmentAuthPolicy, AttachmentType, OperationType, parse_attachment_auth_policy,
-};
+use wamn_package::{AttachmentAuthPolicy, OperationType, parse_attachment_auth_policy};
 use wamn_routes::http_route_data::{
     BandStart, EtagInputs, EtagType, ReadLimits, Relation, RouteDefinition,
 };
@@ -18,12 +16,6 @@ pub fn route_data(
         .attachments
         .iter()
         .filter_map(|(id, attachment)| {
-            if !matches!(
-                attachment.type_,
-                AttachmentType::Http | AttachmentType::Studio
-            ) {
-                return None;
-            }
             let operation = manifest.route(
                 &attachment.package_id,
                 &attachment.component,

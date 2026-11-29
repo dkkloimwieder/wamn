@@ -3,10 +3,6 @@
     "id": "source_fixture",
     "version": "1.0.0"
   },
-  "required_platform_policy_contract": {
-    "id": "fixture_data_access",
-    "state": "satisfied"
-  },
   "models": {
     "item": {
       "schema": "inventory",

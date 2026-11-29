@@ -2,8 +2,8 @@
 
 use pg_query::{NodeEnum, NodeRef};
 use std::collections::{BTreeMap, BTreeSet};
-use wamn_package::manifest::FilterMatch;
 use wamn_package::manifest::{ManifestError, ManifestErrorType};
+use wamn_package::schema::FilterMatch;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelationAccess {

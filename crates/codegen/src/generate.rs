@@ -1130,7 +1130,6 @@ mod tests {
         use wamn_package::manifest::FieldRole;
         let base: PackageManifest = serde_json::from_value(serde_json::json!({
             "package": {"id": "base", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "base_access", "state": "satisfied"},
             "models": {"record": {
                 "schema": "records", "table": "record", "owner": "base",
                 "audit_log": {"columns": ["created_at", "created_by"], "retention": "none"},
@@ -1142,7 +1141,6 @@ mod tests {
         .unwrap();
         let authored = serde_json::to_vec(&serde_json::json!({
             "package": {"id": "overlay", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "overlay_access", "state": "satisfied"},
             "base_dependencies": {"base": {
                 "package": "base", "version": "1.0.0", "digest": (format!("sha256:{}", "a".repeat(64))).parse::<wamn_digest::Digest>().unwrap(),
                 "operations": ["record.get"]

@@ -5,7 +5,8 @@ use wamn_schema::ir::{Column, Table};
 use wamn_package::record_history::history_table_name;
 
 use wamn_package::manifest::{CursorDirection, OperationDeclaration};
-use wamn_package::manifest::{DeleteMode, FilterMatch, ModelDeclaration};
+use wamn_package::manifest::{DeleteMode, ModelDeclaration};
+use wamn_package::schema::FilterMatch;
 
 // SQL outcomes are shared with the generated result contracts.
 pub(crate) const OUTCOME_NOT_FOUND: &str = "not_found";

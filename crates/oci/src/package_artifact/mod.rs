@@ -59,7 +59,7 @@ pub fn is_dev_tag(tag: &OciTag) -> bool {
 pub const OCI_CA_PATHS_ENV: &str = "WASH_OCI_CA_PATHS";
 
 /// Media type of the published package document, the first layer.
-pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v1+json";
+pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v2+json";
 
 /// Media type of the migrations tar, the second layer.
 pub const PACKAGE_TAR_MEDIA_TYPE: &str = "application/vnd.wamn.package.v1.tar";
