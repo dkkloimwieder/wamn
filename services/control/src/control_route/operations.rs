@@ -28,7 +28,7 @@ impl ControlRoutes<'_> {
         command: Option<&crate::platform_event::Command>,
     ) -> Result<Value, Refusal> {
         let request: Request = serde_json::from_str(payload).map_err(|_| invalid("value"))?;
-        wamn_platform_install::env::validate_project_env(self.org, &request.project, &request.env)
+        wamn_registry::name::validate_project_env(self.org, &request.project, &request.env)
             .map_err(anyhow::Error::from)?;
         let coordinate = wamn_registry::name::project_env_resource_name(
             self.org,

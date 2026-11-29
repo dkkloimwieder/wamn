@@ -10,9 +10,7 @@ use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
-    org::{
-        LOCAL_PROVIDER, OrgInputs, control_image, field, internal_registry, registry_destinations,
-    },
+    org::{OrgInputs, Provider, control_image, field, registry_destinations},
     org_install::{
         DEADLINE, ENV_SQL_RESULT_PATH, PLATFORM, env_provision_job, provisioning_inputs,
     },
@@ -22,6 +20,7 @@ use crate::{
         APPLY_SECRET, OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, create_env_worker_login, record_env,
     },
     provision_system::connect_system_database,
+    release_chart::pod_registry_reference,
 };
 
 mod manifest;
@@ -51,15 +50,20 @@ pub async fn create(
         api_server,
     } = provisioning_inputs(&target).await?;
     let inputs = &values["data"];
+    let provider = Provider::from_inputs(inputs)?;
     ensure!(
-        field(inputs, "provider")? == LOCAL_PROVIDER,
+        provider == Provider::Kind,
         "env create requires a kind platform"
     );
     let encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
     let registry = field(inputs, "registry")?;
-    let credentials =
-        docker_configuration(registry_auth_file, registry, &internal_registry(registry))?;
+    let pod_registry = provider.pod_registry(inputs)?;
+    let credentials = docker_configuration(
+        registry_auth_file,
+        registry,
+        &pod_registry_reference(registry, pod_registry.as_ref()),
+    )?;
     let registry = registry_destinations(inputs)?;
     let apply_poolers = [
         field(inputs, "applyDatabaseHost")?,
@@ -105,7 +109,7 @@ pub async fn create(
         }
         let worker_job = env_provision_job(org, env, committed.prod, image, &database, EnvSqlStep::PublishWorker);
         let (_, login) = run_sql_job(&target, &worker_job).await?;
-        for object in worker_configuration(inputs, &database, org, namespace, &login, &api_server)? {
+        for object in worker_configuration(inputs, provider, &database, org, namespace, &login, &api_server)? {
             env_resources::apply(&target, &object).await?;
         }
         org_resources::write_registry_credentials_in(&target, namespace, &credentials).await?;
@@ -139,13 +143,14 @@ async fn run_sql_job(
 /// Build the settings and PostgreSQL inputs mounted or read by env Jobs.
 pub fn worker_configuration(
     inputs: &Value,
+    provider: Provider,
     database: &wamn_postgres::database::ConnectionConfig,
     org: &OrgId,
     namespace: &str,
     login: &wamn_role::LoginName,
     api_server: &[Value],
 ) -> anyhow::Result<[Value; 2]> {
-    let mut values = crate::org::org_values(inputs, database, org, api_server)?;
+    let mut values = crate::org::org_values(inputs, provider, database, org, api_server)?;
     let mut configuration = values["control"]["configuration"].take();
     configuration
         .as_object_mut()
@@ -222,7 +227,7 @@ fn validate_names(org: &OrgId, env: &EnvName) -> anyhow::Result<()> {
         );
     }
     // Use the shortest project slug. Actual projects check their own names on apply.
-    crate::env::validate_project_env_cdc(org, &"p".parse()?, env).with_context(|| {
+    wamn_registry::name::validate_project_env_cdc(org, &"p".parse()?, env).with_context(|| {
         format!("env {org}/{env} leaves no room for a project in the database or CDC names")
     })?;
     Ok(())

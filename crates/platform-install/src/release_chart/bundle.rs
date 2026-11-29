@@ -1,7 +1,6 @@
 //! Select and assemble the published chart bundle.
 
 use std::{
-    borrow::Cow,
     fs::File,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -10,7 +9,7 @@ use std::{
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
 
-use super::{POD_REGISTRY, pod_registry_reference};
+use super::{PodRegistry, pod_registry_reference, registry_uses_http};
 use crate::platform_registry::require_image_digest;
 
 /// A prepared platform chart validated before provider setup.
@@ -70,6 +69,7 @@ pub fn select(
     chart: &Path,
     registry_auth_file: Option<&Path>,
     oci_ca_paths: &[PathBuf],
+    pod_registry: Option<&PodRegistry>,
 ) -> anyhow::Result<SelectedChart> {
     let reference = chart.to_str().context("chart reference must be UTF-8")?;
     let download = if let Some(oci_reference) = reference.strip_prefix("oci://") {
@@ -78,14 +78,9 @@ pub fn select(
             .context("chart requires an immutable digest")?;
         digest.parse::<wamn_digest::Digest>()?;
         let directory = tempfile::tempdir()?;
-        let (authority, _) = oci_reference.split_once('/').context("chart repository")?;
-        let loopback = wamn_registry::registry_is_loopback(authority);
-        let pull_reference = if loopback && std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
-            pod_registry_reference(reference)
-        } else {
-            Cow::Borrowed(reference)
-        };
-        let plain_http = loopback || authority == POD_REGISTRY;
+        oci_reference.split_once('/').context("chart repository")?;
+        let pull_reference = pod_registry_reference(reference, pod_registry);
+        let plain_http = registry_uses_http(&pull_reference, pod_registry);
         let mut ca_file = None;
         if !plain_http && !oci_ca_paths.is_empty() {
             // Helm accepts one file. Copy each configured PEM bundle into it.
@@ -309,7 +304,7 @@ mod tests {
     #[test]
     fn selection_accepts_independent_registries_and_tags() {
         let chart = prepared_chart();
-        let selected = select(&chart.path().join("platform/.."), None, &[]).unwrap();
+        let selected = select(&chart.path().join("platform/.."), None, &[], None).unwrap();
         assert_eq!(selected.directory(), chart.path().canonicalize().unwrap());
         assert_eq!(
             selected.version,
@@ -334,7 +329,7 @@ mod tests {
     #[test]
     fn selection_requires_each_selected_core_image() {
         let chart = prepared_chart();
-        let mut values = select(chart.path(), None, &[]).unwrap().values;
+        let mut values = select(chart.path(), None, &[], None).unwrap().values;
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         for pointer in pointers {
@@ -342,7 +337,7 @@ mod tests {
             for missing in [Value::Null, json!("")] {
                 *values.pointer_mut(&pointer).unwrap() = missing;
                 write_values(&chart, &values);
-                assert!(select(chart.path(), None, &[]).is_err(), "{pointer}");
+                assert!(select(chart.path(), None, &[], None).is_err(), "{pointer}");
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }
@@ -351,14 +346,14 @@ mod tests {
     #[test]
     fn selection_validates_all_selected_images_recursively() {
         let chart = prepared_chart();
-        let mut values = select(chart.path(), None, &[]).unwrap().values;
+        let mut values = select(chart.path(), None, &[], None).unwrap().values;
         let digest = "a".repeat(64);
         values["platform"]["extra"] =
             json!({"nested": [{"image": format!("extra.example/optional@sha256:{digest}")}]});
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         write_values(&chart, &values);
-        assert!(select(chart.path(), None, &[]).is_ok());
+        assert!(select(chart.path(), None, &[], None).is_ok());
         for pointer in pointers {
             let original = values.pointer_mut(&pointer).unwrap().take();
             let image = original.as_str().unwrap();
@@ -371,7 +366,7 @@ mod tests {
             ] {
                 *values.pointer_mut(&pointer).unwrap() = invalid;
                 write_values(&chart, &values);
-                assert!(select(chart.path(), None, &[]).is_err(), "{pointer}");
+                assert!(select(chart.path(), None, &[], None).is_err(), "{pointer}");
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }

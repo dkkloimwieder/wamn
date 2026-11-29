@@ -40,7 +40,7 @@ impl Execution {
             .as_str()
             .context("project is absent")?
             .parse()?;
-        wamn_platform_install::env::validate_project_env(&self.org, &project, &env)?;
+        wamn_registry::name::validate_project_env(&self.org, &project, &env)?;
         let coordinate = wamn_registry::name::project_env_resource_name(&self.org, &project, &env);
         if operation.as_str().ends_with("operation_status") {
             let request: JobStatusRequest = serde_json::from_str(payload)?;
@@ -132,7 +132,7 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
         } => (task, Some((command, job_namespace, job_name))),
         Request::Plain(task) => (task, None),
     };
-    let files = wamn_platform_install::database_files::DatabaseFiles::in_cluster()?;
+    let files = wamn_env::database_files::DatabaseFiles::in_cluster()?;
     let database = config
         .apply_database
         .as_ref()

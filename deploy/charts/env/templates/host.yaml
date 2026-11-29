@@ -24,7 +24,8 @@
 {{- $volumes = append $volumes (dict "name" "kube-api-access" "projected" (dict "sources" $apiSources)) }}
 {{- $mounts = append $mounts (dict "name" "kube-api-access" "mountPath" "/var/run/secrets/kubernetes.io/serviceaccount" "readOnly" true) }}
 {{- if eq (dig "provider" "" (.Values.oauthEncryption | default dict)) "local" }}
-{{- $volumes = append $volumes (dict "name" "oauth-key" "secret" (dict "secretName" "wamn-oauth" "defaultMode" 384)) }}
+{{- $oauthSecret := required "Set oauthSecret to the OAuth wrapping-key Secret." .Values.oauthSecret }}
+{{- $volumes = append $volumes (dict "name" "oauth-key" "secret" (dict "secretName" $oauthSecret "defaultMode" 384)) }}
 {{- $mounts = append $mounts (dict "name" "oauth-key" "mountPath" "/etc/wamn/oauth" "readOnly" true) }}
 {{- end }}
 {{- $projects := dict }}

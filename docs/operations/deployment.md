@@ -58,7 +58,11 @@ cargo xtask kind-cluster-create
 
 The command reuses the `wamn-local` cluster and the registry at `localhost:5001` if they already exist.
 It uses the pinned node image when it creates a cluster. [Kind configuration](../../deploy/kind/kind-config.yaml)
-Copy the kind values file to `platform-kind.yaml` and add the printed `registryEndpoint` block. The kind values file sets the registry to `localhost:5001`. [Kind values](../../deploy/charts/platform/values-kind.yaml)
+Copy the kind values file to `platform-kind.yaml`.
+Add the printed `registryEndpoint` block.
+The kind values file sets the publishing address to `localhost:5001`.
+If you set `registryEndpoint`, pods use the chart's registry Service by default.
+Set `podRegistry` to override the address that pods use. [Kind values](../../deploy/charts/platform/values-kind.yaml)
 Prepare the artifacts as [building](building.md#platform-artifacts) describes.
 
 Select the `kind-wamn-local` Kubernetes context.

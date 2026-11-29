@@ -142,6 +142,7 @@ async fn execute(
                             &platform.chart,
                             Some(&platform.packages.registry_auth_file),
                             &platform.packages.oci_ca_paths,
+                            platform.pod_registry.as_ref(),
                         )?;
                         integration_base =
                             wamn_registry::integration_artifact_base(platform_origin);
@@ -279,6 +280,7 @@ pub async fn execute_task(
                 &platform.chart,
                 Some(&platform.packages.registry_auth_file),
                 &platform.packages.oci_ca_paths,
+                platform.pod_registry.as_ref(),
             )?;
             platform.chart = chart.directory().to_owned();
             let coordinate = wamn_registry::name::project_env_resource_name(
