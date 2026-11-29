@@ -331,7 +331,6 @@ The body carries the RFC 6901 pointer of the offending value in `data.pointer`:
 
 For an unexpected property, the pointer names that property.
 An unparseable payload carries the root pointer `""`.
-A platform cause, such as a missing or uncompiled schema, gives a body with no `data`.
 The [route validator](../../crates/engine/src/ingress.rs) and the [HTTP route adapter](../../apps/guests/ingress/src/lib.rs) own this response.
 
 An unknown hostname returns the native 404 response.

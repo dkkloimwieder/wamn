@@ -3,11 +3,11 @@
 
 pub(super) mod plan;
 
-use std::{collections::BTreeSet, path::Path};
+use std::collections::BTreeSet;
 
 use crate::app_chart::{binding::Binding, plan::ValuesInput};
 use anyhow::Context as _;
-use serde_yaml::{Mapping, Value};
+use serde_yaml::Value;
 use wamn_platform_install::release_chart::bundle::SelectedChart;
 
 use super::document::EnvDocument;
@@ -64,19 +64,6 @@ pub(super) fn workload_images<'a>(
         images.insert(component["image"].as_str().context("component image")?);
     }
     Ok(images)
-}
-
-/// Read the host placement body used to observe replica policy.
-/// Project credentials come only from the environment chart projection.
-pub fn host_group(path: Option<&Path>) -> anyhow::Result<Mapping> {
-    let group = match path {
-        None => Mapping::new(),
-        Some(path) => serde_yaml::from_str(
-            &std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
-        )
-        .with_context(|| format!("{} is not a YAML mapping", path.display()))?,
-    };
-    Ok(group)
 }
 
 #[cfg(test)]

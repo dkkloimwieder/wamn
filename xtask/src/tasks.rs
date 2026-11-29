@@ -69,54 +69,21 @@ pub async fn lint(root: &Path, mode: Mode) -> anyhow::Result<()> {
         if let Err(error) = step(&mut format, mode).await {
             failures.push(format!("{manifest}: {error:#}"));
         }
-        let variants: &[(&[&str], Option<&str>)] = match manifest {
-            "Cargo.toml" => &[(&["--workspace", "--all-targets"], None)],
+        let variants: &[&[&str]] = match manifest {
+            "Cargo.toml" => &[&["--workspace", "--all-targets"]],
             "apps/Cargo.toml" => &[
-                (
-                    &[
-                        "--workspace",
-                        "--exclude",
-                        "connection-http-standard",
-                        "--all-targets",
-                    ],
-                    None,
-                ),
-                (
-                    &["--package", "connection-http-standard"],
-                    Some("-C panic=abort"),
-                ),
-                (
-                    &[
-                        "--package",
-                        "connection-http-standard",
-                        "--target",
-                        "wasm32-wasip2",
-                    ],
-                    None,
-                ),
-                (
-                    &[
-                        "--workspace",
-                        "--exclude",
-                        "connection-http-standard",
-                        "--target",
-                        "wasm32-wasip2",
-                    ],
-                    None,
-                ),
+                &["--workspace", "--all-targets"],
+                &["--workspace", "--target", "wasm32-wasip2"],
             ],
             _ => unreachable!("known Cargo workspace"),
         };
-        for (args, flags) in variants {
+        for args in variants {
             let mut command = Command::new("cargo");
             command
                 .current_dir(root)
                 .args(["clippy", "--manifest-path", manifest, "--locked"])
                 .args(*args)
                 .args(["--", "-D", "warnings"]);
-            if let Some(flags) = flags {
-                command.env("RUSTFLAGS", flags);
-            }
             if let Err(error) = step(&mut command, mode).await {
                 failures.push(format!("{manifest}: {error:#}"));
             }

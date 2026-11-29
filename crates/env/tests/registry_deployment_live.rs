@@ -320,9 +320,8 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     deployment::record(&mut tx, &registration).await?;
     assert!(configuration::write(&mut tx, &document.configuration()).await?);
     sqlx::raw_sql(
-        "INSERT INTO registry.event_reader
-           (org, project, env, publication, slot, stream, replication_secret_name)
-         VALUES ('acme', 'inventory', 'dev', 'capture', 'capture', 'stream', 'secret');
+        "INSERT INTO registry.event_reader (org, project, env)
+         VALUES ('acme', 'inventory', 'dev');
          INSERT INTO registry.capture_gap (org, project, env, slot, start_at, reason, end_lsn)
          VALUES ('acme', 'inventory', 'dev', 'capture', now(), 'lost', '0/1');",
     )

@@ -28,15 +28,6 @@ pub async fn observe_system(client: &mut sqlx::PgConnection) -> anyhow::Result<S
     )
     .await
 }
-pub async fn observe_project(client: &mut sqlx::PgConnection) -> anyhow::Result<SchemaReport> {
-    observe(
-        client,
-        MigrationDatabase::Project,
-        &embedded_sources(MigrationDatabase::Project),
-    )
-    .await
-}
-
 /// Apply or inspect substrate SQL under the caller's environment lock.
 pub(crate) async fn project_schema(
     lock: &LifecycleLock,

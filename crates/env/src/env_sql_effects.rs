@@ -17,7 +17,7 @@ use wamn_app::app_config::AppConfig;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_package::{PackageName, canonical_name::CanonicalName, package_schema::AppliedPackage};
+use wamn_package::{PackageName, package_schema::AppliedPackage};
 use wamn_postgres::connect;
 use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction as provision_project_env;
@@ -31,11 +31,10 @@ use wamn_workflow_graph::WorkflowGraph;
 use crate::{
     configuration::SequenceDefault,
     env::{
-        analyse::{Installed, ProjectState},
         capture_gap::ClosedCaptureGap,
         database::{
-            CaptureRegistration, CaptureStatus, ConnectionBinding, DatabaseConnection,
-            IntegrationBinding, LifecycleLock, MISSING_CAPTURE_REASON, PendingCaptureGap,
+            CaptureStatus, ConnectionBinding, DatabaseConnection, IntegrationBinding,
+            LifecycleLock, MISSING_CAPTURE_REASON, PendingCaptureGap,
         },
         document::EnvDocument,
         drain::UnfinishedRun,
@@ -79,38 +78,6 @@ async fn read_row(system: &mut Client, triple: &Triple) -> anyhow::Result<Option
             })
             .transpose()?,
     )
-}
-
-/// Read installed SQL as the project database owner; deploy facts live in Helm values.
-/// Only an absent database returns `None`; unreadable state returns its cause.
-pub(crate) async fn read_project(url: &str) -> anyhow::Result<Option<ProjectState>> {
-    let mut client = match connect_project(url).await {
-        Ok(client) => client,
-        Err(error)
-            if error
-                .downcast_ref::<sqlx::Error>()
-                .and_then(|error| error.as_database_error())
-                .and_then(sqlx::error::DatabaseError::code)
-                .as_deref()
-                == Some("3D000") =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.context("project database state is unknown")),
-    };
-    let mut transaction = client.begin().await.context("begin the project read")?;
-    let installed = crate::package_catalog::installed_package_artifacts(&mut transaction)
-        .await
-        .context("read the installed packages")?
-        .into_iter()
-        .map(|(id, artifact_digest)| (id, Installed { artifact_digest }))
-        .collect();
-    let schema_report = Some(crate::platform_migrations::observe_project(&mut transaction).await?);
-    transaction.commit().await.context("end the project read")?;
-    Ok(Some(ProjectState {
-        installed,
-        schema_report,
-    }))
 }
 
 async fn app_names(system: &PgLifecycleLock, triple: &Triple) -> anyhow::Result<BTreeSet<AppName>> {
@@ -691,9 +658,6 @@ async fn save_deployment(
     system: &PgLifecycleLock,
     triple: &Triple,
     configuration: &EnvConfiguration,
-    publication: &str,
-    schemas: &[CanonicalName],
-    capture: &ConnectionConfig,
 ) -> anyhow::Result<()> {
     let mut connection = system.client().await;
     let mut tx = provision_project_env::provisioning_transaction(&mut connection).await?;
@@ -701,24 +665,10 @@ async fn save_deployment(
         crate::registry::configuration::write(&mut tx, configuration).await?,
         "provision the environment before applying configuration"
     );
-    // With deployed schemas, the failover capture position uses the publication name.
-    let capture_name = publication;
-    let stream = wamn_event::stream_name(&triple.org, &triple.project, &triple.env);
     sqlx::query(sqlx::AssertSqlSafe(upsert_event_reader_sql()))
         .bind(triple.org.as_str())
         .bind(triple.project.as_str())
         .bind(triple.env.as_str())
-        .bind(publication)
-        .bind(
-            schemas
-                .iter()
-                .map(wamn_package::canonical_name::CanonicalName::as_str)
-                .collect::<Vec<_>>(),
-        )
-        .bind(capture_name)
-        .bind(stream)
-        .bind(&capture.credentials.name)
-        .bind(&capture.credentials.namespace)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("register the CDC reader for {triple}"))?;
@@ -837,28 +787,15 @@ async fn capture_gap_open(
 async fn capture_registration(
     system: &PgLifecycleLock,
     triple: &Triple,
-) -> anyhow::Result<CaptureRegistration> {
-    let env = &triple.env;
-    let registration = sqlx::query(sqlx::AssertSqlSafe(
-        (select_event_reader_origin_sql()).to_string(),
-    ))
-    .bind(triple.org.as_str())
-    .bind(triple.project.as_str())
-    .bind(env.as_str())
-    .fetch_optional(&mut *system.client().await)
-    .await
-    .context("read the registry.event_reader row")?;
-    let Some(registration) = registration else {
-        bail!("{triple} has no CDC reader registration");
-    };
-    let registered_name: String = registration.get(0);
-    let stream: String = registration.get(1);
-    let registered_at: DateTime<Utc> = registration.get(2);
-    Ok(CaptureRegistration {
-        name: registered_name,
-        stream,
-        created_at: registered_at,
-    })
+) -> anyhow::Result<DateTime<Utc>> {
+    sqlx::query_scalar(select_event_reader_origin_sql())
+        .bind(triple.org.as_str())
+        .bind(triple.project.as_str())
+        .bind(triple.env.as_str())
+        .fetch_optional(&mut *system.client().await)
+        .await
+        .context("read the registry.event_reader row")?
+        .with_context(|| format!("{triple} has no CDC reader registration"))
 }
 
 pub(crate) async fn inspect_capture(
@@ -1043,7 +980,7 @@ async fn connection_binding(
     project: &PgLifecycleLock,
     name: &str,
 ) -> anyhow::Result<Option<ConnectionBinding>> {
-    let connection=sqlx::query("SELECT c.id::text,c.integration_type,g.parameters,c.active_generation,c.target_id::text,c.authority FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.name=$1 AND c.active")
+    let connection=sqlx::query("SELECT c.id::text,c.integration_type,g.parameters,c.target_id::text,c.authority FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.name=$1 AND c.active")
             .bind(name).fetch_optional(&mut *project.client().await).await?;
     connection
         .map(|row| {
@@ -1051,9 +988,8 @@ async fn connection_binding(
                 id: row.try_get(0)?,
                 integration_type: row.try_get(1)?,
                 parameters: row.try_get(2)?,
-                generation: row.try_get(3)?,
-                target: row.try_get(4)?,
-                authority: row.try_get(5)?,
+                target: row.try_get(3)?,
+                authority: row.try_get(4)?,
             })
         })
         .transpose()
@@ -1066,19 +1002,35 @@ async fn integration_binding(
     version: i32,
     connection: &ConnectionBinding,
 ) -> anyhow::Result<Option<IntegrationBinding>> {
-    let row=sqlx::query("SELECT $1::text AS id,t.code,t.runtime_type,$3::jsonb AS parameters,v.parameter_schema,v.digest,v.operations,$6::bigint AS generation,t.exclusive,v.exports,v.write_interfaces,destination.type FROM registry.integration_type t JOIN registry.target destination ON destination.id=$4::text::uuid AND destination.name=$5 AND destination.active JOIN registry.env e ON e.org=$7 AND e.env=$8 LEFT JOIN registry.integration_type_version v ON v.integration_type=t.code AND v.version=$9 WHERE t.code=$2")
-            .bind(&connection.id).bind(&connection.integration_type).bind(&connection.parameters).bind(&connection.target).bind(target).bind(connection.generation).bind(triple.org.as_str()).bind(triple.env.as_str()).bind(version)
-            .fetch_optional(&mut *system.client().await).await?;
+    let row = sqlx::query(
+        "SELECT t.code,t.runtime_type,v.parameter_schema,v.digest,t.exclusive,
+                v.exports,v.write_interfaces,destination.type
+         FROM registry.integration_type t
+         JOIN registry.target destination
+           ON destination.id=$2::text::uuid AND destination.name=$3 AND destination.active
+         JOIN registry.env e ON e.org=$4 AND e.env=$5
+         LEFT JOIN registry.integration_type_version v
+           ON v.integration_type=t.code AND v.version=$6
+         WHERE t.code=$1",
+    )
+    .bind(&connection.integration_type)
+    .bind(&connection.target)
+    .bind(target)
+    .bind(triple.org.as_str())
+    .bind(triple.env.as_str())
+    .bind(version)
+    .fetch_optional(&mut *system.client().await)
+    .await?;
     row.map(|row| {
         Ok(IntegrationBinding {
-            integration_type: row.try_get(1)?,
-            runtime: row.try_get(2)?,
-            schema: row.try_get(4)?,
-            digest: row.try_get(5)?,
-            exclusive: row.try_get(8)?,
-            exports: row.try_get(9)?,
-            write_interfaces: row.try_get(10)?,
-            placement: row.try_get(11)?,
+            integration_type: row.try_get(0)?,
+            runtime: row.try_get(1)?,
+            schema: row.try_get(2)?,
+            digest: row.try_get(3)?,
+            exclusive: row.try_get(4)?,
+            exports: row.try_get(5)?,
+            write_interfaces: row.try_get(6)?,
+            placement: row.try_get(7)?,
         })
     })
     .transpose()
@@ -1237,30 +1189,8 @@ impl PostgresSession {
         &self,
         triple: &Triple,
         configuration: &EnvConfiguration,
-        publication: &str,
-        schemas: &[CanonicalName],
-        capture: &ConnectionConfig,
     ) -> anyhow::Result<()> {
-        save_deployment(
-            &self.0,
-            triple,
-            configuration,
-            publication,
-            schemas,
-            capture,
-        )
-        .await
-    }
-
-    pub(crate) async fn env_row(&self, triple: &Triple) -> anyhow::Result<Option<EnvRow>> {
-        let mut connection = self.0.client().await;
-        let mut transaction =
-            provision_project_env::provisioning_transaction(&mut connection).await?;
-        let row = read_row(&mut transaction, triple)
-            .await?
-            .context("the environment row is missing after step 4")?;
-        transaction.commit().await?;
-        Ok(Some(row))
+        save_deployment(&self.0, triple, configuration).await
     }
 
     pub(crate) async fn app_names(&self, triple: &Triple) -> anyhow::Result<BTreeSet<AppName>> {
@@ -1387,7 +1317,7 @@ impl PostgresSession {
     pub(crate) async fn capture_registration(
         &self,
         triple: &Triple,
-    ) -> anyhow::Result<CaptureRegistration> {
+    ) -> anyhow::Result<DateTime<Utc>> {
         capture_registration(&self.0, triple).await
     }
 
