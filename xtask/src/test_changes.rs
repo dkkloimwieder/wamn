@@ -84,14 +84,10 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
                 continue;
             };
             let test = format!("cargo test --manifest-path {manifest} -p {}", package.name);
-            if cluster_only(package) {
-                println!("{manifest}\t{}\t{reason}\t{test}", package.name);
-            } else {
-                println!(
-                    "{manifest}\t{}\t{reason}\t{test}\t{test} -- --ignored",
-                    package.name
-                );
-            }
+            println!(
+                "{manifest}\t{}\t{reason}\t{test}\t{test} -- --ignored",
+                package.name
+            );
         }
     }
     Ok(())
@@ -214,20 +210,4 @@ fn package_root(package: &Package) -> &Path {
 fn reason(prefix: &str, root: &Path, path: &Path) -> String {
     let path = path.strip_prefix(root).unwrap_or(path);
     format!("{prefix} {path:?}")
-}
-
-fn cluster_only(package: &Package) -> bool {
-    // The Kubernetes test targets use the existing `_kind.rs` file suffix.
-    let mut tests = package
-        .targets
-        .iter()
-        .filter(|target| target.test)
-        .peekable();
-    tests.peek().is_some()
-        && tests.all(|target| {
-            target
-                .src_path
-                .file_name()
-                .is_some_and(|file| file.ends_with("_kind.rs"))
-        })
 }

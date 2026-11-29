@@ -5,8 +5,9 @@
 # stamps their digests into the release chart's defaults (R15).
 # Later invocations reuse shared BuildKit registry and Git caches with locks
 # that prevent concurrent writes, and one locked native target cache per checkout.
-# One build-native stage compiles all native packages in one invocation. The
-# host executable links no provisioning or replication credential code.
+# The build-native stage compiles the binaries for host, control, ctl, and
+# identity in one Cargo invocation.
+# The host executable links no provisioning or replication credential code.
 FROM rust:1.100-trixie AS toolchain
 # libprotobuf-dev carries the well-known types (google/protobuf/*.proto)
 # that protobuf-compiler alone does not ship on Debian.
@@ -54,11 +55,10 @@ RUN --mount=type=cache,id=wamn-root-cargo-registry,target=/usr/local/cargo/regis
     --mount=type=cache,id=wamn-root-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=wamn-root-target-native-${WAMN_CHECKOUT_KEY},target=/build/target,sharing=locked \
     test -n "$WAMN_CHECKOUT_KEY" \
- && cargo build --locked --release -p wamn-host -p wamn-control -p wamn-oci -p wamn-cli -p wamn-cdc-reader -p wamn-identity-service \
+ && cargo build --locked --release -p wamn-host -p wamn-control -p wamn-oci -p wamn-cdc-reader -p wamn-identity-service \
  && install -D -m 0755 target/release/wamn-host /native-output/wamn-host \
  && install -D -m 0755 target/release/wamn-control /native-output/wamn-control \
  && install -D -m 0755 target/release/docker-credential-wamn /native-output/docker-credential-wamn \
- && install -D -m 0755 target/release/wamn /native-output/wamn \
  && install -D -m 0755 target/release/wamn-cdc-reader /native-output/wamn-cdc-reader \
  && install -D -m 0755 target/release/wamn-identity /native-output/wamn-identity
 
