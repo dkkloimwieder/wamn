@@ -12,11 +12,9 @@ use wamn_routes::HostRouteSet;
 use serde_json::{Value, json};
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{
-    DeliveryError, DeliveryOutcome, DeliveryReport, DeliveryRequest, Source,
-    resolve_authorized_host_route,
-};
+use wamn_app::native_routes::{DeliveryError, DeliveryOutcome, resolve_authorized_host_route};
 use wamn_authentication::authorization::Authorization;
+use wamn_package::canonical_name::CanonicalName;
 use wamn_plugin::OperationHost;
 
 use super::app_route::AppRoutes;
@@ -150,42 +148,21 @@ fn request_element(payload: &str, read: bool) -> Option<(Option<String>, Value)>
         .then_some((Some(request_id), value))
 }
 
-fn report(outcome: Result<DeliveryOutcome, DeliveryError>) -> DeliveryReport {
-    DeliveryReport {
-        outcome,
-        deadline_adjustments: Vec::new(),
-        etag: None,
-    }
-}
-
 impl HostRouteDelivery {
     async fn deliver(
         &self,
         workflow: &Workflow,
         workload: &str,
-        request: DeliveryRequest,
+        id: &CanonicalName,
+        payload: &str,
         caller: Option<AuthenticatedCaller>,
-    ) -> DeliveryReport {
-        let resolved = match &request.source {
-            Source::Attachment(id) => {
-                resolve_authorized_host_route(HostRouteSet::App, id, caller.as_ref())
-            }
-            Source::Registration(_) => None,
-        };
-        let Some(resolved) = resolved else {
-            return report(Err(DeliveryError::SourceNotFound));
-        };
-        let attachment = match resolved {
-            Ok(attachment) => attachment,
-            Err(error) => return report(Err(error)),
-        };
-        if request.delivery_id.is_empty() {
-            return report(Err(DeliveryError::InvalidRequest));
-        }
+    ) -> Result<DeliveryOutcome, DeliveryError> {
+        let attachment = resolve_authorized_host_route(HostRouteSet::App, id, caller.as_ref())
+            .ok_or(DeliveryError::SourceNotFound)??;
         let caller = caller.expect("a resolved host route has its caller");
         let read = attachment.route.type_.is_read();
-        let Some((request_id, input)) = request_element(&request.payload, read) else {
-            return report(Err(DeliveryError::InvalidPayload));
+        let Some((request_id, input)) = request_element(payload, read) else {
+            return Err(DeliveryError::InvalidPayload);
         };
         // The answer is the one outcome of the one request element, as a generated
         // route answers. A read carries no request id and echoes none.
@@ -195,9 +172,7 @@ impl HostRouteDelivery {
                 request_element.insert("request_id".to_owned(), json!(request_id));
             }
             request_element.insert(member.to_owned(), value);
-            report(Ok(
-                Value::Array(vec![Value::Object(request_element)]).to_string()
-            ))
+            Ok(Value::Array(vec![Value::Object(request_element)]).to_string())
         };
         match self
             .handle(
@@ -217,14 +192,14 @@ impl HostRouteDelivery {
                 error.insert("detail".to_owned(), detail);
                 outcome("error", Value::Object(error))
             }
-            Err(Refusal::Delivery(error)) => report(Err(error)),
+            Err(Refusal::Delivery(error)) => Err(error),
             Err(Refusal::Failed(error)) => {
                 tracing::warn!(
                     error = %error,
                     reference = attachment.reference,
                     "host route failed"
                 );
-                report(Err(DeliveryError::ExecutionFailed))
+                Err(DeliveryError::ExecutionFailed)
             }
         }
     }
@@ -332,31 +307,15 @@ impl HostRouteDelivery {
                 return answer(400, json!({"error":{"code":"invalid-input"}}));
             }
         }
-        let report = self
-            .deliver(
-                workflow,
-                workload,
-                DeliveryRequest {
-                    source: Source::Attachment(id.to_owned()),
-                    caller: None,
-                    delivery_id: uuid::Uuid::new_v4().to_string(),
-                    payload: payload.to_string(),
-                    trace: None,
-                    parent_causation: None,
-                    if_none_match: None,
-                },
-                caller,
-            )
-            .await;
-        match report.outcome {
+        match self
+            .deliver(workflow, workload, id, &payload.to_string(), caller)
+            .await
+        {
             Ok(body) => match serde_json::from_str(&body) {
                 Ok(body) => answer(200, body),
                 Err(_) => answer(503, json!({"error":{"code":"execution-failed"}})),
             },
-            Err(
-                DeliveryError::PermissionDenied(denial)
-                | DeliveryError::FreshCredentialRequired(denial),
-            ) => answer(
+            Err(DeliveryError::PermissionDenied(denial)) => answer(
                 403,
                 json!({"error":{"code":"permission-denied", "operation": denial.operation}}),
             ),

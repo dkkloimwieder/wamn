@@ -86,7 +86,6 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
         connection_id: "meter-connection".into(),
         authority: Some("meter.example:502".into()),
         integration_type: "modbus".parse()?,
-        exclusive: true,
         mode: wamn_package::manifest::ConnectionMode::Read,
         digest: Some(integration_image),
         resolved: None,

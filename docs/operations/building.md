@@ -404,7 +404,7 @@ Keep large build targets off temporary memory filesystems.
 ## Host image cache
 
 The `host` image takes its binaries from the `build-native` stage.
-That stage compiles every native package except `wamn-edge`, so the first image build of a platform build carries that compile time.
+The first image that uses this stage waits for the binaries for `host`, `control`, `ctl`, and `identity`.
 `build-native` and `build-edge-web` mount the target cache `wamn-root-target-native-<checkout key>`.
 They share the Cargo registry and Git caches with every checkout.
 The cache mounts are not in the image. The stage copies each binary out of the target cache to `/native-output`, and the image copies it from there.

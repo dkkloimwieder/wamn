@@ -5,12 +5,9 @@
 !/apps/
 /apps/*
 /apps/*/*
-!/apps/*/web/
 !/apps/platform_ui/
 !/apps/platform_ui/**
 /web/wfe/
 **/*.md
 **/dist/
 **/__screenshots__/
-# An owner's local files, never committed.
-/web/demo/

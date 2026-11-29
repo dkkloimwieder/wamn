@@ -18,6 +18,10 @@ use wamn_event::reader::{
 };
 use wamn_event::{Image, Op, UnavailableColumn};
 
+const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
+const FEEDBACK_INTERVAL: Duration = Duration::from_secs(5);
+
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
     connection: String,
@@ -71,20 +75,12 @@ impl ReplicationSource {
     }
 
     /// Monitor WAL retention on a separate query connection until cancelled.
-    pub fn start_monitor(
-        self: &Arc<Self>,
-        interval: Duration,
-        warn_minimum: i64,
-        token: CancellationToken,
-    ) {
+    pub fn start_monitor(self: &Arc<Self>, token: CancellationToken) {
         self.note_progress();
-        if interval.is_zero() {
-            return;
-        }
         let source = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                if let Err(error) = poll_retention(&source, warn_minimum).await {
+                if let Err(error) = poll_retention(&source).await {
                     tracing::warn!(
                         target: "wamn::event_reader",
                         { "slot" = %source.name, error = %error },
@@ -93,7 +89,7 @@ impl ReplicationSource {
                 }
                 tokio::select! {
                     () = token.cancelled() => return,
-                    () = tokio::time::sleep(interval) => {}
+                    () = tokio::time::sleep(RETENTION_POLL_INTERVAL) => {}
                 }
             }
         });
@@ -107,12 +103,9 @@ impl ReplicationSource {
     /// Open a session on the existing publication and replication position.
     pub async fn open(
         &self,
-        feedback_interval: Duration,
         token: CancellationToken,
     ) -> Result<ReplicationSession<'_>, SessionFailure> {
-        open_session(self, feedback_interval, token)
-            .await
-            .map_err(session_failure)
+        open_session(self, token).await.map_err(session_failure)
     }
 }
 
@@ -561,7 +554,6 @@ async fn wait_for_replication(
 
 async fn open_session(
     source: &ReplicationSource,
-    feedback_interval: Duration,
     token: CancellationToken,
 ) -> Result<ReplicationSession<'_>, ReplicationError> {
     let url =
@@ -573,7 +565,7 @@ async fn open_session(
         // Off: whole transactions, post-commit, in commit order — nothing
         // uncommitted is ever published (giant txns spill server-side).
         StreamingMode::Off,
-        feedback_interval,
+        FEEDBACK_INTERVAL,
         Duration::from_secs(30),
         Duration::from_secs(30),
         RetryConfig::default(),
@@ -620,14 +612,10 @@ enum RetentionHealth {
 /// status is treated conservatively as `HeadroomLow` (surfaced, never silently
 /// healthy). `safe_wal_size` is NULL once the status is not `reserved`, so the
 /// minimum test only applies on the `reserved` branch.
-fn classify_retention(
-    wal_status: &str,
-    safe_wal_size: Option<i64>,
-    warn_minimum_bytes: i64,
-) -> RetentionHealth {
+fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> RetentionHealth {
     match wal_status {
         "reserved" => match safe_wal_size {
-            Some(n) if n < warn_minimum_bytes => RetentionHealth::HeadroomLow,
+            Some(n) if n < RETENTION_WARNING_MINIMUM_BYTES => RetentionHealth::HeadroomLow,
             _ => RetentionHealth::Healthy,
         },
         "extended" => RetentionHealth::Extended,
@@ -645,7 +633,7 @@ fn confirmed_lsn_age_seconds(last_lsn_advance_ms: &AtomicI64) -> i64 {
 }
 
 /// Poll WAL retention over a query connection and emit its health and progress.
-async fn poll_retention(source: &ReplicationSource, warn_minimum: i64) -> anyhow::Result<()> {
+async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(source.connection.as_str())
         .await
         .context("slot-monitor connect")?;
@@ -674,7 +662,7 @@ async fn poll_retention(source: &ReplicationSource, warn_minimum: i64) -> anyhow
     let safe_wal_size: Option<i64> = row.get(1);
     let lag_bytes: Option<i64> = row.get(2);
     let status = wal_status.as_deref().unwrap_or("unknown");
-    match classify_retention(status, safe_wal_size, warn_minimum) {
+    match classify_retention(status, safe_wal_size) {
         RetentionHealth::Healthy => tracing::info!(
             target: "wamn::event_reader", event = "cdc_slot_health", "slot" = source.name.as_str(), wal_status = status,
             slot_safe_wal_bytes = ?safe_wal_size, slot_wal_lag_bytes = ?lag_bytes,
