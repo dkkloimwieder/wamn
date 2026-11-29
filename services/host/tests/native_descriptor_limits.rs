@@ -5,7 +5,7 @@ use tokio::process::Command;
 
 async fn startup_limits(soft: u64, hard: u64) {
     use wamn_test_infrastructure::process_input;
-    let files = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+    let files = tempfile::tempdir().unwrap();
     let input = files.path().join("settings.json");
     process_input::create(&input).unwrap();
     let mut child = Command::new("python3")

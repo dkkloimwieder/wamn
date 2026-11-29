@@ -3,7 +3,6 @@
 use crate::process;
 use anyhow::{Context as _, ensure};
 use clap::{Args, ValueEnum};
-use serde_json::{Value, json};
 use std::path::Path;
 use tokio::process::Command;
 
@@ -89,9 +88,6 @@ pub async fn lint(root: &Path, mode: Mode) -> anyhow::Result<()> {
             }
         }
     }
-    if matches!(mode, Mode::Run) {
-        failures.extend(crate::repo_policy::diagnostics(root));
-    }
     let mut deny = Command::new("cargo");
     deny.current_dir(root).args(["deny", "check", "bans"]);
     if let Err(error) = step(&mut deny, mode).await {
@@ -101,8 +97,12 @@ pub async fn lint(root: &Path, mode: Mode) -> anyhow::Result<()> {
         if let Err(error) = crate::machete::run(root).await {
             failures.push(format!("{error:#}"));
         }
+        if let Err(error) = crate::env_schema(root, true) {
+            failures.push(format!("{error:#}"));
+        }
     } else {
         println!("cargo xtask machete");
+        println!("cargo xtask env-schema --check");
     }
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
@@ -306,56 +306,6 @@ pub async fn upstream(root: &Path, args: &UpstreamArgs) -> anyhow::Result<()> {
     }
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
-}
-
-pub fn collector(root: &Path, output: &Path) -> anyhow::Result<()> {
-    let directory = output.join("local-artifacts/otel");
-    std::fs::create_dir_all(&directory)?;
-    let chart = root.join("deploy/charts/platform");
-    let values: Value = serde_yaml::from_slice(&std::fs::read(chart.join("values-gcp.yaml"))?)?;
-    let entry = wamn_kubernetes::platform_env::entry(&chart, "platform", "wamn", values)?;
-    let documents = wamn_kubernetes::helm::template(&entry)?;
-    let config = documents
-        .iter()
-        .find_map(|doc| doc.pointer("/data/relay").and_then(Value::as_str))
-        .context("collector configuration")?;
-    let mut config: Value = serde_yaml::from_str(config)?;
-    config["exporters"] = json!({"file/traces":{"path":"/var/lib/otelcol/traces.jsonl","format":"json"},"file/logs":{"path":"/var/lib/otelcol/logs.jsonl","format":"json"},"nop":{}});
-    for signal in ["traces", "logs"] {
-        config["service"]["pipelines"][signal]["exporters"] = json!([format!("file/{signal}")]);
-    }
-    std::fs::write(
-        directory.join("config.yaml"),
-        serde_yaml::to_string(&config)?,
-    )?;
-    let image = documents
-        .iter()
-        .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == "otel-collector")
-        .and_then(|doc| doc.pointer("/spec/template/spec/containers/0/image"))
-        .and_then(Value::as_str)
-        .context("collector image")?;
-    let user = process_user()?;
-    let compose = json!({"services":{"receiving-dev-collector":{"image":image,"pull_policy":"never","user":user,"command":["--config=/var/lib/otelcol/config.yaml"],"environment":{"CLUSTER":"wamn-local"},"volumes":[{"type":"bind","source":directory.canonicalize()?,"target":"/var/lib/otelcol"}],"ports":["127.0.0.1:${WAMN_RECEIVING_DEV_OTLP_PORT:-4319}:4317"]}}});
-    std::fs::write(
-        directory.join("compose.json"),
-        serde_json::to_vec_pretty(&compose)?,
-    )?;
-    println!("{image}");
-    Ok(())
-}
-
-fn process_user() -> anyhow::Result<String> {
-    let user = std::process::Command::new("id").arg("-u").output()?;
-    let group = std::process::Command::new("id").arg("-g").output()?;
-    ensure!(
-        user.status.success() && group.status.success(),
-        "read process user"
-    );
-    Ok(format!(
-        "{}:{}",
-        String::from_utf8(user.stdout)?.trim(),
-        String::from_utf8(group.stdout)?.trim()
-    ))
 }
 
 pub async fn delete_cluster(root: &Path, cluster: &str) -> anyhow::Result<()> {

@@ -18,9 +18,6 @@ contract-diff *args:
 wasmcloud-release-tests *args:
     cargo xtask wasmcloud-release-tests "$@"
 
-dev-collector root:
-    cargo xtask dev-collector "$@"
-
 kind-cluster-delete cluster:
     cargo xtask kind-cluster-delete "$@"
 

@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use wamn_component_policy::AdmittedComponent;
 
 use crate::native_operation::native_workload::{NativeApp, NativeWorkloadSpec, load_native_app};
 use wamn_engine::operation::next_scope;
@@ -19,7 +18,7 @@ use crate::release::EdgeRelease;
 /// The one native application of the edge release.
 #[derive(Debug)]
 pub struct EdgeApp {
-    app: Arc<NativeApp>,
+    pub(crate) native: Arc<NativeApp>,
 }
 
 impl EdgeApp {
@@ -53,20 +52,6 @@ impl EdgeApp {
             &Meters::new(MeterKind::Duration),
         )
         .await?;
-        Ok(Self { app })
-    }
-
-    /// The application loaded at start, when `components` is its closure.
-    pub(crate) fn released_app(
-        &self,
-        components: &[AdmittedComponent],
-    ) -> anyhow::Result<&Arc<NativeApp>> {
-        let loaded = &self.app.workload.facts_by_component_id;
-        let closure = components.len() == loaded.len()
-            && components
-                .iter()
-                .all(|fact| loaded.values().any(|loaded| loaded == fact));
-        anyhow::ensure!(closure, "native-release-component-closure-mismatch");
-        Ok(&self.app)
+        Ok(Self { native: app })
     }
 }

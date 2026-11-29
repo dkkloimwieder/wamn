@@ -1,6 +1,5 @@
 //! Repository tasks and platform publication.
 
-mod helm_size;
 mod journey_cluster;
 #[path = "../../tests/journeys/support/cluster.rs"]
 mod journey_support;
@@ -11,7 +10,6 @@ mod platform;
 mod preflight;
 mod prepare_tests;
 mod process;
-mod repo_policy;
 mod submodule_pins;
 mod tasks;
 mod test_changes;
@@ -59,8 +57,6 @@ enum Task {
     BuildComponent { manifest: PathBuf },
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,
-    /// Check each application's Helm release record against the 1 MiB limit.
-    HelmSize,
     /// Print guest compiler flags.
     GuestRustflags,
     /// Build, push, and stamp one platform chart.
@@ -74,7 +70,7 @@ enum Task {
         #[arg(long)]
         base: String,
     },
-    /// Run repository formatting, Clippy, and policy checks.
+    /// Run formatting, Clippy, dependency, and environment schema checks.
     RepoLint(tasks::RunArgs),
     /// Generate or check the authored environment JSON Schema.
     EnvSchema {
@@ -89,8 +85,6 @@ enum Task {
     ContractDiff(tasks::RunArgs),
     /// Run the upstream release acceptance tests.
     WasmcloudReleaseTests(tasks::UpstreamArgs),
-    /// Render the local collector from the deployment configuration.
-    DevCollector { root: PathBuf },
     /// Create or reuse the local kind cluster and its OCI registry.
     KindClusterCreate,
     /// Render the charts, then check their images, arguments, and a server dry run on kind.
@@ -153,7 +147,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             Ok(())
         }
         Task::PrepareTests => prepare_tests::run(&root).await,
-        Task::HelmSize => helm_size::run(&root).await,
         Task::GuestRustflags => {
             println!("{}", guest_rustflags(&root).await?);
             Ok(())
@@ -163,14 +156,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Task::RequireTestResult(args) => process::require(&std::env::current_dir()?, &args).await,
         Task::TestChanges { base } => test_changes::run(&root, &base),
         Task::RepoLint(args) => tasks::lint(&root, args.mode).await,
-        Task::EnvSchema { check } => repo_policy::env_schema(&root, check),
+        Task::EnvSchema { check } => env_schema(&root, check),
         Task::Machete => machete::run(&root).await,
         Task::CompilePackagesAlone { manifest } => {
             tasks::packages(&root, manifest.as_deref()).await
         }
         Task::ContractDiff(args) => tasks::contract(&root, args.mode).await,
         Task::WasmcloudReleaseTests(args) => tasks::upstream(&root, &args).await,
-        Task::DevCollector { root: output } => tasks::collector(&root, &output),
         Task::KindClusterCreate => kind::create_cluster(&root).await.map(drop),
         Task::Preflight(args) => preflight::run(&root, args).await,
         Task::JourneyCluster(args) => journey_cluster::run(&root, args).await,
@@ -181,6 +173,25 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         } => tasks::lane(&worktree, print_env).await,
         Task::Cranelift { arguments } => tasks::cranelift(&root, &arguments).await,
     }
+}
+
+fn env_schema(root: &Path, check: bool) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let path = root.join("crates/env/env.schema.json");
+    let generated = wamn_env::env::document::schema_json()?;
+    if check {
+        let committed = std::fs::read_to_string(&path)
+            .with_context(|| format!("read environment schema {}", path.display()))?;
+        anyhow::ensure!(
+            committed == generated,
+            "environment schema is stale. Run cargo xtask env-schema"
+        );
+    } else {
+        std::fs::write(&path, generated)
+            .with_context(|| format!("write environment schema {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn root() -> PathBuf {

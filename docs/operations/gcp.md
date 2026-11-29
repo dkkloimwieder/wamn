@@ -421,9 +421,9 @@ done
 ## 4. Platform deployment boundary
 
 GCP and kind use the same platform artifact set and prepared chart contract.
-`cargo xtask build-platform` builds and pins the shared images, including `ctl`, and the role components.
+`cargo xtask build-platform` builds and pins the shared images and the role components.
 The GCP values file names the web bucket. BuildKit runs on the calling machine.
-The prepared chart supplies the pinned `ctl` image for control operation Jobs in namespace `platform`.
+The prepared chart supplies the pinned control image for the system SQL Job in namespace `platform`.
 
 Use the target's configured registry for artifact production and publication.
 Loopback registries use HTTP.

@@ -303,7 +303,7 @@ impl Minio {
 
     pub async fn mc(&self, args: &[&str], input: &[u8]) -> anyhow::Result<String> {
         use std::os::unix::fs::PermissionsExt as _;
-        let work = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+        let work = tempfile::tempdir()?;
         let path = work.path().join("input");
         std::fs::write(&path, input)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;

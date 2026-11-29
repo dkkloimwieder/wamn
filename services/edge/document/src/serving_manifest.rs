@@ -1,27 +1,16 @@
-//! The immutable release-serving manifest mounted by every serving process.
+//! The serving manifest for one edge release.
 //!
-//! The manifest records package membership, component digests, routes,
-//! export permissions, and HTTP attachments.
-//! Each component is its package, its admitted descriptor (the bytes of the
-//! descriptor layer of its package artifact, docs/operations/building.md#reading-a-pushed-package
-//! ). The descriptor is the one
-//! owner of the component name, interface version and digest. An
-//! application's components compose at build into one component. A route
-//! calls one component export. Workflows belong to the environment.
-//! Producers source every release member from current
-//! catalog records; this model intentionally provides no legacy-plan
-//! conversion. Attachment authentication uses a closed modes list, without a
-//! scalar-mode fallback.
+//! The manifest records exact packages, component digests, routes, export
+//! permissions, and HTTP attachments. Each component carries its package
+//! and admitted descriptor. The descriptor owns the component name,
+//! interface version, and digest. A route calls one component export.
+//! Each attachment lists its authentication modes.
 //!
-//! The manifest names no project, environment, org, project, route host or
-//! integer id, so one release hashes identically in every environment
-//! (docs/architecture/overview.md#release-identity). A serving process takes
-//! its project and environment from its own configuration.
+//! The edge takes its project and environment from its configuration.
+//! The manifest digest stays the same across environments.
 //!
-//! The document identity is the SHA-256 of its RFC 8785 canonical JSON. Sets and
-//! maps make each collection's order deterministic, while
-//! [`ServingManifest::from_canonical_bytes`] rejects bytes whose order or JSON
-//! encoding differs from that canonical representation.
+//! The manifest digest is the SHA-256 of its RFC 8785 canonical JSON.
+//! Sets and maps give the collections a fixed order.
 
 use wamn_package::canonical_name::CanonicalName;
 
@@ -45,36 +34,24 @@ pub const SERVING_MANIFEST_FORMAT_VERSION: u32 = 13;
 pub const UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL: &str =
     "unsupported-serving-manifest-version";
 
-/// Name prefix of the immutable, digest-named ConfigMap carrying the manifest.
-pub const RELEASE_MANIFEST_CONFIGMAP_PREFIX: &str = "release-manifest-";
-
-/// The manifest ConfigMap's single key and mounted file name.
+/// File name of the canonical serving manifest in an edge bundle.
 pub const RELEASE_MANIFEST_FILE_NAME: &str = "manifest.json";
 
-/// Byte ceiling shared by the manifest publish and mount reader.
+/// Maximum size of a serving manifest in bytes.
 pub const MAX_SERVING_MANIFEST_BYTES: usize = 1024 * 1024;
 
-/// The name of the ConfigMap carrying the manifest with this digest.
-pub fn release_manifest_configmap_name(manifest_digest: &wamn_digest::Digest) -> String {
-    let hex = manifest_digest.hex();
-    format!("{RELEASE_MANIFEST_CONFIGMAP_PREFIX}{hex}")
-}
-
-/// The exact package dependency closure of one application release.
+/// The exact packages of one application release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ServingRelease {
     pub packages: BTreeSet<PackageCoordinate>,
 }
 
-/// One immutable component artifact in the release closure.
+/// One immutable component artifact in the release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ServingComponent {
     pub package_id: wamn_package::PackageName,
-    /// The application schema selected at publication. Absent releases use the host fallback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_schema: Option<String>,
     /// The admitted descriptor of this component, including its name,
     /// interface version and byte digest.
     pub descriptor: ComponentDescriptor,
@@ -88,14 +65,12 @@ impl Ord for ServingComponent {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (
             &self.package_id,
-            &self.runtime_schema,
             &self.descriptor.component,
             &self.descriptor.interface_version,
             &self.descriptor.component_digest,
         )
             .cmp(&(
                 &other.package_id,
-                &other.runtime_schema,
                 &other.descriptor.component,
                 &other.descriptor.interface_version,
                 &other.descriptor.component_digest,
@@ -127,7 +102,6 @@ impl ServingComponent {
     pub fn project(fact: &AdmittedComponent, connections: Vec<ComponentConnection>) -> Self {
         Self {
             package_id: fact.target.package_id.clone(),
-            runtime_schema: None,
             descriptor: ComponentDescriptor::new(fact.clone(), connections),
         }
     }
@@ -154,7 +128,7 @@ pub struct ServingRoute {
     pub revision: Option<String>,
     /// The input request element field that carries the idempotency key, such as
     /// `value.idempotency_key`, from the generated input contract. A route
-    /// without one keys its intents by the request element `request_id`.
+    /// without one keys its claims by the request element `request_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<String>,
 }
@@ -180,7 +154,6 @@ pub fn route_attachments(
                     package_id: attachment.package_id,
                     component: attachment.component,
                     operation: attachment.operation,
-                    definition_hash: attachment.definition_hash,
                     definition: attachment.definition,
                     auth_policy: attachment.auth_policy,
                     registered_operation: attachment.registered_operation,
@@ -190,28 +163,6 @@ pub fn route_attachments(
         .collect()
 }
 
-impl From<RouteAttachment> for ServingAttachment {
-    fn from(attachment: RouteAttachment) -> Self {
-        Self {
-            package_id: attachment.package_id,
-            component: attachment.component,
-            operation: attachment.operation,
-            definition_hash: attachment.definition_hash,
-            definition: attachment.definition,
-            auth_policy: attachment.auth_policy,
-            registered_operation: attachment.registered_operation,
-        }
-    }
-}
-
-impl From<AttachmentRef<'_>> for ServingAttachment {
-    fn from(attachment: AttachmentRef<'_>) -> Self {
-        match attachment {
-            AttachmentRef::Route(attachment) => attachment.clone().into(),
-        }
-    }
-}
-
 /// One release attachment that calls one component export through a route.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -219,7 +170,6 @@ pub struct RouteAttachment {
     pub package_id: wamn_package::PackageName,
     pub component: CanonicalName,
     pub operation: CanonicalName,
-    pub definition_hash: wamn_digest::Digest,
     pub definition: Value,
     pub auth_policy: Value,
     /// Exact operation authority selected by this attachment.
@@ -295,28 +245,6 @@ impl<'a> ServedAttachment<'a> {
     }
 }
 
-/// An application member whose exact bytes participate in the HTTP entry.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ServingEntryMember {
-    pub package_id: wamn_package::PackageName,
-    pub component: CanonicalName,
-    pub digest: wamn_digest::Digest,
-}
-
-/// The published HTTP component and the source identities that fix its bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ServingComposedEntry {
-    /// `entries@sha256:<manifest digest>`, relative to the component artifact
-    /// base that each host resolves members against, or a local absolute `file:`.
-    pub reference: String,
-    pub route_digest: wamn_digest::Digest,
-    /// The explicitly named application whose bytes compose the entry.
-    pub app: ServingEntryMember,
-    pub members: BTreeSet<ServingEntryMember>,
-}
-
 /// The complete release document for one application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -324,9 +252,6 @@ pub struct ServingManifest {
     pub format_version: u32,
     pub release: ServingRelease,
     pub components: BTreeSet<ServingComponent>,
-    /// Absent on roots that serve only host operations or have no HTTP entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub composed_entry: Option<ServingComposedEntry>,
     pub routes: BTreeSet<ServingRoute>,
     /// The attachments that call a route.
     pub attachments: BTreeMap<CanonicalName, RouteAttachment>,
@@ -426,7 +351,7 @@ impl ServingManifest {
             .or_else(|| self.host_attachment(id).map(ServedAttachment::Host))
     }
 
-    /// The RFC 8785 canonical bytes mounted by serving processes.
+    /// The RFC 8785 canonical bytes that the edge reads.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         wamn_digest::canonical_json_bytes(&self.as_value())
     }
@@ -449,13 +374,6 @@ impl ServingManifest {
             }
         })?;
         validate_format_version(&document)?;
-        if document
-            .get("composed-entry")
-            .and_then(Value::as_object)
-            .is_some_and(|entry| !entry.contains_key("app"))
-        {
-            return invalid("the composed entry is missing composed-entry.app");
-        }
         let manifest = serde_json::from_value::<Self>(document.clone()).map_err(|error| {
             CatalogIdentityError::InvalidDefinition {
                 message: format!("serving manifest JSON is invalid: {error}"),
@@ -475,11 +393,6 @@ impl ServingManifest {
     }
 
     fn validate(&self) -> Result<(), CatalogIdentityError> {
-        if self.format_version != SERVING_MANIFEST_FORMAT_VERSION {
-            return Err(CatalogIdentityError::UnsupportedServingManifestVersion {
-                requested: self.format_version.to_string(),
-            });
-        }
         if self.release.packages.is_empty() {
             return invalid("an effective release must contain at least one exact package pair");
         }
@@ -500,66 +413,19 @@ impl ServingManifest {
             }
         }
 
-        if let Some(entry) = &self.composed_entry {
-            wamn_oci_reference::validate_serving_entry_reference(&entry.reference).map_err(
-                |error| CatalogIdentityError::InvalidDefinition {
-                    message: error.reason().to_owned(),
-                },
-            )?;
-
-            if entry.members.is_empty() {
-                return invalid("a composed entry must name its application members");
-            }
-            if !entry.members.contains(&entry.app) {
-                return invalid("the named application is outside the composed entry members");
-            }
-            let mut identities = BTreeSet::new();
-            for member in &entry.members {
-                if !identities.insert((&member.package_id, &member.component)) {
-                    return invalid("a composed entry repeats a member identity");
-                }
-                if !self.components.iter().any(|component| {
-                    component.package_id == member.package_id
-                        && component.descriptor.component == member.component
-                        && component.descriptor.component_digest == member.digest
-                }) {
-                    return invalid("a composed entry member is outside the release");
-                }
-            }
-            if self
-                .routes
-                .iter()
-                .any(|route| !identities.contains(&(&route.package_id, &route.component)))
-            {
-                return invalid("a composed entry omits a routed application member");
-            }
-        }
-
-        let mut runtime_schemas = BTreeMap::new();
+        let mut component_names = BTreeSet::new();
         for component in &self.components {
-            if let Some(schema) = &component.runtime_schema
-                && (schema.is_empty()
-                    || schema.len() > 63
-                    || !schema.bytes().enumerate().all(|(i, byte)| {
-                        byte == b'_'
-                            || byte.is_ascii_alphabetic()
-                            || (i > 0 && byte.is_ascii_digit())
-                    }))
-            {
-                return invalid("runtime schema must be a bare PostgreSQL identifier");
-            }
-            if let Some(previous) =
-                runtime_schemas.insert(&component.package_id, &component.runtime_schema)
-                && previous != &component.runtime_schema
-            {
-                return invalid("components of one application must carry the same runtime schema");
+            let descriptor = &component.descriptor;
+            if !component_names.insert((&component.package_id, &descriptor.component)) {
+                return Err(CatalogIdentityError::DuplicateMember {
+                    field: "components",
+                    id: format!("{}::{}", component.package_id, descriptor.component),
+                });
             }
             if component.package_id.as_str() == wamn_package::PALETTE_PACKAGE_ID {
-                if component.runtime_schema.is_some()
-                    || component.descriptor.operations.values().any(|operation| {
-                        operation.registered_operation.is_some() || operation.host_transaction
-                    })
-                {
+                if component.descriptor.operations.values().any(|operation| {
+                    operation.registered_operation.is_some() || operation.host_transaction
+                }) {
                     return invalid(
                         "platform palette components cannot own application operations or SQL",
                     );
@@ -567,7 +433,6 @@ impl ServingManifest {
             } else {
                 validate_package_member(&package_versions, &component.package_id)?;
             }
-            let descriptor = &component.descriptor;
 
             if component.descriptor.operations.is_empty() && !component.descriptor.data_change {
                 return invalid("a serving component must export at least one operation");
@@ -728,9 +593,6 @@ fn validate_attachment(
             attachment_id: attachment_id.to_owned(),
         });
     }
-    if contains_retired_identity(definition) || contains_retired_identity(auth_policy) {
-        return invalid("attachment configuration carries retired flow or plan identity");
-    }
     validate_registered_operation(package_versions, package_id, registered_operation)
 }
 
@@ -765,26 +627,6 @@ fn validate_registered_operation(
         .expect("package membership was validated before operation identity");
     validate_canonical_operation_for_package(operation, package_id, package_version)
         .map_err(Into::into)
-}
-
-fn contains_retired_identity(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            matches!(
-                key.as_str(),
-                "flow-id"
-                    | "flow_id"
-                    | "plan-hash"
-                    | "plan_hash"
-                    | "calls"
-                    | "callable-contract"
-                    | "source-artifact"
-                    | "binding-base-artifact"
-            ) || contains_retired_identity(value)
-        }),
-        Value::Array(values) => values.iter().any(contains_retired_identity),
-        _ => false,
-    }
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, CatalogIdentityError> {
@@ -918,7 +760,6 @@ mod tests {
             format_version: SERVING_MANIFEST_FORMAT_VERSION,
             release,
             components,
-            composed_entry: None,
             routes,
             attachments: route_attachments(attachments),
             host_routes: BTreeSet::new(),
@@ -938,164 +779,6 @@ mod tests {
             ]),
         )
         .expect("fixture manifest is valid")
-    }
-
-    fn entry_for(manifest: &ServingManifest) -> ServingComposedEntry {
-        ServingComposedEntry {
-            reference: format!("entries@sha256:{}", "e".repeat(64)),
-            route_digest: (format!("sha256:{}", "f".repeat(64)))
-                .parse::<wamn_digest::Digest>()
-                .unwrap(),
-            app: ServingEntryMember {
-                package_id: "overlay".parse().unwrap(),
-                component: "transform".parse().unwrap(),
-                digest: COMPONENT_B.parse().unwrap(),
-            },
-            members: manifest
-                .components
-                .iter()
-                .map(|component| ServingEntryMember {
-                    package_id: component.package_id.clone(),
-                    component: component.descriptor.component.clone(),
-                    digest: component.descriptor.component_digest,
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn composed_entry_identity_is_canonical_and_changes_release_digest() {
-        let mut manifest = manifest();
-        let original = manifest.digest();
-        manifest.composed_entry = Some(entry_for(&manifest));
-        let bytes = manifest.canonical_bytes();
-        let (decoded, digest) = ServingManifest::from_canonical_bytes(&bytes).unwrap();
-        assert_eq!(decoded, manifest);
-        assert_ne!(digest, original);
-        manifest.composed_entry.as_mut().unwrap().reference =
-            format!("entries@sha256:{}", "b".repeat(64));
-        let reference_digest = manifest.digest();
-        assert_ne!(reference_digest, digest);
-        manifest.composed_entry.as_mut().unwrap().route_digest =
-            (format!("sha256:{}", "a".repeat(64)))
-                .parse::<wamn_digest::Digest>()
-                .unwrap();
-        assert_ne!(manifest.digest(), reference_digest);
-    }
-
-    #[test]
-    fn local_composed_entry_requires_an_absolute_file_reference() {
-        let mut manifest = manifest();
-        let mut entry = entry_for(&manifest);
-        entry.reference = "file:/var/tmp/application/entry.wasm".into();
-        manifest.composed_entry = Some(entry);
-        assert!(ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).is_ok());
-        manifest.composed_entry.as_mut().unwrap().reference = "file:entry.wasm".into();
-        assert!(ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).is_err());
-    }
-
-    #[test]
-    fn composed_entry_refuses_an_absolute_reference() {
-        let mut manifest = manifest();
-        let mut entry = entry_for(&manifest);
-        entry.reference = format!(
-            "172.28.0.6:5000/wamn/releases/entries@sha256:{}",
-            "e".repeat(64)
-        );
-        manifest.composed_entry = Some(entry);
-        assert!(ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).is_err());
-    }
-
-    #[test]
-    fn composed_entry_refuses_invalid_or_unreleased_members() {
-        let manifest = manifest();
-        let entry = entry_for(&manifest);
-        for change in [0, 2, 3, 4] {
-            let mut manifest = manifest.clone();
-            let mut entry = entry.clone();
-            match change {
-                0 => entry.reference = "registry.example/entry:latest".into(),
-                2 => entry.members.clear(),
-                3 => {
-                    let mut member = entry.members.pop_first().unwrap();
-                    member.digest = (format!("sha256:{}", "0".repeat(64)))
-                        .parse::<wamn_digest::Digest>()
-                        .unwrap();
-                    entry.members.insert(member);
-                }
-                _ => {
-                    let mut member = entry.members.first().unwrap().clone();
-                    member.component = "outside-release".parse().unwrap();
-                    entry.members.insert(member);
-                }
-            }
-            manifest.composed_entry = Some(entry);
-            assert!(ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).is_err());
-        }
-    }
-
-    #[test]
-    fn composed_entry_requires_a_named_app_in_its_members() {
-        let mut manifest = manifest();
-        manifest.composed_entry = Some(entry_for(&manifest));
-        manifest.composed_entry.as_mut().unwrap().app.digest = COMPONENT_A.parse().unwrap();
-        assert!(matches!(
-            ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()),
-            Err(CatalogIdentityError::InvalidDefinition { .. })
-        ));
-    }
-
-    #[test]
-    fn a_composed_entry_requires_an_app_field() {
-        let mut manifest = manifest();
-        manifest.composed_entry = Some(entry_for(&manifest));
-        ServingManifest::from_canonical_bytes(&manifest.canonical_bytes())
-            .expect("the manifest with a named application is admitted");
-        let mut document = serde_json::to_value(&manifest).unwrap();
-        document["composed-entry"]
-            .as_object_mut()
-            .unwrap()
-            .remove("app");
-        let error =
-            ServingManifest::from_canonical_bytes(&wamn_digest::canonical_json_bytes(&document))
-                .expect_err("composed-entry.app is required");
-        assert!(matches!(
-            error,
-            CatalogIdentityError::InvalidDefinition { .. }
-        ));
-    }
-
-    #[test]
-    fn runtime_schema_is_pinned_and_consistent_within_an_app() {
-        let original = manifest();
-        let mut pinned = original.clone();
-        pinned.components = pinned
-            .components
-            .into_iter()
-            .map(|mut component| {
-                component.runtime_schema = Some(format!("schema_{}", component.package_id));
-                component
-            })
-            .collect();
-        let (loaded, digest) =
-            ServingManifest::from_canonical_bytes(&pinned.canonical_bytes()).unwrap();
-        assert_eq!(loaded, pinned);
-        assert_ne!(digest, original.digest());
-        let mut conflicting = pinned.components.first().unwrap().clone();
-        conflicting.descriptor.component = "another".parse().unwrap();
-        conflicting.runtime_schema = Some("other_schema".into());
-        pinned.components.insert(conflicting);
-        assert!(ServingManifest::from_canonical_bytes(&pinned.canonical_bytes()).is_err());
-        let mut invalid = original;
-        invalid.components = invalid
-            .components
-            .into_iter()
-            .map(|mut component| {
-                component.runtime_schema = Some("first, second".into());
-                component
-            })
-            .collect();
-        assert!(ServingManifest::from_canonical_bytes(&invalid.canonical_bytes()).is_err());
     }
 
     #[test]

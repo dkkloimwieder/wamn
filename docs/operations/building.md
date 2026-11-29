@@ -36,9 +36,6 @@ Application releases install the stamped chart at `platform/app` inside that arc
 This keeps the platform files out of the Helm release record.
 Helm stores each release record in one Secret.
 A Secret holds at most 1 MiB (1048576 bytes).
-`cargo xtask helm-size` renders the application release of each package under `apps/*/wamn.k` and prints the size of its record.
-If a record is over 1 MiB, a build output is missing or Helm fails, the command fails.
-Run `cargo xtask prepare-tests` first to build the packages.
 Keep `version` and `appVersion` equal.
 `cargo xtask build-platform` reads this version to tag images and role components.
 The published defaults keep the host image at `platform.host.image`.
@@ -111,7 +108,7 @@ If you change the router on purpose, write its new digest to `apps/guests/ingres
 A plain `cargo build` bypasses the source view, so its bytes can depend on the checkout path.
 Use the component builder when you update a pin.
 The release publisher also needs the pinned `ingress` guest.
-The ctl image carries it at `/usr/local/share/wamn/ingress.wasm`.
+The control image carries it at `/usr/local/share/wamn/ingress.wasm`.
 For edge bundle tests, set `WAMN_INGRESS_COMPONENT` to the built guest.
 
 The workload guest `ingress` belongs to no package.
@@ -149,12 +146,12 @@ Application contracts lie under `wit/` in each package's build output, `apps/tar
 ## Platform artifacts
 
 `cargo xtask build-platform` builds, pushes, and stamps the platform artifacts.
-It builds `host`, `control`, `ctl`, `identity`, and `edge-web` through Docker BuildKit.
+It builds `host`, `control`, `identity`, and `edge-web` through Docker BuildKit.
 `build-platform` uses its own `wamn-platform` builder (docker-container driver, host network so it reaches `localhost:5001`), and creates it if it is missing.
 The native host image includes `wamn-cdc-reader`.
 The component builder runs Cargo separately for each guest. It builds the HTTP route and palette for `wasm32-wasip2` and the workflow service for `wasm32-wasip3`.
 It publishes the HTTP route and workflow guests as OCI components under `<registry>/wamn/ingress` and `<registry>/wamn/workflow`.
-The ctl image receives the checked HTTP component through a named BuildKit context.
+The control image receives the HTTP component through a named BuildKit context after the build checks its digest.
 
 The registry must already be available and authenticated through the Docker configuration.
 For local deployment, use the registry address in `deploy/charts/platform/values-kind.yaml`.
@@ -177,7 +174,8 @@ cargo xtask build-platform --stamp-only --registry localhost:5001 --out /var/tmp
 ```
 
 Stamping reads every selected digest from the registry and refuses a missing artifact.
-The chart holds the pinned images and guest components in `values.yaml`.
+The application chart holds the pinned host image and guest components in `values.yaml`.
+The org chart holds the control image. The platform chart holds the control, identity, and edge web images.
 The HTTP route uses `platform.roles.ingress.image`. The workflow service uses `platform.workflow.image`.
 The output contains the platform, infrastructure, org, environment, project, and application charts under `platform/`.
 `palette.json` records immutable platform artifact pins and descriptors sealed against the published guest bytes.
@@ -386,10 +384,9 @@ The Dockerfile stage `build-edge-web` builds the separate `wamn-web` service for
 Keep one Cargo process per target directory.
 
 Each checkout keeps its own Docker target cache and its own host target directory.
-The native images `host`, `ctl`, and `identity` use one `build-native` stage.
+The native images `host`, `control`, and `identity` use one `build-native` stage.
 One `cargo build` compiles the native packages with their shared features.
 The `edge-web` image has its own stage, `build-edge-web`. It shares the target cache of `build-native`.
-The same native build produces `wamn-control` for the control image.
 The key uses the first 16 hexadecimal characters of the SHA-256 hash of the canonical absolute checkout path, with no trailing newline.
 `cargo xtask lane-start` sets `CARGO_TARGET_DIR=$HOME/.cache/wamn-target/<key>` and exports the key as `WAMN_CHECKOUT_KEY`.
 Pass that key as Docker's `WAMN_CHECKOUT_KEY` build argument.
@@ -402,7 +399,7 @@ Keep large build targets off temporary memory filesystems.
 ## Host image cache
 
 The `host` image takes its binaries from the `build-native` stage.
-The first image that uses this stage waits for the binaries for `host`, `control`, `ctl`, and `identity`.
+The first image that uses this stage waits for the binaries for `host`, `control`, and `identity`.
 `build-native` and `build-edge-web` mount the target cache `wamn-root-target-native-<checkout key>`.
 They share the Cargo registry and Git caches with every checkout.
 The cache mounts are not in the image. The stage copies each binary out of the target cache to `/native-output`, and the image copies it from there.

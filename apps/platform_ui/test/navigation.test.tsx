@@ -13,7 +13,7 @@ import { userSections } from "../src/users";
 import { CONTROL, identity, input } from "./fixtures";
 
 function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"]) {
-  const session = identity(true, undefined, {
+  const session = identity(true, {
     org_admin: orgAdmin,
     projects: projects.map((project) => ({ project, project_admin: true })),
   });
@@ -80,7 +80,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
   };
   window.history.pushState({}, "", `/${CONTROL}${path ? `/${path}` : ""}`);
   vi.stubGlobal("fetch", fetch);
-  render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={[...controlSections, ...userSections]} />);
+  render(() => <Shell title="WAMN" org="acme" controlSections={[...controlSections, ...userSections]} />);
   return { calls, writes };
 }
 

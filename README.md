@@ -12,7 +12,7 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 | --- | --- |
 | [apps/edge_device](apps/edge_device/README.md) | The application that processes each device frame on the edge without SQL |
 | [apps/netsuite](apps/netsuite/README.md) | NetSuite integration that composes `wamn_integration` with JSONata workflow graphs and platform HTTP nodes |
-| [apps/platform_ui](apps/platform_ui/README.md) | The shared Solid 2 operator shell |
+| [apps/platform_ui](apps/platform_ui/README.md) | The Solid 2 org console |
 | [apps/platform_fixture](apps/platform_fixture/) | The application that platform tests use in place of a real one |
 | [apps/platform_fixture_overlay](apps/platform_fixture_overlay/) | The minimal overlay above the platform fixture |
 | [apps/rest_connector](apps/rest_connector/README.md) | Scheduled REST integration and consumer event workflow |
@@ -22,7 +22,7 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 | [services](services/) | Deployable native processes, including the combined HTTP and queue host, and their service tests |
 | [crates](crates/) | Libraries with one directory per concern |
 | [crates/schema](crates/schema/) | Normalized catalog records |
-| [web](web/README.md) | Browser runtime, wfe packages, and shared Vite tooling |
+| [web](web/README.md) | Browser runtime and wfe packages |
 | [xtask](xtask/) | Repository commands, build orchestration, lint, and test selection |
 | [tests](tests/) | Cluster journeys |
 | [test-support](test-support/) | Shared application fixtures, guest fixtures, Postgres servers, and temporary resources |

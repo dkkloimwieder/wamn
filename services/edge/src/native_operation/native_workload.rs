@@ -33,7 +33,7 @@ pub struct NativeComponent {
     pub bytes: Vec<u8>,
 }
 
-/// The immutable release or candidate workload selected by the owning driver.
+/// The specification of the release workload.
 #[derive(Debug)]
 pub struct NativeWorkloadSpec {
     pub id: String,
@@ -134,7 +134,7 @@ async fn unbind_all<'a>(
     first
 }
 
-/// One release or candidate lifetime, retained by every native call it owns.
+/// The loaded application shared by its native calls.
 #[derive(Debug)]
 pub struct NativeApp {
     // Cleanup runs before the workload fields drop. The policy contains only
@@ -167,10 +167,6 @@ impl Drop for NativePolicyCleanup {
 ///
 /// The guard precedes resolution because native rollback covers returned errors,
 /// but dropping a pending resolution does not run the plugin unbind callbacks.
-#[expect(
-    clippy::implicit_hasher,
-    reason = "wash-runtime takes the plugin map with the default hasher"
-)]
 pub async fn load_native_app(
     engine: Arc<Engine>,
     spec: NativeWorkloadSpec,
@@ -217,8 +213,7 @@ pub fn native_component_name(fact: &AdmittedComponent) -> anyhow::Result<String>
 
 /// Verify all supplied bytes, then load and resolve one native application workload.
 ///
-/// Released and candidate inputs take the same verification path. The caller owns
-/// admission, workload identity, and eventual native plugin unbinding.
+/// The caller admits the components, names the workload, and unbinds its plugins.
 pub(super) async fn load_native_workload(
     engine: Arc<Engine>,
     spec: NativeWorkloadSpec,

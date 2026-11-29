@@ -8,7 +8,7 @@ pub fn deployed_collector(repository: &Path) -> anyhow::Result<Vec<Value>> {
     let chart = repository.join("deploy/charts/platform");
     let values: Value = serde_yaml::from_slice(&std::fs::read(chart.join("values-gcp.yaml"))?)?;
     let metadata: Value = serde_yaml::from_slice(&std::fs::read(chart.join("Chart.yaml"))?)?;
-    wamn_kubernetes::helm::template(
+    crate::helm::template(
         &json!({"chart":chart,"version":metadata["version"],"name":"wamn","namespace":"platform","values":values}),
     )
 }

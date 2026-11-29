@@ -13,7 +13,7 @@ async fn only_kind_supplies_an_initial_env_cpu_request() -> anyhow::Result<()> {
     let metadata: Value = serde_yaml::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
     for (values_file, expected) in [("values-kind.yaml", Some(10)), ("values-gcp.yaml", None)] {
         let values: Value = serde_yaml::from_slice(&fs::read(chart.join(values_file))?)?;
-        let objects = wamn_kubernetes::helm::template(&json!({
+        let objects = wamn_test_infrastructure::helm::template(&json!({
             "chart": chart, "version": metadata["version"],
             "name": "wamn", "namespace": "platform", "values": values,
         }))?;

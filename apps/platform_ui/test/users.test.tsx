@@ -24,13 +24,13 @@ describe("Users authority", () => {
   it.each(["users", "invite-user", `users/${principalId}`])(
     "shows no page at %s without org authority",
     async (path) => {
-      const session = identity(true, undefined, {
+      const session = identity(true, {
         org_admin: false,
         projects: [{ project: "widgets", project_admin: true }],
       });
       window.history.pushState({}, "", `/${CONTROL}/${path}`);
       vi.stubGlobal("fetch", session.fetch);
-      render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={userSections} />);
+      render(() => <Shell title="WAMN" org="acme" controlSections={userSections} />);
       await screen.findByRole("link", { name: "Go to audience home" });
       expect(screen.queryByRole("link", { name: "Users" })).toBeNull();
       {
@@ -92,7 +92,7 @@ describe("Users decisions", () => {
     };
     window.history.pushState({}, "", `/${CONTROL}/users`);
     vi.stubGlobal("fetch", fetch);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={userSections} />);
+    render(() => <Shell title="WAMN" org="acme" controlSections={userSections} />);
     await screen.findByRole("table", { name: "Users" });
     const header = screen.getByRole("button", { name: "Table controls" }).closest(".table-workspace-header-actions")!;
     fireEvent.click(within(header as HTMLElement).getByRole("button", { name: "Invite user" }));

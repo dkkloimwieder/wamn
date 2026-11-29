@@ -4,6 +4,8 @@
  * The OpenAPI documents define the wire field names used by generated clients.
  */
 
+import type { Transport } from "./transport.js";
+
 /** Any JSON value. */
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
@@ -65,15 +67,6 @@ export type OperationRoute = Omit<WireRequest, "items">;
 /** Cancellation for one transport call. */
 export interface InvokeOptions {
   readonly signal?: AbortSignal;
-}
-
-/**
- * The transport an application supplies.
- *
- * It sets the URL, sends the request with the session cookie, and classifies the reply.
- */
-export interface Transport {
-  invoke(request: WireRequest, options?: InvokeOptions): Promise<Outcome<JsonValue>>;
 }
 
 /** The route a client binding uses to call one operation. */

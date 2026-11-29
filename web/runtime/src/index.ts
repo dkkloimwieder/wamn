@@ -7,9 +7,8 @@ export {
   type OperationBinding,
   type Outcome,
   type ResponseContract,
-  type Transport,
 } from "./wire.js";
-export { createTransport, transportFetch } from "./transport.js";
+export { createTransport, transportFetch, type Transport } from "./transport.js";
 export { encodeReadQuery } from "./readQuery.js";
 export { enroll, keepSession, recover, resetPassword, type SessionState } from "./session.js";
 export { opensOffline, savedUser, savedView, type SavedView } from "./saved-user.js";

@@ -1,8 +1,9 @@
 # WAMN images
 #   cargo xtask build-platform --registry <registry> --out <chart directory>
 # For the edge device binary, use --target edge with a checkout cache key.
-# `cargo xtask build-platform` builds host, control, ctl, identity and edge-web.
-# It writes their digests to the release chart's defaults.
+# `cargo xtask build-platform` builds host, control, identity and edge-web.
+# It pins host in the app chart and control in the org chart.
+# It pins control, identity, and edge-web in the platform chart.
 # BuildKit locks the shared registry and Git caches and each checkout's target cache.
 # The build-native stage compiles host, control, identity, the CDC reader, and the credential helper together.
 # The host executable links no provisioning or replication credential code.
@@ -92,10 +93,10 @@ ENV HOME=/tmp
 ENTRYPOINT ["/usr/local/bin/wamn-host"]
 
 # Workers use the prepared charts included in the selected image.
-FROM root-source AS ctl-deploy
+FROM root-source AS control-deploy
 
 # ---- Base image for the control service -------------------------------------
-FROM debian:trixie-slim AS ctl
+FROM debian:trixie-slim AS control-base
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=components /ingress.wasm /usr/local/share/wamn/ingress.wasm
 COPY --from=components /palette/ /usr/local/share/wamn/
@@ -110,11 +111,11 @@ RUN tar -xzf /tmp/helm.tgz -C /usr/local/bin --strip-components=1 linux-amd64/he
  && rm /tmp/helm.tgz /tmp/kcl.tgz
 COPY --from=build-native /native-output/docker-credential-wamn /usr/local/bin/docker-credential-wamn
 ENV WAMN_KCL=/usr/local/bin/kcl
-COPY --from=ctl-deploy /build/deploy /usr/local/share/wamn/deploy
+COPY --from=control-deploy /build/deploy /usr/local/share/wamn/deploy
 ENV HOME=/tmp
 
 # ---- native org control service and its operation worker -----------------
-FROM ctl AS control
+FROM control-base AS control
 COPY --from=build-native /native-output/wamn-control /usr/local/bin/wamn-control
 ENTRYPOINT ["/usr/local/bin/wamn-control"]
 

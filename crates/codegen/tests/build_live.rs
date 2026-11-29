@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sqlx::Row as _;
+use tempfile::TempDir;
 use wamn_codegen::build::{
     BuildRequest, DescribeMode, generate_prepared, package_output, prepare_source,
 };
@@ -35,12 +36,12 @@ async fn concurrent_builds_initialize_history_on_one_server() -> anyhow::Result<
         .execute(&mut admin)
         .await
         .map(drop)?;
-    let first_workspace = Workspace::new("concurrent-first");
-    let second_workspace = Workspace::new("concurrent-second");
-    let first_package = first_workspace.package();
-    let second_package = second_workspace.package();
-    let first_output = first_workspace.root.join("target/wamn");
-    let second_output = second_workspace.root.join("target/wamn");
+    let first_workspace = fixture_workspace("concurrent-first");
+    let second_workspace = fixture_workspace("concurrent-second");
+    let first_package = fixture_package(&first_workspace);
+    let second_package = fixture_package(&second_workspace);
+    let first_output = first_workspace.path().join("target/wamn");
+    let second_output = second_workspace.path().join("target/wamn");
     let first_request = BuildRequest::new(
         &first_package,
         &first_output,
@@ -84,53 +85,35 @@ async fn concurrent_builds_initialize_history_on_one_server() -> anyhow::Result<
     Ok(())
 }
 
-/// A test-owned copy of the fixture and its overlay, side by side.
-struct Workspace {
-    root: PathBuf,
+/// Copy the fixture and its overlay into one temporary directory.
+fn fixture_workspace(name: &str) -> TempDir {
+    let workspace = tempfile::Builder::new()
+        .prefix(name)
+        .tempdir()
+        .expect("create the build test workspace");
+    for (source, package) in [
+        (
+            wamn_fixture_package::package_root(),
+            wamn_fixture_package::PACKAGE_ID,
+        ),
+        (
+            wamn_fixture_package::overlay_root(),
+            wamn_fixture_package::OVERLAY_PACKAGE_ID,
+        ),
+    ] {
+        copy_source(&source, &workspace.path().join(package));
+    }
+    workspace
 }
 
-impl Workspace {
-    fn new(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("wamn-build-live-{}-{name}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root).expect("remove a stale workspace");
-        }
-        for (source, package) in [
-            (
-                wamn_fixture_package::package_root(),
-                wamn_fixture_package::PACKAGE_ID,
-            ),
-            (
-                wamn_fixture_package::overlay_root(),
-                wamn_fixture_package::OVERLAY_PACKAGE_ID,
-            ),
-        ] {
-            copy_source(&source, &root.join(package));
-        }
-        Self { root }
-    }
-
-    fn package(&self) -> PathBuf {
-        self.root.join(wamn_fixture_package::PACKAGE_ID)
-    }
-
-    fn overlay(&self) -> PathBuf {
-        self.root.join(wamn_fixture_package::OVERLAY_PACKAGE_ID)
-    }
-
-    /// Replace one exact text of the fixture's `wamn.k`.
-    fn edit_manifest(&self, from: &str, to: &str) {
-        let path = self.package().join("wamn.k");
-        let source = fs::read_to_string(&path).expect("read the fixture wamn.k");
-        fs::write(&path, source.replace(from, to)).expect("write the fixture wamn.k");
-    }
+fn fixture_package(workspace: &TempDir) -> PathBuf {
+    workspace.path().join(wamn_fixture_package::PACKAGE_ID)
 }
 
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.root).expect("remove the workspace");
-    }
+fn edit_manifest(workspace: &TempDir, from: &str, to: &str) {
+    let path = fixture_package(workspace).join("wamn.k");
+    let source = fs::read_to_string(&path).expect("read the fixture wamn.k");
+    fs::write(&path, source.replace(from, to)).expect("write the fixture wamn.k");
 }
 
 /// Copy a package's source tree: everything except build output.
@@ -189,10 +172,8 @@ async fn statement_types_are_derived_and_nullability_only_widens() {
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
 
-    let accepted = Workspace::new("accepted");
-    let archive_sql = accepted
-        .package()
-        .join("command/widget/archive/archive.sql");
+    let accepted = fixture_workspace("accepted");
+    let archive_sql = fixture_package(&accepted).join("command/widget/archive/archive.sql");
     let sql = fs::read_to_string(&archive_sql).unwrap();
     fs::write(
         &archive_sql,
@@ -203,8 +184,8 @@ async fn statement_types_are_derived_and_nullability_only_widens() {
     )
     .unwrap();
     let manifest = build(
-        &accepted.package(),
-        &accepted.root.join("target"),
+        &fixture_package(&accepted),
+        &accepted.path().join("target"),
         database.as_str(),
     )
     .await
@@ -216,8 +197,8 @@ async fn statement_types_are_derived_and_nullability_only_widens() {
     assert_eq!(archive["row"][1]["type"], "int32");
     assert_eq!(archive["row"][1]["nullable"], true);
 
-    let refused = Workspace::new("refused");
-    let archive_sql = refused.package().join("command/widget/archive/archive.sql");
+    let refused = fixture_workspace("refused");
+    let archive_sql = fixture_package(&refused).join("command/widget/archive/archive.sql");
     let sql = fs::read_to_string(&archive_sql).unwrap();
     fs::write(
         &archive_sql,
@@ -228,8 +209,8 @@ async fn statement_types_are_derived_and_nullability_only_widens() {
     )
     .unwrap();
     let _error = build(
-        &refused.package(),
-        &refused.root.join("target"),
+        &fixture_package(&refused),
+        &refused.path().join("target"),
         database.as_str(),
     )
     .await
@@ -244,9 +225,9 @@ const PROJECTION_VIEW: [(&str, &str); 4] = [
     ("attributes", "to_jsonb(widget)"),
 ];
 
-fn projection_view_workspace(name: &str) -> Workspace {
-    let workspace = Workspace::new(name);
-    let migration = workspace.package().join("migrations/0001_initial.sql");
+fn projection_view_workspace(name: &str) -> TempDir {
+    let workspace = fixture_workspace(name);
+    let migration = fixture_package(&workspace).join("migrations/0001_initial.sql");
     let sql = fs::read_to_string(&migration).unwrap();
     let columns = PROJECTION_VIEW
         .iter()
@@ -266,29 +247,31 @@ fn projection_view_workspace(name: &str) -> Workspace {
         .collect::<Vec<_>>()
         .join(", ");
     fs::write(
-        workspace.package().join("query/widget/list/list.sql"),
+        fixture_package(&workspace).join("query/widget/list/list.sql"),
         format!("SELECT {selected} FROM widget_screen ORDER BY id;"),
     )
     .unwrap();
     workspace
 }
 
-fn authored_feed_workspace(name: &str, definition: &str) -> Workspace {
-    let workspace = Workspace::new(name);
-    workspace.edit_manifest(
+fn authored_feed_workspace(name: &str, definition: &str) -> TempDir {
+    let workspace = fixture_workspace(name);
+    edit_manifest(
+        &workspace,
         "\"widget.list\" = manifest.Projection(\"widget.list\") {",
         "\"widget.list\" = manifest.Projection(\"widget.list\") {\n            feed = True",
     );
-    workspace.edit_manifest(
+    edit_manifest(
+        &workspace,
         "audit_log = {columns = [\"created_at\"]}",
         "audit_log = {columns = [\"created_at\"], retention = \"P30D\"}",
     );
-    fs::write(workspace.package().join("migrations/0002_feed.sql"), format!(
+    fs::write(fixture_package(&workspace).join("migrations/0002_feed.sql"), format!(
         "ALTER TABLE inventory.widget ADD COLUMN tag_id uuid CONSTRAINT widget_tag_id_fkey REFERENCES inventory.widget_tag(id);\n\
          CREATE VIEW inventory.widget_screen AS {definition};\n"
     )).unwrap();
     fs::write(
-        workspace.package().join("query/widget/list/list.sql"),
+        fixture_package(&workspace).join("query/widget/list/list.sql"),
         r#"SELECT id AS "id!", code AS "code!", edit_version AS "edit_version!", attributes AS "attributes!" FROM widget_screen ORDER BY id;"#,
     )
     .unwrap();
@@ -301,10 +284,10 @@ const ORDER_LINE_VIEW: &str = "SELECT line.id, line.code, line.edit_version,
     JOIN inventory.widget_maker AS orders ON orders.id = line.maker_id
     JOIN inventory.widget_tag AS items ON items.id = line.tag_id";
 
-async fn authored_feed_build(database: &url::Url, workspace: &Workspace) -> anyhow::Result<()> {
-    let output_root = workspace.root.join("target/wamn");
+async fn authored_feed_build(database: &url::Url, workspace: &TempDir) -> anyhow::Result<()> {
+    let output_root = workspace.path().join("target/wamn");
     generate(&BuildRequest::new(
-        &workspace.package(),
+        &fixture_package(workspace),
         &output_root,
         DescribeMode::Refresh(database.as_str()),
     ))
@@ -322,7 +305,8 @@ async fn authored_feed_refuses_a_one_to_many_view_without_grouping() {
     let workspace = authored_feed_workspace("feed-many", "SELECT orders.id, orders.name AS code,
         orders.edit_version::int4 AS edit_version, to_jsonb(orders) AS attributes
         FROM inventory.widget_maker AS orders JOIN inventory.widget AS line ON line.maker_id = orders.id");
-    workspace.edit_manifest(
+    edit_manifest(
+        &workspace,
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"id\"], \"display_field\" = \"code\"}",
         "lists = {model = \"widget_maker\", key_field = \"id\", display_field = \"code\"}",
     );
@@ -363,7 +347,11 @@ async fn authored_feed_refuses_statement_tables_and_joins() {
         ),
     ] {
         let workspace = authored_feed_workspace(&format!("feed-statement-{name}"), ORDER_LINE_VIEW);
-        fs::write(workspace.package().join("query/widget/list/list.sql"), sql).unwrap();
+        fs::write(
+            fixture_package(&workspace).join("query/widget/list/list.sql"),
+            sql,
+        )
+        .unwrap();
         authored_feed_build(&database, &workspace)
             .await
             .unwrap_err();
@@ -392,7 +380,11 @@ async fn authored_feed_refuses_statement_grouping_windows_and_limits() {
         ),
     ] {
         let workspace = authored_feed_workspace(&format!("feed-statement-{name}"), ORDER_LINE_VIEW);
-        fs::write(workspace.package().join("query/widget/list/list.sql"), sql).unwrap();
+        fs::write(
+            fixture_package(&workspace).join("query/widget/list/list.sql"),
+            sql,
+        )
+        .unwrap();
         authored_feed_build(&database, &workspace)
             .await
             .unwrap_err();
@@ -412,7 +404,7 @@ async fn authored_feed_refuses_a_base_table_without_history() {
             owner = "platform_fixture"
             server_owned_fields = ["edit_version"]
             audit_log = {columns = [], retention = "P30D"}"#;
-    workspace.edit_manifest(original, &original.replace("P30D", "none"));
+    edit_manifest(&workspace, original, &original.replace("P30D", "none"));
     authored_feed_build(&database, &workspace)
         .await
         .unwrap_err();
@@ -426,7 +418,8 @@ async fn authored_feed_refuses_a_key_other_than_the_root_id() {
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
     let workspace = authored_feed_workspace("feed-wrong-key", ORDER_LINE_VIEW);
-    workspace.edit_manifest(
+    edit_manifest(
+        &workspace,
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"id\"], \"display_field\" = \"code\"}",
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"code\"], \"display_field\" = \"code\"}",
     );
@@ -452,13 +445,13 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
             "view-required"
         });
         if nullable {
-            let path = workspace.package().join("query/widget/list/list.sql");
+            let path = fixture_package(&workspace).join("query/widget/list/list.sql");
             let sql = fs::read_to_string(&path).unwrap();
             fs::write(&path, sql.replace('!', "?")).unwrap();
         }
-        let output_root = workspace.root.join("target/wamn");
+        let output_root = workspace.path().join("target/wamn");
         generate(&BuildRequest::new(
-            &workspace.package(),
+            &fixture_package(&workspace),
             &output_root,
             DescribeMode::Refresh(database.as_str()),
         ))
@@ -496,29 +489,32 @@ async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
 
-    let workspace = Workspace::new("inherited-fields");
-    workspace.edit_manifest(
+    let workspace = fixture_workspace("inherited-fields");
+    edit_manifest(
+        &workspace,
         "audit_log = {columns = [\"created_at\"], retention = \"P30D\"}\n            # A hard delete:",
         "fields = {updated_by = {role = \"actor\"}}\n            audit_log = {columns = [\"created_at\", \"updated_at\", \"updated_by\"], retention = \"P30D\"}\n            # A hard delete:",
     );
     fs::write(
-        workspace.package().join("migrations/9999_actor.sql"),
+        fixture_package(&workspace).join("migrations/9999_actor.sql"),
         "ALTER TABLE inventory.widget
              ADD COLUMN updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
              ADD COLUMN updated_by uuid NOT NULL CONSTRAINT widget_updated_by_fkey
                  REFERENCES platform.\"user\" (id) ON DELETE RESTRICT;",
     )
     .unwrap();
-    let output = workspace.root.join("selected-output");
+    let output = workspace.path().join("selected-output");
     generate(&BuildRequest::new(
-        &workspace.package(),
+        &fixture_package(&workspace),
         &output,
         DescribeMode::Refresh(database.as_str()),
     ))
     .await
     .unwrap();
     let request = BuildRequest::new(
-        &workspace.overlay(),
+        &workspace
+            .path()
+            .join(wamn_fixture_package::OVERLAY_PACKAGE_ID),
         &output,
         DescribeMode::Refresh(database.as_str()),
     );
@@ -568,11 +564,11 @@ async fn a_statement_takes_exactly_the_parameters_its_accessor_binds() {
             "SELECT id, edit_version, note FROM widget WHERE id = $1 AND edit_version = $2 FOR UPDATE",
         ),
     ] {
-        let workspace = Workspace::new(label);
-        fs::write(workspace.package().join(path), sql).unwrap();
+        let workspace = fixture_workspace(label);
+        fs::write(fixture_package(&workspace).join(path), sql).unwrap();
         let request = BuildRequest::new(
-            &workspace.package(),
-            &workspace.root.join("output"),
+            &fixture_package(&workspace),
+            &workspace.path().join("output"),
             DescribeMode::Refresh(database.as_str()),
         );
         assert!(generate(&request).await.is_err());
@@ -586,9 +582,9 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
 {
     let server = wamn_test_infrastructure::containers::start_postgres().await?;
     let database = server.create_database("tests").await?;
-    let workspace = Workspace::new("history-versions");
-    let package = workspace.package();
-    let output = workspace.root.join("target/wamn");
+    let workspace = fixture_workspace("history-versions");
+    let package = fixture_package(&workspace);
+    let output = workspace.path().join("target/wamn");
     let request = BuildRequest::new(&package, &output, DescribeMode::Refresh(database.as_str()));
     generate(&request).await?;
     let directory = package_output(

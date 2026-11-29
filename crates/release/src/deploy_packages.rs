@@ -72,10 +72,7 @@ impl DeployPackages {
 mod tests {
     use super::{DeployPackages, PackageRegistry};
     use wamn_digest::bytes_sha256;
-    use wamn_test_infrastructure::{
-        publish::{Server, fixture_registry},
-        scratch::ScratchRoot,
-    };
+    use wamn_test_infrastructure::publish::{Server, fixture_registry};
 
     #[tokio::test]
     async fn require_image_refuses_a_missing_manifest_and_names_the_reference() -> anyhow::Result<()>
@@ -83,8 +80,8 @@ mod tests {
         let manifest = br#"{"schemaVersion":2}"#.to_vec();
         let digest = bytes_sha256(&manifest);
         let server = Server::start(vec![(200, manifest), (404, Vec::new())]).await;
-        let scratch = ScratchRoot::create()?;
-        let registry: PackageRegistry = fixture_registry(&scratch, &server);
+        let scratch = tempfile::tempdir()?;
+        let registry: PackageRegistry = fixture_registry(scratch.path(), &server);
         let reference = format!("{}@{digest}", registry.artifact_base);
         let packages = DeployPackages {
             registry_token_metadata: false,

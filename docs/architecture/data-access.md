@@ -19,15 +19,12 @@ Application migration declarations select qualified schemas.
 Guest SQL names relations without schema qualification and uses the host-selected `search_path`.
 Guest input cannot choose a database, schema, or database role.
 
-The release pins one runtime schema per SQL-bearing application in each serving component's `runtime-schema` field.
-Publication derives this schema from the application's models and internal relations, including models that use a base package's schema.
-A SQL wrapper can name the base relations it uses as models owned by the base, with no model operations.
-Those references select the base schema and leave table ownership with the base.
-Declared SQL relations must use that same schema.
-Publication refuses an application that spans multiple schemas.
-The host binds the pinned schema before it opens the application's transactions, including transactions shared by composed members.
-Two applications in one release each resolve unqualified SQL only in their own schema.
-For a release without the field, the host uses its process-wide `WAMN_SCHEMA` fallback.
+Deployment sets one runtime schema for each SQL-bearing application in its workload configuration.
+It derives the schema from the models, internal relations and declared SQL relations of the application and its composed bases.
+An application can declare models that refer to base relations without defining model operations.
+The base retains ownership of those tables.
+Deployment refuses an application that spans multiple schemas.
+The host uses the configured schema for unqualified SQL in the application's transactions.
 
 Package migrations run through SQLx under one restricted login for the project database.
 PostgreSQL ownership and privileges govern their effects.
@@ -87,8 +84,10 @@ The native runtime refuses absent membership at the existing guest error boundar
 `wamn.k` declares application choices that another source cannot determine exactly.
 The generator supplies fixed protocol rules and rejects authored fields for them.
 
-Every package under `apps/` authors its manifest in `wamn.k`, a KCL file, and `cargo xtask repo-lint` refuses a `wamn.json` at its root. Test fixtures outside `apps/` keep a hand-written `wamn.json`.
-`wamn build` compiles it to `wamn.json` in the package's build output, and every reader reads that compiled file.
+Every package under `apps/` declares its manifest in `wamn.k`, a KCL file.
+`wamn build` refuses an authored `wamn.json` beside `wamn.k`.
+Test fixtures outside `apps/` keep a hand-written `wamn.json`.
+`wamn build` compiles `wamn.k` to `wamn.json` in the package build output. All readers use this file.
 The author states a fact once, in the place that owns it.
 The schema module fills authoring defaults, and generation adds each member that the table below marks derived, so the compiled file states what an authored `wamn.json` states.
 The schema module and generation refuse a derived member that `wamn.k` states.

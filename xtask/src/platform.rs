@@ -13,7 +13,7 @@ use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
 
 pub(crate) const BUILDER: &str = "wamn-platform";
-pub(crate) const IMAGES: [&str; 5] = ["host", "control", "ctl", "identity", "edge-web"];
+pub(crate) const IMAGES: [&str; 4] = ["host", "control", "identity", "edge-web"];
 const GUESTS: [(&str, &str, GuestTarget); 2] = [
     ("ingress", "ingress", GuestTarget::WasiP2),
     ("workflow-service", "workflow", GuestTarget::WasiP3),
@@ -342,26 +342,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         },
         &args.out,
     )?;
-    let path = stamped.join("values.yaml");
-    let mut values: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    for (name, reference) in images {
-        values["platform"][if name == "edge-web" { "edge" } else { name }]["image"] =
-            reference.into();
-    }
-    std::fs::write(path, serde_yaml::to_string(&values)?)?;
     release_chart::bundle::prepare_payload(&root, &stamped)?;
+    let control_image = images.remove("control").context("control image")?;
     let path = stamped.join("platform/platform/values.yaml");
     let mut platform: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    platform["identity"]["image"] = values["platform"]["identity"]["image"].take();
-    platform["edge"]["image"] = values["platform"]["edge"]["image"].take();
-    platform["systemSql"]["image"] = values["platform"]["control"]["image"]
-        .as_str()
-        .context("control image")?
-        .into();
+    platform["identity"]["image"] = images.remove("identity").context("identity image")?.into();
+    platform["edge"]["image"] = images.remove("edge-web").context("edge web image")?.into();
+    platform["systemSql"]["image"] = control_image.as_str().into();
     std::fs::write(path, serde_yaml::to_string(&platform)?)?;
     let path = stamped.join("platform/org/values.yaml");
     let mut org: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    org["control"]["image"] = values["platform"]["control"]["image"].take();
+    org["control"]["image"] = control_image.into();
     org["control"]["platformUi"] = serde_json::to_value(ui_digest)?;
     std::fs::write(path, serde_yaml::to_string(&org)?)?;
     println!("{}", stamped.display());

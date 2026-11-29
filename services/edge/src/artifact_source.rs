@@ -2,83 +2,11 @@
 //!
 //! The edge reads local component files and verifies their admitted digests.
 
-use std::fmt;
 use std::path::PathBuf;
+
+use anyhow::Context as _;
+use wamn_digest::{Digest, bytes_sha256};
 use wamn_edge_document::edge_bundle::local_component_path;
-
-use wamn_component_policy::AdmittedComponent;
-
-use wamn_digest::bytes_sha256;
-
-/// Stable classification of a refused component artifact pull.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComponentArtifactFetchErrorType {
-    /// The registry or named artifact is not currently available.
-    Unavailable,
-    /// The registry answered with bytes or metadata that contradict admission.
-    Mismatched,
-}
-
-/// Contextual refusal from the component artifact transfer boundary.
-pub struct ComponentArtifactFetchError {
-    type_: ComponentArtifactFetchErrorType,
-    reference: Option<Box<str>>,
-    refusal: &'static str,
-}
-
-impl ComponentArtifactFetchError {
-    /// Stable refusal class for callers that must not match display text.
-    pub fn error_type(&self) -> ComponentArtifactFetchErrorType {
-        self.type_
-    }
-
-    /// The artifact at `reference` is not currently available.
-    pub fn unavailable(reference: &str, refusal: &'static str) -> Self {
-        Self {
-            type_: ComponentArtifactFetchErrorType::Unavailable,
-            reference: Some(reference.into()),
-            refusal,
-        }
-    }
-
-    /// The artifact at `reference` contradicts admission.
-    pub fn mismatched(reference: &str, refusal: &'static str) -> Self {
-        Self {
-            type_: ComponentArtifactFetchErrorType::Mismatched,
-            reference: Some(reference.into()),
-            refusal,
-        }
-    }
-}
-
-impl fmt::Debug for ComponentArtifactFetchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The upstream registry error is deliberately omitted: this type is
-        // safe to log without emitting response bodies or future auth context.
-        formatter
-            .debug_struct("ComponentArtifactFetchError")
-            .field("type", &self.type_)
-            .field("reference", &self.reference)
-            .field("refusal", &self.refusal)
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Display for ComponentArtifactFetchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(reference) = &self.reference {
-            write!(
-                formatter,
-                "component artifact {reference}: {}",
-                self.refusal
-            )
-        } else {
-            write!(formatter, "component artifact: {}", self.refusal)
-        }
-    }
-}
-
-impl std::error::Error for ComponentArtifactFetchError {}
 
 /// Digest-addressed local files, read through the same component validation.
 #[derive(Debug, Clone)]
@@ -92,128 +20,40 @@ impl LocalComponentSource {
         Self { directory }
     }
 
-    /// Read and verify the exact bytes named by one admitted component fact.
-    pub async fn pull_verified(
-        &self,
-        component: &AdmittedComponent,
-    ) -> Result<Vec<u8>, ComponentArtifactFetchError> {
-        let path = local_component_path(&self.directory, &component.component_digest);
-        let named = path.display().to_string();
-        let bytes = tokio::fs::read(&path).await.map_err(|_| {
-            ComponentArtifactFetchError::unavailable(&named, "component-artifact-body-unavailable")
-        })?;
-        verify_component_body(
-            &bytes,
-            i64::try_from(bytes.len()).expect("an admitted component body fits a signed length"),
-            &component.component_digest,
-            &named,
-        )?;
+    /// Read and verify the component bytes by digest.
+    pub async fn pull_verified(&self, digest: &Digest) -> anyhow::Result<Vec<u8>> {
+        let path = local_component_path(&self.directory, digest);
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("read component {}", path.display()))?;
+        let actual = bytes_sha256(&bytes);
+        anyhow::ensure!(
+            actual == *digest,
+            "component {} has digest {actual}, and the manifest pins {digest}",
+            path.display()
+        );
         Ok(bytes)
     }
 }
 
-/// Refuse a component body its descriptor size or admitted digest contradicts.
-pub fn verify_component_body(
-    bytes: &[u8],
-    descriptor_size: i64,
-    expected_digest: &wamn_digest::Digest,
-    reference: &str,
-) -> Result<(), ComponentArtifactFetchError> {
-    if i64::try_from(bytes.len()).unwrap_or(i64::MAX) != descriptor_size {
-        return Err(ComponentArtifactFetchError::mismatched(
-            reference,
-            "component-artifact-body-size-mismatch",
-        ));
-    }
-    if bytes_sha256(bytes) != *expected_digest {
-        return Err(ComponentArtifactFetchError::mismatched(
-            reference,
-            "component-artifact-body-digest-mismatch",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use serde_json::json;
-    use wamn_component_policy::{ComponentPackageCoordinate, normalize_component_fact};
-    use wamn_package::{
-        ComponentDeclaration, ComponentOperationDeclaration, ComponentPortDeclaration,
-        PackageCoordinate,
-    };
-
     use super::*;
 
-    fn admitted(bytes: &[u8]) -> AdmittedComponent {
-        let target = ComponentPackageCoordinate {
-            project_env_key: "org-a--dev--project".parse().unwrap(),
-            package_id: "orders".parse().unwrap(),
-            package_version: "1.0.0".parse().unwrap(),
-        };
-        let package =
-            PackageCoordinate::new(target.package_id.clone(), target.package_version.clone())
-                .unwrap();
-        normalize_component_fact(
-            ComponentDeclaration {
-                data_change: false,
-                connections: Vec::new(),
-                target: package,
-                component: "transform".parse().unwrap(),
-                interface_version: "0.1.0".parse().unwrap(),
-                operations: BTreeMap::from([(
-                    "run".parse().unwrap(),
-                    ComponentOperationDeclaration {
-                        committed_result_schema: None,
-                        registered_operation: None,
-                        input_ports: vec![ComponentPortDeclaration {
-                            name: "input".parse().unwrap(),
-                            schema: json!({}),
-                        }],
-                        output_ports: Vec::new(),
-                        parameters: Vec::new(),
-                    },
-                )]),
-            },
-            bytes_sha256(bytes),
-            ["wasi:logging/logging@0.1.0".to_owned()],
-            Vec::new(),
-        )
-        .expect("fixture admits")
-        .into_admitted(target)
-        .component
-    }
-
     #[tokio::test]
-    async fn local_source_accepts_exact_bytes_and_refuses_changed_missing_or_invalid_artifacts() {
+    async fn local_source_accepts_exact_bytes_and_refuses_changed_or_missing_files() {
         let root = std::env::temp_dir().join(format!("wamn-local-artifact-{}", std::process::id()));
         std::fs::create_dir(&root).expect("create owned local artifact fixture");
         let bytes = b"admitted-local-component";
-        let component = admitted(bytes);
-        let path = local_component_path(&root, &component.component_digest);
+        let digest = bytes_sha256(bytes);
+        let path = local_component_path(&root, &digest);
         std::fs::write(&path, bytes).unwrap();
-        let source = LocalComponentSource::new(root.clone());
-        assert_eq!(source.pull_verified(&component).await.unwrap(), bytes);
+        let source = LocalComponentSource::new(root);
+        assert_eq!(source.pull_verified(&digest).await.unwrap(), bytes);
         std::fs::write(&path, b"changed-local-component").unwrap();
-        assert_eq!(
-            source
-                .pull_verified(&component)
-                .await
-                .unwrap_err()
-                .error_type(),
-            ComponentArtifactFetchErrorType::Mismatched
-        );
+        assert!(source.pull_verified(&digest).await.is_err());
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            source
-                .pull_verified(&component)
-                .await
-                .unwrap_err()
-                .error_type(),
-            ComponentArtifactFetchErrorType::Unavailable
-        );
-        std::fs::remove_dir(root).unwrap();
+        assert!(source.pull_verified(&digest).await.is_err());
+        std::fs::remove_dir(&source.directory).unwrap();
     }
 }

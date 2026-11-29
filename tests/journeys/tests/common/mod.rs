@@ -49,7 +49,6 @@ use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::local_operation::LocalOperation;
 use wamn_registry::{OrgId, Triple, name};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 #[path = "../../support/cluster.rs"]
 pub(crate) mod cluster;
@@ -267,7 +266,7 @@ impl Org {
 
     /// Apply in an existing env, so a journey can start its watches before apply.
     pub async fn apply_created(self, app: &str) -> anyhow::Result<Env> {
-        let scratch = ScratchRoot::create()?;
+        let scratch = tempfile::tempdir()?;
         let file = scratch.path().join("env.yaml");
         // A JSON document is a YAML document.
         std::fs::write(
@@ -302,7 +301,7 @@ pub struct Env {
     pub org: Org,
     pub file: PathBuf,
     pub triple: Triple,
-    scratch: ScratchRoot,
+    scratch: tempfile::TempDir,
 }
 
 impl Env {
@@ -447,7 +446,7 @@ pub(super) async fn prepare_caller(
             .args(["--role", CALLER_ROLE, "--operation", operation]);
         run(command).await?;
     }
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let secret = scratch.path().join("caller.json");
     let mut command = org.command();
     command

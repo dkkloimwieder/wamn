@@ -45,11 +45,6 @@ The command then prints one `export` line for each prepared input.
 A test whose prepared input is missing fails. It does not skip.
 After a source change to an application or to `ingress`, run `prepare-tests` again.
 
-After `prepare-tests`, run `cargo xtask helm-size`.
-For each application, it verifies the package and measures the Helm record of its release against the 1 MiB limit.
-It fails on a refused package and does not skip it.
-[Building](building.md#platform-version) describes the command.
-
 The apps workspace is a separate Cargo workspace.
 Run its tests per package, with the commands that [test-changes](#select-the-tests-for-a-change) prints.
 
@@ -63,7 +58,7 @@ cargo clippy --manifest-path apps/Cargo.toml --locked --workspace --all-targets 
 ```
 
 `cargo xtask repo-lint run` runs this command and the other Clippy variants of both workspaces.
-It also runs formatting, cargo-deny and the policy checks in xtask.
+It also runs formatting, `cargo deny check bans`, and the environment schema check.
 It runs `cargo xtask machete` to check both workspaces for unused dependencies.
 `cargo xtask repo-lint dry-run` prints each command and runs none.
 
@@ -262,7 +257,6 @@ The expected value of the test does not come from the code under test.
 - No test compares diagnostics, source text, DDL text or file contents to a string.
 - Tests do not check test helpers with fabricated failures.
 - A byte or digest test stays only for a persisted or wire contract, with an independent expected value.
-- A source or repository policy test is a lint in `cargo xtask repo-lint`, not a test.
 - A schema rule is tested against the installed database: a refused write, a cascade or a `pg_catalog` fact.
 - A new live test does not repeat an existing one. If a rule has no other test, extend the existing test.
 
@@ -495,7 +489,7 @@ If you change the table, run these tests.
 
 ### Platform UI
 
-`apps/platform_ui` owns the shared Solid 2 shell and the platform screens.
+`apps/platform_ui` owns the Solid 2 shell and screens for the org console.
 After the workspace install, run these commands from the repository root:
 
 ```bash
@@ -504,33 +498,19 @@ pnpm --filter @wamn/platform-ui test
 pnpm --filter @wamn/platform-ui build
 ```
 
-The live client tests start the native control and application HTTP handlers.
-Each test uses a private PostgreSQL container. Install Docker and the web
-packages before you run the tests. The application test uses Helm to render
-the database configuration locally.
+The live client test starts the native control HTTP handlers and uses a private PostgreSQL container.
+Install Docker and the web packages before you run the test.
 
 ```bash
 pnpm --filter @wamn/platform-ui run generate:clients
 pnpm run wfe:build
 cargo test --locked --lib -p wamn-control generated_org_client_live -- --ignored --nocapture
-cargo test --locked --bin wamn-host -p wamn-host generated_app_client_live -- --ignored --nocapture
 ```
 
 ### Platform sign-in and application screens
 
 Browser sessions use the installed web, identity and control services.
 Use the [development loop](development-loop.md) to publish and deploy an application before you open its screens.
-
-### Shared Vite tooling and platform UI
-
-`web/shell` holds the shared Vite configuration.
-The platform UI owns the application shell and its tests.
-Use these commands to lint the helper and the platform UI.
-
-```bash
-pnpm --dir web/shell lint
-pnpm --dir apps/platform_ui lint
-```
 
 ## Cleanup
 
