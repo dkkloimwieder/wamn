@@ -4,7 +4,7 @@ import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
 import { controlFields, envRoutes, listAdministeredProjects, member } from "./control-client";
 import { Page } from "./page";
-import { value } from "./outcome";
+import { errorMessage, value } from "./outcome";
 import { createLoad } from "./records";
 import type { ScreenProps } from "./shell";
 
@@ -47,7 +47,7 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
         if (!context.signal.aborted) props.open(props.returnTo);
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: String(error) } };
+        return { ok: false, errors: { form: errorMessage(error) } };
       }
     },
   });

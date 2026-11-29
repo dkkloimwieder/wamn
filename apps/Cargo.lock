@@ -619,9 +619,9 @@ name = "netsuite"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "jsonata-expression",
  "serde_json",
  "wamn-guest",
+ "wamn-jsonata",
  "wit-bindgen",
 ]
 

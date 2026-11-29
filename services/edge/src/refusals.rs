@@ -36,7 +36,7 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
     })?;
     let closed = store.closed();
     let result = async {
-        let samples = SampleStore::open(store).await?;
+        let samples = SampleStore::new(store);
         match args {
             [command] if command == "list" => {
                 let mut output = String::new();

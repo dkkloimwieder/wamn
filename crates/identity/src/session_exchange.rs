@@ -1,18 +1,15 @@
 //! Password sessions and renewal under the issuer's transaction.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ring::rand::{SecureRandom as _, SystemRandom};
 use wamn_envelope::encryption::Envelope;
-use wamn_identity_protocol::{
-    PrincipalId,
-    records::{AccessTokenClaims, WEB_CLIENT_ID},
-};
+use wamn_identity_protocol::records::{AccessTokenClaims, WEB_CLIENT_ID};
 
 use crate::authentication_event::{Event, Outcome, commit_success};
 use crate::control_admission::org_audience_org;
 use crate::identity::{
-    issuer::Issuer,
+    issuer::{Issuer, membership_refusal},
     password_login,
     session_keys::{ActiveSessionKey, read_active_session_key},
     session_token::sign_session_token_in_transaction,
@@ -22,9 +19,7 @@ use crate::password_login::Renewal;
 use crate::principal::AuthenticatedPrincipal;
 use crate::session_token::IssuedSessionToken;
 use sqlx::{Postgres, Transaction};
-use uuid::Uuid;
-use wamn_authentication::identity_error::{IdentityError, database_error};
-use wamn_registry::OrgId;
+use wamn_authentication::identity_error::IdentityError;
 
 /// The default signing key rotation interval.
 pub const DEFAULT_KEY_ROTATION: Duration = Duration::from_hours(30 * 24);
@@ -232,50 +227,6 @@ async fn finish_session(
     Ok(Session { token, renewal })
 }
 
-async fn membership_refusal(
-    client: &mut sqlx::PgConnection,
-    principal: &PrincipalId,
-    org: &OrgId,
-) -> Result<Option<Outcome>, IdentityError> {
-    let (org_active, member_active, user_active): (Option<bool>, Option<bool>, Option<bool>) =
-        sqlx::query_as(
-            "SELECT o.active, m.active, p.active FROM (VALUES ($1::uuid, $2::text)) request(principal, org)
-             LEFT JOIN registry.org o ON o.id = request.org
-             LEFT JOIN identity.org_membership m ON m.org = o.id AND m.principal_id = request.principal
-             LEFT JOIN identity.principal p ON p.id = request.principal AND p.type = 'user'",
-        )
-        .bind(Uuid::from(*principal))
-        .bind(org.as_str())
-        .fetch_one(client)
-        .await
-        .map_err(|error| database_error(&error))?;
-    Ok(
-        org_membership_refusal(org_active, member_active).or(match user_active {
-            Some(true) => None,
-            Some(false) => Some(Outcome::PrincipalInactive),
-            None => Some(Outcome::PrincipalUnknown),
-        }),
-    )
-}
-
-pub(crate) fn org_membership_refusal(
-    org_active: Option<bool>,
-    member_active: Option<bool>,
-) -> Option<Outcome> {
-    match (org_active, member_active) {
-        (None, _) => Some(Outcome::OrgUnknown),
-        (Some(false), _) => Some(Outcome::OrgInactive),
-        (_, None) => Some(Outcome::MembershipMissing),
-        (_, Some(false)) => Some(Outcome::MembershipInactive),
-        (Some(true), Some(true)) => None,
-    }
-}
-
 pub fn unix_seconds() -> Option<i64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs()
-        .try_into()
-        .ok()
+    crate::session_token::unix_seconds().ok()
 }

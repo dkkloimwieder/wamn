@@ -308,7 +308,7 @@ Use the registry host as the entry key.
 If the registry address includes a port, include it in the key.
 For authenticated access, set nonempty `username` and `password` fields in that entry.
 For anonymous access, use an empty object (`{}`) as the entry.
-If the registry uses private CAs, set `WASH_OCI_CA_PATHS` to the comma-separated PEM file paths.
+If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
 Run `wamn integration build <code>` from the repository root.
 The command refuses imports outside the integration policy.
 It pushes the component to `<platform-origin>/wamn/integrations`.
@@ -340,12 +340,11 @@ A line that starts with `-` shows the value in the first artifact, and a line th
 Identical documents print nothing.
 Both commands inspect the registry directly. The project database records the digest of each installed package.
 The OCI client makes sure that each layer matches its digest.
-They accept these registry flags: `--artifact-base`, `--registry-auth-file`, `--insecure-registry` and `--oci-ca-path`.
+Use the same registry environment variables as for publication.
+If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
 
 ```bash
-"$CARGO_TARGET_DIR/debug/wamn" inspect <digest> \
-  --artifact-base <registry>/wamn/packages \
-  --registry-auth-file <auth file>
+"$CARGO_TARGET_DIR/debug/wamn" inspect <digest>
 ```
 
 A component uses wasmCloud's stock OCI format. Its tag is the 64 hexadecimal digits of its byte digest.

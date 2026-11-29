@@ -3,6 +3,9 @@ import { createTable, type TablePaginationProps, type NativeColumnDef } from "@w
 import { ValueDisplay } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { TableView, type ColumnPresentation, type CustomCellProps } from "@wfe/generator";
+import type { Outcome } from "@wamn/web-runtime";
+import type { UserListResult } from "./control-client";
+import { errorMessage, value } from "./outcome";
 
 export function createLoad() {
   const [trouble, setTrouble] = createSignal<string>();
@@ -11,11 +14,11 @@ export function createLoad() {
     mounted = false;
   });
   const active = () => mounted;
-  const run = (load: (current: () => boolean) => Promise<void>) => {
+  const run = (load: (current: () => boolean) => Promise<unknown>) => {
     let cancelled = false;
     const current = () => active() && !cancelled;
     void untrack(() => load(current)).catch((error: unknown) => {
-      if (current()) setTrouble(String(error));
+      if (current()) setTrouble(errorMessage(error));
     });
     return () => {
       cancelled = true;
@@ -24,21 +27,40 @@ export function createLoad() {
   return { active, trouble, setTrouble, run };
 }
 
-interface ServerPage<Row, Cursor> {
+export function createWrite({ active, setTrouble }: ReturnType<typeof createLoad>, refresh: () => Promise<unknown>) {
+  const [pending, setPending] = createSignal(false);
+  const write = async (invoke: () => Promise<Outcome<unknown>>) => {
+    if (pending()) return;
+    setPending(true);
+    setTrouble(undefined);
+    try {
+      value(await invoke());
+      await refresh();
+    } catch (error) {
+      if (active()) setTrouble(errorMessage(error));
+    } finally {
+      if (active()) setPending(false);
+    }
+  };
+  return { pending, write };
+}
+
+type ListPage = Pick<UserListResult, "next_cursor" | "total">;
+
+interface ServerPage<Row, Cursor> extends Omit<ListPage, "next_cursor"> {
   readonly rows: readonly Row[];
-  readonly next_cursor: Cursor | null;
-  readonly total: number | null;
+  readonly next_cursor: Cursor | Extract<ListPage["next_cursor"], null>;
   readonly restarted?: boolean;
 }
 
 /** Keep accepted pages and cursor history in the application. */
-export function createServerPage<Row, Cursor = string>(
+export function createServerPage<Row, Cursor = NonNullable<ListPage["next_cursor"]>>(
   load: (input: { limit: number; cursor?: Cursor }) => Promise<ServerPage<Row, Cursor>>,
 ) {
   const [rows, setRows] = createSignal<readonly Row[]>([]);
   const [cursors, setCursors] = createSignal<readonly (Cursor | undefined)[]>([undefined]);
-  const [next, setNext] = createSignal<Cursor | null>(null);
-  const [total, setTotal] = createSignal<number | null>(null);
+  const [next, setNext] = createSignal<ServerPage<Row, Cursor>["next_cursor"]>(null);
+  const [total, setTotal] = createSignal<ListPage["total"]>(null);
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal<string>();
   let generation = 0;
@@ -75,7 +97,7 @@ export function createServerPage<Row, Cursor = string>(
       setTotal(result.total);
       return result;
     } catch (failure) {
-      if (current === generation) setError(String(failure));
+      if (current === generation) setError(errorMessage(failure));
       throw failure;
     } finally {
       if (current === generation) setPending(false);
@@ -125,7 +147,7 @@ export function Records<Row>(props: {
     try {
       await props.refresh();
     } catch (error) {
-      setTrouble(String(error));
+      setTrouble(errorMessage(error));
     } finally {
       setRefreshing(false);
     }
@@ -200,11 +222,14 @@ export function Records<Row>(props: {
       },
     ]),
   );
+  const pagingMessage = () => {
+    const message = props.paging?.error();
+    return message === trouble() ? undefined : message;
+  };
   return (
     <>
-      <Show when={props.paging ? props.paging.error() : trouble()}>
-        {(text) => <FieldError role="alert">{text()}</FieldError>}
-      </Show>
+      <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={pagingMessage()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <TableView
         description={{
           id: props.id,

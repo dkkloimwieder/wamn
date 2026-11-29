@@ -71,6 +71,7 @@ pub async fn create(
     installation: &OrgInstaller,
     registry_auth_file: Option<&Path>,
 ) -> anyhow::Result<()> {
+    wamn_principal::require_email(owner)?;
     let OrgInputs {
         values: inputs,
         database,

@@ -1,9 +1,12 @@
 //! Thin platform command adapters.
 
+use std::future::pending;
 use std::path::PathBuf;
+use std::pin::{Pin, pin};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
+use tokio::signal::unix::{SignalKind, signal};
 use wamn_kubernetes::Target;
 use wamn_platform_install::{
     platform_install::{app_chart_reference, registry_egress},
@@ -36,9 +39,8 @@ enum DeployChart {
 }
 
 pub async fn run_product(command: ProductPlatformCommand) -> anyhow::Result<()> {
-    let mut signals = signals()?;
     let ProductPlatformCommand::Deploy(args) = command;
-    interruptible(&mut signals, deploy(&args)).await
+    interruptible(pin!(deploy(&args)), None).await
 }
 
 async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
@@ -50,7 +52,7 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     let platform = !matches!(args.only, Some(DeployChart::Infrastructure));
     let registry_egress = platform.then(|| registry_egress(&values)).transpose()?;
     let registry_auth_file = crate::package_verbs::registry_auth_file();
-    let ca_paths = crate::package_verbs::registry_ca_paths()?;
+    let ca_paths = crate::package_verbs::registry_ca_paths();
     let chart = bundle::select(&args.chart, registry_auth_file.as_deref(), &ca_paths, None)?;
     let app_chart = app_chart_reference(&args.chart, chart.directory())?;
     let target = Target::developer("platform").await?;
@@ -65,51 +67,36 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     .await
 }
 
-struct Signals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-}
-
-fn signals() -> anyhow::Result<Signals> {
-    Ok(Signals {
-        #[cfg(unix)]
-        interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .context("listen for interruption")?,
-        #[cfg(unix)]
-        terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .context("listen for termination")?,
-    })
-}
-
-async fn interruptible<T>(
-    signals: &mut Signals,
-    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+pub(crate) async fn interruptible<T>(
+    mut operation: Pin<&mut impl Future<Output = anyhow::Result<T>>>,
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
 ) -> anyhow::Result<T> {
-    let interrupted = async {
-        #[cfg(unix)]
-        signals.interrupt.recv().await;
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c()
-            .await
-            .context("listen for interruption")?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let terminated = async {
-        #[cfg(unix)]
-        signals.terminate.recv().await;
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-    // Dropping the operation releases its kill-on-drop children and port-forwards.
-    tokio::select! {
-        biased;
-        result = interrupted => {
-            result?;
-            anyhow::bail!("platform command interrupted")
+    let mut interrupt = signal(SignalKind::interrupt()).context("listen for interruption")?;
+    let mut terminate = signal(SignalKind::terminate()).context("listen for termination")?;
+    let hangup = shutdown
+        .as_ref()
+        .map(|_| signal(SignalKind::hangup()).context("listen for hangup"))
+        .transpose()?;
+    let hung_up = async {
+        if let Some(mut signal) = hangup {
+            signal.recv().await;
+        } else {
+            pending::<()>().await;
         }
-        () = terminated => anyhow::bail!("platform command terminated"),
-        result = operation => result,
+    };
+
+    let reason = tokio::select! {
+        biased;
+        _ = interrupt.recv() => "interrupted",
+        _ = terminate.recv() => "terminated",
+        () = hung_up => "disconnected",
+        result = &mut operation => return result,
+    };
+
+    if let Some(shutdown) = shutdown {
+        shutdown.send_replace(true);
+        return operation.await;
     }
+    // Dropping the platform operation stops its child processes and port forwards.
+    anyhow::bail!("platform command {reason}")
 }

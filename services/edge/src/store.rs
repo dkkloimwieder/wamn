@@ -9,10 +9,11 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqlitePoolOptions,
     SqliteSynchronous,
 };
-use sqlx::{Row as _, SqlitePool};
+use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
+const SCHEMA_VERSION: i64 = 1;
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS claim (
+CREATE TABLE claim (
     id INTEGER PRIMARY KEY,
     partition TEXT NOT NULL,
     operation TEXT NOT NULL,
@@ -21,6 +22,23 @@ CREATE TABLE IF NOT EXISTS claim (
     begun_at INTEGER NOT NULL,
     outcome TEXT,
     UNIQUE (partition, operation, idempotency_key)
+) STRICT;
+CREATE TABLE sample (
+    id INTEGER PRIMARY KEY,
+    sample_key TEXT NOT NULL UNIQUE,
+    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id),
+    captured_at TEXT NOT NULL,
+    body TEXT NOT NULL,
+    forwarded_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    refused_at INTEGER,
+    resolved_basis TEXT,
+    resolved_at INTEGER,
+    CHECK (forwarded_at IS NULL OR refused_at IS NULL),
+    CHECK (refused_at IS NULL OR last_error IS NOT NULL),
+    CHECK ((resolved_basis IS NULL) = (resolved_at IS NULL)),
+    CHECK (resolved_at IS NULL OR refused_at IS NOT NULL)
 ) STRICT;
 ";
 
@@ -63,7 +81,7 @@ pub enum Claim {
 }
 
 impl EdgeStore {
-    /// Open the file exclusively.
+    /// Open the file exclusively and initialize the schema for a new database.
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let ownership = std::fs::File::options()
@@ -100,9 +118,26 @@ impl EdgeStore {
             )
             .await
             .context("open edge storage")?;
-        let mut connection = pool.acquire().await?;
-        sqlx::raw_sql(SCHEMA).execute(&mut *connection).await?;
-        drop(connection);
+        let mut transaction = pool.begin().await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *transaction)
+            .await?;
+        if version != SCHEMA_VERSION {
+            // SQLite gives both new databases and old unversioned databases version zero.
+            let empty = version == 0
+                && sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)")
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            anyhow::ensure!(empty, "unsupported edge storage schema version {version}");
+            sqlx::raw_sql(SCHEMA).execute(&mut *transaction).await?;
+            // The statement uses only the compiled schema version.
+            sqlx::query(AssertSqlSafe(format!(
+                "PRAGMA user_version = {SCHEMA_VERSION}"
+            )))
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
         Ok(Self {
             writer: Arc::new(Writer {
                 pool,
@@ -271,18 +306,18 @@ mod tests {
                 .unwrap(),
             Claim::Conflict
         ));
-        assert!(matches!(
-            store
-                .claim(
-                    &"partition".parse().unwrap(),
-                    &"sample:device/other@1".parse().unwrap(),
-                    "key",
-                    &[1]
-                )
-                .await
-                .unwrap(),
-            Claim::New(_)
-        ));
+        let Claim::New(other_id) = store
+            .claim(
+                &"partition".parse().unwrap(),
+                &"sample:device/other@1".parse().unwrap(),
+                "key",
+                &[1],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("another operation can claim the key");
+        };
         assert!(matches!(
             store
                 .claim(
@@ -297,10 +332,14 @@ mod tests {
         ));
         let body = json!({"reading": 12.5});
         let result = json!({"value": body}).to_string();
-        // No sample table exists yet. The failed insert must undo the completed outcome.
+        store
+            .complete(id, &result, Some(("capture", &body)))
+            .await
+            .unwrap();
+        // A duplicate sample key must undo the second operation's completed outcome.
         assert!(
             store
-                .complete(id, &result, Some(("capture", &body)))
+                .complete(other_id, &result, Some(("capture", &body)))
                 .await
                 .is_err()
         );
@@ -308,7 +347,7 @@ mod tests {
             store
                 .claim(
                     &"partition".parse().unwrap(),
-                    &"sample:device/read@1".parse().unwrap(),
+                    &"sample:device/other@1".parse().unwrap(),
                     "key",
                     &[1]
                 )
@@ -316,18 +355,12 @@ mod tests {
                 .unwrap(),
             Claim::InProgress
         ));
-        let samples = SampleStore::open(store.clone()).await.unwrap();
-        store
-            .complete(id, &result, Some(("capture", &body)))
-            .await
-            .unwrap();
         assert!(
             store
                 .complete(id, &result, Some(("capture", &body)))
                 .await
                 .is_err()
         );
-        drop(samples);
         drop(store);
         closed.wait().await;
         let reopened = EdgeStore::open(&path).await.unwrap();
@@ -346,7 +379,7 @@ mod tests {
         };
         let result: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(result["value"]["reading"].as_f64(), Some(12.5));
-        let samples = SampleStore::open(reopened.clone()).await.unwrap();
+        let samples = SampleStore::new(reopened.clone());
         let pending = samples.pending(10).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].sample_key, "key");

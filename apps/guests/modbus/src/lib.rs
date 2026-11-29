@@ -42,30 +42,20 @@ mod component {
     }
 
     impl write::Guest for Modbus {
-        fn read_registers(unit: u8, addr: u16, count: u16) -> Result<Vec<u16>, write::Error> {
-            read_registers(unit, addr, count).map_err(write_error)
+        fn read_registers(unit: u8, addr: u16, count: u16) -> Result<Vec<u16>, Error> {
+            read_registers(unit, addr, count)
         }
-        fn write_register(unit: u8, addr: u16, value: u16) -> Result<(), write::Error> {
-            write_register(unit, addr, value).map_err(write_error)
-        }
-    }
-
-    fn write_error(error: Error) -> write::Error {
-        match error {
-            Error::Unavailable => write::Error::Unavailable,
-            Error::AuthorityDenied => write::Error::AuthorityDenied,
-            Error::Timeout => write::Error::Timeout,
-            Error::Transport(detail) => write::Error::Transport(detail),
+        fn write_register(unit: u8, addr: u16, value: u16) -> Result<(), Error> {
+            write_register(unit, addr, value)
         }
     }
 
     fn write_register(unit: u8, addr: u16, value: u16) -> Result<(), Error> {
-        let [hi, lo] = addr.to_be_bytes();
-        let [value_hi, value_lo] = value.to_be_bytes();
-        if unit == 0 || unit > 247 {
-            return Err(transport("invalid Modbus unit"));
-        }
-        let frame = [0, 1, 0, 0, 0, 6, unit, 6, hi, lo, value_hi, value_lo];
+        let mut frame =
+            super::request_frame(unit, addr, 1).map_err(|_| transport("invalid Modbus unit"))?;
+        // A write uses function 6 and carries a value in place of the count.
+        frame[7] = 6;
+        frame[10..].copy_from_slice(&value.to_be_bytes());
         let response = exchange(&frame)?;
         if response != frame {
             return Err(transport(
@@ -76,9 +66,7 @@ mod component {
     }
 
     fn read_registers(unit: u8, addr: u16, count: u16) -> Result<Vec<u16>, Error> {
-        let [hi, lo] = addr.to_be_bytes();
-        let [count_hi, count_lo] = count.to_be_bytes();
-        let frame = super::request_frame(&[unit, hi, lo, count_hi, count_lo]).map_err(transport)?;
+        let frame = super::request_frame(unit, addr, count).map_err(transport)?;
         let response = exchange(&frame)?;
         let registers = super::response_registers(&frame, &response).map_err(transport)?;
         Ok(registers
@@ -159,13 +147,8 @@ mod component {
     }
 }
 
-/// Encode unit, start and count as five bytes. Both integers use network order.
-pub fn request_frame(request: &[u8]) -> Result<[u8; 12], &'static str> {
-    let [unit, start_hi, start_lo, count_hi, count_lo] = *request else {
-        return Err("request needs a unit, start address and count");
-    };
-    let start = u16::from_be_bytes([start_hi, start_lo]);
-    let count = u16::from_be_bytes([count_hi, count_lo]);
+#[cfg(any(test, target_arch = "wasm32"))]
+fn request_frame(unit: u8, start: u16, count: u16) -> Result<[u8; 12], &'static str> {
     if unit == 0
         || unit > 247
         || count == 0
@@ -174,6 +157,8 @@ pub fn request_frame(request: &[u8]) -> Result<[u8; 12], &'static str> {
     {
         return Err("invalid Modbus register range");
     }
+    let [start_hi, start_lo] = start.to_be_bytes();
+    let [count_hi, count_lo] = count.to_be_bytes();
     // One request per TCP connection uses transaction 1 and protocol 0.
     Ok([
         0, 1, 0, 0, 0, 6, unit, 3, start_hi, start_lo, count_hi, count_lo,
@@ -181,7 +166,8 @@ pub fn request_frame(request: &[u8]) -> Result<[u8; 12], &'static str> {
 }
 
 /// Return the raw big-endian register bytes after the response matches its request.
-pub fn response_registers(request: &[u8; 12], response: &[u8]) -> Result<Vec<u8>, &'static str> {
+#[cfg(any(test, target_arch = "wasm32"))]
+fn response_registers(request: &[u8; 12], response: &[u8]) -> Result<Vec<u8>, &'static str> {
     let count = usize::from(u16::from_be_bytes([request[10], request[11]]));
     let bytes = count * 2;
     if response.len() != 9 + bytes
@@ -202,16 +188,10 @@ mod tests {
 
     #[test]
     fn invalid_ranges_and_mismatched_responses_refuse() {
-        for request in [
-            vec![],
-            vec![0, 0, 0, 0, 1],
-            vec![1, 0, 0, 0, 0],
-            vec![1, 0, 0, 0, 126],
-            vec![1, 255, 255, 0, 2],
-        ] {
-            assert!(request_frame(&request).is_err());
+        for (unit, start, count) in [(0, 0, 1), (1, 0, 0), (1, 0, 126), (1, u16::MAX, 2)] {
+            assert!(request_frame(unit, start, count).is_err());
         }
-        let request = request_frame(&[1, 0, 7, 0, 1]).unwrap();
+        let request = request_frame(1, 7, 1).unwrap();
         let response = vec![0, 1, 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34];
         assert_eq!(
             response_registers(&request, &response).unwrap(),

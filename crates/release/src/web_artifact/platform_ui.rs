@@ -17,6 +17,21 @@ use super::{artifact_files, pack_archive};
 
 pub(super) const ARTIFACT_TYPE: &str = "application/vnd.wamn.platform-ui.v1";
 
+/// Return the artifact base and the Docker credential lookup host for a platform origin.
+pub fn registry_location(origin: &str) -> (String, &str) {
+    const DOCKER_HUB_INDEX: &str = "index.docker.io";
+    const REPOSITORY: &str = "wamn/platform-ui";
+
+    let host = origin.split_once('/').map_or(origin, |(host, _)| host);
+    match host {
+        "docker.io" => (format!("{origin}/{REPOSITORY}"), DOCKER_HUB_INDEX),
+        host if host == "localhost" || host.contains(['.', ':']) => {
+            (format!("{origin}/{REPOSITORY}"), host)
+        }
+        _ => (format!("docker.io/{origin}/{REPOSITORY}"), DOCKER_HUB_INDEX),
+    }
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {

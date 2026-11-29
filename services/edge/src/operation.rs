@@ -8,6 +8,8 @@ use crate::store::{Claim, EdgeStore};
 use anyhow::Context as _;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{authorize_registered_operation, bounded_node_deadline_ms};
 use wamn_engine::entry_operation::operation::{self, Begun, Refusal};
@@ -131,6 +133,8 @@ impl EdgeOperation {
         context: node_types::NodeContext,
         input: &serde_json::Value,
     ) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
+        let deadline =
+            Instant::now() + Duration::from_millis(bounded_node_deadline_ms(context.deadline_ms));
         let component = self
             .release
             .components()
@@ -142,11 +146,11 @@ impl EdgeOperation {
             OperationCall {
                 component,
                 operation: &authorized.operation,
-                deadline_ms: bounded_node_deadline_ms(context.deadline_ms),
                 context,
                 input,
                 facts: EdgeFacts::entry(authorized.caller),
             },
+            deadline,
         )
         .await
     }
@@ -190,7 +194,7 @@ impl EdgeOperation {
             occurrence: 0,
             traceparent: None,
             tracestate: None,
-            deadline_ms: Some(bounded_node_deadline_ms(None)),
+            deadline_ms: Some(wamn_app::MAX_HOST_CALL_MS),
             config: "null".into(),
         };
         let id = open.claim.context("new device call has a claim")?;

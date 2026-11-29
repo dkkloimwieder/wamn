@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use wamn_registry::integration_artifact_base;
 
-use crate::package_verbs::{RegistryArgs, registry_origin};
+use crate::package_verbs::artifact_registry;
 
 /// Build and publish a WebAssembly integration.
 #[derive(Debug, clap::Args)]
@@ -27,8 +27,7 @@ enum IntegrationCommand {
 /// Build and push the integration, then print its manifest digest.
 pub async fn run(args: IntegrationArgs) -> anyhow::Result<()> {
     let IntegrationCommand::Build { code, repository } = args.command;
-    let registry =
-        RegistryArgs::from_env(integration_artifact_base(&registry_origin()?))?.registry();
+    let registry = artifact_registry(integration_artifact_base)?;
     let digest = wamn_build::integration::build(&repository, &code, &registry).await?;
     println!("{digest}");
     Ok(())

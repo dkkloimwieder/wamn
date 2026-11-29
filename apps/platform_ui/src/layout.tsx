@@ -18,6 +18,7 @@ export default function Layout(props: {
   controlMine?: ScreenProps["controlMine"];
   transport: Transport;
   signOut: () => Promise<void>;
+  signOutError?: string;
   routes: readonly ShellSection[];
 }): JSX.Element {
   const root = () => `/${props.aud}`;
@@ -152,6 +153,7 @@ export default function Layout(props: {
                 </Breadcrumbs.List>
               </Breadcrumbs>
               <div class="ui-dashboard-header-actions">
+                <Show when={props.signOutError}>{(text) => <p role="alert">{text()}</p>}</Show>
                 <DropdownMenu>
                   <DropdownMenu.Trigger aria-label="User menu">
                     User

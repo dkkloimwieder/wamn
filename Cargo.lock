@@ -6349,6 +6349,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "http-body-util",
@@ -6364,7 +6365,6 @@ dependencies = [
  "wamn-digest",
  "wamn-env",
  "wamn-http-client",
- "wamn-identity",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-oci",

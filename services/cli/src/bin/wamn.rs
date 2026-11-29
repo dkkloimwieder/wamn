@@ -1,15 +1,8 @@
 //! Product command-line client for the local development loop.
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "../../../cli_help_tests.rs"]
-mod help_env_tests;
-
-#[cfg(target_os = "linux")]
 use anyhow::Context as _;
-#[cfg(target_os = "linux")]
 use clap::{Parser, Subcommand};
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Parser)]
 #[command(name = "wamn", version, about)]
 struct Cli {
@@ -17,7 +10,6 @@ struct Cli {
     command: Command,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Subcommand)]
 enum Command {
     #[command(subcommand)]
@@ -27,13 +19,8 @@ enum Command {
     CloseCaptureGap(wamn_cli::provisioning_verbs::CloseCaptureGapArgs),
     GrantProjectEnvMembership(wamn_cli::identity_verbs::ProjectEnvMembershipArgs),
     RevokeProjectEnvMembership(wamn_cli::identity_verbs::ProjectEnvMembershipArgs),
-    GrantRole(wamn_cli::role_verbs::UserRoleArgs),
-    RevokeRole(wamn_cli::role_verbs::UserRoleArgs),
-    CreateRole(wamn_cli::role_verbs::RoleArgs),
-    DeactivateRole(wamn_cli::role_verbs::RoleArgs),
-    ActivateRole(wamn_cli::role_verbs::RoleArgs),
-    GrantPermission(wamn_cli::role_verbs::PermissionArgs),
-    RevokePermission(wamn_cli::role_verbs::PermissionArgs),
+    #[command(flatten)]
+    Role(wamn_cli::role_verbs::RoleCommand),
     /// Create an API service and save its private PAT.
     CreateApiService(wamn_cli::identity_verbs::ApiServiceArgs),
     /// Manage connections through control routes.
@@ -63,14 +50,16 @@ enum Command {
     /// Build packages: generate every output from wamn.k into target/wamn.
     Build(wamn_cli::build_verbs::BuildArgs),
     /// Publish existing source build output without rebuilding.
-    Publish(wamn_cli::dev::command::PublishArgs),
+    Publish(wamn_cli::package_verbs::PublishArgs),
     /// Copy a generated default into application source.
     Eject(wamn_cli::build_verbs::EjectArgs),
     /// Build and publish WebAssembly integration artifacts.
     Integration(wamn_cli::integration_verbs::IntegrationArgs),
     /// Watch source and deploy through the development platform.
+    #[cfg(target_os = "linux")]
     Dev(wamn_cli::dev::command::DevCommandArgs),
     /// Build, push, or upload a web client.
+    #[cfg(target_os = "linux")]
     Web(wamn_cli::web::WebArgs),
     /// Print layer 0, the canonical wamn.json, of a pushed package artifact.
     Inspect(wamn_cli::artifact_verbs::InspectArgs),
@@ -78,7 +67,6 @@ enum Command {
     Diff(wamn_cli::artifact_verbs::DiffArgs),
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Subcommand)]
 enum OrgCommand {
     /// Refuse new commands and logins for an org.
@@ -93,7 +81,6 @@ enum OrgCommand {
     },
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // As wash_runtime::init_crypto does for the host. An earlier install
@@ -120,13 +107,7 @@ async fn main() -> anyhow::Result<()> {
 
         Command::GrantProjectEnvMembership(args) => wamn_cli::identity_verbs::grant(args).await,
         Command::RevokeProjectEnvMembership(args) => wamn_cli::identity_verbs::revoke(args).await,
-        Command::GrantRole(args) => wamn_cli::role_verbs::grant(args).await,
-        Command::RevokeRole(args) => wamn_cli::role_verbs::revoke(args).await,
-        Command::CreateRole(args) => wamn_cli::role_verbs::create_role(args).await,
-        Command::DeactivateRole(args) => wamn_cli::role_verbs::deactivate_role(args).await,
-        Command::ActivateRole(args) => wamn_cli::role_verbs::activate_role(args).await,
-        Command::GrantPermission(args) => wamn_cli::role_verbs::grant_permission(args).await,
-        Command::RevokePermission(args) => wamn_cli::role_verbs::revoke_permission(args).await,
+        Command::Role(command) => wamn_cli::role_verbs::run(command).await,
 
         Command::CreateApiService(args) => wamn_cli::identity_verbs::create_api_service(args).await,
         Command::Connection(args) => wamn_cli::component_verbs::connection(args).await,
@@ -147,7 +128,6 @@ async fn main() -> anyhow::Result<()> {
             OrgInstaller::set_activity(&org, OrgActivity::Active).await
         }
         Command::Org(OrgCommand::Create { org, owner }) => {
-            wamn_identity::principal::require_user_contact(&owner, "Org owner")?;
             let installer = wamn_platform_install::org_install::OrgInstaller::developer().await?;
             let registry_auth_file = wamn_cli::package_verbs::registry_auth_file();
             wamn_platform_install::org::create(
@@ -160,21 +140,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Eject(args) => wamn_cli::build_verbs::eject(args),
         Command::Build(args) => wamn_cli::build_verbs::run(args).await,
-        Command::Publish(args) => wamn_cli::dev::command::publish(args).await,
+        Command::Publish(args) => wamn_cli::package_verbs::publish(args).await,
         Command::Integration(args) => wamn_cli::integration_verbs::run(args).await,
+        #[cfg(target_os = "linux")]
         Command::Web(args) => wamn_cli::web::run(args).await,
         Command::Inspect(args) => wamn_cli::artifact_verbs::inspect(args).await,
         Command::Diff(args) => wamn_cli::artifact_verbs::diff(args).await,
+        #[cfg(target_os = "linux")]
         Command::Dev(args) => wamn_cli::dev::command::run(args).await,
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn main() -> anyhow::Result<()> {
-    anyhow::bail!("wamn dev requires Linux filesystem notifications")
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -254,5 +231,129 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+
+    use clap::CommandFactory as _;
+
+    fn environment_names(command: &clap::Command, names: &mut BTreeSet<OsString>) {
+        for argument in command.get_arguments() {
+            if let Some(name) = argument.get_env() {
+                names.insert(name.to_owned());
+            }
+        }
+        for subcommand in command.get_subcommands() {
+            environment_names(subcommand, names);
+        }
+    }
+
+    fn is_secret_environment(name: &std::ffi::OsStr) -> bool {
+        let name = name.to_string_lossy();
+        // These keys select files or an environment target, not credential contents.
+        if name.ends_with("_FILE")
+            || name.ends_with("_PATH")
+            || name.ends_with("_PATHS")
+            || matches!(
+                name.as_ref(),
+                "WAMN_NATS_TLS_KEY"
+                    | "WAMN_DEV_ENV_NATS_TLS_KEY"
+                    | "WAMN_MANAGEMENT_PROJECT_ENV_KEY"
+            )
+        {
+            return false;
+        }
+        [
+            "URL",
+            "PASSWORD",
+            "TOKEN",
+            "SECRET",
+            "KEY",
+            "PAT",
+            "CREDENTIAL",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+    }
+
+    fn environment_marker(name: &std::ffi::OsStr) -> String {
+        format!("__WAMN_HELP_SECRET_{}__", name.to_string_lossy())
+    }
+
+    fn find_leaks(
+        command: &mut clap::Command,
+        markers: &[(String, bool)],
+        leaks: &mut Vec<String>,
+    ) -> bool {
+        let help = command.render_long_help().to_string();
+        let mut visible_non_secret = false;
+        for (marker, secret) in markers {
+            if help.contains(marker) {
+                if *secret {
+                    leaks.push(format!("{}: {marker}", command.get_name()));
+                } else {
+                    visible_non_secret = true;
+                }
+            }
+        }
+        for subcommand in command.get_subcommands_mut() {
+            visible_non_secret |= find_leaks(subcommand, markers, leaks);
+        }
+        visible_non_secret
+    }
+
+    #[test]
+    fn help_hides_environment_values() {
+        const CHILD: &str = "_WAMN_HELP_ENV_TEST_CHILD";
+        let mut command = crate::Cli::command();
+        let mut names = BTreeSet::new();
+        environment_names(&command, &mut names);
+        assert!(
+            !names.is_empty(),
+            "the command must read environment inputs"
+        );
+
+        if std::env::var_os(CHILD).is_some() {
+            let markers: Vec<_> = names
+                .iter()
+                .map(|name| (environment_marker(name), is_secret_environment(name)))
+                .collect();
+            let mut leaks = Vec::new();
+            let visible_non_secret = find_leaks(&mut command, &markers, &mut leaks);
+            assert!(
+                leaks.is_empty(),
+                "help exposed environment values: {leaks:?}"
+            );
+            assert!(
+                visible_non_secret,
+                "help must show at least one non-secret environment marker"
+            );
+            return;
+        }
+
+        // Only the child receives markers. Parallel tests keep their own environment,
+        // and clap reads the real environment when the child constructs its command.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "tests::help_hides_environment_values",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        child.env(CHILD, "1");
+        for name in names {
+            child.env(&name, environment_marker(&name));
+        }
+        let output = child
+            .output()
+            .expect("run help test with environment markers");
+        assert!(
+            output.status.success(),
+            "help subprocess failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use wamn_registry::project_env_key;
 
 /// The variable that names the configuration file.
@@ -76,16 +76,22 @@ pub struct HttpConfig {
     /// The route host that the ingress answers.
     pub route_host: String,
     /// The address the ingress listens on.
+    #[serde(deserialize_with = "HttpConfig::deserialize_listen")]
     pub listen: SocketAddr,
 }
 
 impl HttpConfig {
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.listen.ip().is_loopback(),
-            "edge ingress requires a loopback address"
-        );
-        Ok(())
+    fn deserialize_listen<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SocketAddr, D::Error> {
+        let listen = SocketAddr::deserialize(deserializer)?;
+        if listen.ip().is_loopback() {
+            Ok(listen)
+        } else {
+            Err(de::Error::custom(
+                "edge ingress requires a loopback address",
+            ))
+        }
     }
 }
 
@@ -152,9 +158,7 @@ impl EdgeConfig {
 
     /// Parse the configuration text.
     fn parse(text: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(text).context("parse the configuration")?;
-        config.http.validate()?;
-        Ok(config)
+        toml::from_str(text).context("parse the configuration")
     }
 }
 

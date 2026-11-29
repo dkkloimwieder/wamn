@@ -19,7 +19,9 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::nats::{
     ENSURE_ACCOUNT_PATH, REFRESH_ACCOUNT_PATH, SIGN_HOST_USER_PATH, SIGN_USER_PATH,
 };
-use wamn_identity_protocol::wire::{PrincipalRequest, UserRequest, UserResponse};
+use wamn_identity_protocol::wire::{
+    IdentityRefusalCode, PrincipalRequest, UserRequest, UserResponse,
+};
 use wamn_registry::OrgId;
 
 use crate::{
@@ -27,7 +29,7 @@ use crate::{
     mail::Mailer,
     nats,
     password::{admission_reply, refusal, throttled},
-    response, unavailable, workload,
+    refusal_response, response, unavailable, workload,
 };
 
 pub(super) async fn respond(
@@ -270,16 +272,12 @@ async fn disable(
     };
     if let Err(error) = wamn_identity::identity::org::disable_user(&mut tx, principal, org).await {
         return match error.refusal() {
-            Some(IdentityRefusal::UserNotFound) => response(
-                StatusCode::NOT_FOUND,
-                "application/json",
-                br#"{"error":"user_not_found"}"#.to_vec(),
-            ),
-            Some(IdentityRefusal::UserInAnotherOrg) => response(
-                StatusCode::CONFLICT,
-                "application/json",
-                br#"{"error":"user_in_another_org"}"#.to_vec(),
-            ),
+            Some(IdentityRefusal::UserNotFound) => {
+                refusal_response(StatusCode::NOT_FOUND, IdentityRefusalCode::UserNotFound)
+            }
+            Some(IdentityRefusal::UserInAnotherOrg) => {
+                refusal_response(StatusCode::CONFLICT, IdentityRefusalCode::UserInAnotherOrg)
+            }
             _ => unavailable(),
         };
     }
@@ -349,8 +347,7 @@ async fn create_user(client: &mut Client, request: &UserRequest) -> Response<Ful
                 IdentityErrorType::Conflict => StatusCode::CONFLICT,
                 _ => return unavailable(),
             };
-            let body = serde_json::json!({ "error": error.to_string() });
-            return response(status, "application/json", body.to_string().into_bytes());
+            return refusal_response(status, error.to_string());
         }
     };
     if tx.commit().await.is_err() {

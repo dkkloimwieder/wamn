@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { Shell } from "../src/shell";
 // Load the lazy layout before the test starts waiting for its contents.
@@ -6,6 +6,31 @@ import "../src/layout";
 import { CONTROL, identity, open } from "./fixtures";
 
 describe("the control shell", () => {
+  it.each(["screen", "error view"])("keeps the current %s when sign-out fails", async (view) => {
+    const { fetch } = identity(true);
+    const controlFails = view === "error view";
+    const path = `/${CONTROL}${controlFails ? "" : "/org"}`;
+    open(path, async (url, init) => {
+      if (controlFails && url === "/api/wamn_control/control/mine") return new Response(null, { status: 401 });
+      if (url === "/password/logout") return new Response(null, { status: 503 });
+      return fetch(url, init);
+    });
+
+    const originalAlert = controlFails ? (await screen.findByRole("alert")).textContent : undefined;
+    if (controlFails) {
+      fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    } else {
+      fireEvent.keyDown(await screen.findByRole("button", { name: "User menu" }), { key: "Enter" });
+      fireEvent.keyDown(await screen.findByRole("menuitem", { name: "Sign out" }), { key: "Enter" });
+    }
+
+    expect((await screen.findByText("Sign out failed. Try again.")).getAttribute("role")).toBe("alert");
+    expect(window.location.pathname).toBe(path);
+    if (controlFails) expect(screen.getAllByRole("alert").map((alert) => alert.textContent)).toContain(originalAlert);
+    else expect(screen.getByText("members")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+  });
+
   it("renders an empty control layout and refuses unknown paths", async () => {
     const { fetch } = identity(true);
     const home = `/${CONTROL}`;

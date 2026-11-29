@@ -19,7 +19,7 @@ Pass `--refresh-describe` to a dev invocation to refresh with the dev base pins.
 Set `DATABASE_URL` or pass `--database-url` for that invocation.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 Set `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
-If the registry needs extra trust roots, set `WASH_OCI_CA_PATHS` to the comma-separated PEM file paths.
+If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
 The platform and local publication inputs must use the same stamped artifacts.
 
 ## Build and deploy
@@ -31,7 +31,7 @@ The loop builds each base before the overlay.
 ```bash
 "$CARGO_TARGET_DIR/debug/wamn" publish apps/platform_fixture --env env.yaml
 "$CARGO_TARGET_DIR/debug/wamn" schema apply platform-fixture --release <published-digest> --env env.yaml
-"$CARGO_TARGET_DIR/debug/wamn" dev --config env.yaml --overlay-root apps/platform_fixture --watch
+"$CARGO_TARGET_DIR/debug/wamn" dev --env env.yaml --overlay-root apps/platform_fixture --watch
 ```
 
 Without `--watch`, the command builds, publishes, and deploys once.
