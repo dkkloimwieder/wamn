@@ -222,7 +222,6 @@ pub(super) async fn analyse(
                 connection_id: connection.id.clone(),
                 authority: connection.authority.clone(),
                 integration_type,
-                exclusive: row.exclusive,
                 generation: connection.generation,
                 mode: declaration.mode,
                 digest: *digest,

@@ -6176,7 +6176,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
- "wamn-component-policy",
  "wamn-connection-type",
  "wamn-digest",
  "wamn-identity-protocol",

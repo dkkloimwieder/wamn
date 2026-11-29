@@ -20,7 +20,6 @@ pub struct Binding {
     pub connection_id: String,
     pub authority: Option<String>,
     pub integration_type: IntegrationCode,
-    pub exclusive: bool,
     pub generation: i64,
     pub mode: ConnectionMode,
     pub digest: Option<Digest>,
