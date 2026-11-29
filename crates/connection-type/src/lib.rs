@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use wamn_registry::integration_code::IntegrationCode;
 
+pub mod http_auth;
+
 /// The runtime that executes an integration type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +61,11 @@ enum DefinitionErrorType {
     Coordinates,
 }
 impl ConnectionDefinitionError {
+    /// Report an attempt to use a non-storage integration as storage.
+    pub fn not_storage_integration() -> Self {
+        Self::coordinates("not a storage integration")
+    }
+
     fn fields(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
             type_: DefinitionErrorType::Fields,
@@ -172,11 +179,7 @@ impl BlobstoreDefinition {
         let provider = match integration_type.as_str() {
             "s3" => Provider::S3,
             "gcs" => Provider::Gcs,
-            _ => {
-                return Err(ConnectionDefinitionError::coordinates(
-                    "not a storage integration",
-                ));
-            }
+            _ => return Err(ConnectionDefinitionError::not_storage_integration()),
         };
         let definition =
             Definition::deserialize(value).map_err(ConnectionDefinitionError::fields)?;

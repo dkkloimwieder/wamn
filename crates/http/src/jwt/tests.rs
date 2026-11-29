@@ -81,6 +81,7 @@ async fn fixed_clock_headers_claims_and_scope_separators() {
             if scope.is_none() {
                 parameters["scopes"] = json!([]);
             }
+            let parameters = JwtParameters::deserialize(&parameters).unwrap();
             let identifiers = std::sync::Mutex::new(std::collections::HashSet::new());
             for _ in 0..2 {
                 let request = request(&parameters, Some(&material(algorithm)), now).unwrap();
@@ -117,7 +118,9 @@ fn malformed_pem_and_algorithm_mismatch_refuse_before_dispatch() {
         ("ES256", RSA),
         ("PS256", "not PEM"),
     ] {
-        let parameters = parameters(algorithm, "https://example.invalid/token");
+        let parameters =
+            JwtParameters::deserialize(&parameters(algorithm, "https://example.invalid/token"))
+                .unwrap();
         let material = json!({"private_key":pem}).to_string();
         assert!(matches!(
             request(&parameters, Some(&material), 0),

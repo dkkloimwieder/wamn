@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use serde_json::Value;
@@ -35,7 +35,7 @@ struct PublicKeys(Value);
 impl KeySource for PublicKeys {
     fn fetch<'a, 'future>(
         &'a self,
-        started: Instant,
+        started: tokio::time::Instant,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedKeys, AccessTokenError>> + Send + 'future>>
     where
         'a: 'future,

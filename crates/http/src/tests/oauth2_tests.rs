@@ -13,6 +13,14 @@ use crate::test_util::{CLIENT_ID, CLIENT_SECRET, Observed};
 
 #[test]
 fn malformed_credentials_and_parameters_refuse() {
+    let request = |parameters: &serde_json::Value, material: Option<&str>| {
+        let AuthType::OAuth(auth) = AuthType::parse("oauth2_client_credentials", Some(parameters))
+            .map_err(|_| ConnectionError::CredentialUnavailable)?
+        else {
+            unreachable!("client credentials are an OAuth grant");
+        };
+        oauth2_request(&auth, material, None).map(|_| ())
+    };
     let valid = serde_json::json!({"client_id":CLIENT_ID,"token_url":"https://example.com/token","scopes":[]});
     for material in [
         None,
@@ -23,7 +31,7 @@ fn malformed_credentials_and_parameters_refuse() {
         Some(r#"{"client_secret":1}"#),
         Some(r#"{"client_secret":"private","extra":true}"#),
     ] {
-        assert!(oauth2_request("oauth2_client_credentials", &valid, material, None).is_err());
+        assert!(request(&valid, material).is_err());
     }
     let secret = serde_json::json!({"client_secret":CLIENT_SECRET}).to_string();
     let mut invalid = vec![serde_json::json!(null)];
@@ -41,15 +49,7 @@ fn malformed_credentials_and_parameters_refuse() {
         serde_json::json!({"client_id":CLIENT_ID,"token_url":"https://example.com/token","scopes":[],"extra":true}),
     ]);
     for parameters in invalid {
-        assert!(
-            oauth2_request(
-                "oauth2_client_credentials",
-                &parameters,
-                Some(&secret),
-                None
-            )
-            .is_err()
-        );
+        assert!(request(&parameters, Some(&secret)).is_err());
     }
 }
 

@@ -71,8 +71,8 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
         Arc::new(wamn_engine::invocation_scope::InvocationExecution::new(
             tokio::time::Instant::now() + std::time::Duration::from_secs(10),
         ));
-    let answer = ConnectionAnswer {
-        fact: ConnectionFact {
+    let answer = ConnectionAnswer::new(
+        ConnectionFact {
             active_generation: 1,
             status: ConnectionStatus::Active,
             credential_id: Some(uuid::Uuid::new_v4()),
@@ -81,7 +81,7 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
             resource_key: None,
             authority: None,
         },
-        generation: Arc::new(ConnectionGeneration {
+        ConnectionGeneration {
             name: "manager".into(),
             integration_type: "http".parse().unwrap(),
             auth_type: "http_basic".into(),
@@ -90,8 +90,8 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
                 "primary-authority": format!("http://{address}/"),
                 "tls-verification": "disabled",
             }),
-        }),
-    };
+        },
+    );
 
     let (response, token) = transport
         .attempt(
