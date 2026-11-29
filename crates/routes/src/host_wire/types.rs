@@ -65,15 +65,6 @@ pub struct FileGetRequest {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct FilePutRequest {
-    pub app: String,
-    pub binding: String,
-    pub name: String,
-    pub media_type: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NumberCounterSetRequest {
     pub app: String,
     pub sequence: String,
@@ -740,17 +731,6 @@ pub struct PatRevokeRequest {
     pub project: String,
     pub env: String,
     pub token_prefix: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PlatformSchemaRequest {
-    pub projects: Value,
-    #[schemars(schema_with = "nullable::<String>")]
-    pub org: Option<String>,
-    #[schemars(schema_with = "nullable::<String>")]
-    pub env: Option<String>,
-    pub apply: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

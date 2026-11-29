@@ -683,7 +683,6 @@ impl<D> PackageManifest<D> {
                 source,
             )
         })?;
-        validate_data_change(&manifest)?;
         Ok(manifest)
     }
 
@@ -798,7 +797,6 @@ impl<D> PackageManifest<D> {
             ));
         }
 
-        validate_data_change(manifest)?;
         validate_operation_vocabulary(manifest)?;
         for (name, operation) in &manifest.custom_operations {
             validate_count_text(name, operation)?;
@@ -1177,35 +1175,6 @@ fn validate_routes(routes: &RoutesDeclaration) -> Result<(), ManifestError> {
     Ok(())
 }
 
-fn validate_data_change(manifest: &PackageManifest<impl Sized>) -> Result<(), ManifestError> {
-    for (name, declaration) in &manifest.components {
-        if let Some(handler) = &declaration.data_change {
-            for (model, ops) in &handler.models {
-                if !manifest.models.contains_key(model) {
-                    return Err(ManifestError::new(
-                        ManifestErrorType::InvalidComponent,
-                        format!("component {name} handles data changes for unknown model {model}"),
-                    ));
-                }
-                if ops.is_empty()
-                    || ops
-                        .iter()
-                        .enumerate()
-                        .any(|(index, op)| ops[..index].contains(op))
-                {
-                    return Err(ManifestError::new(
-                        ManifestErrorType::InvalidComponent,
-                        format!(
-                            "component {name} must declare a nonempty list of distinct operations for model {model}"
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn validate_component_groups(
     manifest: &PackageManifest<impl Sized>,
     component_by_operation: &BTreeMap<LocalOperation, Option<&SourceName>>,
@@ -1261,10 +1230,7 @@ fn validate_component_groups(
         };
         *count += 1;
     }
-    if let Some((component, _)) = grouped
-        .iter()
-        .find(|(name, count)| **count == 0 && manifest.components[**name].data_change.is_none())
-    {
+    if let Some((component, _)) = grouped.iter().find(|(_, count)| **count == 0) {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidComponent,
             format!("component {component} groups no operations"),
@@ -2883,9 +2849,6 @@ impl RoutesDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentDeclaration {
-    /// Data change events handled by this component.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_change: Option<DataChangeDeclaration>,
     /// External connection aliases available to this component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<crate::canonical_name::CanonicalName>,
@@ -2897,20 +2860,6 @@ pub struct ComponentDeclaration {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters:
         BTreeMap<crate::canonical_name::CanonicalName, Vec<crate::ComponentParameterDeclaration>>,
-}
-
-/// The models, row operations and execution role of a data change handler.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DataChangeDeclaration {
-    pub role: wamn_role::RoleName,
-    pub models: BTreeMap<SourceName, Vec<crate::RowOperation>>,
-    #[serde(default = "host_transaction_default")]
-    pub host_transaction: bool,
-}
-
-fn host_transaction_default() -> bool {
-    true
 }
 
 pub fn custom_artifact_stem(operation: &LocalOperation) -> String {

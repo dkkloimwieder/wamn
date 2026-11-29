@@ -15,9 +15,6 @@ use wamn_platform_install::{
 pub enum ProductPlatformCommand {
     /// Install or upgrade the shared Kubernetes platform.
     Deploy(DeployArgs),
-    /// Inspect or apply project platform SQL through control.
-    #[command(subcommand)]
-    Schema(PlatformSchemaCommand),
 }
 
 #[derive(Debug, Args)]
@@ -38,50 +35,10 @@ enum DeployChart {
     Platform,
 }
 
-#[derive(Debug, Subcommand)]
-pub enum PlatformSchemaCommand {
-    /// Read initialization and migration state without changing SQL.
-    Diff(PlatformSchemaArgs),
-    /// Apply pending platform SQL without changing service releases.
-    Apply(PlatformSchemaArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct PlatformSchemaArgs {
-    /// The environment document.
-    #[arg(long)]
-    env: PathBuf,
-}
-
 pub async fn run_product(command: ProductPlatformCommand) -> anyhow::Result<()> {
     let mut signals = signals()?;
-    let command = match command {
-        ProductPlatformCommand::Deploy(args) => {
-            return interruptible(&mut signals, deploy(&args)).await;
-        }
-        ProductPlatformCommand::Schema(command) => command,
-    };
-    let (args, apply) = match command {
-        PlatformSchemaCommand::Diff(args) => (args, false),
-        PlatformSchemaCommand::Apply(args) => (args, true),
-    };
-    let document = wamn_env::env::document::EnvFile::compile(&args.env)?;
-    let projects: Vec<_> = document
-        .projects
-        .into_iter()
-        .map(|project| project.name)
-        .collect();
-    let control = crate::operation_verbs::ControlHost::from_env()?;
-    interruptible(
-        &mut signals,
-        control.platform_schema(serde_json::json!({
-            "projects": projects,
-            "org": document.org,
-            "env": document.env,
-            "apply": apply,
-        })),
-    )
-    .await
+    let ProductPlatformCommand::Deploy(args) = command;
+    interruptible(&mut signals, deploy(&args)).await
 }
 
 async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
@@ -92,7 +49,9 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     let infrastructure = !matches!(args.only, Some(DeployChart::Platform));
     let platform = !matches!(args.only, Some(DeployChart::Infrastructure));
     let registry_egress = platform.then(|| registry_egress(&values)).transpose()?;
-    let chart = bundle::select(&args.chart)?;
+    let registry_auth_file = crate::package_verbs::registry_auth_file();
+    let ca_paths = crate::package_verbs::registry_ca_paths()?;
+    let chart = bundle::select(&args.chart, registry_auth_file.as_deref(), &ca_paths)?;
     let app_chart = app_chart_reference(&args.chart, chart.directory())?;
     let target = Target::developer("platform").await?;
     wamn_platform_install::install::install(

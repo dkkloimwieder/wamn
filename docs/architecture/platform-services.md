@@ -168,7 +168,7 @@ Cursor paging uses `{"style":"cursor","pointer":"/next","param":"cursor"}` and s
 Link paging uses `{"style":"link-header"}` and follows relative links with `rel="next"` unchanged.
 Absolute next links return a terminal error, because the guest does not see the binding's origin (`wamn-62h0t`).
 A 429 returns `rate-limited` with numeric `Retry-After` seconds converted to milliseconds.
-A 5xx returns `retryable`. Other 4xx responses, including 408, return `terminal`.
+HTTP 408 and 5xx responses return `retryable`. Other 4xx responses return `terminal`.
 The [REST connector](../../apps/rest_connector/README.md) carries the schedule due time and maps items with JSONata.
 It calls the registered command of the separate consumer application, then advances its checkpoint after success.
 
@@ -355,11 +355,12 @@ Identity records project user public keys in `identity.nats_user`.
 Project deactivation revokes those keys. Identity publishes the revocations in the retained account JWT.
 Environment deactivation keeps the namespace, account and streams and blocks new credentials.
 
-The host group mounts shared data credentials and separate credentials for its `workflow` and `ingress` bindings and native workflow client.
-Bindings use `workloadConfig: deny` and narrow access to the application's project stream and subjects.
+The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
+The NATS plugin sets `workloadConfig: deny`.
+The `workflow` binding limits access to the application's project stream and subjects.
 The NATS HTTP monitor binds to loopback.
 
-Delivery is at least once for application handlers.
+The workflow service acknowledges each data change message after admission.
 
 ## Org password login
 

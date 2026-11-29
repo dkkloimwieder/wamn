@@ -6,7 +6,7 @@
 //! The values come from the product's builders. Values that exist only at deploy
 //! time are stand-ins:
 //! - the project instance suffix (`STAND_IN_INSTANCE`);
-//! - the NATS public keys behind the host's workflow and ingress inboxes (`STAND_IN_NATS_KEY`);
+//! - the NATS public key for the workflow inbox (`STAND_IN_NATS_KEY`).
 //! - the release package digest and the component image digests.
 //! - with `--print-cluster-requests` only, the registry endpoint and the API server addresses.
 //!
@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Display;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -35,19 +36,18 @@ use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
 use wamn_kubernetes::org_resources;
+use wamn_oci::package_artifact::OCI_CA_PATHS_ENV;
 use wamn_package::PackageName;
 use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_platform_install::release_chart::POD_REGISTRY;
-use wamn_platform_install::release_chart::bundle;
+use wamn_platform_install::release_chart::bundle::{self, SelectedChart};
 use wamn_platform_install::{deployment, env_install, org_install, platform_install};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{OrgId, name};
 
-use crate::kind::RegistryEndpoint;
+use crate::journey_support::PLATFORM;
+use crate::kind::{self, REGISTRY_ADDRESS, RegistryEndpoint};
 
-const CONTEXT: &str = "kind-wamn-local";
-const LOCAL_REGISTRY: &str = "localhost:5001";
-const PLATFORM: &str = "platform";
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const FIELD_MANAGER: &str = "helm";
 const CRD_MANAGER: &str = "wamn-preflight";
@@ -132,7 +132,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
             std::fs::remove_dir_all(&out)?;
         }
         crate::platform::run(crate::platform::Args {
-            registry: LOCAL_REGISTRY.into(),
+            registry: REGISTRY_ADDRESS.into(),
             out: out.clone(),
             repository: root.to_owned(),
             stamp_only: false,
@@ -148,9 +148,9 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         };
         (endpoint, None)
     } else {
-        let endpoint = crate::kind::create_cluster(root).await?;
+        let endpoint = kind::create_cluster(root).await?;
         let options = kube::config::KubeConfigOptions {
-            context: Some(CONTEXT.into()),
+            context: Some(kind::context()),
             ..Default::default()
         };
         let config = kube::Config::from_kubeconfig(&options).await?;
@@ -163,16 +163,20 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     };
     let api_server = org_install::api_destinations(api_addresses)?;
 
+    let registry_auth_file = std::env::var_os("WAMN_REGISTRY_AUTH_FILE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let oci_ca_paths = std::env::var_os(OCI_CA_PATHS_ENV)
+        .as_deref()
+        .into_iter()
+        .flat_map(|paths| paths.as_bytes().split(|&byte| byte == b','))
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .collect::<Vec<_>>();
+    let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths)?;
     let mut tally = Tally::default();
-    let (rendered, deploy_bases) = render(
-        root,
-        &bundle,
-        &endpoint,
-        &api_server,
-        &directory,
-        &mut tally,
-    )
-    .await?;
+    let (rendered, deploy_bases) =
+        render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;
     images(&rendered, &deploy_bases, &mut tally).await?;
     arguments(&rendered, &mut tally).await?;
     match client {
@@ -193,13 +197,12 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
 /// Returns the rendered charts and the repositories that deploy pushes to.
 async fn render(
     root: &Path,
-    bundle_directory: &Path,
+    chart: &SelectedChart,
     endpoint: &RegistryEndpoint,
     api_server: &[Value],
     directory: &Path,
     tally: &mut Tally,
 ) -> anyhow::Result<(Vec<Rendered>, Vec<String>)> {
-    let chart = bundle::select(bundle_directory)?;
     let charts = chart.directory().join("platform");
     let mut rendered = Vec::new();
 
@@ -399,7 +402,6 @@ async fn render(
         &[],
         &control["oauth_encryption"],
         &inbox,
-        &inbox,
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
     rendered.push(
@@ -499,7 +501,7 @@ async fn render(
         &component_base,
         wamn_http::wasm_authority::wasm_authority_port,
     )?;
-    operation::use_pod_registry(&chart, &mut app_values)?;
+    operation::use_pod_registry(chart, &mut app_values)?;
     let app_file = directory.join("app-values.yaml");
     std::fs::write(&app_file, serde_yaml::to_string(&app_values)?)?;
     rendered.push(
@@ -563,7 +565,7 @@ fn org_create_objects(
         let auth = write_json(
             directory,
             "registry-auth.json",
-            &json!({"auths": {LOCAL_REGISTRY: {}}}),
+            &json!({"auths": {REGISTRY_ADDRESS: {}}}),
         )?;
         let config = registry_configuration(
             &auth,
@@ -1017,11 +1019,11 @@ fn expand(text: &str, env: &BTreeMap<&str, &str>) -> String {
     expanded
 }
 
-/// The host reaches the pod registry at localhost:5001.
+/// Replace the pod registry address with the host registry address.
 fn local_reference(reference: &str) -> String {
     reference.strip_prefix(POD_REGISTRY).map_or_else(
         || reference.to_owned(),
-        |rest| format!("{LOCAL_REGISTRY}{rest}"),
+        |rest| format!("{REGISTRY_ADDRESS}{rest}"),
     )
 }
 

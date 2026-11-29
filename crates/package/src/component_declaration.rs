@@ -141,9 +141,6 @@ pub struct ComponentOperationDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ComponentDeclaration<T = PackageCoordinate> {
-    /// Whether the verified package manifest declares a data change handler.
-    #[serde(skip)]
-    pub data_change: bool,
     pub target: T,
     pub component: CanonicalName,
     pub interface_version: CanonicalName,

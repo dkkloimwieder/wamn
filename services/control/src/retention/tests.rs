@@ -4,7 +4,7 @@ use wamn_authentication::administration::AppTarget;
 use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_platform_install::provision_org::create_org_control_login;
-use wamn_platform_install::provision_system::SYSTEM_DATABASE;
+use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_test_infrastructure::identity as common;
 
 #[tokio::test]

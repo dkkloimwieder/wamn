@@ -413,7 +413,7 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_app::native_routes::DeliveryError;
     use wamn_platform_install::provision_org::{OrgActivity, set_activity};
-    use wamn_platform_install::provision_system::SYSTEM_DATABASE;
+    use wamn_registry::name::SYSTEM_DATABASE;
     use wamn_routes::{HostHandler, HostRouteSet};
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
@@ -565,7 +565,7 @@ async fn mirror_databases(
     let beta = alpha.clone().database("activity_beta");
     for options in [alpha, beta] {
         let mut migration = wamn_postgres::connect(options).await?;
-        wamn_env::platform_migrations::install_project(&mut migration).await?;
+        wamn_env::project_setup::install_project(&mut migration).await?;
         let mut transaction =
             wamn_postgres::provisioning_transaction::provisioning_transaction(&mut migration)
                 .await?;

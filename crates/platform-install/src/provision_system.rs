@@ -1,4 +1,4 @@
-//! Install or upgrade the control store using the platform SQL Job.
+//! Initialize the control store and configure its logins.
 
 use std::{fmt, io};
 
@@ -6,18 +6,12 @@ use anyhow::Context as _;
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 
-use sqlx::migrate::Migration;
-use wamn_package::record_history::LOG_TRIGGER;
-use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role, wait_role};
+use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role};
 use wamn_postgres::database::ConnectionConfig;
-use wamn_postgres::migration_scope::MigrationDatabase;
-use wamn_postgres::migrations::{apply_target, embedded_sources};
+use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_registry::platform_domain::PlatformDomain;
 
 use crate::{CONTROL_BOOTSTRAP_SQL, sql};
-
-/// Database containing the control store and identity issuer surface.
-pub const SYSTEM_DATABASE: &str = "wamn_system";
 
 /// Inputs of one `provision-system` run.
 #[derive(Debug)]
@@ -39,46 +33,21 @@ pub async fn provision_system(request: &ProvisionSystemRequest) -> anyhow::Resul
     let mut client = connect_system_database(&database)
         .await
         .context("connect to the system database")?;
-    let (migration_input, pooler_input) =
-        prepare_inputs(&mut client, &request.database.database, &database).await?;
-    install_system(
-        &mut client,
-        &migration_input,
-        &pooler_input,
-        &request.platform_domain,
-    )
-    .await
+    wait_group_role(&mut client, &wamn_role::APPLY_ROLE.parse()?).await?;
+    let pooler = wamn_postgres::database_configuration(&database, "postgres")
+        .context("select postgres for Pooler authentication setup")?;
+    install_system(&mut client, &pooler, &request.platform_domain).await
 }
 
 /// Install the control store and Pooler authentication, then grant its surfaces and record the platform domain.
 pub async fn install_system(
     client: &mut Client,
-    migration_input: &str,
     pooler_input: &str,
     platform_domain: &PlatformDomain,
 ) -> anyhow::Result<()> {
-    initialize_system(
-        client,
-        migration_input,
-        &embedded_sources(MigrationDatabase::System),
-    )
-    .await?;
+    install_control_store(client).await?;
     install_pooler_auth(pooler_input).await?;
     finalize(client, platform_domain).await
-}
-
-async fn prepare_inputs(
-    client: &mut Client,
-    database: &str,
-    input: &str,
-) -> anyhow::Result<(String, String)> {
-    let scope = MigrationDatabase::System;
-    wait_role(client, &scope.login(database)).await?;
-    wait_group_role(client, &wamn_role::APPLY_ROLE.parse()?).await?;
-    let migration = scope.configuration(input)?;
-    let pooler = wamn_postgres::database_configuration(input, "postgres")
-        .context("select postgres for Pooler authentication setup")?;
-    Ok((migration, pooler))
 }
 
 async fn finalize(client: &mut Client, platform_domain: &PlatformDomain) -> anyhow::Result<()> {
@@ -162,9 +131,9 @@ fn retries_connect(url: &str, error: &anyhow::Error) -> bool {
 pub enum SystemState {
     /// No control-store schema exists.
     Absent,
-    /// The current baseline is recorded.
+    /// The control store is initialized.
     Complete,
-    /// A control-store schema exists without a baseline record.
+    /// Only part of the control store exists.
     Incomplete,
 }
 
@@ -174,14 +143,13 @@ impl fmt::Display for SystemState {
             Self::Absent => formatter.write_str("system initialization absent"),
             Self::Complete => formatter.write_str("system initialization complete"),
             Self::Incomplete => formatter.write_str(
-                "incomplete system initialization: no SQLx history. Restore a verified system database backup, then rerun provision-system. Do not replay bootstrap or reset the database",
+                "incomplete system initialization. Restore a verified system database backup before you rerun provision-system. Do not replay bootstrap or reset the database",
             ),
-
         }
     }
 }
 
-/// Read the completion record without changing schemas, grants, or data.
+/// Read the state of the control store.
 pub async fn system_state(client: &mut sqlx::PgConnection) -> anyhow::Result<SystemState> {
     // Development resets retain the shared history schema. It does not identify
     // a control-store installation on its own.
@@ -196,7 +164,13 @@ pub async fn system_state(client: &mut sqlx::PgConnection) -> anyhow::Result<Sys
     if !present {
         return Ok(SystemState::Absent);
     }
-    let complete = crate::migration_history::history_exists(client).await?;
+    let complete: bool = sqlx::query_scalar(
+        "SELECT to_regclass('registry.meta') IS NOT NULL
+            AND to_regnamespace('catalog') IS NOT NULL",
+    )
+    .fetch_one(client)
+    .await
+    .context("look for the installed control store")?;
     Ok(if complete {
         SystemState::Complete
     } else {
@@ -204,21 +178,7 @@ pub async fn system_state(client: &mut sqlx::PgConnection) -> anyhow::Result<Sys
     })
 }
 
-/// Ensure the system baseline exists, then apply pending migrations from the selected image.
-pub async fn initialize_system(
-    admin: &mut Client,
-    migration_input: &str,
-    sources: &[Migration],
-) -> anyhow::Result<()> {
-    install_control_store(admin).await?;
-    let mut migration = connect_system_database(migration_input)
-        .await
-        .context("connect as the system migration login")?;
-    apply_target(&mut migration, MigrationDatabase::System, sources).await?;
-    Ok(())
-}
-
-/// Install the control store and baseline atomically. Return true only for a new installation.
+/// Install the control store atomically. Return true only for a new installation.
 pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
     sqlx::raw_sql("BEGIN")
         .execute(&mut *admin)
@@ -283,27 +243,6 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
             sqlx::raw_sql(sqlx::AssertSqlSafe(crate::system_reader::grants_sql()))
                 .execute(&mut *admin)
                 .await?;
-            wamn_postgres::migrations::prepare_history(
-                admin,
-                MigrationDatabase::System,
-                wamn_postgres::REGISTRY_HISTORY_TABLE,
-                &wamn_role::SYSTEM_ROLE.parse()?,
-            )
-            .await?;
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "SELECT wamn_history.create_history_table('registry', '_sqlx_migrations');
-                 CREATE TRIGGER {LOG_TRIGGER} AFTER INSERT OR UPDATE OR DELETE
-                     ON registry._sqlx_migrations FOR EACH ROW
-                     EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
-                 DO $$ BEGIN
-                     IF to_regrole('wamn_platform') IS NOT NULL THEN
-                         REVOKE ALL ON registry._sqlx_migrations_history FROM wamn_platform;
-                     END IF;
-                 END $$;",
-            )))
-            .execute(&mut *admin)
-            .await
-            .context("log system migration rows")?;
         }
         sqlx::raw_sql("COMMIT")
             .execute(&mut *admin)

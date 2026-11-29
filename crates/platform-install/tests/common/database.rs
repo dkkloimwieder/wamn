@@ -2,7 +2,6 @@
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::migration_scope::MigrationDatabase;
 use wamn_principal::PlatformComponent;
 
 /// Create the control owner role with the attributes of the production bootstrap.
@@ -59,47 +58,38 @@ pub fn login_sql(
     )
 }
 
-/// Create the platform migration login of `scope` as CNPG would, and return its URL.
-pub async fn platform_migration_input(input: &str, scope: MigrationDatabase) -> String {
+/// Create the project migration login as CNPG does and return its URL.
+pub async fn project_migration_input(input: &str) -> String {
     let options = wamn_postgres::connect_options(input).await.unwrap();
     let database = options.get_database().unwrap();
-    let login = scope.login(database);
+    let login = wamn_postgres::database::project_migration_login();
     let name = escape_identifier(login.as_str());
     let mut admin = wamn_postgres::connect(input).await.unwrap();
-    let roles = match scope {
-        MigrationDatabase::System => SYSTEM_ROLE_SQL,
-        MigrationDatabase::Project => wamn_env::project_setup::ensure_project_roles_sql(),
-    };
-    sqlx::raw_sql(sqlx::AssertSqlSafe(roles))
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    let owner = if scope == MigrationDatabase::System {
-        wamn_role::SYSTEM_ROLE
-    } else {
-        wamn_role::PLATFORM_ROLE
-    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        wamn_env::project_setup::ensure_project_roles_sql(),
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
     // CNPG grants this membership with SET permission, which ownership transfers require.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DO $$ BEGIN IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname={}) THEN CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; END IF; END $$; \
          ALTER ROLE {name} PASSWORD 'platform-migration-fixture'; \
          GRANT {} TO {name} WITH INHERIT TRUE, SET TRUE; GRANT CONNECT ON DATABASE {} TO {name}",
         escape_literal(login.as_str()),
-        escape_identifier(owner),
+        escape_identifier(wamn_role::PLATFORM_ROLE),
         escape_identifier(database)
     )))
     .execute(&mut admin)
     .await
     .unwrap();
-    if scope == MigrationDatabase::Project {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "ALTER DATABASE {} OWNER TO {name}",
-            escape_identifier(database)
-        )))
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER DATABASE {} OWNER TO {name}",
+        escape_identifier(database)
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
     let identity_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('platform.login_principal') IS NOT NULL")
             .fetch_one(&mut admin)

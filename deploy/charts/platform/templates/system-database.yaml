@@ -4,7 +4,7 @@
 {{- $database := $system.name }}
 {{- $roles := list
     (dict "name" "wamn_apply" "login" false "inherit" false)
-    $system.migrationRole $system.identityRole }}
+    $system.identityRole }}
 {{- $cluster := $system.cluster }}
 {{- $serverTlsName := $system.serverTls }}
 {{- $replicationTlsName := printf "%s-replication-tls" $cluster }}
@@ -50,8 +50,7 @@ spec:
     name: {{ $cluster }}
 ---
 {{- range list (dict "name" $system.identityTlsSecret "login" $system.identityRole.name)
-                (dict "name" $system.adminTlsSecret "login" "postgres")
-                (dict "name" $system.migrationTlsSecret "login" $system.migrationRole.name) }}
+                (dict "name" $system.adminTlsSecret "login" "postgres") }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -131,10 +130,9 @@ spec:
       {{- end }}
       - hostssl {{ $database }} postgres ${podselector:platform-sql-jobs} cert
       - hostssl postgres postgres ${podselector:system-sql} cert
-      - hostssl {{ $database }} {{ $system.migrationRole.name }} ${podselector:system-sql} cert
       - hostssl postgres postgres 127.0.0.1/32 cert
       - host all +wamn_control,+wamn_apply,{{ $poolers.authRole }} all reject
-      - host all postgres,{{ $system.migrationRole.name }} all reject
+      - host all postgres all reject
       - hostssl all all all scram-sha-256
     parameters:
       # Fixed budget. See docs/architecture/data-access.md.

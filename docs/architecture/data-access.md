@@ -1051,7 +1051,7 @@ The full schema files own the platform schemas and build fresh installations.
 
 - `file` is the only file table. An image is a file with an image media type. `connection_id` names the store. Each row pins its app and connection. Reads and deletes use the active generation's bucket and prefix. The application links `file_id` from its own table (which record, which purpose). No generic attachment-by-(table, id) table.
 
-- Storing is two short calls: `file.put(binding, bytes)` streams the bytes to the store the binding names, inserts the row in its own commit and returns `file_id`; the application operation then carries `file_id` like any reference. No transaction waits on the store. A store is a connection with a store integration (`s3` or `gcs`), declared by the package and bound by name in `env.yaml` with `mode = write`.
+- `POST /api/<app>/files` streams bytes to the named store, commits the file row, and returns `file_id`. The application operation then carries `file_id` as a reference. No transaction waits on the store. A store connection uses an `s3` or `gcs` integration. The package declares it, and `env.yaml` binds it by name with `mode = write`.
 
 - `exposure` is per file: `app` (default; the session holds `file.get` on the owning application, at `/<project>/<app>/api/files/<id>`), `private` (only an operation that returns a short-lived signed url; so the roles holding that operation), `public` (anyone with the link, no login). `url` is stored only for `public`, so old links survive a CDN change. Another application never serves the row.
 
@@ -1067,9 +1067,8 @@ These system database paths pin a backend across statements or transactions.
 
 | File and symbol | Session state |
 | --- | --- |
-| `crates/env/src/registry/lifecycle_lock.rs` — `LifecycleLock::acquire_env`, `acquire_wait`, `start` | Session advisory lock and `idle_session_timeout` across worker lifecycle operations. The worker opens this connection in `crates/env/src/env_sql_effects.rs::lock_env`. |
+| `crates/env/src/registry/lifecycle_lock.rs` — `LifecycleLock::acquire_env`, `start` | Session advisory lock and `idle_session_timeout` across worker lifecycle operations. The worker opens this connection in `crates/env/src/env_sql_effects.rs::lock_env`. |
 | `crates/platform-install/src/platform_database.rs` — `lock_org_login` | The org SQL Job holds a session advisory lock across role changes and Secret writes in `provision_org::provision`. |
-| `crates/postgres/src/migrations.rs` — `apply_target` | The system migration login holds a session advisory lock across migration checks and apply. Entry point `crates/platform-install/src/provision_system.rs::initialize_system`. |
 | `crates/identity/src/identity/session_keys.rs` — `rotate_session_keys` | Direct maintenance session serializes scheduled signing-key rotation with a session advisory lock. |
 | `crates/identity/src/identity/nats_store.rs` — `ensure_env` | E5.7 uses the pinned workload connection for the per-env account advisory lock, including publication after commit. |
 
@@ -1117,7 +1116,6 @@ History keeps the actor, operation, and row changes. A control route binds its s
 
 The `SYSTEM_SCHEMA_SQL` composition in [platform installation](../../crates/platform-install/src/lib.rs) installs `record-history.sql` before [`deploy/sql/system-schema.sql`](../../deploy/sql/system-schema.sql).
 Initialization creates the `NOLOGIN` owner roles before installing these helpers.
-A separate managed migration login inherits the selected owner role and runs the platform migration sequence.
 `SYSTEM_SCHEMA_SQL` does not carry `record-history-app-grants.sql`.
 
 `identity.principal.type` is `user` or `platform`.

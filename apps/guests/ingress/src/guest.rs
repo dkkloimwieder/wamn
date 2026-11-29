@@ -35,8 +35,6 @@ impl Guest for Component {
     }
 }
 
-mod data_change;
-
 bindings::export!(Component with_types_in bindings);
 
 struct GuestBackend;

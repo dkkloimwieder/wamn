@@ -58,9 +58,5 @@ BEGIN
         EXECUTE format('GRANT INSERT ON %I.%I TO wamn_apply',
                        source.nspname, source.relname || '_history');
     END LOOP;
-
-    IF to_regclass('registry._sqlx_migrations') IS NOT NULL THEN
-        GRANT SELECT ON registry._sqlx_migrations TO wamn_apply;
-    END IF;
 END
 $apply_history$;

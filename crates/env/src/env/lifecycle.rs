@@ -205,7 +205,7 @@ async fn configure_project(
         triple,
         async |project_lock| {
             project_lock
-                .initialize_project(&connection.database, &owner, unconfigured)
+                .initialize_project(&connection.database, unconfigured)
                 .await?;
             lock.fill(&owner, triple, &platform.identity_issuer).await?;
             project_lock.grant_workload(&connections).await?;

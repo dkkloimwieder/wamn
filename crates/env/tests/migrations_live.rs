@@ -3,7 +3,6 @@
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{MigrateError, Migration, MigrationType, Migrator};
 use wamn_env::project_migration;
-use wamn_postgres::migration_scope::MigrationDatabase;
 use wamn_postgres::migrations;
 
 fn source(version: i64, sql: &str) -> Migration {
@@ -45,13 +44,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
         &"fixture--dev--one".parse().unwrap(),
         &"orders".parse().unwrap(),
     );
-    migrations::prepare_history(
-        &mut admin,
-        MigrationDatabase::Project,
-        &table,
-        &"postgres".parse().unwrap(),
-    )
-    .await?;
+    migrations::prepare_history(&mut admin, &table, &"postgres".parse().unwrap()).await?;
     let first = source(
         10,
         r#"CREATE TABLE public.migration_effect(

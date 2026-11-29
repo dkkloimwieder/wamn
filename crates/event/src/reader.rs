@@ -220,10 +220,7 @@ struct PendingRow {
     ordinal: u64,
 }
 
-/// What a drained session produced. `commits` is the R11 productivity signal —
-/// the shared ladder resets the fast-flap streak only when a session committed
-/// at least one transaction, so an open-then-sever session that never commits
-/// keeps counting toward the cap.
+/// Totals that the reader logs at the end of a replication session.
 #[derive(Default)]
 struct DrainSummary {
     commits: u64,

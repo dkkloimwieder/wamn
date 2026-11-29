@@ -8,7 +8,7 @@
 //! stored sample on. The
 //! status socket beside the run-state file answers what the edge holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,15 +24,13 @@ use wamn_engine::engine::{
 use wamn_engine::expected_router::expected_host_router;
 use wamn_engine::ingress::IngressRouting;
 use wash_runtime::engine::guest_memory::GuestMemoryMode;
-use wash_runtime::engine::workload::WorkloadItem;
 use wash_runtime::host::http::Ingress;
 use wash_runtime::host::{Host, HostApi as _, HostBuilder};
-use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::sockets::policy::EgressMode;
 use wash_runtime::types::{
     Component, LocalResources, Workload, WorkloadStartRequest, WorkloadState,
 };
-use wash_runtime::wit::{WitInterface, WitWorld};
+use wash_runtime::wit::WitInterface;
 
 use crate::app::EdgeApp;
 use crate::authenticator::EdgeAuthenticator;
@@ -102,7 +100,7 @@ impl EdgeHost {
 
 /// The cap for each linear memory on the edge.
 const EDGE_MEMORY_CAP_BYTES: usize = 256 << 20;
-/// The number of route requests used to size the device engine's allocator slots.
+/// The number of route requests used to size the device engine's memory pool.
 const EDGE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(4).expect("four is not zero");
 /// The compile cache directory, beside the run-state file.
 const COMPILE_CACHE_DIR: &str = "compile-cache";
@@ -208,7 +206,6 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         .with_plugin(Arc::clone(&scopes) as Arc<dyn wash_runtime::plugin::HostPlugin>)?
         .with_plugin(Arc::new(routing))?
         .with_plugin(Arc::clone(&operation) as _)?
-        .with_plugin(Arc::new(NatsTraps))?
         .with_http_handler(ingress)
         .build()
         .context("build the host")?
@@ -283,75 +280,6 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     })
 }
 
-const NATS_IMPORTS: &str = "wasmcloud:nats/types,jetstream@0.1.3";
-
-struct NatsTraps;
-
-#[async_trait::async_trait]
-impl HostPlugin for NatsTraps {
-    fn id(&self) -> &'static str {
-        // wash-runtime binds ordinary plugins in ID order. All edge providers
-        // bind before this plugin, so Wasmtime preserves their definitions.
-        "zz-edge-nats-traps"
-    }
-
-    fn world(&self) -> WitWorld {
-        WitWorld {
-            imports: HashSet::from([WitInterface::from(NATS_IMPORTS)]),
-            exports: HashSet::new(),
-        }
-    }
-
-    async fn on_workload_item_bind<'a>(
-        &self,
-        item: &mut WorkloadItem<'a>,
-        _interfaces: WitInterfaces<'_>,
-    ) -> anyhow::Result<()> {
-        use wash_runtime::wasmtime::component::ResourceType;
-        use wash_runtime::wasmtime::component::types::ComponentItem;
-
-        let WorkloadItem::Component(component) = item else {
-            anyhow::bail!("edge NATS imports belong to ingress");
-        };
-        anyhow::ensure!(
-            component.name() == INGRESS_WORKLOAD,
-            "edge NATS imports belong to ingress"
-        );
-        // Only the NATS instances trap. Every other import keeps the
-        // definition of its provider, and a resource that one interface uses
-        // from another, such as `authenticated-caller`, keeps its real type.
-        let guest = component.component().clone();
-        let engine = guest.engine();
-        let linker = component.linker()?;
-        for (name, import) in guest.component_type().imports(engine) {
-            let ComponentItem::ComponentInstance(instance) = import.ty else {
-                continue;
-            };
-            if !name.starts_with("wasmcloud:nats/") {
-                continue;
-            }
-            let mut traps = linker.instance(name)?;
-            for (export, item) in instance.exports(engine) {
-                match item.ty {
-                    ComponentItem::ComponentFunc(_) => {
-                        let call = format!("{name}#{export}");
-                        traps.func_new(export, move |_, _, _, _| {
-                            Err(wash_runtime::wasmtime::format_err!(
-                                "{call} is not available on the edge"
-                            ))
-                        })?;
-                    }
-                    ComponentItem::Resource(_) => {
-                        traps.resource(export, ResourceType::host::<()>(), |_, _| Ok(()))?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The standalone ingress workload, with its bytes from the bundle.
 fn ingress_workload(release: &EdgeRelease, route_host: &str) -> WorkloadStartRequest {
     let mut handler = WitInterface::from("wasi:http/handler@0.3.0");
@@ -393,7 +321,6 @@ fn ingress_workload(release: &EdgeRelease, route_host: &str) -> WorkloadStartReq
                 WitInterface::from("wasi:config/store@0.2.0-rc.1"),
                 WitInterface::from("wamn:ingress/routing@0.1.0"),
                 WitInterface::from("wamn:operation/operation@0.1.0"),
-                WitInterface::from(NATS_IMPORTS),
             ],
             volumes: Vec::new(),
         },

@@ -15,11 +15,10 @@ fn identity_client(issuer: &str) -> anyhow::Result<NatsClient> {
     NatsClient::new(issuer, Path::new("/etc/identity-ca/ca.crt"))
 }
 
-fn env_users() -> [(&'static str, UserPurpose); 4] {
+fn env_users() -> [(&'static str, UserPurpose); 3] {
     [
         ("data", UserPurpose::HostData),
         ("workflow", UserPurpose::Workflow),
-        ("ingress", UserPurpose::Ingress),
         ("workflow-native", UserPurpose::WorkflowNative),
     ]
 }
@@ -180,16 +179,15 @@ async fn delete_secret(platform: &Platform, name: &str) -> anyhow::Result<()> {
     platform.cluster.delete_secret(name).await.map(drop)
 }
 
-pub(super) async fn inbox(
+pub(super) async fn workflow_inbox(
     platform: &Platform,
     org: &OrgId,
     env: &EnvName,
-    purpose_name: &str,
 ) -> anyhow::Result<String> {
-    let name = name::env_nats_secret(org, env, purpose_name);
+    let name = name::env_nats_secret(org, env, "workflow");
     let creds = read_user(platform, &name)
         .await?
-        .context("host NATS credential is absent")?;
+        .context("workflow NATS credential is absent")?;
     platform.broker.credentials_inbox(&creds)
 }
 

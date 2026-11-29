@@ -14,7 +14,6 @@ use sqlx::PgConnection;
 use url::Url;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
-use wamn_postgres::migration_scope::MigrationDatabase;
 
 use crate::containers::{Postgres, start_postgres};
 
@@ -320,12 +319,7 @@ pub async fn project() -> Result<Project> {
         &wamn_env::project_setup::privilege_sql(&database),
     )
     .await?;
-    wamn_env::platform_migrations::install_project(&mut project).await?;
-    wamn_env::env_schema::restore_project(
-        owner_url.as_str(),
-        &wamn_postgres::migrations::embedded_sources(MigrationDatabase::Project),
-    )
-    .await?;
+    wamn_env::project_setup::install_project(&mut project).await?;
     let logins = wamn_env::provision_project_env::workload::connections(&connection)?;
     wamn_env::project_setup::grant(&mut project, &logins).await?;
     // A package migration creates each model schema, then the environment grants its capture.
@@ -419,14 +413,10 @@ pub async fn system() -> Result<System> {
     };
     let database = spec.bootstrap.initdb.database.clone();
     let roles = spec.managed.roles.clone();
-    let migration = MigrationDatabase::System.login(&database);
     let mut admin =
         wamn_postgres::connect(database_admin_url(&postgres, &database)?.as_str()).await?;
     wamn_platform_install::provision_system::install_system(
         &mut admin,
-        postgres
-            .database_url(&database, migration.as_str(), PASSWORD)?
-            .as_str(),
         postgres.admin_url(),
         &"example.invalid".parse()?,
     )

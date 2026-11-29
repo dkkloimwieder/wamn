@@ -2,8 +2,8 @@
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
+use wamn_release::web_artifact;
 use wamn_release::web_artifact::upload::{upload_platform_ui, upload_web_artifact};
-use wamn_release::web_artifact::{self, RegistryWebArtifacts};
 
 /// Web client commands.
 #[derive(Debug, Args)]
@@ -44,8 +44,7 @@ pub struct UploadArgs {
     #[arg(
         long,
         required_unless_present = "platform_ui",
-        conflicts_with = "platform_ui",
-        requires = "RegistryArgs"
+        conflicts_with = "platform_ui"
     )]
     pub web: Option<wamn_digest::Digest>,
     #[command(flatten)]
@@ -84,17 +83,16 @@ pub async fn run(args: WebArgs) -> anyhow::Result<()> {
 
 async fn upload(args: UploadArgs) -> anyhow::Result<()> {
     let registry = args.registry.registry();
-    let source = RegistryWebArtifacts(&registry);
     let uploaded = if let Some(digest) = args.platform_ui {
         upload_platform_ui(
-            &source,
+            &registry,
             &digest,
             args.bucket.as_deref().unwrap_or("gs://wamn-dev-web"),
         )
         .await?
     } else {
         upload_web_artifact(
-            &source,
+            &registry,
             args.web.as_ref().context("upload requires --web")?,
             args.bucket.as_deref().context("--web requires --bucket")?,
         )

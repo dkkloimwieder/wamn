@@ -14,7 +14,7 @@ The chart defaults to a 16 GiB JetStream file store on a 20 GiB volume. `global.
 The full resolver has a separate 1 GiB volume. The NATS init container waits for identity to publish the operator JWT.
 
 The SQL Job runs `provision-system` from the `wamn-control` image. Platform artifact stamping pins that image through `systemSql.image`.
-It applies pending system migrations and records `platformDomain` for application hosts and platform principal email addresses.
+It initializes the system database and records `platformDomain` for application hosts and platform principal email addresses.
 Each `wamn platform deploy` waits for the previous SQL Job, removes it, and runs a new Job through Helm.
 The kind values file sets `envDefaultCpuMillicores` to `10` for new environments. The env SQL Job reads it from `wamn-system-sql`.
 If the value is absent, PostgreSQL supplies the default of 100 millicores. An existing environment keeps its stored quota.

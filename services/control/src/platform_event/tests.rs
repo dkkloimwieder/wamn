@@ -1,6 +1,6 @@
 use wamn_identity_protocol::PlatformComponent;
 use wamn_platform_install::provision_org::{create_env_worker_login, create_org_control_login};
-use wamn_platform_install::provision_system::SYSTEM_DATABASE;
+use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_test_infrastructure::containers::start_postgres;
 
 use super::{Outcome, command, record};

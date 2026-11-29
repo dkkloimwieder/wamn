@@ -43,44 +43,12 @@ async fn a_second_verb_refuses_until_the_holder_is_gone() {
         .unwrap();
     other.release().await;
 
-    let mut waiting_url = url::Url::parse(url).unwrap();
-    waiting_url
-        .query_pairs_mut()
-        .append_pair("application_name", "lifecycle_wait");
-    let mut observer = wamn_postgres::connect(url).await.unwrap();
-    let waiting = lock_env(
-        DatabaseConnection::WaitForEnv {
-            input: waiting_url.as_str(),
-            triple: &prod,
-        },
-        &prod.org,
-        &prod.env,
-    );
-    // Release only after the waiter has tried the held lock.
-    let release = async {
-        timeout(Duration::from_secs(5), async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity \
-                 WHERE application_name = 'lifecycle_wait' AND query = $1)",
-            )
-            .bind(wamn_postgres::ENV_LOCK_SQL)
-            .fetch_one(&mut observer)
-            .await
-            .unwrap()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
+    held.release().await;
+    lock_env(DatabaseConnection::Direct(url), &prod.org, &prod.env)
         .await
-        .expect("the waiter tries the held lock");
-        held.release().await;
-    };
-    let (waited, ()) = timeout(Duration::from_secs(10), async {
-        tokio::join!(waiting, release)
-    })
-    .await
-    .unwrap();
-    waited.unwrap().release().await;
+        .unwrap()
+        .release()
+        .await;
 }
 
 #[tokio::test]

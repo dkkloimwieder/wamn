@@ -187,7 +187,7 @@ async fn bootstrap_is_atomic_and_uses_database_facts() {
 
     let partial_database = postgres.create_database("fixture_extra").await.unwrap();
     let mut partial = connect(partial_database.as_str()).await;
-    sqlx::raw_sql("CREATE SCHEMA registry")
+    sqlx::raw_sql("CREATE SCHEMA catalog")
         .execute(&mut partial)
         .await
         .map(drop)

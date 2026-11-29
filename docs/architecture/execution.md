@@ -91,7 +91,8 @@ It follows the same rules for routing, credentials, browser request checks and o
 The fixed route sets live in [`wamn-routes`](../../crates/routes/src/host_route.rs) and are built with the platform.
 An edge serving manifest names the sets it serves in `host-routes` and leaves out the member when the list is empty.
 The native route table declares its package id `wamn_control`, its version and its route prefixes in [`host_route.rs`](../../crates/routes/src/host_route.rs).
-A host route derives its sealed operation id, its path and its attachment id from those constants, as generation does for a package operation.
+A host route derives its sealed operation ID and attachment ID from those constants.
+A JSON host route also derives its path from the route prefix.
 For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wamn_control/permission/mine`, with the attachment id `wamn-control-permission-mine-http`.
 
 There are two sets.
@@ -109,10 +110,12 @@ The caller must match the attachment, and the route makes sure of its operation 
 A route of authority `Admin` passes only `admin`.
 A route of authority `Granted` passes `admin` and any role that holds the operation of the route as a stored permission row.
 `permission.grant` writes such a row, and `permission.list` marks the operation `grantable`.
-A host route takes one request item and answers its one outcome, as a generated route does.
+A JSON host route takes one request item and returns one outcome.
 A read carries its input as the item, and a write carries `request_id` and its input under `value`.
 The answer is `[{"request_id", "value"}]`, or `[{"request_id", "error": {"code", "detail"}}]` for a declared refusal, with no `request_id` for a read.
 Any other payload answers 400 `delivery-invalid-payload`.
+
+Native file upload uses `POST /api/<app>/files` with a byte stream and requires the `wamn-control:file/put` permission.
 
 | Route | Answer |
 | --- | --- |
@@ -236,7 +239,7 @@ Each start route returns a Kubernetes Job name.
 The service submits Jobs through the shared runner. Control and its workers append lifecycle events to the system database under the same command ID and caller.
 [Deployment routes](../operations/deployment.md#application-and-schema-operations) defines inputs, credential target, deadlines, and result bounds.
 
-The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its org client from the control OpenAPI document.
+The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its request and result types from the control OpenAPI document.
 Both route sets serve `user.list`.
 
 The native control service has no application release or guest connection.
@@ -292,7 +295,7 @@ The entry writes the page as one JSON body.
 The entry bounds a page by the declared contract maximum, usually 100, and by the platform ceiling.
 The generated typed export validates the remaining input.
 The memory of a read is bounded by the statement's declared limit and the platform ceiling.
-The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_routes`](../../services/edge/document/src/http_routes.rs) shows the ceiling.
+The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_routes`](../../crates/edge-document/src/http_routes.rs) shows the ceiling.
 The test `a_read_above_its_declared_maximum_is_refused` in [`app_routes_kind`](../../tests/journeys/tests/app_routes_kind.rs) shows the refusal.
 The route component invokes the application through the host converter.
 The typed query returns its page. The host retains the read's WAL position for a list ETag.
@@ -484,16 +487,6 @@ Every host read still has its own identity row. There is no autocommit read path
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 The accessors in `wamn_authority` read only its caller row. A guest cannot replace that row or select the identity table.
 
-
-## Application data change delivery
-
-Deploy resolves handler declarations from the verified package manifests. It adds their owner packages, entities, operations, and roles to `wamn.app`. Deploy refuses two handlers for the same owner package, model, and operation in an application.
-
-The workload uses the `ingress` NATS binding for Data change subscriptions. Deploy adds one durable subscription per entity and operation, with the queue group `<app>-<entity>-<op>`. The stock plugin sends messages to `ingress`. It matches the event's package, entity, and operation before it asks the host to call the handler.
-
-Only the workload's `ingress` can call `dispatch-data-change`. The host reads the declared role's grants and supplies the same SQL and connection scope it uses for workflow nodes. A successful call acknowledges the message after any host transaction commits. An error leaves the message for redelivery. Delivery is at least once and creates no workflow run row.
-
-Edge uses the same `ingress.wasm`. It supplies the otherwise unbound NATS imports as traps during linking and starts no subscription.
 
 ## Workflows
 

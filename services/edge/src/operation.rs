@@ -299,16 +299,6 @@ fn storage_refusal(error: &anyhow::Error) -> Refusal {
 }
 
 impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
-    fn dispatch_data_change(
-        _accessor: &Accessor<T, Self>,
-        _component: String,
-        _event: String,
-    ) -> impl Future<Output = wash_runtime::wasmtime::Result<Result<(), String>>> {
-        std::future::ready(Ok(Err(
-            "data change dispatch is unavailable at the edge".into()
-        )))
-    }
-
     async fn invoke(
         accessor: &Accessor<T, Self>,
         operation: String,

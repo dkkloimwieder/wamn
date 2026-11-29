@@ -25,13 +25,15 @@ pub enum DeliveryError {
     PermissionDenied(PermissionDenial),
 }
 
-/// Admit one native platform endpoint under its authenticated attachment.
+/// Admit one JSON platform endpoint under its authenticated attachment.
 pub fn resolve_authorized_host_route(
     routes: HostRouteSet,
     id: &wamn_package::canonical_name::CanonicalName,
     caller: Option<&AuthenticatedCaller>,
 ) -> Option<Result<&'static HostAttachment, DeliveryError>> {
-    let (_, attachment) = routes.attachments().find(|(name, _)| *name == id)?;
+    let attachment = routes
+        .attachment(id)
+        .filter(|attachment| !attachment.route.is_native_only())?;
     if caller.is_none_or(|caller| caller.attachment_id() != id) {
         return Some(Err(DeliveryError::InvalidRequest));
     }
@@ -49,8 +51,7 @@ pub fn lower_operation_refusal(denial: &OperationRefusal) -> DeliveryError {
     })
 }
 
-/// How the router driver answered one delivery. The variants are the arms of
-/// the driver match in the host's delivery. The host classifies nothing else.
+/// How the router driver answered one delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryClass {
     Delivered,
