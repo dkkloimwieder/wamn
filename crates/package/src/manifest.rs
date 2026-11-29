@@ -15,6 +15,7 @@ pub mod source_name;
 
 use self::source_name::SourceName;
 use crate::OperationType;
+use crate::canonical_name::CanonicalName;
 use crate::local_operation::LocalOperation;
 use crate::schema::FilterMatch;
 pub use manifest_error::{ManifestError, ManifestErrorType};
@@ -36,6 +37,14 @@ pub const ENVELOPE: CountLimitDeclaration = CountLimitDeclaration {
 
 /// Default raw request body limit in bytes.
 pub const RAW_BODY_MAXIMUM: u32 = 1_048_576;
+
+/// Request field that carries the caller's idempotency key.
+pub const IDEMPOTENCY_KEY_FIELD: &str = "idempotency_key";
+
+/// Whether a request path names the idempotency key.
+pub fn is_idempotency_key_path(path: &str) -> bool {
+    path.strip_prefix("value.").unwrap_or(path) == IDEMPOTENCY_KEY_FIELD
+}
 
 pub const CONTROL_OWNED_RELATION_TABLES: [&str; 2] = ["wamn_entity", "wamn_cdc_exclusion"];
 
@@ -130,13 +139,7 @@ pub fn valid_connection_name(name: &str) -> bool {
 
 /// Whether the host selects the connection by name at run time.
 pub fn host_connection_interface(interface: &str) -> bool {
-    matches!(
-        interface,
-        "wamn:connection/http@0.1.0"
-            | "wasmcloud:blobstore/blobstore@0.1.0"
-            | "wasmcloud:blobstore/container@0.1.0"
-            | "wasmcloud:blobstore/types@0.1.0"
-    )
+    crate::ComponentConnectionType::from_import(interface).is_some()
 }
 
 /// The operations that a connection binding permits.
@@ -267,10 +270,8 @@ impl CustomOperationDeclaration {
             .fields
             .iter()
             .find(|field| {
-                matches!(
-                    field.path.as_str(),
-                    "idempotency_key" | "value.idempotency_key"
-                ) && field.ty == wamn_scalar::SqlValueType::Text
+                is_idempotency_key_path(&field.path)
+                    && field.ty == wamn_scalar::SqlValueType::Text
                     && !field.nullable
             })
             .map(|field| field.path.as_str())
@@ -588,6 +589,25 @@ pub enum AccessOperationErrorLiteral {
     CursorExpired,
 }
 
+impl AccessOperationErrorLiteral {
+    fn from_literal(literal: &str) -> Option<Self> {
+        Self::deserialize(
+            serde::de::value::StrDeserializer::<serde::de::value::Error>::new(literal),
+        )
+        .ok()
+    }
+
+    const fn is_reserved(self) -> bool {
+        !matches!(
+            self,
+            Self::UniqueViolation
+                | Self::ForeignKeyViolation
+                | Self::CheckViolation
+                | Self::ExclusionViolation
+        )
+    }
+}
+
 /// One relation consumed by static custom-operation SQL.
 /// Authored declarations use SourceName. Generated SQL facts use CanonicalName.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +627,21 @@ pub struct StaticSqlRelationDeclaration<Name = SourceName> {
     pub lock: bool,
     #[serde(default)]
     pub constraints: Vec<Name>,
+}
+
+impl From<StaticSqlRelationDeclaration> for StaticSqlRelationDeclaration<CanonicalName> {
+    fn from(relation: StaticSqlRelationDeclaration) -> Self {
+        Self {
+            schema: relation.schema.into(),
+            table: relation.table.into(),
+            select_fields: relation.select_fields.into_iter().map(Into::into).collect(),
+            insert_fields: relation.insert_fields.into_iter().map(Into::into).collect(),
+            update_fields: relation.update_fields.into_iter().map(Into::into).collect(),
+            delete: relation.delete,
+            lock: relation.lock,
+            constraints: relation.constraints.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 /// One static SQL accessor signature shared by native and Wamn projections.
@@ -820,13 +855,8 @@ impl<D> PackageManifest<D> {
                         format!("component {component} declares unknown connection {name}"),
                     )));
                 };
-                let requirement_type = match declaration.interface.as_str() {
-                    "wamn:connection/http@0.1.0" => crate::ComponentConnectionType::Http,
-                    interface if interface.starts_with("wasmcloud:blobstore/") => {
-                        crate::ComponentConnectionType::Blobstore
-                    }
-                    _ => return None,
-                };
+                let requirement_type =
+                    crate::ComponentConnectionType::from_import(&declaration.interface)?;
                 Some(Ok(crate::ComponentConnection {
                     store_alias: name.clone().into(),
                     requirement_type,
@@ -1334,12 +1364,15 @@ fn custom_operation_uses_sql(
     operation.connection.is_some()
         || !operation.relations.is_empty()
         || !operation.statements.is_empty()
-        || manifest.base_dependencies.values().any(|dependency| {
-            dependency
-                .operations
-                .iter()
-                .any(|operation| operation == name)
-        })
+        || base_dependency_count(manifest, name) > 0
+}
+
+fn base_dependency_count(manifest: &PackageManifest<impl Sized>, name: &LocalOperation) -> usize {
+    manifest
+        .base_dependencies
+        .values()
+        .filter(|dependency| dependency.operations.contains(name))
+        .count()
 }
 
 fn validate_custom_operation_type(
@@ -1720,12 +1753,7 @@ fn validate_contract_path(
     path: &str,
     operation_name: &LocalOperation,
 ) -> Result<(), ManifestError> {
-    let valid = !path.is_empty()
-        && path.split('.').all(|segment| {
-            let name = segment.strip_suffix("[]").unwrap_or(segment);
-            !name.is_empty() && name.parse::<SourceName>().is_ok()
-        });
-    if valid {
+    if crate::is_contract_path(path) {
         Ok(())
     } else {
         Err(ManifestError::new(
@@ -1808,18 +1836,9 @@ fn validate_custom_operation_errors(
                 ),
             ));
         }
-        if matches!(
-            error.as_str(),
-            "invalid_input"
-                | "not_found"
-                | "concurrency_conflict"
-                | "idempotency_conflict"
-                | "retry"
-                | "timeout"
-                | "permission_denied"
-                | "internal_error"
-                | "cursor_expired"
-        ) {
+        if AccessOperationErrorLiteral::from_literal(error.as_str())
+            .is_some_and(AccessOperationErrorLiteral::is_reserved)
+        {
             return Err(ManifestError::new(
                 ManifestErrorType::InvalidOperation,
                 format!(
@@ -1854,39 +1873,23 @@ pub fn custom_operation_error_detail(
     unreachable!("manifest validation closed custom-operation error details")
 }
 
+type ErrorDetailKeys = (
+    &'static [OperationErrorDetailKey],
+    &'static [OperationErrorDetailKey],
+);
+
 fn shared_custom_error_detail(
     operation: &CustomOperationDeclaration,
     error: &str,
-) -> Option<(
-    &'static [OperationErrorDetailKey],
-    &'static [OperationErrorDetailKey],
-)> {
-    use OperationErrorDetailKey as Key;
-
-    const NONE: &[Key] = &[];
-    const FIELD: &[Key] = &[Key::Field];
-    const FIELD_ID: &[Key] = &[Key::Field, Key::Id];
-    const BOUNDS: &[Key] = &[Key::Minimum, Key::Maximum, Key::Observed];
-    const CONCURRENCY: &[Key] = &[Key::ExpectedRowVersion, Key::ObservedRowVersion];
-    const OPERATION: &[Key] = &[Key::Operation];
-
-    match error {
-        "invalid_input" => Some((
-            FIELD,
-            if operation.input.envelope.is_some() || operation.input.line.is_some() {
-                BOUNDS
-            } else {
-                NONE
-            },
-        )),
-        "not_found" => Some((FIELD_ID, NONE)),
-        "concurrency_conflict" => Some((CONCURRENCY, NONE)),
-        "idempotency_conflict" => Some((FIELD, NONE)),
-        "permission_denied" => Some((OPERATION, NONE)),
-        "cursor_expired" if operation.feed == Some(true) => Some((NONE, NONE)),
-        "retry" | "timeout" | "internal_error" => Some((NONE, NONE)),
-        _ => None,
+) -> Option<ErrorDetailKeys> {
+    let code = AccessOperationErrorLiteral::from_literal(error)?;
+    if !code.is_reserved()
+        || (code == AccessOperationErrorLiteral::CursorExpired && operation.feed != Some(true))
+    {
+        return None;
     }
+    let takes_bounds = operation.input.envelope.is_some() || operation.input.line.is_some();
+    Some(platform_error_detail(code, takes_bounds))
 }
 
 fn validate_unconstrained_detail_keys(
@@ -1917,16 +1920,7 @@ fn validate_static_sql_declarations(
     let has_connection = operation.connection.is_some();
     let has_relations = !operation.relations.is_empty();
     let has_statements = !operation.statements.is_empty();
-    let matching_dependencies = manifest
-        .base_dependencies
-        .values()
-        .filter(|dependency| {
-            dependency
-                .operations
-                .iter()
-                .any(|candidate| candidate == operation_name)
-        })
-        .count();
+    let matching_dependencies = base_dependency_count(manifest, operation_name);
     if matching_dependencies > 1 {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
@@ -1952,18 +1946,14 @@ fn validate_static_sql_declarations(
     }
     // An authored manifest states no relation: generation derives them from
     // the statements, and the compiled manifest carries them.
-    if !(has_connection && has_statements) {
+    let (Some(connection), true) = (operation.connection.as_ref(), has_statements) else {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
             format!(
                 "{operation_name} local SQL connection and statements must be declared together, and relations only with them"
             ),
         ));
-    }
-    let connection = operation
-        .connection
-        .as_ref()
-        .expect("complete local SQL shape has a connection");
+    };
 
     if connection != "postgres" && !manifest.connections.contains_key(connection.as_str()) {
         return Err(ManifestError::new(
@@ -1971,8 +1961,16 @@ fn validate_static_sql_declarations(
             format!("{operation_name} references unknown connection {connection}"),
         ));
     }
+    validate_static_sql_relations(operation_name, &operation.relations)?;
+    validate_static_sql_statements(operation_name, &operation.statements)
+}
+
+fn validate_static_sql_relations(
+    operation_name: &LocalOperation,
+    declarations: &[StaticSqlRelationDeclaration],
+) -> Result<(), ManifestError> {
     let mut relations = BTreeSet::new();
-    for relation in &operation.relations {
+    for relation in declarations {
         if CONTROL_OWNED_RELATION_TABLES.contains(&relation.table.as_str()) {
             return Err(ManifestError::new(
                 ManifestErrorType::InvalidOperation,
@@ -2030,9 +2028,16 @@ fn validate_static_sql_declarations(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_static_sql_statements(
+    operation_name: &LocalOperation,
+    statements: &BTreeMap<SourceName, StaticSqlStatementDeclaration>,
+) -> Result<(), ManifestError> {
     let mut statement_paths = BTreeSet::new();
     let mut row_symbols = BTreeMap::new();
-    for (name, statement) in &operation.statements {
+    for (name, statement) in statements {
         if rust_identifier(name.as_str()).is_none() {
             return Err(ManifestError::new(
                 ManifestErrorType::InvalidIdentity,
@@ -2115,11 +2120,19 @@ pub fn access_operation_error_detail(
     action: CrudAction,
     code: AccessOperationErrorLiteral,
 ) -> OperationErrorDetailDeclaration {
+    let (required, optional) = platform_error_detail(code, action == CrudAction::Query);
+    OperationErrorDetailDeclaration {
+        required: required.to_vec(),
+        optional: optional.to_vec(),
+        text: None,
+    }
+}
+fn platform_error_detail(code: AccessOperationErrorLiteral, takes_bounds: bool) -> ErrorDetailKeys {
     use AccessOperationErrorLiteral as Code;
     use OperationErrorDetailKey as Key;
 
-    let (required, optional): (&[Key], &[Key]) = match code {
-        Code::InvalidInput if action == CrudAction::Query => {
+    match code {
+        Code::InvalidInput if takes_bounds => {
             (&[Key::Field], &[Key::Minimum, Key::Maximum, Key::Observed])
         }
         // A key rebound to a different request names the field that
@@ -2133,11 +2146,6 @@ pub fn access_operation_error_detail(
         | Code::ExclusionViolation => (&[Key::Constraint], &[]),
         Code::PermissionDenied => (&[Key::Operation], &[]),
         Code::Retry | Code::Timeout | Code::InternalError | Code::CursorExpired => (&[], &[]),
-    };
-    OperationErrorDetailDeclaration {
-        required: required.to_vec(),
-        optional: optional.to_vec(),
-        text: None,
     }
 }
 
@@ -2258,7 +2266,17 @@ mod tests {
     fn authored_private_operations_refuse_permission_tokens() {
         let mut document = serde_json::json!({
             "package": {"id": "files", "version": "1.0.0"},
-            "models": {}, "connections": {}, "components": {"files": {}},
+            "models": {"document": {
+                "schema": "files", "table": "document", "owner": "files",
+                "default_sort": {"field": "id", "direction": "ascending"},
+                "audit_log": {"columns": [], "retention": "none"},
+                "operations": {"query": {
+                    "permission": "document.query", "result": "page", "feed": false,
+                    "pagination": {
+                        "tie_breaker": {"field": "id"}
+                    }
+                }}
+            }}, "connections": {}, "components": {"files": {}},
             "custom_operations": {"file.read": {
                 "type": "command", "visibility": "public", "permission": "file.read",
                 "idempotent_by": "stateless", "input": {"fields": []},
@@ -2268,6 +2286,27 @@ mod tests {
         });
         super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(&document).unwrap())
             .unwrap();
+
+        let model = "/models/document";
+        let parse_compiled = |document: &serde_json::Value| {
+            super::PackageManifest::<()>::from_slice(&serde_json::to_vec(document).unwrap())
+        };
+        assert!(parse_compiled(&document).is_ok());
+        let default_sort = document
+            .pointer_mut(model)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("default_sort")
+            .unwrap();
+        for replacement in [None, Some(serde_json::Value::Null)] {
+            if let Some(replacement) = replacement {
+                document.pointer_mut(model).unwrap()["default_sort"] = replacement;
+            }
+            assert!(parse_compiled(&document).is_err());
+        }
+        document.pointer_mut(model).unwrap()["default_sort"] = default_sort;
+
         document["custom_operations"]["file.read"]["visibility"] = serde_json::json!("private");
         let error = super::PackageManifest::<()>::from_authored_slice(
             &serde_json::to_vec(&document).unwrap(),
@@ -2391,6 +2430,7 @@ pub struct ModelDeclaration {
     pub schema: SourceName,
     pub table: SourceName,
     pub owner: crate::PackageName,
+    pub default_sort: SortKey,
     #[serde(default)]
     pub field_owners: BTreeMap<String, crate::PackageName>,
     #[serde(default)]
@@ -2773,7 +2813,6 @@ pub struct SortDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaginationDeclaration {
-    pub default_sort: SortKey,
     pub tie_breaker: TieBreakerDeclaration,
 }
 

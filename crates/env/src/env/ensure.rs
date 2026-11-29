@@ -88,7 +88,7 @@ pub(super) async fn upgrade_host(
     env: &EnvName,
     values: &Value,
 ) -> anyhow::Result<()> {
-    wamn_platform_install::deployment::prepare_host_upgrade(
+    super::release::prepare_host_upgrade(
         &platform.cluster,
         &platform.chart,
         name::env_host_name(org, env),
@@ -114,7 +114,7 @@ pub(super) async fn read_host_values(
         return Ok(json!({"org":org, "env":env}));
     }
 
-    let image = wamn_platform_install::deployment::host_image(&platform.chart).await?;
+    let image = super::release::host_image(&platform.chart).await?;
 
     let mut eligible = Map::new();
     for project in projects {
@@ -206,6 +206,7 @@ pub fn host_values(
         "insecureRegistry":insecure_registry,
         "ociCaPaths":oci_ca_paths,
         "oauthEncryption":oauth_encryption,
+        "oauthSecret":wamn_platform_install::provision_org::OAUTH_SECRET,
         "envNats":{
             "data":name::env_nats_secret(org,env,"data"),
             "native":name::env_nats_secret(org,env,"workflow-native"),

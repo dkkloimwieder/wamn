@@ -71,7 +71,7 @@ pub struct RevokePat {
 
 pub(crate) fn project_coordinate(file: &Path, project: ProjectId) -> anyhow::Result<Triple> {
     let EnvFile { org, env, .. } = EnvFile::compile(file)?;
-    wamn_platform_install::env::validate_project_env(&org, &project, &env)?;
+    wamn_registry::name::validate_project_env(&org, &project, &env)?;
     Ok(Triple::new(org, env, project))
 }
 

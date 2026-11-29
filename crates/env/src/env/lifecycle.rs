@@ -11,7 +11,6 @@ use crate::registry::configuration;
 use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
-use wamn_platform_install as installer;
 use wamn_postgres::database::{ConnectionConfig, capture_configuration, connection_for};
 use wamn_registry::{Triple, name};
 
@@ -166,7 +165,7 @@ async fn configure_project(
             ["publication"]
             .take();
     values["databaseConfig"] = workload::configuration_values(triple, instance, &connections)?;
-    let image = wamn_platform_install::deployment::host_image(&platform.chart).await?;
+    let image = super::release::host_image(&platform.chart).await?;
     values["cdcReader"] = reader_values(
         triple,
         &capture,
@@ -178,17 +177,10 @@ async fn configure_project(
     let paused = env_sql_effects::capture_gap_open(lock, triple).await?;
     values["cdcReader"]["pause"] = paused.into();
     // Wait for the database first because the reader needs the slot created below.
-    installer::env::validate_project_env(&triple.org, &triple.project, &triple.env)?;
+    wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
     let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    wamn_platform_install::deployment::apply_project(
-        &platform.cluster,
-        &platform.chart,
-        &release,
-        &values,
-    )
-    .await?;
-    wamn_platform_install::deployment::wait_database(&platform.cluster, connection, &capture)
-        .await?;
+    super::release::apply_project(&platform.cluster, &platform.chart, &release, &values).await?;
+    super::release::wait_database(&platform.cluster, connection, &capture).await?;
     if unconfigured {
         platform.prepare_database(connection).await?;
     }

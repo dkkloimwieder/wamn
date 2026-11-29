@@ -29,7 +29,7 @@ pub fn release_values(
     integration_repository: &str,
     component_repository: &str,
 ) -> anyhow::Result<Value> {
-    let contracts = route_contracts(package_manifests)?;
+    let contracts = route_contracts(package_manifests);
     let routes = deployment_routes(package_manifests, &contracts, app, package_digest)?;
     let schemas = package_manifests
         .iter()

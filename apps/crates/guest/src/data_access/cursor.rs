@@ -2,13 +2,12 @@
 //! `generated/contracts/cursor-v1.json` fixes.
 //!
 //! A cursor is canonical compact JSON of `{direction, field, id, key, v}` in
-//! unpadded base64url. A decode refuses anything it would not have minted
-//! itself: another version, field or direction, another member, and every
-//! spelling that is not the one [`id::encode_with_id`] writes.
+//! unpadded base64url. Decoding accepts only the version, field, direction,
+//! members, and spelling that [`id::encode_with_id`] writes.
 
 use crate::postgres_statements::{Numeric, TimestampTz, Uuid};
 use serde_json::Value;
-use wamn_scalar::{canonical_numeric, canonical_timestamptz};
+use wamn_scalar::{canonical_numeric, cursor_timestamptz};
 
 use crate::data_access::{Invalid, scalar};
 
@@ -67,14 +66,14 @@ impl Key for Uuid {
 
 impl Key for TimestampTz {
     fn to_json(&self) -> Result<Value, Invalid> {
-        canonical_timestamptz(&self.0)
+        cursor_timestamptz(&self.0)
             .map(Value::String)
             .ok_or(Invalid)
     }
 
     fn from_json(value: &Value) -> Result<Self, Invalid> {
         let value = value.as_str().ok_or(Invalid)?;
-        canonical_timestamptz(value)
+        cursor_timestamptz(value)
             .filter(|canonical| canonical == value)
             .map(TimestampTz)
             .ok_or(Invalid)
@@ -83,15 +82,22 @@ impl Key for TimestampTz {
 
 impl Key for Numeric {
     fn to_json(&self) -> Result<Value, Invalid> {
-        canonical_numeric(&self.0).map(Value::String).ok_or(Invalid)
+        numeric_key(&self.0).map(Value::String).ok_or(Invalid)
     }
 
     fn from_json(value: &Value) -> Result<Self, Invalid> {
         let value = value.as_str().ok_or(Invalid)?;
-        canonical_numeric(value)
+        numeric_key(value)
             .filter(|canonical| canonical == value)
             .map(Numeric)
             .ok_or(Invalid)
+    }
+}
+
+fn numeric_key(value: &str) -> Option<String> {
+    match value {
+        "NaN" | "Infinity" | "-Infinity" => Some(value.to_owned()),
+        _ => canonical_numeric(value),
     }
 }
 

@@ -179,7 +179,7 @@ An exact filter that matches no test still passes. Make sure that the result nam
 
 ### Generated exclusion test
 
-The platform fixture test `data::error::tests::generated_update_exclusion_from_postgres` needs `env:WAMN_EXCLUSION_DIAGNOSTICS`.
+The platform fixture test `data::tests::generated_update_exclusion_from_postgres` needs `env:WAMN_EXCLUSION_DIAGNOSTICS`.
 Run it through its example:
 
 ```bash

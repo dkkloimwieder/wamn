@@ -1,7 +1,7 @@
 //! A versioned package-qualified operation export.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 /// A versioned package-qualified operation export.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,9 +19,10 @@ impl fmt::Display for ParseRegisteredOperationError {
 }
 impl std::error::Error for ParseRegisteredOperationError {}
 
-impl TryFrom<String> for RegisteredOperation {
-    type Error = ParseRegisteredOperationError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+crate::text_name::text_name!(
+    RegisteredOperation,
+    ParseRegisteredOperationError,
+    |value| {
         let value_ref = value.as_str();
         let Some((package_id, local)) = value_ref.split_once(':') else {
             return Err(ParseRegisteredOperationError);
@@ -49,31 +50,8 @@ impl TryFrom<String> for RegisteredOperation {
                 return Err(ParseRegisteredOperationError);
             }
         }
-        Ok(Self(value.into_boxed_str()))
     }
-}
-impl FromStr for RegisteredOperation {
-    type Err = ParseRegisteredOperationError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-impl From<RegisteredOperation> for String {
-    fn from(value: RegisteredOperation) -> Self {
-        value.0.into()
-    }
-}
-impl fmt::Display for RegisteredOperation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl RegisteredOperation {
-    /// Text for a wire or storage boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+);
 
 impl std::borrow::Borrow<str> for RegisteredOperation {
     fn borrow(&self) -> &str {

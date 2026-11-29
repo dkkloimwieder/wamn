@@ -7,7 +7,7 @@ use crate::registry::lifecycle_lock::LifecycleLock;
 
 use chrono::{DateTime, Utc};
 
-use wamn_platform_install::env::validate_project_env_cdc;
+use wamn_registry::name::validate_project_env_cdc;
 use wamn_registry::{
     Triple,
     name::{cdc_object_name, project_env_database_name},

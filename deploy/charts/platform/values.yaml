@@ -4,6 +4,7 @@ projectOperationAdmission: Warn
 provider: kind
 platformDomain: wamn.localhost
 registry: localhost:5001
+podRegistry: null
 registryEndpoint: null
 registryEgress: []
 # Populated by wamn platform deploy from the Kubernetes API Service and endpoints.

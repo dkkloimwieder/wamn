@@ -1,8 +1,8 @@
 //! The `widget_maker.list` projection.
 
-use wamn_guest::postgres_statements::{Connection, StatementError};
+use wamn_guest::data_access::error::{Constraints, Error};
+use wamn_guest::postgres_statements::Connection;
 
-use crate::data::error::{AccessError, Constraints};
 use crate::data::statements::wamn::widget_maker_list;
 
 #[doc(inline)]
@@ -12,11 +12,9 @@ pub use crate::data::statements::wamn::widget_maker_list::ListRow;
 ///
 /// # Errors
 ///
-/// [`AccessError`] carrying the literal the operation contract declares.
-pub async fn list(connection: &mut Connection) -> Result<Vec<ListRow>, AccessError> {
-    let statement = |error: StatementError| AccessError::from_statement(&error, Constraints::NONE);
-    let rows = widget_maker_list::list(connection)
+/// Returns the refusal that the operation contract declares.
+pub async fn list(connection: &mut Connection) -> Result<Vec<ListRow>, Error> {
+    widget_maker_list::list(connection)
         .await
-        .map_err(statement)?;
-    Ok(rows)
+        .map_err(|error| Error::from_statement(&error, &Constraints::NONE, "widget_maker.list"))
 }

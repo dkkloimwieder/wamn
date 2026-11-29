@@ -30,14 +30,75 @@ pub enum ComponentConnectionType {
     Blobstore,
 }
 
+const HOST_CONNECTION_INTERFACES: [(&str, ComponentConnectionType); 4] = [
+    ("wamn:connection/http@0.1.0", ComponentConnectionType::Http),
+    (
+        "wasmcloud:blobstore/blobstore@0.1.0",
+        ComponentConnectionType::Blobstore,
+    ),
+    (
+        "wasmcloud:blobstore/container@0.1.0",
+        ComponentConnectionType::Blobstore,
+    ),
+    (
+        "wasmcloud:blobstore/types@0.1.0",
+        ComponentConnectionType::Blobstore,
+    ),
+];
+
 impl ComponentConnectionType {
-    /// Exact WIT `namespace:package` whose import this connection type needs.
-    pub fn import_package(self) -> &'static str {
-        match self {
-            Self::Http => "wamn:connection",
-            Self::Blobstore => "wasmcloud:blobstore",
-        }
+    /// Match an exact host interface identity.
+    pub fn from_import(interface: &str) -> Option<Self> {
+        HOST_CONNECTION_INTERFACES
+            .iter()
+            .find_map(|&(name, type_)| (name == interface).then_some(type_))
     }
+
+    /// Whether a WIT package supplies a host connection.
+    pub fn is_import_package(package: &str) -> bool {
+        HOST_CONNECTION_INTERFACES
+            .iter()
+            .any(|&(interface, _)| split_interface_at(interface, b'/').0 == package)
+    }
+
+    /// Full WIT interface identities that the host supplies for this connection.
+    pub fn interfaces(self) -> impl Iterator<Item = &'static str> {
+        HOST_CONNECTION_INTERFACES
+            .into_iter()
+            .filter_map(move |(interface, type_)| (type_ == self).then_some(interface))
+    }
+
+    /// Exact WIT package whose import this connection type needs.
+    pub const fn import_package(self) -> &'static str {
+        self.import_package_version().0
+    }
+
+    /// Exact WIT package and version whose import this connection type needs.
+    pub const fn import_package_version(self) -> (&'static str, &'static str) {
+        let mut index = 0;
+        while index < HOST_CONNECTION_INTERFACES.len() {
+            let (interface, type_) = HOST_CONNECTION_INTERFACES[index];
+            if type_ as u8 == self as u8 {
+                let (package, interface) = split_interface_at(interface, b'/');
+                let (_, version) = split_interface_at(interface, b'@');
+                return (package, version);
+            }
+            index += 1;
+        }
+        panic!("each host connection type needs a WIT interface");
+    }
+}
+
+const fn split_interface_at(interface: &str, separator: u8) -> (&str, &str) {
+    let mut index = 0;
+    while index < interface.len() {
+        if interface.as_bytes()[index] == separator {
+            let (left, rest) = interface.split_at(index);
+            return (left, rest.split_at(1).1);
+        }
+        index += 1;
+    }
+    panic!("host connection interfaces need a package, interface and version");
 }
 
 /// The source of a connection name: a declared alias or a node parameter.

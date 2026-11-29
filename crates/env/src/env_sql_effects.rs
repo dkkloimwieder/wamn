@@ -585,7 +585,7 @@ async fn reserve_project(
     document: &EnvDocument,
     disposable: Option<bool>,
 ) -> anyhow::Result<wamn_registry::instance_suffix::InstanceSuffix> {
-    wamn_platform_install::env::validate_project_env_cdc(
+    wamn_registry::name::validate_project_env_cdc(
         &document.settings.org,
         &document.settings.project,
         &document.settings.env,

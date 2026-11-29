@@ -13,6 +13,10 @@ use wamn_registry::platform_domain::PlatformDomain;
 
 use crate::{CONTROL_BOOTSTRAP_SQL, sql};
 
+const IDENTITY_ISSUER_GRANTS_SQL: &str =
+    include_str!("../../../deploy/sql/identity-issuer-grants.sql");
+const SYSTEM_READER_GRANTS_SQL: &str = include_str!("../../../deploy/sql/system-reader-grants.sql");
+
 /// Inputs of one `provision-system` run.
 #[derive(Debug)]
 pub struct ProvisionSystemRequest {
@@ -57,7 +61,7 @@ async fn finalize(client: &mut Client, platform_domain: &PlatformDomain) -> anyh
         .execute(&mut *transaction)
         .await
         .context("assume the control owner to finalize system provisioning")?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(crate::identity_role::grants_sql()))
+    sqlx::raw_sql(IDENTITY_ISSUER_GRANTS_SQL)
         .execute(&mut *transaction)
         .await
         .context("grant the identity issuer surface")?;
@@ -240,7 +244,7 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
                     .map(drop)
                     .context("install the control store")?;
             }
-            sqlx::raw_sql(sqlx::AssertSqlSafe(crate::system_reader::grants_sql()))
+            sqlx::raw_sql(SYSTEM_READER_GRANTS_SQL)
                 .execute(&mut *admin)
                 .await?;
         }

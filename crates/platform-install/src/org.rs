@@ -3,11 +3,12 @@
 use std::{net::IpAddr, path::Path};
 
 use anyhow::{Context as _, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_registry::OrgId;
 
 use crate::provision_org::{CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT};
-use crate::release_chart::POD_REGISTRY;
+use crate::release_chart::{PodRegistry, pod_registry_reference};
 use crate::{org_install::OrgInstaller, platform_registry::docker_configuration};
 use wamn_postgres::database::ConnectionConfig;
 
@@ -16,7 +17,36 @@ pub use crate::platform_registry::registry_configuration;
 /// The ConfigMap with the public system database CA in each org and env namespace.
 pub const SYSTEM_DATABASE_CA: &str = "wamn-pg-ca";
 
-pub(crate) const LOCAL_PROVIDER: &str = "kind";
+/// The cluster provider named by the platform chart.
+#[derive(Debug, Copy, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Kind,
+    Gcp,
+}
+
+impl Provider {
+    /// Read the provider from the platform's public inputs.
+    pub fn from_inputs(inputs: &Value) -> anyhow::Result<Self> {
+        Self::deserialize(&inputs["provider"]).context("read provider from wamn-org-inputs")
+    }
+
+    /// Read the registry address for pods on kind if the chart supplies one.
+    pub fn pod_registry(self, inputs: &Value) -> anyhow::Result<Option<PodRegistry>> {
+        match self {
+            Self::Kind if inputs.get("podRegistry").is_some() => {
+                let registry = field(inputs, "registry")?;
+                let publishing = registry.split('/').next().unwrap_or(registry).to_owned();
+                let address = field(inputs, "podRegistry")?.to_owned();
+                Ok(Some(PodRegistry {
+                    publishing,
+                    address,
+                }))
+            }
+            Self::Kind | Self::Gcp => Ok(None),
+        }
+    }
+}
 
 /// Public platform inputs for org and env provisioning.
 #[derive(Debug)]
@@ -41,9 +71,9 @@ pub async fn create(
     } = installation.inputs().await?;
     let inputs = &inputs["data"];
     let image = control_image(inputs)?;
-    let values = org_values(inputs, &database, org, &api_server)?;
-    let on_kind = values["provider"] == LOCAL_PROVIDER;
-    let credentials = if on_kind {
+    let provider = Provider::from_inputs(inputs)?;
+    let values = org_values(inputs, provider, &database, org, &api_server)?;
+    let credentials = if provider == Provider::Kind {
         Some(docker_configuration(
             registry_auth_file,
             field(inputs, "registry")?,
@@ -61,7 +91,7 @@ pub async fn create(
     let job_uid = installation.provision_logins(org, image, &database).await?;
     installation.wait_for_trust(org).await?;
     installation.reload_control(org, &job_uid).await?;
-    if on_kind {
+    if provider == Provider::Kind {
         installation.wait_for_public_certificate(org).await?;
     }
     installation.invite_owner(org, image, owner).await
@@ -79,6 +109,7 @@ pub(crate) fn control_image(inputs: &Value) -> anyhow::Result<&str> {
 /// The org chart values from the platform's public org inputs.
 pub fn org_values(
     inputs: &Value,
+    provider: Provider,
     database: &ConnectionConfig,
     org: &OrgId,
     api_server: &[Value],
@@ -94,11 +125,11 @@ pub fn org_values(
         .parse::<wamn_digest::Digest>()
         .context("invalid appChart digest in the platform release")?;
     let registry = field(inputs, "registry")?;
-    let provider = field(inputs, "provider")?;
+    let pod_registry = provider.pod_registry(inputs)?;
     let registry_egress = registry_destinations(inputs)?;
     let oauth_encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
-    let internal_registry = internal_registry(registry);
+    let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
     let connection = |host: &str, username: &str, secret: &str| {
         json!({
             "host": host, "port": database.port, "database": database.database,
@@ -122,7 +153,8 @@ pub fn org_values(
                 "platform_registry": internal_registry,
                 "worker_image": image,
                 "chart": app_chart,
-                "registry_token_metadata": provider != LOCAL_PROVIDER,
+                "pod_registry": pod_registry,
+                "registry_token_metadata": provider == Provider::Gcp,
                 "oauth_encryption": oauth_encryption,
             },
         },
@@ -159,16 +191,6 @@ pub(crate) fn registry_destinations(inputs: &Value) -> anyhow::Result<Vec<Value>
         );
     }
     Ok(registry_egress)
-}
-
-pub(crate) fn internal_registry(registry: &str) -> String {
-    registry
-        .strip_prefix("localhost:5001")
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .map_or_else(
-            || registry.to_owned(),
-            |path| format!("{POD_REGISTRY}{path}"),
-        )
 }
 
 /// Read a required string from the platform inputs.
