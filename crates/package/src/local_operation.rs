@@ -1,7 +1,7 @@
 //! A package-local module and action written in source form.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 /// A package-local module and action written in source form.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,46 +19,12 @@ impl fmt::Display for ParseLocalOperationError {
 }
 impl std::error::Error for ParseLocalOperationError {}
 
-impl TryFrom<String> for LocalOperation {
-    type Error = ParseLocalOperationError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let (module, action) = value.split_once('.').ok_or(ParseLocalOperationError)?;
-        for part in [module, action] {
-            let mut bytes = part.bytes();
-            if !bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
-                || !bytes
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-                || part.ends_with('_')
-                || part.contains("__")
-            {
-                return Err(ParseLocalOperationError);
-            }
-        }
-        Ok(Self(value.into_boxed_str()))
+crate::text_name::text_name!(LocalOperation, ParseLocalOperationError, |value| {
+    let (module, action) = value.split_once('.').ok_or(ParseLocalOperationError)?;
+    if !crate::is_snake_name(module) || !crate::is_snake_name(action) {
+        return Err(ParseLocalOperationError);
     }
-}
-impl FromStr for LocalOperation {
-    type Err = ParseLocalOperationError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-impl From<LocalOperation> for String {
-    fn from(value: LocalOperation) -> Self {
-        value.0.into()
-    }
-}
-impl fmt::Display for LocalOperation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl LocalOperation {
-    /// Text for a wire or storage boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+});
 
 impl std::borrow::Borrow<str> for LocalOperation {
     fn borrow(&self) -> &str {

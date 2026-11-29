@@ -22,6 +22,7 @@ mod registry_source;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -56,8 +57,17 @@ pub fn is_dev_tag(tag: &OciTag) -> bool {
         })
 }
 
-/// Environment variable carrying the OCI CA paths accepted by wash.
-pub const OCI_CA_PATHS_ENV: &str = "WASH_OCI_CA_PATHS";
+/// Environment variable for extra registry CA paths in the native commands.
+pub const REGISTRY_CA_PATHS_ENV: &str = "WAMN_OCI_CA_PATHS";
+
+/// Split a path list with the platform's path separator and skip empty entries.
+pub fn parse_registry_ca_paths(value: Option<&OsStr>) -> Vec<PathBuf> {
+    value
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
 
 /// Media type of the published package document, the first layer.
 pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v2+json";

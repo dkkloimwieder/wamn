@@ -3,12 +3,19 @@
 use std::path::Path;
 
 use hyper::StatusCode;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{
+        DeserializeOwned,
+        value::{Error as ValueError, StrDeserializer},
+    },
+};
 use url::Url;
 use wamn_identity_protocol::nats::{
     Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
     SignUser, SignedUser, UserRefusal,
 };
+use wamn_identity_protocol::wire::{IdentityRefusalCode, RefusalBody};
 
 use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
 
@@ -65,21 +72,17 @@ async fn post<T: DeserializeOwned>(
     request: &impl Serialize,
 ) -> anyhow::Result<T> {
     let mut response = http.post(endpoint, serde_json::to_vec(request)?).await?;
+    let status = response.status();
     if endpoint.path().ends_with(SIGN_USER_PATH) {
-        match response.status() {
+        match status {
             StatusCode::FORBIDDEN => return Err(UserRefusal::Scope.into()),
             StatusCode::NOT_FOUND => return Err(UserRefusal::AccountMissing.into()),
             _ => (),
         }
     }
     anyhow::ensure!(
-        response.status() != StatusCode::CONFLICT,
-        "NATS environment limits conflict with usage or store capacity"
-    );
-    anyhow::ensure!(
-        response.status() == StatusCode::OK,
-        "identity NATS request failed: {}",
-        response.status()
+        matches!(status, StatusCode::OK | StatusCode::CONFLICT),
+        "identity NATS request failed: {status}"
     );
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -88,6 +91,15 @@ async fn post<T: DeserializeOwned>(
             "identity NATS response exceeds the size limit"
         );
         body.extend_from_slice(&chunk);
+    }
+    if status == StatusCode::CONFLICT {
+        if let Ok(RefusalBody { error }) = serde_json::from_slice::<RefusalBody<String>>(&body) {
+            let code = IdentityRefusalCode::deserialize(StrDeserializer::<ValueError>::new(&error));
+            if matches!(code, Ok(IdentityRefusalCode::NatsLimitsConflict)) {
+                return Err(anyhow::Error::msg(error));
+            }
+        }
+        anyhow::bail!("identity NATS request failed: {status}");
     }
     serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid identity NATS response"))
 }

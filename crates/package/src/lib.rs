@@ -18,6 +18,7 @@ mod route_identity;
 pub mod row_operation;
 pub mod schema;
 mod signed_file_read;
+mod text_name;
 
 pub use attachment::{
     AttachmentAuthPolicy, INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL, PAT_AUTHENTICATION_MODE,
@@ -36,14 +37,16 @@ pub use palette::{
     PALETTE_DESCRIPTOR_ANNOTATION, PALETTE_PACKAGE_ID, PALETTE_PACKAGE_VERSION, palette_package,
 };
 pub use route_identity::{
-    OperationContract, OperationDescription, StatementDescription, StatementValue, operation_token,
-    sealed_operation_reference,
+    OperationContract, OperationDescription, RecordContract, StatementDescription, StatementValue,
+    operation_token, sealed_operation_reference,
 };
 pub use row_operation::RowOperation;
 pub use signed_file_read::{
     MAX_SIGNED_FILE_SECONDS, SIGNED_FILE_READS, SignedFileField, SignedFileRead,
     SignedFileReadError, SignedFileReads, SignedFileResultClass,
 };
+
+pub use text_name::{is_contract_path, is_snake_name};
 
 /// An invalid package identity or operation reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +62,4 @@ impl std::fmt::Display for PackageIdentityError {
 
 impl std::error::Error for PackageIdentityError {}
 
-pub mod client_fields;
-
-pub mod client_plan;
 pub mod operation_contract;

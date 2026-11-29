@@ -13,6 +13,7 @@ wamn-digest.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 hmac = { workspace = true }
+http.workspace = true
 jsonwebtoken.workspace = true
 moka = { workspace = true, features = ["sync"] }
 serde = { workspace = true }
@@ -26,6 +27,7 @@ wamn-authority = { workspace = true }
 wamn-connection = { workspace = true }
 wamn-connection-type.workspace = true
 wamn-envelope.workspace = true
+wamn-http-client.workspace = true
 wamn-identity-protocol.workspace = true
 wamn-registry = { workspace = true }
 wamn-role.workspace = true
@@ -33,9 +35,13 @@ wamn-routes.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
 wamn-principal.workspace = true
 wamn-test-infrastructure.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["macros", "test-util", "time"] }
 
 [lints]
 workspace = true

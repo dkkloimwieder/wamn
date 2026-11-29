@@ -54,7 +54,7 @@ Each top-level member is one parameter, and its value is the compact JSON text o
 The client encoder sorts parameter names and uses one escaping format so its requests share cache entries.
 The parser accepts any parameter order and valid escaping, and parses each value as JSON.
 The router refuses malformed JSON and targets longer than 8 KiB with HTTP 400 and `invalid-target`.
-The [CLI encoder](../../services/cli/src/read_query.rs) writes the query. The [HTTP parser](../../crates/routes/src/read_query.rs) reads it.
+The CLI and HTTP router use the same Rust module to write and read the query. [Read queries](../../crates/routes/src/read_query.rs)
 
 The host derives the `Cache-Control` value of each read route from its operation type and auth policy when it serves the route, and the router only writes it.
 A `get` sends `no-cache`, and a `query` or `projection` sends `max-age=10, stale-while-revalidate=60`.
@@ -320,7 +320,7 @@ Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
 Sample refusals have their own local operator decision. The generic intent resolution commands are removed.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
-Deployment reads the key field (`idempotency`) from the compiled operation contract.
+Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
 It preserves scalar spelling and array order. A retry with changed input is an idempotency conflict.
 
@@ -634,8 +634,9 @@ A revoked PAT stops authenticating when its cached PAT identity expires. A disab
 Already admitted work retains its caller. Revocation does not cancel that work or undo its effects.
 
 Create an API identity with `wamn create-api-service`.
-Supply the project, environment, name, display name, one or more `--role` values, and `--lifetime-seconds`.
-The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`. The session selects the org.
+Supply the project, environment file, name, display name, one or more `--role` values, and `--lifetime-seconds`.
+The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`.
+The session must belong to the org in the environment file.
 Control builds the project login from `registry.project_env` when it connects.
 `--emit-secret` names a private JSON output file. The verb prints only the principal id.
 Control creates or reuses the service, grants its roles, and issues its PAT in one project transaction. An API service cannot receive the reserved `admin` role through this verb.
@@ -1101,7 +1102,7 @@ The [key cache](../../crates/authentication/src/access_token.rs) and [key owner]
 
 ## Operator clients
 
-The [client fields](../../crates/package/src/client_fields.rs) describe the fields of each operation from compiled declarations.
+The [client fields](../../crates/codegen/src/generate/client_fields.rs) describe the input and result fields for publication.
 Operation types come from the manifest.
 Record links come from declared relations, keys, and compatible reads.
 The generator never guesses a record from a field name ending in `_id`.

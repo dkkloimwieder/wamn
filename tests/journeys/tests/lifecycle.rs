@@ -575,7 +575,7 @@ common::journey! {
         .await?;
 
         let mut apply = env.org.command();
-        apply.args(["env", "apply"]).arg(&env.file);
+        apply.args(["env", "apply", "--env"]).arg(&env.file);
         within(
             COMMAND_DEADLINE,
             "apply the same environment file again",

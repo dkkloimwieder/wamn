@@ -2,7 +2,8 @@
 
 use std::{
     fmt,
-    time::{SystemTime, UNIX_EPOCH},
+    num::TryFromIntError,
+    time::{SystemTime, SystemTimeError, UNIX_EPOCH},
 };
 
 use wamn_identity_protocol::records::{AccessTokenClaims, WEB_CLIENT_ID};
@@ -73,7 +74,7 @@ pub fn sign_session_token(
     kid: &str,
     key: &jsonwebtoken::EncodingKey,
 ) -> Result<IssuedSessionToken, IdentityError> {
-    let now = unix_seconds()?;
+    let now = unix_seconds().map_err(|_| refused())?;
     (claims.iat, claims.exp) = signing_times(validation_started_at, now)?;
     if let Some(deadline) = absolute_expiry {
         claims.exp = claims.exp.min(deadline);
@@ -86,19 +87,25 @@ pub fn sign_session_token(
     header.kid = Some(kid.into());
     let token = jsonwebtoken::encode(&header, &claims, key).map_err(|_| corrupt_key())?;
     // A delayed commit must not deliver an already-expired exchange result.
-    if unix_seconds()? >= claims.exp {
+    if unix_seconds().map_err(|_| refused())? >= claims.exp {
         return Err(refused());
     }
     Ok(IssuedSessionToken { token, claims })
 }
 
-fn unix_seconds() -> Result<i64, IdentityError> {
+#[derive(Debug)]
+pub(crate) enum UnixTimeError {
+    BeforeEpoch(SystemTimeError),
+    OutOfRange(TryFromIntError),
+}
+
+pub(crate) fn unix_seconds() -> Result<i64, UnixTimeError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| refused())?
+        .map_err(UnixTimeError::BeforeEpoch)?
         .as_secs()
         .try_into()
-        .map_err(|_| refused())
+        .map_err(UnixTimeError::OutOfRange)
 }
 
 fn refused() -> IdentityError {

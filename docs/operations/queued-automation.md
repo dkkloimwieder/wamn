@@ -1,7 +1,7 @@
 # Workflow operations
 
 Workflow commands connect to the application host and require its `admin` role.
-Set `WAMN_TOKEN` to the administrator's session token. Pass the application API base URL, including `/<project>/<app>/api`, in `--host-url`.
+Set `WAMN_TOKEN` to the administrator's session token. Pass the application API base URL, including `/<project>/<app>/api`, in `--app-url`.
 
 ## Author and enable a workflow
 
@@ -12,9 +12,9 @@ A Schedule declares a five-field UTC cron. A Data change entry names the source 
 Specify `--execution-role` for a Schedule or Data change workflow. A Request with no execution role runs as its caller.
 
 ```bash
-wamn workflow author --host-url "$APPLICATION_URL" --document orders-flow.json
-wamn workflow enable --host-url "$APPLICATION_URL" --workflow-id orders --version 1
-wamn workflow list --host-url "$APPLICATION_URL"
+wamn workflow author --app-url "$APPLICATION_URL" --document orders-flow.json
+wamn workflow enable --app-url "$APPLICATION_URL" --workflow-id orders --version 1
+wamn workflow list --app-url "$APPLICATION_URL"
 ```
 
 The host resolves each call by sibling name and export key in the live workload’s `wamn.app`.
@@ -29,7 +29,7 @@ If a replacement needs a different consumer filter or start sequence, disable th
 Use `--run-as admin` to run as the caller. If the workflow declares an execution role, use `--run-as workflow` to select that role.
 
 ```bash
-wamn workflow run --host-url "$APPLICATION_URL" --workflow-id orders \
+wamn workflow run --app-url "$APPLICATION_URL" --workflow-id orders \
   --run-as admin --idempotency-key batch-42 --input orders-input.json
 ```
 
@@ -47,9 +47,9 @@ Copy [the pull example](../../apps/netsuite/tests/workflows/netsuite_pull.json) 
 Set its call parameters for the environment.
 
 ```bash
-wamn workflow author --host-url "$APPLICATION_URL" --document netsuite-pull.json \
+wamn workflow author --app-url "$APPLICATION_URL" --document netsuite-pull.json \
   --execution-role netsuite-pull
-wamn workflow enable --host-url "$APPLICATION_URL" --workflow-id netsuite_pull --version 1
+wamn workflow enable --app-url "$APPLICATION_URL" --workflow-id netsuite_pull --version 1
 ```
 
 The example runs each UTC minute as the `workflow` user.

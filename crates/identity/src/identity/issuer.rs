@@ -1,7 +1,10 @@
 //! Issuer storage for password requests, exchanges and workload admission.
 
 use crate::authentication_event::{Event, Outcome};
-use crate::password::{Password, PasswordError, PasswordWork};
+use crate::password::{
+    INVITATION_PURPOSE, Password, PasswordError, PasswordWork, RESET_PURPOSE, RefusalCause,
+    infrastructure, refused, token_hash,
+};
 use crate::principal::AuthenticatedPrincipal;
 use crate::session_exchange::ExchangeFailure;
 use sqlx::{Connection as _, PgConnection, Postgres, Row as _, Transaction};
@@ -48,6 +51,53 @@ pub async fn begin_user_write(
         .await?;
     bind_issuer_operation(&mut tx, &PlatformComponent::IdentityService.principal_id()).await?;
     Ok(tx)
+}
+
+async fn membership(
+    client: &mut PgConnection,
+    principal: &PrincipalId,
+    org: &OrgId,
+) -> Result<(Option<bool>, Option<bool>, Option<bool>, Option<String>), IdentityError> {
+    sqlx::query_as(
+        "SELECT o.active, m.active, p.active, p.email
+         FROM (VALUES ($1::uuid, $2::text)) request(principal, org)
+         LEFT JOIN registry.org o ON o.id = request.org
+         LEFT JOIN identity.org_membership m ON m.org = o.id AND m.principal_id = request.principal
+         LEFT JOIN identity.principal p ON p.id = request.principal AND p.type = 'user'",
+    )
+    .bind(Uuid::from(*principal))
+    .bind(org.as_str())
+    .fetch_one(client)
+    .await
+    .map_err(|error| database_error(&error))
+}
+
+pub(crate) async fn membership_refusal(
+    client: &mut PgConnection,
+    principal: &PrincipalId,
+    org: &OrgId,
+) -> Result<Option<Outcome>, IdentityError> {
+    let (org_active, member_active, user_active, _) = membership(client, principal, org).await?;
+    Ok(
+        org_membership_refusal(org_active, member_active).or(match user_active {
+            Some(true) => None,
+            Some(false) => Some(Outcome::PrincipalInactive),
+            None => Some(Outcome::PrincipalUnknown),
+        }),
+    )
+}
+
+fn org_membership_refusal(
+    org_active: Option<bool>,
+    member_active: Option<bool>,
+) -> Option<Outcome> {
+    match (org_active, member_active) {
+        (None, _) => Some(Outcome::OrgUnknown),
+        (Some(false), _) => Some(Outcome::OrgInactive),
+        (_, None) => Some(Outcome::MembershipMissing),
+        (_, Some(false)) => Some(Outcome::MembershipInactive),
+        (Some(true), Some(true)) => None,
+    }
 }
 
 impl Issuer<'_> {
@@ -187,19 +237,8 @@ impl Issuer<'_> {
         )
         .await
         .map_err(|error| database_error(&error))?;
-        let (org_active, member_active, account_active, email): (Option<bool>, Option<bool>, Option<bool>, Option<String>) =
-            sqlx::query_as(
-                "SELECT o.active, m.active, p.active, p.email
-                 FROM (VALUES ($1::uuid, $2::text)) request(principal, org)
-                 LEFT JOIN registry.org o ON o.id = request.org
-                 LEFT JOIN identity.org_membership m ON m.org = o.id AND m.principal_id = request.principal
-                 LEFT JOIN identity.principal p ON p.id = request.principal AND p.type = 'user'",
-            )
-            .bind(Uuid::from(*principal))
-            .bind(org.as_str())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| database_error(&error))?;
+        let (org_active, member_active, account_active, email) =
+            membership(&mut tx, principal, org).await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
         if account_active.is_some() {
             event.principal_id = Some(*principal);
@@ -207,9 +246,7 @@ impl Issuer<'_> {
         if let Some(outcome) = match account_active {
             None => Some(Outcome::PrincipalUnknown),
             Some(false) => Some(Outcome::PrincipalInactive),
-            Some(true) => {
-                crate::session_exchange::org_membership_refusal(org_active, member_active)
-            }
+            Some(true) => org_membership_refusal(org_active, member_active),
         } {
             event.outcome = Some(outcome);
             return Ok(None);
@@ -220,20 +257,26 @@ impl Issuer<'_> {
     pub(crate) async fn consume_email_token(
         &mut self,
         token: &crate::password::Invitation,
-    ) -> Result<(), sqlx::Error> {
-        let digest = wamn_digest::bytes_sha256(token.secret().as_bytes());
-        let mut tx = begin_user_write(self.0).await?;
+    ) -> Result<(), PasswordError> {
+        let secret = token.secret();
+        let digest = token_hash(secret, INVITATION_PURPOSE)
+            .or_else(|| token_hash(secret, RESET_PURPOSE))
+            .ok_or_else(|| refused("email token refused", RefusalCause::UnknownSecret))?;
+        let storage_error = |source| infrastructure("consume the email token", source);
+        let mut tx = begin_user_write(self.0).await.map_err(storage_error)?;
         sqlx::raw_sql("SET LOCAL statement_timeout = '750ms'")
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(storage_error)?;
         sqlx::query(
             "UPDATE identity.password_token SET consumed_at = clock_timestamp()
              WHERE token_hash = $1 AND consumed_at IS NULL",
         )
         .bind(digest.to_string())
         .execute(&mut *tx)
-        .await?;
-        tx.commit().await
+        .await
+        .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)
     }
 
     pub async fn enroll(

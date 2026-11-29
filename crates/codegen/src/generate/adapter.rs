@@ -4,11 +4,11 @@ use proc_macro2::{Ident, Literal, TokenStream};
 use quote::quote;
 
 use super::BTreeMap;
+use super::client_fields::FieldIr;
 use super::operations::{CustomDescription, ModelDescription, ModelOperation, ModelShape};
 use super::rust_source::{check_column_name, insert_rust, rust_ident};
 use super::typed_exports::{emit_error_mapper, emit_export_adapter, emit_row_adapter};
 use super::wit::{access_error_literal, crud_is_keyed, custom_is_keyed, detail_name};
-use wamn_package::client_fields::FieldIr;
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, OperationDeclaration,
@@ -415,7 +415,7 @@ fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> Tok
     let name = rust_type_identifier(local_name);
     let request = rust_ident(&[&name, "Request"].concat());
     let mut source = support();
-    let mut validation = emit_tree_validation(&compiled.request, &quote!(request));
+    let mut validation = emit_tree_validation(compiled.request_fields(), &quote!(request));
     if let Some(result) = &compiled.result {
         let (min, max) = if operation.feed == Some(true) {
             (1, 1)
@@ -480,7 +480,7 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
     let default = Literal::u32_unsuffixed(PAGE_LIMIT.default);
     if operation.lists.is_some()
         && let Some(field) = compiled
-            .request
+            .request_fields()
             .iter()
             .find(|field| field.path == "limit" || field.path == "value.limit")
         && matches!(field.type_name.as_str(), "int32" | "int64")
@@ -509,7 +509,7 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
 
 fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream {
     let mut source = TokenStream::new();
-    for field in fields {
+    for field in fields.iter().filter(|field| field.path != "request_id") {
         let path = &field.path;
         let member = rust_ident(
             path.rsplit('.')

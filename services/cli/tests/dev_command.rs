@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::process::Command;
 
 #[test]
@@ -14,7 +16,7 @@ fn unreadable_configuration_refuses_before_any_stage_runs() {
     let missing =
         std::env::temp_dir().join(format!("wamn-dev-missing-config-{}", std::process::id()));
     let output = Command::new(env!("CARGO_BIN_EXE_wamn"))
-        .args(["dev", "--config"])
+        .args(["dev", "--env"])
         .arg(&missing)
         .args(["--overlay-root", "apps/platform_fixture_overlay"])
         .output()

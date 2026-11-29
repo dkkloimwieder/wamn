@@ -52,7 +52,7 @@ pub async fn reapply(env: &Env, edit: impl FnOnce(&mut Value)) -> anyhow::Result
     // A JSON document is a YAML document.
     std::fs::write(&env.file, serde_json::to_vec(&file)?)?;
     let mut command = env.org.command();
-    command.args(["env", "apply"]).arg(&env.file);
+    command.args(["env", "apply", "--env"]).arg(&env.file);
     run(command).await.map(drop)
 }
 

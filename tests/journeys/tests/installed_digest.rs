@@ -119,7 +119,7 @@ common::journey! {
         drop(project);
 
         let mut apply = env.org.command();
-        apply.args(["env", "apply"]).arg(&env.file);
+        apply.args(["env", "apply", "--env"]).arg(&env.file);
         run(apply).await?;
 
         let triple = &env.triple;
@@ -222,14 +222,8 @@ async fn publish(env: &Env, source: &Path, describe_url: &str) -> anyhow::Result
 }
 
 async fn schemas(env: &Env, digest: &str) -> anyhow::Result<BTreeSet<String>> {
-    let outputs = &env.org.cluster.outputs;
-    let (package_base, _) = wamn_registry::org_artifact_bases(&outputs.registry);
     let mut inspect = env.org.command();
-    inspect
-        .args(["inspect", digest, "--insecure-registry", "--artifact-base"])
-        .arg(package_base)
-        .arg("--registry-auth-file")
-        .arg(&outputs.registry_auth_file);
+    inspect.args(["inspect", digest]);
     let manifest: Value = serde_json::from_str(&run(inspect).await?)?;
     manifest["models"]
         .as_object()

@@ -1,5 +1,7 @@
 use serde_json::{Value, json};
 
+use super::{evaluate, evaluate_with_parameters};
+
 fn mapping(graph: &str, node: &str, input: &Value, parameters: Option<&Value>) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../tests/workflows/{graph}.json"));
@@ -7,12 +9,8 @@ fn mapping(graph: &str, node: &str, input: &Value, parameters: Option<&Value>) -
     let config = &graph["nodes"][node]["call"]["params"];
     let parameters = parameters.unwrap_or(&config["parameters"]);
     serde_json::from_str(
-        &jsonata_expression::evaluate_with_parameters(
-            config["expression"].as_str().unwrap(),
-            input,
-            parameters,
-        )
-        .unwrap(),
+        &evaluate_with_parameters(config["expression"].as_str().unwrap(), input, parameters)
+            .unwrap(),
     )
     .unwrap()
 }
@@ -164,7 +162,7 @@ fn consumer_error_prevents_checkpoint_mapping() {
         json!([{"value":{"keys":[]}}, {"error":{"code":"retry"}}]),
     ] {
         assert!(
-            jsonata_expression::evaluate(
+            evaluate(
                 graph["nodes"]["finish"]["call"]["params"]["expression"]
                     .as_str()
                     .unwrap(),
@@ -264,7 +262,7 @@ fn a_false_workflow_parameter_cannot_select_consumer_provenance() {
         for items in [json!([]), json!([{"id":"42","name":"Acme"}])] {
             let input = json!({"carry":"2026-10-27T12:00:00Z", "external_system_id":"00000000-0000-4000-8000-00000000e001", "items":items});
             let mapped: Value = serde_json::from_str(
-                &jsonata_expression::evaluate_with_parameters(
+                &evaluate_with_parameters(
                     expression,
                     &input,
                     &json!({"external_system_id":"00000000-0000-4000-8000-00000000bad1"}),

@@ -8,6 +8,11 @@ use anyhow::Context as _;
 
 use crate::connection_credentials::{ConnectionCredentials, ConnectionGeneration, Secret};
 use crate::connection_memory::{ConnectionFact, EnvConnections};
+use wamn_authority::connection_authority::{
+    AuthorityError, HttpConnectionAuthority, parse_http_definition,
+};
+use wamn_connection_type::http_auth::AuthType;
+use wamn_connection_type::{BlobstoreDefinition, ConnectionDefinitionError, RequirementType};
 use wamn_postgres::WamnPostgres;
 
 /// The active connection facts and their generation.
@@ -15,6 +20,40 @@ use wamn_postgres::WamnPostgres;
 pub struct ConnectionAnswer {
     pub fact: ConnectionFact,
     pub generation: Arc<ConnectionGeneration>,
+    pub definition: ConnectionDefinition,
+}
+
+/// Parsed parameters for a host connection.
+#[derive(Debug)]
+pub enum ConnectionDefinition {
+    Http {
+        authority: Result<HttpConnectionAuthority, AuthorityError>,
+        auth: Result<AuthType, serde_json::Error>,
+    },
+    Blobstore(Result<BlobstoreDefinition, Arc<ConnectionDefinitionError>>),
+    Other,
+}
+
+impl ConnectionAnswer {
+    pub fn new(fact: ConnectionFact, generation: ConnectionGeneration) -> Self {
+        let parameters = &generation.parameters;
+        let definition = match RequirementType::for_integration(&generation.integration_type) {
+            Some(RequirementType::Http) => ConnectionDefinition::Http {
+                authority: parse_http_definition(parameters),
+                auth: AuthType::parse(&generation.auth_type, parameters.get("auth")),
+            },
+            Some(RequirementType::Blobstore) => ConnectionDefinition::Blobstore(
+                BlobstoreDefinition::parse_for(parameters, &generation.integration_type)
+                    .map_err(Arc::new),
+            ),
+            None => ConnectionDefinition::Other,
+        };
+        Self {
+            fact,
+            generation: Arc::new(generation),
+            definition,
+        }
+    }
 }
 
 /// Access to the host's single project-lifetime cache.
@@ -135,10 +174,7 @@ impl ConnectionFacts {
             .connection_generation(&self.project, &self.env, id, fact.active_generation)
             .await?
             .context("connection generation unavailable")?;
-        let answer = Arc::new(ConnectionAnswer {
-            fact,
-            generation: Arc::new(generation),
-        });
+        let answer = Arc::new(ConnectionAnswer::new(fact, generation));
         if answer.fact.status == crate::connection_memory::ConnectionStatus::Active
             && let Some(cache) = &self.cache
         {

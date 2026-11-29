@@ -192,7 +192,7 @@ Generation writes these files for each package. A path below is a logical path: 
 6. `generated/data/sequences.rs` holds `sequences::<name>::next` and `sequences::<name>::peek` for each sequence that the package declares `callable`. The package has no such file without a callable sequence.
 
 The shared crate `wamn-guest` holds the keyset cursor, the query page, scalar parsers, and statement error translation.
-The compiled `wamn.json` carries `compiled_operations`, including described statements and their transaction facts.
+The compiled `wamn.json` lists each operation and its statement signatures under `compiled_operations`.
 Each entry uses the local operation name as its key. The compiler emits no separate contract files, source maps, or native verifier rows.
 `generated/openapi.json` describes the published HTTP interface with OpenAPI 3.1. GET parameters carry separate JSON values.
 Field schemas use the authored label as their `title` and carry the authored `description` when supplied.
@@ -603,7 +603,7 @@ Two packages of one application can declare one sequence name only with one defa
 If the patterns differ, env apply refuses before it writes anything, and the refusal names the application, the sequence, and the two packages.
 The `apps` map of `env.yaml` decides which packages form one application.
 The test reads only the package declarations, so a row with an edited pattern does not refuse.
-`wamn dev --config env.yaml` deploys through the same control routes.
+`wamn dev --env env.yaml` deploys through the same control routes.
 Environment apply creates the number sequence rows.
 
 ### Setting a counter

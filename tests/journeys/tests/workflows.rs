@@ -54,7 +54,7 @@ impl Workflows<'_> {
         command
             .arg("workflow")
             .args(args)
-            .args(["--host-url", &self.app.env.app_api_url(APP)?]);
+            .args(["--app-url", &self.app.env.app_api_url(APP)?]);
         request::output(command).await
     }
 

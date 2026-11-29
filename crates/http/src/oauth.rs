@@ -11,22 +11,13 @@ use serde::Deserialize;
 use wamn_authority::connection::ConnectionError;
 use wamn_authority::connection_authority::parse_http_definition;
 use wamn_connection::oauth_token::{Fetched, Token};
+use wamn_connection_type::http_auth::OAuthParameters;
 
 use crate::transport::HttpTransport;
 
 // The endpoint is required before any exchange can be built.
 type Client =
     BasicClient<EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Parameters {
-    pub client_id: String,
-    pub token_url: String,
-    pub token_authority: Option<String>,
-    pub scopes: Vec<String>,
-    pub authorize_url: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,9 +49,9 @@ enum Grant {
     },
 }
 
-pub(crate) struct Request {
-    pub token_url: String,
-    pub token_authority: Option<String>,
+pub(crate) struct Request<'a> {
+    pub token_url: &'a str,
+    pub token_authority: Option<&'a str>,
     client: Client,
     grant: Grant,
 }
@@ -78,19 +69,18 @@ fn client(id: String, url: String) -> Result<Client, ConnectionError> {
 }
 
 fn credential(
-    parameters: &serde_json::Value,
+    parameters: &OAuthParameters,
     material: Option<&str>,
-) -> Result<(Parameters, Client), ConnectionError> {
-    let parameters: Parameters =
-        serde_json::from_value(parameters.clone()).map_err(|_| unavailable())?;
+) -> Result<Client, ConnectionError> {
     let mut secret: Credential =
         serde_json::from_str(material.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
     if secret.client_secret.is_empty() {
         return Err(unavailable());
     }
-    let client = client(parameters.client_id.clone(), parameters.token_url.clone())?
-        .set_client_secret(ClientSecret::new(std::mem::take(&mut secret.client_secret)));
-    Ok((parameters, client))
+    Ok(
+        client(parameters.client_id.clone(), parameters.token_url.clone())?
+            .set_client_secret(ClientSecret::new(std::mem::take(&mut secret.client_secret))),
+    )
 }
 
 pub(crate) struct Transport<'a> {
@@ -113,17 +103,13 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Transport<'_> {
     }
 }
 
-impl Request {
+impl<'a> Request<'a> {
     pub(crate) fn credentials(
-        auth_type: &str,
-        parameters: &serde_json::Value,
+        parameters: &'a OAuthParameters,
         material: Option<&str>,
         refresh: Option<&str>,
     ) -> Result<Self, ConnectionError> {
-        let (parameters, client) = credential(parameters, material)?;
-        if auth_type == "oauth2_client_credentials" && parameters.authorize_url.is_some() {
-            return Err(unavailable());
-        }
+        let client = credential(parameters, material)?;
         let grant = match refresh {
             Some(token) => Grant::Refresh(RefreshToken::new(token.to_owned())),
             None => Grant::Credentials {
@@ -132,22 +118,22 @@ impl Request {
             },
         };
         Ok(Self {
-            token_url: parameters.token_url,
-            token_authority: parameters.token_authority,
+            token_url: &parameters.token_url,
+            token_authority: parameters.token_authority.as_deref(),
             client,
             grant,
         })
     }
 
     pub(crate) fn assertion(
-        id: String,
-        url: String,
-        authority: Option<String>,
+        id: &str,
+        url: &'a str,
+        authority: Option<&'a str>,
         scope: Option<String>,
         assertion: String,
     ) -> Result<Self, ConnectionError> {
         Ok(Self {
-            client: client(id, url.clone())?.set_auth_type(AuthType::RequestBody),
+            client: client(id.to_owned(), url.to_owned())?.set_auth_type(AuthType::RequestBody),
             token_url: url,
             token_authority: authority,
             grant: Grant::Credentials {
@@ -158,16 +144,16 @@ impl Request {
     }
 
     pub(crate) fn code(
-        parameters: &serde_json::Value,
+        parameters: &'a OAuthParameters,
         material: &str,
         redirect: &str,
         code: String,
         verifier: String,
     ) -> Result<Self, ConnectionError> {
-        let (parameters, client) = credential(parameters, Some(material))?;
+        let client = credential(parameters, Some(material))?;
         Ok(Self {
-            token_url: parameters.token_url,
-            token_authority: parameters.token_authority,
+            token_url: &parameters.token_url,
+            token_authority: parameters.token_authority.as_deref(),
             client: client
                 .set_auth_type(AuthType::RequestBody)
                 .set_redirect_uri(
@@ -180,16 +166,9 @@ impl Request {
         })
     }
 
-    pub(crate) async fn send(
-        &self,
-        transport: &Transport<'_>,
-    ) -> Result<Response, ConnectionError> {
-        self.exchange(transport).await
-    }
-
-    pub(crate) async fn exchange<'a, C>(&'a self, send: &'a C) -> Result<Response, ConnectionError>
+    pub(crate) async fn exchange<'c, C>(&'c self, send: &'c C) -> Result<Response, ConnectionError>
     where
-        C: oauth2::AsyncHttpClient<'a> + Sync,
+        C: oauth2::AsyncHttpClient<'c> + Sync,
         C::Future: Send,
     {
         let token = match &self.grant {
@@ -246,7 +225,7 @@ pub fn authorize(
     redirect: &str,
     scope: &str,
 ) -> Result<(String, String, String), ConnectionError> {
-    let auth: Parameters = serde_json::from_value(parameters.clone()).map_err(|_| unavailable())?;
+    let auth = OAuthParameters::deserialize(parameters).map_err(|_| unavailable())?;
     let url =
         AuthUrl::new(auth.authorize_url.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
     if !matches!(url.url().scheme(), "http" | "https")
@@ -305,20 +284,22 @@ pub async fn exchange_code(
     code: String,
     verifier: String,
 ) -> Result<Fetched, CodeExchangeError> {
-    let request = Request::code(&parameters["auth"], material, redirect, code, verifier).map_err(
-        |source| CodeExchangeError {
-            reason: "invalid authorization parameters",
-            source: source.into(),
-        },
-    )?;
+    let invalid_parameters = |source: ConnectionError| CodeExchangeError {
+        reason: "invalid authorization parameters",
+        source: source.into(),
+    };
+    let auth = OAuthParameters::deserialize(&parameters["auth"])
+        .map_err(|_| invalid_parameters(unavailable()))?;
+    let request =
+        Request::code(&auth, material, redirect, code, verifier).map_err(invalid_parameters)?;
     let authority = parse_http_definition(parameters).map_err(|source| CodeExchangeError {
         reason: "invalid connection authority",
         source: source.into(),
     })?;
     let decision = crate::token_endpoint(
         &authority,
-        request.token_authority.as_deref(),
-        &request.token_url,
+        request.token_authority,
+        request.token_url,
         transport,
     )
     .await
@@ -326,7 +307,11 @@ pub async fn exchange_code(
         reason: "token endpoint authority refused",
         source: source.into(),
     })?;
-    let token = crate::fetch_health_token(transport, decision, &request)
+    let token = request
+        .exchange(&Transport {
+            http: transport,
+            decision,
+        })
         .await
         .map_err(|source| CodeExchangeError {
             reason: "invalid provider token response",
