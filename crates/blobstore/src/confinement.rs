@@ -1,10 +1,7 @@
 //! Bucket and prefix walls for the blobstore host service.
 //!
-//! The connection descriptor (`ConnectionTypeDescriptor::blobstore_v1`) makes
-//! the endpoint, bucket and prefix environment-owned and leaves the author
-//! only an object key relative to the prefix. This module is where that
-//! ownership split stops being a declaration and becomes a refusal: an author
-//! can name an OBJECT, and cannot name a CONTAINER.
+//! The environment sets the endpoint, bucket, and prefix. The author supplies
+//! an object key relative to that prefix.
 //!
 //! Every key a guest supplies passes through [`resolve_key`]. Nothing else
 //! constructs a store path.

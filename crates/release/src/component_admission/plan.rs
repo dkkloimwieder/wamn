@@ -1,7 +1,6 @@
 use super::{
-    AdmittedComponent, BTreeMap, BTreeSet, ComponentConnection, ComponentConnectionRequirement,
-    ComponentConnectionType, ComponentDescriptor, ComponentProjectionError,
-    ComponentProjectionErrorType, ConnectionTypeDescriptor,
+    AdmittedComponent, BTreeMap, BTreeSet, ComponentDescriptor, ComponentProjectionError,
+    ComponentProjectionErrorType,
 };
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::registered_operation::RegisteredOperation;
@@ -89,23 +88,6 @@ pub(super) fn bind_signed_file_results(
         }
     }
     Ok(())
-}
-
-/// Translate one admitted connection into its platform-owned portable record.
-///
-/// This is the single place a declared alias becomes connection SEMANTICS. The
-/// descriptor is minted from the platform's own constructor, never authored, so
-/// field ownership and credential injection cannot be widened by a declaration.
-pub fn portable_requirement(
-    component_digest: &wamn_digest::Digest,
-    connection: &ComponentConnection,
-    store_alias: &wamn_package::canonical_name::CanonicalName,
-) -> ComponentConnectionRequirement {
-    let descriptor = match connection.requirement_type {
-        ComponentConnectionType::Http => ConnectionTypeDescriptor::http_v1(),
-        ComponentConnectionType::Blobstore => ConnectionTypeDescriptor::blobstore_v1(),
-    };
-    ComponentConnectionRequirement::new(*component_digest, store_alias.clone(), descriptor)
 }
 
 /// The exports among `selected` whose request element transaction the host begins, as

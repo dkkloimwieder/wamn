@@ -1049,7 +1049,7 @@ GCS uses IAM `signBlob` with the pod identity and stores no signing key.
 The host reads the S3 credential through the `wamn-connection` reader. The reader uses `wamn-kubernetes-client` to read the value from a project Secret. Each write names the environment coordinate. The database accepts only `k8s` references.
 Reads and deletes use the bucket and prefix of the recorded generation.
 
-Public exposure requires the optional `cdn_host` store parameter, without a descriptor version change.
+Public exposure requires the optional `cdn_host` store parameter.
 The host copies bytes to `<env>/public/_wamn_files/live/<uuid>` under the binding prefix and stores `url`.
 Public copies carry `Cache-Control: max-age=3600`.
 Unexpose deletes the origin object at once and clears the URL, without a cache purge.
