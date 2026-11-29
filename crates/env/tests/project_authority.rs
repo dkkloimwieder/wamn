@@ -65,7 +65,7 @@ fn current_database(url: &str) -> String {
 /// The superuser prelude: a production-prepared project-targeted App generation,
 /// the stable passwordless `wamn_app` ACL carrier it inherits, a fresh
 /// `platform` applied verbatim from the DDL of record, one project's role rows,
-/// the user and configuration rows of the database, and its application sequence.
+/// the user of the database, and its application sequence.
 /// Seeded as the superuser, so the seed itself is unaffected by the grants under
 /// test. The fixture writes as U1, its test principal, whose row stamps itself,
 /// under an administrative operation, and both bindings stay for the probes.
@@ -86,7 +86,6 @@ INSERT INTO platform."user" (id, issuer, sub, type, email)
 INSERT INTO platform.role (name) VALUES ('admin'),('auditor');
 INSERT INTO platform.user_role (user_id, role_name) VALUES ('{U1}','admin');
 INSERT INTO platform.permission (role_name, permission) VALUES ('auditor','platform-fixture:widget/get');
-INSERT INTO platform.setting (target_type, target_id, key, value) VALUES ('org','acme','display.theme','"dark"'::jsonb);
 INSERT INTO platform.number_sequence (id, app, name, pattern) VALUES
   ('{SEQUENCE}','{APP}','purchase_order','P-{{seq:po,width=8}}');
 COMMIT;"#
@@ -168,8 +167,7 @@ DO $$
 DECLARE relation text; operation text;
 BEGIN
   FOREACH relation IN ARRAY ARRAY['user','role','user_role','permission','env',
-                                  'external_system','connection','number_sequence','number_counter',
-                                  'setting'] LOOP
+                                  'external_system','connection','number_sequence','number_counter'] LOOP
     ASSERT has_table_privilege('wamn_app'::name, ('platform.'||relation)::text, 'SELECT'::text),
       format('%s must stay readable — the platform revokes writes, not reads', relation);
     FOREACH operation IN ARRAY ARRAY['INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
@@ -216,8 +214,6 @@ BEGIN
     'DELETE FROM platform.number_counter',
     'INSERT INTO platform.number_sequence (app, name, pattern) VALUES (''receiving'', ''forged'', ''F-{{seq:f}}'')',
     'UPDATE platform.number_sequence SET pattern = ''F-{{seq:f}}''',
-    'INSERT INTO platform.setting (target_type, target_id, key, value) VALUES (''org'', ''acme'', ''locale'', ''true'')',
-    'UPDATE platform.setting SET locked = true',
     'INSERT INTO platform.external_system (id,name) VALUES (uuidv7(),''forged'')',
     'DELETE FROM platform.connection',
     'INSERT INTO platform.env (active) VALUES (true)',
@@ -239,9 +235,7 @@ ROLLBACK;"#
     run(url, &script);
 }
 
-/// The history tables of `platform` (epic ruling 76). An App generation
-/// reads no history table and writes none, not even an entry column, so it
-/// cannot choose a `position` with `OVERRIDING SYSTEM VALUE` either.
+/// An App generation cannot read or write history tables of `platform`.
 ///
 /// These history tables have no row security, so `42501` here means that
 /// the caller lacks the privilege to write an entry.
@@ -255,102 +249,46 @@ async fn author_sql_reads_and_writes_no_history_table() {
     let url = database.as_str();
 
     let (app_generation, mut script) = prelude(url);
-    // One direct entry insert. A position also names the position column.
-    let entry = |history: &str, position: Option<i64>, row_key: &str| {
-        let (column, value, overriding) = match position {
-            None => ("", String::new(), ""),
-            Some(position) => (
-                "position, ",
-                format!("{position}, "),
-                " OVERRIDING SYSTEM VALUE",
-            ),
-        };
-        format!(
-            "'INSERT INTO platform.{history} ({column}row_key, type, operation, \
-             changed_by, changed_at, transaction_id, before, after){overriding} VALUES \
-             ({value}''{row_key}'', ''delete'', ''admin:forge-history'', \
-             ''{U1}'', now(), 1, ''{{}}'', ''{{}}'')'"
-        )
-    };
-    let direct_writes = [
-        entry("user_history", None, &format!(r#"{{"id": "{U2}"}}"#)),
-        entry("role_history", None, r#"{"name": "admin"}"#),
-        entry(
-            "user_role_history",
-            None,
-            &format!(r#"{{"user_id": "{U1}", "role_name": "admin"}}"#),
-        ),
-        entry(
-            "permission_history",
-            None,
-            r#"{"role_name": "auditor", "permission": "platform-fixture:widget/get"}"#,
-        ),
-        entry("env_history", None, r#"{"id": true}"#),
-        entry(
-            "setting_history",
-            Some(-5),
-            r#"{"key": "display.theme", "target_id": "acme", "target_type": "org"}"#,
-        ),
-        entry(
-            "number_sequence_history",
-            None,
-            &format!(r#"{{"id": "{SEQUENCE}"}}"#),
-        ),
-    ]
-    .join(",\n    ");
     writeln!(
         script,
         r"
-DO $$
-DECLARE history text; operation text;
-BEGIN
-  FOREACH history IN ARRAY ARRAY['user_history','role_history','user_role_history',
-                                 'permission_history',
-                                 'env_history','number_sequence_history',
-                                 'setting_history'] LOOP
-    FOREACH operation IN ARRAY ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
-      ASSERT NOT has_table_privilege('wamn_app'::name, ('platform.'||history)::text, operation),
-        format('wamn_app holds table %s on %s', operation, history);
-    END LOOP;
-    FOREACH operation IN ARRAY ARRAY['SELECT','UPDATE'] LOOP
-      ASSERT NOT has_any_column_privilege('wamn_app'::name, ('platform.'||history)::text, operation),
-        format('wamn_app holds column %s on %s', operation, history);
-    END LOOP;
-    ASSERT NOT has_any_column_privilege('wamn_app'::name, ('platform.'||history)::text, 'INSERT'),
-      format('wamn_app holds column INSERT on %s', history);
-  END LOOP;
-  ASSERT NOT has_column_privilege('wamn_app'::name, 'platform.setting_history'::text,
-                                  'position'::text, 'INSERT'::text),
-    'wamn_app can choose the position of a setting entry';
-END $$;
-
 BEGIN;
 INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U1}'::uuid,'','fixture','admin:authority-fixture');
 SET LOCAL ROLE {app_generation};
 
 DO $$
-DECLARE probe_sql text;
+DECLARE history text; operation text; probe_sql text;
 BEGIN
   ASSERT current_user = '{app_generation}',
     'the project authority is the prepared App generation';
-  FOREACH probe_sql IN ARRAY ARRAY[
-    'SELECT count(*) FROM platform.user_history',
-    'SELECT count(*) FROM platform.role_history',
-    'SELECT count(*) FROM platform.user_role_history',
-    'SELECT count(*) FROM platform.permission_history',
-    'SELECT count(*) FROM platform.env_history',
-    'SELECT count(*) FROM platform.number_sequence_history',
-    'SELECT count(*) FROM platform.setting_history',
-    {direct_writes},
-    'UPDATE platform.setting_history SET operation = ''admin:forge-history''',
-    'DELETE FROM platform.setting_history'
-  ] LOOP
-    BEGIN
-      EXECUTE probe_sql;
-      RAISE EXCEPTION 'author SQL reached an platform history table: %', probe_sql;
-    EXCEPTION WHEN insufficient_privilege THEN NULL;
-    END;
+  FOR history IN
+    SELECT DISTINCT format('%I.%I', n.nspname, c.relname || '_history')
+    FROM pg_trigger t
+    JOIN pg_class c ON c.oid = t.tgrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'platform' AND t.tgfoid = 'wamn_history.log_row_change()'::regprocedure
+  LOOP
+    FOREACH operation IN ARRAY ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
+      ASSERT NOT has_table_privilege('wamn_app'::name, history, operation),
+        format('wamn_app holds table %s on %s', operation, history);
+    END LOOP;
+    FOREACH operation IN ARRAY ARRAY['SELECT','INSERT','UPDATE'] LOOP
+      ASSERT NOT has_any_column_privilege('wamn_app'::name, history, operation),
+        format('wamn_app holds column %s on %s', operation, history);
+    END LOOP;
+    FOREACH probe_sql IN ARRAY ARRAY[
+      format('SELECT count(*) FROM %s', history),
+      format('INSERT INTO %s (row_key, type, operation, changed_by, changed_at, transaction_id, before, after) '
+             'VALUES (''{{}}'', ''delete'', ''admin:forge-history'', ''{U1}'', now(), 1, ''{{}}'', ''{{}}'')', history)
+    ] LOOP
+      BEGIN
+        EXECUTE probe_sql;
+        RAISE EXCEPTION 'author SQL reached a platform history table: %', probe_sql;
+      EXCEPTION WHEN insufficient_privilege THEN NULL;
+      END;
+    END LOOP;
   END LOOP;
+  ASSERT FOUND, 'the platform schema installs history triggers';
 END $$;
 
 ROLLBACK;"

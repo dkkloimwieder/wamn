@@ -1,16 +1,8 @@
-//! Framed identity digests for database logins.
-//!
-//! This module exists so the RUNTIME can compute a project key without linking
-//! the provisioner (`wamn-0h0g.22.6.7`). After `wamn-0h0g.22.6` the guest's
-//! project comes from `current_user`, so a resolved guest credential IS an identity
-//! about which project it may read — and the host has to be able to make sure that
-//! identity before it opens the connection.
-//!
-//! The App login uses the digest and framing defined here.
+//! Length-prefixed digests for project identities and control logins.
 
 use sha2::{Digest as _, Sha256};
 
-/// Target domain of the guest-SQL (App) family.
+/// Digest domain for project identities.
 pub(crate) const APP_IDENTITY_DOMAIN: &[u8] = b"wamn.app.identity.v0.1";
 
 /// Hex width every identity digest is truncated to (160 bits).
@@ -18,24 +10,14 @@ pub(crate) const IDENTITY_HASH_HEX_LEN: usize = 40;
 
 /// Length-prefix a field into a digest preimage.
 ///
-/// UNAMBIGUOUS BY CONSTRUCTION: an 8-byte big-endian length before every value
-/// is what stops `("ab", "c")` and `("a", "bc")` hashing alike, which for role
-/// names would be two projects sharing one login.
+/// An 8-byte big-endian length distinguishes fields that concatenate to the same bytes.
 pub(crate) fn frame(output: &mut Vec<u8>, value: &[u8]) {
     let length = u64::try_from(value.len()).expect("identity field length fits u64");
     output.extend_from_slice(&length.to_be_bytes());
     output.extend_from_slice(value);
 }
 
-/// Deterministic 160-bit project key for one project in one database.
-///
-/// The guest and dynamic SQL login names carry this value as their suffix. The
-/// SQL pool derives it again and refuses a credential whose login name does not
-/// carry it.
-///
-/// The database is part of the preimage because role names are CLUSTER-wide:
-/// without it, one project in two project-environment databases would derive one
-/// key and collide on a single login.
+/// Return a 160-bit digest of the project environment key and database name.
 pub fn app_identity_hash(project_env_key: &crate::ProjectEnvKey, database: &str) -> String {
     identity_hash(
         APP_IDENTITY_DOMAIN,

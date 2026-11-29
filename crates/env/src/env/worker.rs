@@ -141,7 +141,8 @@ async fn execute(
                     Operation::Deploy => {
                         chart =
                             wamn_platform_install::release_chart::bundle::select(&platform.chart)?;
-                        integration_base = format!("{platform_origin}/wamn/integrations");
+                        integration_base =
+                            wamn_registry::integration_artifact_base(platform_origin);
                         (_, component_base) = wamn_registry::org_artifact_bases(org_origin);
                         operation::App::Deploy {
                             digest: request.release.context("package digest is required")?,

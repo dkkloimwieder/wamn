@@ -19,14 +19,14 @@ pub(crate) struct ProjectRole {
 pub(crate) fn project(database: &str, replicas: u32) -> anyhow::Result<Vec<ProjectRole>> {
     // Keep max_connections within PostgreSQL's supported range.
     anyhow::ensure!(
-        replicas <= (262_143 - 22) / 40,
+        replicas <= (262_143 - 22) / 24,
         "host replica count exceeds the PostgreSQL connection budget"
     );
     let mut roles = Vec::new();
     for family in WorkloadRoleFamily::ALL {
         let name = family.login_name();
         let connection_limit = match family {
-            WorkloadRoleFamily::App | WorkloadRoleFamily::Query => replicas * 16,
+            WorkloadRoleFamily::App => replicas * 16,
             WorkloadRoleFamily::Platform => replicas * 8 + 4,
             WorkloadRoleFamily::Migration => 4,
         };

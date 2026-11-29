@@ -8,7 +8,7 @@ That ServiceAccount reads the named login Secrets, the project CA Secret and the
 The environment worker runs operations that use Helm.
 CloudNativePG creates the database at bootstrap. The Database resource installs the extensions.
 `env apply` derives the Cluster name and login Secret names from the registered project generation.
-It also sets limits on the five managed logins from the host replica count.
+It sets connection limits for four managed logins. The application and platform limits depend on the host replica count.
 The environment file provides sizing. The installation values provide the image and object-storage connection.
 If backups are configured, Helm creates an ObjectStore and ScheduledBackup for the project generation.
 Helm keeps the live Cluster and ObjectStore unless `env deactivate-project --data` removes them.

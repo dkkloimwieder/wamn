@@ -8,14 +8,10 @@ pub use role::RoleName;
 
 /// Application statements.
 pub const APP_ROLE: &str = "wamn_app";
-/// Dynamic SQL reads.
-pub const QUERY_ROLE: &str = "wamn_query";
 /// Host platform work and retention.
 pub const PLATFORM_ROLE: &str = "wamn_platform";
 /// Application login in a project database.
 pub const APP_LOGIN: &str = "wamn_app_login";
-/// Read-only login in a project database.
-pub const QUERY_LOGIN: &str = "wamn_query_login";
 /// Platform login in a project database.
 pub const PLATFORM_LOGIN: &str = "wamn_platform_login";
 /// Replication login in a project database.

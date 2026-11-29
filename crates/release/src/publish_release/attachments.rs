@@ -1,7 +1,7 @@
 //! Package attachment documents and deployment route preparation.
 
 pub(super) mod plan;
-pub use plan::{merge_package_attachment_documents, resolve_route_methods};
+pub use plan::merge_package_attachment_documents;
 
 use super::{
     AuthoredHttpRoute, BTreeMap, BTreeSet, PathBuf, PublishManifestError, PublishManifestErrorType,

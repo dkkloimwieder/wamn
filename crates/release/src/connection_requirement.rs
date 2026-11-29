@@ -5,69 +5,6 @@ pub(super) mod plan;
 use anyhow::{Context as _, ensure};
 use wamn_component_policy::PackageManifest;
 
-/// Select application-owned connections that can supply a platform declaration.
-pub fn palette_connections<'a>(
-    connection: &wamn_package::ComponentConnection,
-    packages: impl IntoIterator<Item = &'a PackageManifest>,
-) -> std::collections::BTreeMap<
-    (
-        &'a wamn_package::PackageName,
-        &'a wamn_package::canonical_name::CanonicalName,
-    ),
-    &'a wamn_package::manifest::ConnectionDeclaration,
-> {
-    let mut names = std::collections::BTreeMap::new();
-    for package in packages {
-        for (name, declaration) in &package.connections {
-            if connection.store_alias.accepts(name)
-                && declaration
-                    .interface
-                    .split_once('/')
-                    .is_some_and(|(import, _)| {
-                        import == connection.requirement_type.import_package()
-                    })
-            {
-                names.insert((&package.package.id, name), declaration);
-            }
-        }
-    }
-    names
-}
-
-#[cfg(test)]
-mod palette_tests {
-    #[test]
-    fn configured_connections_keep_each_app_declaration_owner() {
-        let packages: Vec<wamn_component_policy::PackageManifest> = ["orders", "shipping"]
-            .into_iter()
-            .map(|id| {
-                serde_json::from_value(serde_json::json!({
-                    "package": {"id": id, "version": "1.0.0"},
-                    "connections": {"labels": {"interface": "wasmcloud:blobstore/blobstore@0.1.0", "mode": "write"}},
-                    "models": {}, "components": {}
-                }))
-                .unwrap()
-            })
-            .collect();
-        let connection = wamn_package::ComponentConnection {
-            store_alias: wamn_package::ComponentConnectionAlias::Configuration {
-                parameter: "store_alias".parse().unwrap(),
-            },
-            requirement_type: wamn_package::ComponentConnectionType::Blobstore,
-            mode: wamn_package::ConnectionMode::Write,
-        };
-        let selected = super::palette_connections(&connection, &packages);
-        for package in &packages {
-            for (alias, declaration) in &package.connections {
-                assert_eq!(
-                    selected.get(&(&package.package.id, alias)),
-                    Some(&declaration)
-                );
-            }
-        }
-    }
-}
-
 /// Check that the component's exact named imports match its package declarations.
 pub fn validate_connections(
     bytes: &[u8],

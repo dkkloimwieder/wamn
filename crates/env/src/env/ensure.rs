@@ -160,7 +160,6 @@ pub fn host_project_values(
     for (family, config) in crate::provision_project_env::workload::connections(connection)? {
         let role = match family {
             wamn_identity_protocol::workload_role::WorkloadRoleFamily::App => "guest-sql",
-            wamn_identity_protocol::workload_role::WorkloadRoleFamily::Query => "dynamic-sql",
             wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform => "platform",
             wamn_identity_protocol::workload_role::WorkloadRoleFamily::Migration => continue,
         };

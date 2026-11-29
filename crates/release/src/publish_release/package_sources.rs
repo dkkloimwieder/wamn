@@ -93,3 +93,71 @@ fn operation_contracts(
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use wamn_test_infrastructure::operations::sealed;
+
+    use super::*;
+
+    fn fixture_route(reference: &str) -> RouteContract {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_fixture");
+        let bytes = std::fs::read(wamn_codegen::package_manifest_path(&root))
+            .expect("read the compiled platform fixture");
+        let manifest = wamn_component_policy::PackageManifest::from_slice(&bytes)
+            .expect("parse the compiled platform fixture");
+        let mut contracts =
+            super::route_contracts(&BTreeMap::from([(manifest.package.id.clone(), manifest)]))
+                .expect("collect the fixture route contracts");
+        contracts
+            .remove(&(
+                "platform_fixture".parse().unwrap(),
+                sealed(reference).into(),
+            ))
+            .expect("the fixture operation has a contract")
+    }
+
+    fn relations(names: &[(&str, &str)]) -> BTreeSet<ServingRelation> {
+        names
+            .iter()
+            .map(|(schema, relation)| ServingRelation {
+                schema: (*schema).to_owned(),
+                relation: (*relation).to_owned(),
+            })
+            .collect()
+    }
+
+    /// A read contract names its relations.
+    /// A `get` contract names a revision field only when its model declares one.
+    #[test]
+    fn a_read_route_carries_its_relations_and_a_get_its_revision() {
+        let get = fixture_route("platform-fixture:widget/get");
+        assert_eq!(get.type_, OperationType::Get);
+        assert_eq!(get.revision(), Some("edit_version"));
+        assert_eq!(get.reads(), &relations(&[("inventory", "widget")]));
+
+        let query = fixture_route("platform-fixture:widget/query");
+        assert_eq!(
+            (query.type_, query.revision()),
+            (OperationType::Query, None)
+        );
+        assert_eq!(query.reads(), &relations(&[("inventory", "widget")]));
+
+        let projection = fixture_route("platform-fixture:widget/list");
+        assert_eq!(projection.reads(), &relations(&[("inventory", "widget")]));
+
+        let write = fixture_route("platform-fixture:widget/hold");
+        assert_eq!((write.reads(), write.revision()), (&BTreeSet::new(), None));
+    }
+
+    /// A read and a keyless write name no idempotency field.
+    #[test]
+    fn a_read_and_a_keyless_write_have_no_idempotency_field() {
+        let get = fixture_route("platform-fixture:widget/get");
+        assert_eq!(get.idempotency, None);
+        let archive = fixture_route("platform-fixture:widget/archive");
+        assert_eq!(archive.idempotency, None);
+    }
+}

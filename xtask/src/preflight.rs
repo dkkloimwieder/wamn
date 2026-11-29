@@ -43,11 +43,9 @@ use wamn_platform_install::{deployment, env_install, org_install, platform_insta
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{OrgId, name};
 
-use crate::kind::RegistryEndpoint;
+use crate::journey_support::PLATFORM;
+use crate::kind::{self, REGISTRY_ADDRESS, RegistryEndpoint};
 
-const CONTEXT: &str = "kind-wamn-local";
-const LOCAL_REGISTRY: &str = "localhost:5001";
-const PLATFORM: &str = "platform";
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const FIELD_MANAGER: &str = "helm";
 const CRD_MANAGER: &str = "wamn-preflight";
@@ -132,7 +130,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
             std::fs::remove_dir_all(&out)?;
         }
         crate::platform::run(crate::platform::Args {
-            registry: LOCAL_REGISTRY.into(),
+            registry: REGISTRY_ADDRESS.into(),
             out: out.clone(),
             repository: root.to_owned(),
             stamp_only: false,
@@ -148,9 +146,9 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         };
         (endpoint, None)
     } else {
-        let endpoint = crate::kind::create_cluster(root).await?;
+        let endpoint = kind::create_cluster(root).await?;
         let options = kube::config::KubeConfigOptions {
-            context: Some(CONTEXT.into()),
+            context: Some(kind::context()),
             ..Default::default()
         };
         let config = kube::Config::from_kubeconfig(&options).await?;
@@ -486,7 +484,7 @@ async fn render(
         .collect();
     let manifests = BTreeMap::from([(package, manifest)]);
     let platform_registry = wamn_platform_install::org::field(control, "platform_registry")?;
-    let integration_base = format!("{platform_registry}/wamn/integrations");
+    let integration_base = wamn_registry::integration_artifact_base(platform_registry);
     let (_, component_base) = wamn_registry::org_artifact_bases(registry);
     let mut app_values = wamn_env::env::write::release_values(
         &document,
@@ -563,7 +561,7 @@ fn org_create_objects(
         let auth = write_json(
             directory,
             "registry-auth.json",
-            &json!({"auths": {LOCAL_REGISTRY: {}}}),
+            &json!({"auths": {REGISTRY_ADDRESS: {}}}),
         )?;
         let config = registry_configuration(
             &auth,
@@ -1017,11 +1015,11 @@ fn expand(text: &str, env: &BTreeMap<&str, &str>) -> String {
     expanded
 }
 
-/// The host reaches the pod registry at localhost:5001.
+/// Replace the pod registry address with the host registry address.
 fn local_reference(reference: &str) -> String {
     reference.strip_prefix(POD_REGISTRY).map_or_else(
         || reference.to_owned(),
-        |rest| format!("{LOCAL_REGISTRY}{rest}"),
+        |rest| format!("{REGISTRY_ADDRESS}{rest}"),
     )
 }
 

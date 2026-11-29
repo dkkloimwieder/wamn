@@ -1,9 +1,10 @@
 //! Install the local kind platform for journey tests and record their inputs.
-//!
-//! The outputs file at `target/journey/cluster.json` matches
-//! `tests/journeys/support/cluster.rs::Outputs` field for field.
 
-use crate::journey_support::{OUTPUTS, PortForward};
+use crate::journey_support::{
+    OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE, secret_key,
+    system_primary_pod,
+};
+use crate::kind::REGISTRY_ADDRESS;
 use crate::{kind, platform, process};
 use anyhow::{Context as _, ensure};
 use k8s_openapi::api::admissionregistration::v1::ValidatingAdmissionPolicyBinding;
@@ -12,23 +13,18 @@ use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::Api;
 use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
-use serde::Serialize;
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use std::io::{Read as _, Write as _};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const REGISTRY: &str = "localhost:5001";
-const CONTEXT: &str = "kind-wamn-local";
-const PLATFORM: &str = "platform";
 /// The namespaces that the infrastructure and platform charts fill.
-const PLATFORM_NAMESPACES: [&str; 3] = ["platform", "hosts", "cert-manager"];
+const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, "hosts", "cert-manager"];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
-const WEB_ADDRESS: &str = "127.0.0.1:80";
-const SYSTEM_CLUSTER: &str = "wamn-pg";
-const SYSTEM_DATABASE: &str = "wamn_system";
+const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
 const READY_DEADLINE: Duration = Duration::from_secs(600);
 /// The namespace that holds the NetworkPolicy check pods while it runs.
@@ -41,21 +37,6 @@ pub struct Args {
     /// A bundle directory built by `cargo xtask build-platform`. Without it, a new bundle is built.
     #[arg(long)]
     chart: Option<PathBuf>,
-}
-
-/// Everything the journey tests read. Field names match the journey crate.
-#[derive(Serialize)]
-struct Outputs<'a> {
-    kubeconfig: &'a Path,
-    context: &'a str,
-    bundle: &'a Path,
-    wamn: &'a Path,
-    registry_auth_file: &'a Path,
-    registry: &'a str,
-    web_address: &'a str,
-    base_domain: &'a str,
-    observer_role: &'a str,
-    observer_password: &'a str,
 }
 
 /// Create or reuse the cluster and platform, then write the outputs file.
@@ -77,10 +58,11 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         ],
     )
     .await?;
+    let context = kind::context();
     let config = kube::Config::from_custom_kubeconfig(
         Kubeconfig::read_from(&kubeconfig)?,
         &KubeConfigOptions {
-            context: Some(CONTEXT.to_owned()),
+            context: Some(context.clone()),
             ..KubeConfigOptions::default()
         },
     )
@@ -98,7 +80,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
             std::fs::remove_dir_all(&out)?;
         }
         platform::run(platform::Args {
-            registry: REGISTRY.to_owned(),
+            registry: REGISTRY_ADDRESS.to_owned(),
             out: out.clone(),
             repository: root.to_owned(),
             stamp_only: false,
@@ -111,7 +93,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     let registry_auth_file = directory.join("registry-auth.json");
     std::fs::write(
         &registry_auth_file,
-        serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY: {}}}))?,
+        serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY_ADDRESS: {}}}))?,
     )?;
     ensure_platform_inputs(&client).await?;
 
@@ -158,16 +140,16 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     let observer_password = create_observer(&client).await?;
 
     let outputs = Outputs {
-        kubeconfig: &kubeconfig,
-        context: CONTEXT,
-        bundle: &bundle,
-        wamn: &wamn,
-        registry_auth_file: &registry_auth_file,
-        registry: REGISTRY,
-        web_address: WEB_ADDRESS,
-        base_domain: &base_domain,
-        observer_role: OBSERVER,
-        observer_password: &observer_password,
+        kubeconfig,
+        context,
+        bundle,
+        wamn,
+        registry_auth_file,
+        registry: REGISTRY_ADDRESS.to_owned(),
+        web_address: (Ipv4Addr::LOCALHOST, WEB_PORT).into(),
+        base_domain,
+        observer_role: OBSERVER.to_owned(),
+        observer_password,
     };
     let path = directory.join("cluster.json");
     let mut file = std::fs::OpenOptions::new()
@@ -470,30 +452,18 @@ fn is_ready(pod: &Pod) -> bool {
 /// Create or reset the read-only observer login on the system Cluster, and return its password.
 async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
     let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
-    let primary = pods
-        .list(&ListParams::default().labels(&format!(
-            "cnpg.io/cluster={SYSTEM_CLUSTER},cnpg.io/instanceRole=primary"
-        )))
-        .await?
-        .items
-        .into_iter()
-        .find_map(|pod| pod.metadata.name)
-        .context("the system Cluster has no primary pod")?;
+    let primary = system_primary_pod(&pods).await?;
     let forward = PortForward::start(pods, &primary, 5432).await?;
-    let secrets = Api::<Secret>::namespaced(client.clone(), PLATFORM);
-    let entry = async |name: &str, key: &str| {
-        secrets
-            .get(name)
-            .await?
-            .data
-            .and_then(|mut data| data.remove(key))
-            .map(|bytes| bytes.0)
-            .with_context(|| format!("Secret {PLATFORM}/{name} has no {key}"))
-    };
-    let ca = entry(&format!("{SYSTEM_CLUSTER}-server-tls"), "ca.crt").await?;
+    let ca = secret_key(
+        client,
+        PLATFORM,
+        &format!("{SYSTEM_CLUSTER}-server-tls"),
+        "ca.crt",
+    )
+    .await?;
     let admin_tls = format!("{SYSTEM_CLUSTER}-postgres-tls");
-    let certificate = entry(&admin_tls, "tls.crt").await?;
-    let key = entry(&admin_tls, "tls.key").await?;
+    let certificate = secret_key(client, PLATFORM, &admin_tls, "tls.crt").await?;
+    let key = secret_key(client, PLATFORM, &admin_tls, "tls.key").await?;
     let server = || {
         PgConnectOptions::new()
             .host("127.0.0.1")

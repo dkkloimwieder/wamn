@@ -50,12 +50,12 @@ The catalog reader skips them by name, as [record history](#record-history) desc
 Each project has its own CloudNativePG Cluster.
 CloudNativePG creates the project database with `wamn_migration` as owner and installs extensions from the Database resource.
 The worker connects as `wamn_migration` to install the platform schema before it applies migrations.
-The other logins are `wamn_app_login`, `wamn_query_login`, `wamn_platform_login`, and `wamn_cdc`.
+The other logins are `wamn_app_login`, `wamn_platform_login`, and `wamn_cdc`.
 The runtime logins inherit the existing group roles.
 Project role provisioning sets default privileges on the package migration login.
-Its new tables grant SELECT, INSERT, UPDATE and DELETE to `wamn_app` and SELECT to `wamn_query`.
+Its new tables grant SELECT, INSERT, UPDATE and DELETE to `wamn_app`.
 Its new sequences grant USAGE, SELECT and UPDATE to `wamn_app`.
-The platform owner creates model schemas. Package apply explicitly grants USAGE on each model schema to both runtime roles.
+The platform owner creates model schemas. Package apply grants USAGE on each model schema to `wamn_app` and `wamn_platform`.
 It grants USAGE and CREATE on that schema to the migration login. These grants do not apply to future platform schemas.
 The separate catalog connection creates platform-owned relations. The table and sequence defaults do not cover those relations.
 CDC requires model schemas to exist. It prepares capture after package SQL runs.
@@ -545,7 +545,7 @@ A pattern is literal text and tokens:
 | `{date:FMT}` | The transaction time as `YYYY`, `YY`, `MM`, `DD`, `WW` (ISO week), or `Q`. |
 
 A `<key>` is a field of the record, another counter of the same pattern, or `date:FMT`.
-Date parts use the `timezone` setting of the application target, and UTC when no setting exists.
+Date parts use the transaction time in UTC.
 When a pattern holds `WW`, its `YYYY` and `YY` parts, and its `reset=date:YYYY` and `reset=date:YY` keys, use the ISO year: the year that holds the ISO week.
 For example, 2027-01-01 is in ISO week 53 of 2026, so it renders `2026` and `53`.
 For example, `B{seq:batch,per=batch_id,width=4}-{seq:line,reset=batch,width=3}` gives `B0001-001` and `B0001-002` for the first batch.
@@ -561,10 +561,6 @@ The functions read the stored pattern, so an edited pattern still applies.
 
 The keys hold each value that the pattern names as text, or `None` for null.
 The guest checks every required key before it advances a counter.
-It checks the application's time zone through `platform.valid_timezone` before it formats a transaction date.
-That predicate uses PostgreSQL's timezone operation and catches invalid input, so named zones, abbreviations and POSIX expressions keep their native meaning.
-An invalid zone returns a recoverable refusal and leaves the transaction usable.
-An absent setting uses UTC.
 It takes counters in name order, after any counter that supplies their key.
 An unkeyed or `reset=` counter calls `platform.bump_counter`.
 A `per=` counter reads its key first and calls `platform.assign_counter` when the key is absent.
@@ -573,7 +569,7 @@ A peek reads the last issued values without a lock or a write.
 The library returns these SQLSTATE values for refused inputs:
 
 - `42704` for an unknown sequence of the application.
-- `22023` for missing, empty or repeated keys, an invalid pattern, or an invalid time zone.
+- `22023` for missing, empty or repeated keys or an invalid pattern.
 - `22004` for a null key.
 - `P0002` when a counter issued no number.
 
@@ -886,7 +882,7 @@ Only the consumer schema requires CDC capture.
 
 The host inserts one caller row into `platform.tx_identity` immediately after `BEGIN`.
 The primary key is `pg_current_xact_id()`. A trigger refuses another transaction id.
-Application and read-only query logins have INSERT only. The first insert fixes the caller until the transaction ends.
+The application login has only INSERT privileges on `platform.tx_identity`. The first insert fixes the caller until the transaction ends.
 The SECURITY DEFINER function `wamn_authority.current_identity()` reads that transaction's row.
 The row carries a required `principal_id`. It can name a user, a service, a platform component, or a workflow run's principal.
 Its accessors expose the principal, role, and application. Policies call them through `(SELECT ...)` and refuse a missing identity.
@@ -928,7 +924,7 @@ The writer keeps a row that already holds the given values, and it removes no ro
 
 The stamped relations in [`deploy/sql/app-schema.sql`](../../deploy/sql/app-schema.sql) carry four stamp columns as `NOT NULL` and a `wamn_record_history_stamp` trigger.
 The account relations are `user`, `role`, `user_role`, `permission`, `api_key`, and `env`.
-The configuration relations are `file`, `number_sequence`, `number_counter`, and `setting`.
+The configuration relations are `file`, `number_sequence`, and `number_counter`.
 `env` holds at most one row. The host reads its boolean `active` flag. No row means active.
 An integration selects a published type and authentication scheme for one project.
 A connection holds that integration's configuration for one environment.
@@ -949,15 +945,15 @@ Event fields and workload identity use `project_env_key`. Credential hashes fram
 The management variable is `WAMN_MANAGEMENT_PROJECT_ENV_KEY`. The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
-`wamn_app` holds `USAGE` on `platform`, `SELECT` on `user`, `role`, `user_role`, `permission`, `env` and the seven platform configuration tables, `EXECUTE` on `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter`, and the write log grants. It holds nothing else in `platform`: no grant on `api_key` or on a history table.
+`wamn_app` holds `USAGE` on `platform`, `SELECT` on `user`, `role`, `user_role`, `permission`, `env` and the platform configuration tables, `EXECUTE` on `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter`, and the write log grants. It holds nothing else in `platform`: no grant on `api_key` or on a history table.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`. It inserts the counter row at 1 when the row is absent, returns the value, and increments it, under the row lock. It tests no project and reads no claim. It refuses an id that is not a sequence with `undefined_object`. Guest numbering SQL resolves the sequence by `wamn_authority.current_app()` and the sequence name.
 The guest calls the counter functions in the host operation transaction.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It is the write of the `number_counter.set` host route: under the row lock, it inserts the counter row with the value or sets the value of the row. It refuses a value below 1 with `invalid_parameter_value`.
 The administration family role `wamn_administration` holds `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on `user`, `user_role`, `permission`, and `env`.
-It holds the same grants on `external_system`, `integration`, `connection`, `file`, `number_sequence`, and `setting`.
+It holds the same grants on `external_system`, `integration`, `connection`, `file`, and `number_sequence`.
 It holds no grant on `number_counter`: only `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter` write it.
-It holds `INSERT` on the entry columns of their eight history tables, `USAGE` on `wamn_history`, and `EXECUTE` on `wamn_history.row_image`.
+It holds `INSERT` on the entry columns of their history tables, `USAGE` on `wamn_history`, and `EXECUTE` on `wamn_history.row_image`.
 The `external_system`, `integration`, and `connection` projections have no history tables.
 No entry column names a project, and administration holds no project derivation grant.
 It holds `USAGE` on `catalog` and `SELECT` on `catalog.releases`.
@@ -1053,7 +1049,7 @@ Collector follow-up belongs to `wamn-2wdsf.4`.
 
 The full schema files own the platform schemas and build fresh installations.
 
-- `file` is the only file table. An image is a file with an image media type; `width` and `height` are nullable. `connection_id` names the store. Each row pins its app and connection. Reads and deletes use the active generation's bucket and prefix. The application links `file_id` from its own table (which record, which purpose). No generic attachment-by-(table, id) table.
+- `file` is the only file table. An image is a file with an image media type. `connection_id` names the store. Each row pins its app and connection. Reads and deletes use the active generation's bucket and prefix. The application links `file_id` from its own table (which record, which purpose). No generic attachment-by-(table, id) table.
 
 - Storing is two short calls: `file.put(binding, bytes)` streams the bytes to the store the binding names, inserts the row in its own commit and returns `file_id`; the application operation then carries `file_id` like any reference. No transaction waits on the store. A store is a connection with a store integration (`s3` or `gcs`), declared by the package and bound by name in `env.yaml` with `mode = write`.
 
@@ -1088,8 +1084,8 @@ The system database owns the integration catalog, `registry.integration_type` an
 It also owns `registry.target`, the deployment target identities.
 The full system schema files install these tables.
 The catalog seeds `http`, `gcs`, and `s3`, each with `runtime_type = host` and `exclusive = false`.
-The target table stores `id`, unique `name`, `type` (`local` or `cloud`), `active`, and nullable `last_seen_at`.
-It seeds one active target named `cloud`, with no release time. Repeated schema upgrades create no additional seeds.
+The target table stores `id`, unique `name`, `type` (`local` or `cloud`), and `active`.
+It seeds one active target named `cloud`. Repeated schema upgrades create no additional seeds.
 These catalog and target tables exist only in the system database and grant no application access.
 An environment stores its target identity on first apply. The target cannot change. `target_application` and the target platform connection remain separate work.
 Provisioning records the unique Kubernetes namespace in `registry.env.namespace`.
