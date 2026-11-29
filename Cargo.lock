@@ -6856,6 +6856,7 @@ dependencies = [
  "wamn-engine",
  "wamn-http-client",
  "wamn-identity-protocol",
+ "wamn-package",
  "wamn-plugin",
  "wamn-postgres",
  "wash-runtime",

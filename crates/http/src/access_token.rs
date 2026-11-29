@@ -137,12 +137,13 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::fmt::writer::MakeWriterExt as _;
-    use wamn_app::ingress::{Header as RequestHeader, RoutePolicy, authenticate_policy};
+    use wamn_app::ingress::{AuthenticationRequest, Header as RequestHeader, RouteAuthenticator};
 
     use wamn_authentication::authorization::Authorization;
     use wamn_authentication::route_authentication::{
         ControlRouteAuthenticator, PlatformRouteAuthenticator,
     };
+    use wamn_package::AttachmentAuthPolicy;
     use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 
     const ISSUER: &str = "https://identity.example";
@@ -332,26 +333,24 @@ mod tests {
         let unknown = token(&other, &header(other.kid), &claims);
         let target = "acme--dev--billing".parse().unwrap();
         let attachment = "session-http".parse().unwrap();
-        let policy = serde_json::json!({"modes": ["session"]});
         let postgres = Arc::new(WamnPostgres::with_provider(Arc::new(
             StaticCredentialProvider::default(),
         )));
         let authorization = Arc::new(Authorization::new(postgres));
         let reject = async |authenticator: &PlatformRouteAuthenticator, jwt: &str| {
-            let rejection = authenticate_policy(
-                None,
-                Some(authenticator),
-                &target,
-                &attachment,
-                RoutePolicy { policy: &policy },
-                &[RequestHeader {
-                    name: "authorization".to_owned(),
-                    value: format!("Bearer {jwt}"),
-                }],
-                &[],
-            )
-            .await
-            .expect_err("the session must be refused");
+            let rejection = authenticator
+                .authenticate(AuthenticationRequest {
+                    target: &target,
+                    attachment_id: &attachment,
+                    policy: AttachmentAuthPolicy::Session,
+                    headers: &[RequestHeader {
+                        name: "authorization".to_owned(),
+                        value: format!("Bearer {jwt}"),
+                    }],
+                    body: &[],
+                })
+                .await
+                .expect_err("the session must be refused");
             (rejection.status, rejection.code)
         };
 

@@ -31,7 +31,7 @@ mod route_refusal;
 mod workflow;
 
 use wamn_authentication::authorization::Authorization;
-use wamn_authentication::route_authentication::{EnvStatusReader, PlatformRouteAuthenticator};
+use wamn_authentication::route_authentication::PlatformRouteAuthenticator;
 use wamn_engine::engine::{
     DEFAULT_CORE_INSTANCES, MEMORY_CAP_BYTES, build_engine_with_host_memory,
 };
@@ -572,7 +572,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         .transpose()?;
     let authentication = Arc::new(
         PlatformRouteAuthenticator::new(Arc::clone(&authorization), verifier)
-            .with_connection_cache(Arc::clone(&authorization) as _),
+            .with_connection_cache(authorization),
     );
     let host_config = HostConfig {
         allow_oci_insecure: settings.insecure_registry,
@@ -582,9 +582,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
     };
     let ingress_routing = IngressRouting::new(Arc::clone(&postgres.scopes))
         .with_authenticator(authentication as Arc<_>);
-    let status: Arc<dyn wamn_app::ingress::EnvStatus> =
-        Arc::new(EnvStatusReader::new(Arc::clone(&authorization)));
-    let ingress_routing = Arc::new(ingress_routing.with_env_status(status));
+    let ingress_routing = Arc::new(ingress_routing);
     let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
         Arc::clone(&postgres) as Arc<dyn plugin::HostPlugin>,
         Arc::clone(&postgres.scopes),
