@@ -7,7 +7,7 @@ use wamn_digest::Digest;
 
 use crate::component_admission::admit;
 use std::collections::BTreeSet;
-use wamn_component_policy::ComponentAdmissionEngine;
+use wamn_component_policy::ComponentAdmission;
 use wamn_component_policy::PackageManifest;
 use wamn_package::ComponentDeclaration;
 
@@ -34,7 +34,7 @@ impl VerifiedComponent {
 
 /// Check exact build bytes against the package before publishing.
 pub fn verify_component(
-    engine: &dyn ComponentAdmissionEngine,
+    engine: &dyn ComponentAdmission,
     manifest: &PackageManifest,
     bytes: Vec<u8>,
     declaration: ComponentDeclaration,

@@ -341,8 +341,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     );
 }
 
-/// The system schema seeds the wamn:provisioning row with the derived id, and
-/// the row stamps itself.
+/// The SQL seed row defines the wamn:provisioning ID. The row stamps itself.
 async fn provisioning_principal_is_seeded(client: &mut sqlx::PgConnection) -> PrincipalId {
     let component = PlatformComponent::Provisioning;
     let id: PrincipalId = component.principal_id();

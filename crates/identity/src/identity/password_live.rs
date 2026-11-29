@@ -654,15 +654,20 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
     );
     let mut tx = client.begin().await.unwrap();
     assert!(
-        password_login::rotate_login_decision(
+        password_login::authenticate_renewal(
             &mut tx,
+            &user,
             "https://reset.invalid",
             "widgets",
-            renewal.secret()
+            renewal.secret(),
+            &mut Event::new(
+                EventType::SessionRenew,
+                ClientAddress::Socket("192.0.2.11".parse().unwrap()),
+            ),
         )
         .await
         .unwrap()
-        .is_err()
+        .is_none()
     );
     tx.commit().await.unwrap();
     sqlx::query(

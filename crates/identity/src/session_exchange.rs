@@ -4,7 +4,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom as _, SystemRandom};
 use wamn_envelope::encryption::Envelope;
-use wamn_identity_protocol::{PrincipalId, records::AccessTokenClaims};
+use wamn_identity_protocol::{
+    PrincipalId,
+    records::{AccessTokenClaims, WEB_CLIENT_ID},
+};
 
 use crate::authentication_event::{Event, Outcome, commit_success};
 use crate::control_admission::org_audience_org;
@@ -111,7 +114,7 @@ pub async fn renewal(
     else {
         return absent();
     };
-    let Some(principal) = password_login::authenticate_renewal(
+    let Some((principal, login)) = password_login::authenticate_renewal(
         &mut tx,
         &actor,
         exchange.issuer,
@@ -130,24 +133,9 @@ pub async fn renewal(
     };
     let outcome = match action {
         RenewalAction::Renew => {
-            let renewal = match password_login::rotate_login_decision(
-                &mut tx,
-                exchange.issuer,
-                exchange.audience,
-                secret,
-            )
-            .await
-            .map_err(|_| ExchangeFailure::Unavailable)?
-            {
-                Ok(renewal) => renewal,
-                Err(outcome) => {
-                    tx.commit()
-                        .await
-                        .map_err(|_| ExchangeFailure::Unavailable)?;
-                    event.outcome = Some(outcome);
-                    return Err(ExchangeFailure::Unauthorized);
-                }
-            };
+            let renewal = password_login::rotate_login(&mut tx, login)
+                .await
+                .map_err(|_| ExchangeFailure::Unavailable)?;
             return finish_session(
                 tx,
                 &principal,
@@ -210,7 +198,7 @@ async fn finish_session(
         exp: 0,
         iat: 0,
         jti: hex::encode(random),
-        client_id: "wamn-web".into(),
+        client_id: WEB_CLIENT_ID.into(),
     };
     // Earlier refusals keep their own outcomes even when the signing key is unavailable.
     let token = match signing_key {

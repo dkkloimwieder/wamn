@@ -14,7 +14,7 @@ pub mod wire;
 pub mod workload_role;
 
 pub use wamn_principal::{
-    PLATFORM_PRINCIPAL_PREFIX, ParseIdentityError, PlatformComponent, PrincipalId, WAMN_NAMESPACE,
+    PLATFORM_PRINCIPAL_PREFIX, ParseIdentityError, PlatformComponent, PrincipalId,
     WORKFLOW_USER_NAME, workflow_user_id,
 };
 

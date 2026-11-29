@@ -1,6 +1,5 @@
 //! Create an API service identity, grant authored roles, and issue its PAT.
 
-use anyhow::ensure;
 use sqlx::{Postgres, Transaction};
 use std::time::Duration;
 use wamn_identity_protocol::wire::PatResponse;
@@ -8,7 +7,7 @@ use wamn_registry::{ProjectEnvKey, platform_domain::PlatformDomain};
 use wamn_role::RoleName;
 
 use crate::identity::app::service;
-use crate::service::ServiceError;
+use crate::service::{ServiceError, ServiceErrorType};
 use wamn_authentication::administration::{self, GrantAuthority, GrantChange};
 
 /// Authored grants and credential lifetime for an API service.
@@ -31,15 +30,19 @@ pub async fn create(
     key: &ProjectEnvKey,
     domain: &PlatformDomain,
     request: &Request<'_>,
-) -> anyhow::Result<PatResponse> {
-    ensure!(
-        wamn_registry::identifiers::api_service_name_is_valid(request.name),
-        "invalid API service name"
-    );
-    ensure!(
-        !request.roles.is_empty(),
-        "an API service requires an authored role"
-    );
+) -> Result<PatResponse, ServiceError> {
+    if !wamn_registry::identifiers::api_service_name_is_valid(request.name) {
+        return Err(ServiceError::refusal(
+            ServiceErrorType::InvalidInput("name"),
+            "invalid API service name",
+        ));
+    }
+    if request.roles.is_empty() {
+        return Err(ServiceError::refusal(
+            ServiceErrorType::InvalidInput("roles"),
+            "an API service requires an authored role",
+        ));
+    }
     wamn_postgres::operation_grant_lock::lock_operation_grants(tx, key)
         .await
         .map_err(|source| ServiceError::database("lock project operation grants", source))?;
@@ -56,7 +59,15 @@ pub async fn create(
                 grant: true,
             },
         )
-        .await?;
+        .await
+        .map_err(|source| {
+            let type_ = if source.refusal().is_some() {
+                ServiceErrorType::InvalidInput("roles")
+            } else {
+                ServiceErrorType::Database
+            };
+            ServiceError::with_source(type_, "grant an API service role", source)
+        })?;
     }
-    Ok(service::issue(tx, &principal, request.name, request.lifetime).await?)
+    service::issue(tx, &principal, request.name, request.lifetime).await
 }

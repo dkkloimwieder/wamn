@@ -13,7 +13,7 @@ The host compares the route, operation, permissions, graph, and release facts be
 The engine owns HTTP authentication and the generated `wamn:operation` binding.
 The separate HTTP component reads released route data through `wasi:config` and calls typed application exports through that binding.
 The cloud implements the operation boundary over PostgreSQL. The edge implements it over its own SQLx SQLite store.
-`RouteAuthenticator` reads the credential of a protected route.
+`RouteAuthenticator` checks environment admission and reads the credential of a protected route.
 The cloud uses [`PlatformRouteAuthenticator`](../../crates/authentication/src/route_authentication.rs), and the edge refuses protected routes until its identity design is defined.
 Publish decides authorization, and the runtime trusts the loaded release.
 An application's components compose at build into one component, so a call inside an application reaches no host.

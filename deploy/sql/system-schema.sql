@@ -192,12 +192,11 @@ CREATE TRIGGER wamn_record_history_stamp
 -- `type` is user or platform. A platform row names a platform
 -- component that writes in this database. The row carries its
 -- `wamn:<component>` name in `subject` and in `display_name`,
--- and the id that `wamn-identity-protocol` derives from that name.
+-- and the fixed id from its seed row.
 -- `principal_platform_principal_check` pins the subject, display name, and id
 -- of each platform row, and it refuses a `wamn:` display name on another type.
--- The subject pattern refuses a colon on another type. PostgreSQL has no
--- UUIDv5, so a Rust test compares the literal with the derivation. A platform
--- principal cannot authenticate.
+-- The subject pattern refuses a colon on another type. A platform principal
+-- cannot authenticate.
 --
 -- `email` is the deliverable address of a user. `reconcile-run-plane` copies
 -- it into the `platform."user"` user row of every project the user can write
@@ -1231,14 +1230,15 @@ INSERT INTO registry.integration_type_auth (integration_type, auth_type) VALUES
 INSERT INTO registry.target (name, type) VALUES ('cloud', 'cloud');
 
 -- The system owner stamps the platform principals as wamn:provisioning.
+-- Rust reads each seed row's name and UUID from its first two fields.
 DO $provisioning$ BEGIN
   INSERT INTO identity.principal (id, type, subject, display_name)
-  VALUES ('770df186-ac15-579e-b46b-c297cae2011b', 'platform',
-          'wamn:provisioning', 'wamn:provisioning'),
-         ('63082942-c2ba-5970-9b32-e86ed5c3eb79', 'platform',
-          'wamn:identity-service', 'wamn:identity-service'),
-         ('7695180f-4b9a-581f-84ef-d7e9cdbd2b77', 'platform',
-          'wamn:apply-package', 'wamn:apply-package');
+  SELECT id::uuid, 'platform', name, name
+  FROM (VALUES -- Principal seed rows.
+    ('wamn:provisioning', '770df186-ac15-579e-b46b-c297cae2011b'),
+    ('wamn:identity-service', '63082942-c2ba-5970-9b32-e86ed5c3eb79'),
+    ('wamn:apply-package', '7695180f-4b9a-581f-84ef-d7e9cdbd2b77')
+  ) AS seed(name, id);
 END $provisioning$;
 
 -- Install stamp keys after the system principals are seeded.

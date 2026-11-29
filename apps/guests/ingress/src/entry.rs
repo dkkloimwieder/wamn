@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::entry_response::{boundary, with_request_id};
+use crate::entry_response::boundary;
 
 use super::bindings::wamn::ingress::routing::AuthenticatedCaller;
 use super::bindings::wamn::node::types::{NodeContext, NodeError};
@@ -221,8 +221,7 @@ async fn execute(
         );
         let body = match begun {
             Ok(operation::Begun::Finished(body)) => {
-                answers.push(signed_answer(body, request_id).await?);
-                continue;
+                serde_json::from_str(&body).map_err(|_| error_response(503, "execution-failed"))?
             }
             Err(operation::Refusal::Conflict) => refusal(
                 "idempotency_conflict",
@@ -296,27 +295,27 @@ async fn execute(
                 }
             }
         };
-        answers.push(signed_answer(body.to_string(), request_id).await?);
+        answers.push(signed_answer(body, request_id).await?);
     }
     Ok(response(200, format!("[{}]", answers.join(","))))
 }
 
-async fn signed_answer(body: String, request_id: &str) -> Result<String, HttpResponse> {
-    let body = with_request_id(body, request_id)?;
-    let value: Value =
-        serde_json::from_str(&body).map_err(|_| error_response(503, "execution-failed"))?;
-    if value.get("value").is_none() {
-        return Ok(body);
+async fn signed_answer(body: Value, request_id: &str) -> Result<String, HttpResponse> {
+    let Value::Object(mut body) = body else {
+        return Err(error_response(503, "execution-failed"));
+    };
+    body.insert("request_id".into(), Value::String(request_id.into()));
+    if !body.contains_key("value") {
+        return Ok(Value::Object(body).to_string());
     }
-    let signed = operation::sign_result(format!("[{body}]"))
+    let answer =
+        serde_json::to_string(&[body]).map_err(|_| error_response(503, "execution-failed"))?;
+    let signed = operation::sign_result(answer)
         .await
         .map_err(|_| error_response(503, "execution-failed"))?;
-    let mut values: Vec<Value> =
+    let [value]: [Value; 1] =
         serde_json::from_str(&signed).map_err(|_| error_response(503, "execution-failed"))?;
-    if values.len() != 1 {
-        return Err(error_response(503, "execution-failed"));
-    }
-    Ok(values.remove(0).to_string())
+    Ok(value.to_string())
 }
 
 fn commit_failure(error: operation::Refusal) -> Value {

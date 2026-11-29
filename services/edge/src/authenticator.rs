@@ -11,6 +11,10 @@ pub struct EdgeAuthenticator;
 
 #[async_trait::async_trait]
 impl RouteAuthenticator for EdgeAuthenticator {
+    async fn inactive(&self, _target: &wamn_registry::ProjectEnvKey) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,
