@@ -188,21 +188,22 @@ async fn aged_staging_expires_while_unlinked_metadata_and_aged_live_bytes_stay()
     let staging = Path::from(format!(
         "generation-one/dev/_wamn_files/staging/{staging_id}"
     ));
-    let client = minio.client()?;
+    let client = wamn_http_client::HttpClient::shared()?;
     for path in [&live, &staging] {
         let url = store
             .signed_url(Method::PUT, path, std::time::Duration::from_secs(60))
             .await?;
-        let response = client
-            .put(url)
+        let request = hyper::Request::put(url.as_str())
+            .header(hyper::header::HOST, url.authority())
             .header("x-minio-source-mtime", "2000-01-01T00:00:00Z")
-            .body(b"aged fixture bytes".to_vec())
-            .send()
+            .body(b"aged fixture bytes".as_slice().into())?;
+        let response = client
+            .send(request, files::REQUEST_TIMEOUT, files::RESPONSE_LIMIT)
             .await?;
         assert!(
             response.status().is_success(),
             "seed aged MinIO object: {}",
-            response.text().await?
+            String::from_utf8_lossy(response.body())
         );
     }
     let mut transaction = files::transaction(

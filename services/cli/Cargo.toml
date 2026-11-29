@@ -42,7 +42,7 @@ wamn-platform-install.workspace = true
 # `wamn inspect` and `wamn diff` read verified package artifacts.
 wamn-oci = { workspace = true }
 wamn-oci-reference.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 # wamn-q3n.6 provision-org: the control-plane registry model + registry SQL.
 wamn-registry = { workspace = true }
 # MVP management authentication: stable service principals, project roles, and

@@ -8,7 +8,8 @@ use hyper::Request;
 use tokio::sync::{Mutex, OnceCell};
 use wamn_http_client::HttpClient;
 
-const METADATA_HOST_ENV: &str = "GCE_METADATA_HOST";
+const METADATA_ENDPOINT: &str =
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/";
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 65_536;
@@ -52,13 +53,7 @@ impl Metadata {
         if let Some(service) = SERVICE.get() {
             return Ok(Arc::clone(service));
         }
-        let host = std::env::var(METADATA_HOST_ENV)
-            .ok()
-            .filter(|host| !host.is_empty())
-            .unwrap_or_else(|| "metadata.google.internal".to_owned());
-        let service = Arc::new(Self::new(format!(
-            "http://{host}/computeMetadata/v1/instance/service-accounts/default/"
-        ))?);
+        let service = Arc::new(Self::new(METADATA_ENDPOINT.to_owned())?);
         Ok(Arc::clone(SERVICE.get_or_init(|| service)))
     }
 

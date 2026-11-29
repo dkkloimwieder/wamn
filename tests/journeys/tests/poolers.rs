@@ -268,7 +268,7 @@ async fn queue_counts(
     username: &str,
 ) -> anyhow::Result<(usize, usize)> {
     let response = http
-        .get(url)
+        .request(hyper::Method::GET, url)
         .send()
         .await
         .context("scrape Pooler metrics")?;
@@ -277,7 +277,10 @@ async fn queue_counts(
         "Pooler metrics at {url} returned {}",
         response.status()
     );
-    let text = response.text().await.context("read Pooler metrics")?;
+    let body = common::response_body(response)
+        .await
+        .context("read Pooler metrics")?;
+    let text = String::from_utf8_lossy(&body);
     let count = |name| -> anyhow::Result<usize> {
         let sample =
             format!(r#"cnpg_pgbouncer_pools_{name}{{database="{DATABASE}",user="{username}"}} "#);

@@ -113,7 +113,7 @@ pub async fn run(cli: Cli) -> Result<(), IdentityServiceError> {
         };
         let envelope = match settings.envelope {
             Configuration::Local => wamn_key::from_file(Path::new(LOCAL_KEY)),
-            configuration @ Configuration::Gcp { .. } => wamn_key::open(&configuration),
+            Configuration::Gcp { project, region } => wamn_key::from_kms(&project, &region),
         }
         .map_err(|_| IdentityServiceError::new("open signing key envelope failed"))?;
         return run_server(config, envelope, password_port).await;

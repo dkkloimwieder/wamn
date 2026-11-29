@@ -1,5 +1,6 @@
 use super::*;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use wamn_envelope::encryption::Configuration;
 
 const ROW_CONTEXT: &[u8] = br#"["test-token","first"]"#;
 

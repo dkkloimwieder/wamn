@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use url::Url;
-use wamn_http_client::{HttpClient, HttpResponse, Redirects};
+use wamn_http_client::{HttpClient, HttpResponse};
 
 /// Audience of the service account token projected for identity callers.
 pub const TOKEN_AUDIENCE: &str = "wamn-identity";
@@ -27,7 +27,6 @@ impl IdentityHttp {
             .map_err(|_| anyhow::anyhow!("identity server trust roots read failed"))?;
         let http = HttpClient::builder()
             .https_only(true)
-            .redirects(Redirects::None)
             .timeout(REQUEST_TIMEOUT)
             .roots(&pem)
             .map_err(|_| anyhow::anyhow!("identity server trust roots are invalid"))?

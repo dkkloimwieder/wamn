@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
-use wamn_http_client::HttpClient;
 use wamn_kubernetes::helm;
 use wamn_test_infrastructure::{containers::start_postgres, scratch::ScratchRoot};
 
@@ -96,17 +95,13 @@ common::journey! {
         let (package_base, _) = wamn_registry::org_artifact_bases(&outputs.registry);
         let (registry, repository) = package_base.split_once('/').context("package repository")?;
         let tag = format!("{PACKAGE}-{version}");
-        let tagged = HttpClient::shared()?
-            .request(
-                hyper::Method::HEAD,
-                format!("http://{registry}/v2/{repository}/manifests/{tag}"),
-            )
+        let request = hyper::Request::head(format!("http://{registry}/v2/{repository}/manifests/{tag}"))
             .header(
                 hyper::header::ACCEPT,
                 "application/vnd.oci.image.manifest.v1+json",
             )
-            .send()
-            .await?;
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
+        let tagged = wamn_http_client::http_client().request(request).await?;
         ensure!(
             !tagged.status().is_client_error() && !tagged.status().is_server_error(),
             "package tag request failed with status {}",

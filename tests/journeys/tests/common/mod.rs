@@ -1,19 +1,32 @@
-//! Journey harness: each test gets its own org and environment through product commands.
+//! Each journey test gets its own org and environment through product commands.
 //!
 //! `cargo xtask journey-cluster` writes the outputs file that [`Outputs`] reads.
 //! At most [`CAPACITY`] tests hold an org at one time. Observers use the read-only
 //! login that journey-cluster creates on the system Cluster.
 #![allow(
     dead_code,
-    reason = "each journey target uses a part of the shared harness"
+    reason = "each journey target uses part of the shared test support"
 )]
 
 use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::future::{Ready, ready};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, StatusCode, header};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::{
+    Client,
+    connect::{HttpConnector, dns::Name},
+};
+use hyper_util::rt::TokioTimer;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
@@ -29,9 +42,10 @@ use kube::api::{
     ApiResource, AttachParams, DeleteParams, DynamicObject, GroupVersionKind, ListParams,
     LogParams, Patch, PatchParams, PostParams,
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde_json::{Value, json};
-use tokio::time::Instant;
-use wamn_http_client::HttpClient;
+use tokio::time::{Instant, timeout_at};
+use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::local_operation::LocalOperation;
 use wamn_registry::{OrgId, Triple, name};
@@ -46,6 +60,114 @@ pub mod host;
 pub mod request;
 mod routes;
 pub use routes::Routes;
+
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Read a journey response with a size limit.
+pub async fn response_body(mut response: HttpResponse) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= RESPONSE_LIMIT - body.len(),
+            "journey response exceeds {RESPONSE_LIMIT} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[derive(Clone)]
+struct FixedAddress(SocketAddr);
+
+impl tower_service::Service<Name> for FixedAddress {
+    type Response = std::array::IntoIter<SocketAddr, 1>;
+    type Error = Infallible;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Name) -> Self::Future {
+        ready(Ok([self.0].into_iter()))
+    }
+}
+
+pub struct HttpsClient(Client<HttpsConnector<HttpConnector<FixedAddress>>, Full<Bytes>>);
+
+/// Connect to the test address and verify the TLS certificate for the URL hostname.
+pub fn https_client(pem: &[u8], address: SocketAddr) -> anyhow::Result<HttpsClient> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        roots.add(cert?)?;
+    }
+    ensure!(!roots.is_empty(), "HTTPS trust bundle is empty");
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = HttpConnector::new_with_resolver(FixedAddress(address));
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let tcp = {
+        let mut tcp = tcp;
+        tcp.set_tcp_user_timeout(None);
+        tcp
+    };
+    let connector =
+        wamn_http_client::tls_connector(tls, tcp, Schemes::HttpsOnly, Protocols::Http1AndHttp2);
+    Ok(HttpsClient(wamn_http_client::client(
+        connector,
+        |builder| {
+            builder
+                .timer(TokioTimer::new())
+                .pool_timer(TokioTimer::new())
+                .retry_canceled_requests(false);
+        },
+    )))
+}
+
+pub struct HttpsResponse {
+    pub status: StatusCode,
+    body: Incoming,
+    deadline: Instant,
+}
+
+impl HttpsClient {
+    pub async fn send(&self, mut request: Request<Bytes>) -> anyhow::Result<HttpsResponse> {
+        request
+            .headers_mut()
+            .entry(header::ACCEPT)
+            .or_insert(header::HeaderValue::from_static("*/*"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let response = timeout_at(deadline, self.0.request(request.map(Full::new))).await??;
+        Ok(HttpsResponse {
+            status: response.status(),
+            body: response.into_body(),
+            deadline,
+        })
+    }
+}
+
+impl HttpsResponse {
+    pub async fn body(self) -> anyhow::Result<Bytes> {
+        let body = Limited::new(self.body, RESPONSE_LIMIT);
+        let collected = timeout_at(self.deadline, body.collect())
+            .await?
+            .map_err(anyhow::Error::from_boxed)?;
+        Ok(collected.to_bytes())
+    }
+}
+
+pub fn json_request(
+    request: hyper::http::request::Builder,
+    body: &impl serde::Serialize,
+) -> anyhow::Result<Request<Bytes>> {
+    Ok(request
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(body)?.into())?)
+}
 
 macro_rules! journey {
     ($(#[$attribute:meta])* async fn $name:ident() -> anyhow::Result<()> $body:block) => {
@@ -838,31 +960,29 @@ async fn session(
         "{}.{PLATFORM}.svc.cluster.local",
         service.metadata.name.context("identity Service name")?
     );
-    let identity = HttpClient::builder()
-        .roots(ca.as_bytes())?
-        .resolve(&host, forward.address)
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let identity = https_client(ca.as_bytes(), forward.address)?;
     let base = format!("https://{host}:{}", forward.address.port());
     let password = uuid::Uuid::new_v4().simple().to_string();
     let enrolled = identity
-        .post(format!("{base}/password/enroll"))
-        .json(&json!({"principal_id": owner, "invitation": invitation, "password": password}))
-        .send()
+        .send(json_request(
+            Request::post(format!("{base}/password/enroll")),
+            &json!({"principal_id": owner, "invitation": invitation, "password": password}),
+        )?)
         .await?;
-    let status = enrolled.status();
+    let status = enrolled.status;
     ensure!(
-        status == hyper::StatusCode::NO_CONTENT,
+        status == StatusCode::NO_CONTENT,
         "enroll answered {status}: {}",
-        enrolled.text().await?
+        String::from_utf8_lossy(&enrolled.body().await?)
     );
     let session = identity
-        .post(format!("{base}/password/session"))
-        .json(&json!({"email": email, "password": password, "aud": format!("urn:wamn:org:{org}")}))
-        .send()
+        .send(json_request(
+            Request::post(format!("{base}/password/session")),
+            &json!({"email": email, "password": password, "aud": format!("urn:wamn:org:{org}")}),
+        )?)
         .await?;
-    let status = session.status();
-    let body: Value = session.json().await?;
+    let status = session.status;
+    let body: Value = serde_json::from_slice(&session.body().await?)?;
     ensure!(
         status == hyper::StatusCode::OK,
         "session answered {status}: {body}"

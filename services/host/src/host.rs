@@ -540,7 +540,9 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
             wamn_envelope::encryption::Configuration::Local => {
                 wamn_key::from_file(Path::new(OAUTH_KEY))
             }
-            wamn_envelope::encryption::Configuration::Gcp { .. } => wamn_key::open(config),
+            wamn_envelope::encryption::Configuration::Gcp { project, region } => {
+                wamn_key::from_kms(project, region)
+            }
         })
         .transpose()?
         .map(Arc::new);
@@ -898,8 +900,8 @@ where
     result.and(cleanup_result)
 }
 
-// The pinned native supervisor reports listener closure as a failure, including
-// our explicit stop. Preserve every other cleanup failure and the original trigger.
+// The native supervisor reports a failure when the listener stops.
+// Accept that result on explicit stop and preserve every other cleanup failure.
 fn normalize_explicit_ingress_stop(
     result: anyhow::Result<()>,
     explicitly_stopped: bool,
