@@ -1,12 +1,10 @@
-# wamn images (SR1 pattern: one build, one final stage per artifact; SR9 split).
+# WAMN images
 #   cargo xtask build-platform --registry <registry> --out <chart directory>
-# For the edge box artifact, use --target edge with a checkout cache key.
-# `cargo xtask build-platform` builds host, ctl, identity and edge-web, and
-# stamps their digests into the release chart's defaults (R15).
-# Later invocations reuse shared BuildKit registry and Git caches with locks
-# that prevent concurrent writes, and one locked native target cache per checkout.
-# The build-native stage compiles the binaries for host, control, ctl, and
-# identity in one Cargo invocation.
+# For the edge device binary, use --target edge with a checkout cache key.
+# `cargo xtask build-platform` builds host, control, ctl, identity and edge-web.
+# It writes their digests to the release chart's defaults.
+# BuildKit locks the shared registry and Git caches and each checkout's target cache.
+# The build-native stage compiles host, control, identity, the CDC reader, and the credential helper together.
 # The host executable links no provisioning or replication credential code.
 FROM rust:1.100-trixie AS toolchain
 # libprotobuf-dev carries the well-known types (google/protobuf/*.proto)
@@ -15,12 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends clang mold prot
 WORKDIR /build
 
 # One source stage feeds every native build stage.
-#
-# There were eight cargo-chef cook stages here. A cook writes its dependency
-# build into the SAME cache mount its build stage reads, not into a layer, so
-# it cached nothing that survived the stage; it only took the one lock every
-# other stage waited on, and deleted the workspace rlibs a neighbour had just
-# written. The native builds now share one stage and target cache.
 FROM toolchain AS root-source
 COPY Cargo.toml Cargo.lock ./
 COPY mise.toml ./
@@ -34,16 +26,9 @@ COPY tests ./tests
 # xtask is a workspace member, so Cargo needs
 # its manifest to load the workspace.
 COPY xtask ./xtask
-# The copied .cargo/config.toml selects clang/mold, limits build jobs, and
-# enables offline SQLx. It sets no rustc-wrapper, so this stage and
-# component-toolchain need no wrapper binary. Local Cargo uses kache through
-# the personal ~/.cargo/config.toml.
+# The copied .cargo/config.toml selects clang and mold and limits build jobs.
 COPY .cargo/config.toml ./.cargo/config.toml
-# The canonical deploy DDL is consumed by the ctl reconcilers.
 COPY deploy ./deploy
-# wash-runtime resolves as a git dependency at the zero-delta fork revision
-# recorded in Cargo.toml and docs/architecture/native-alignment.md;
-# cargo fetches it during the build.
 # rust-toolchain.toml is deliberately absent: the base image already ships the
 # pinned Rust line, and copying it would force a rustup download in the image.
 
@@ -62,9 +47,9 @@ RUN --mount=type=cache,id=wamn-root-cargo-registry,target=/usr/local/cargo/regis
  && install -D -m 0755 target/release/wamn-cdc-reader /native-output/wamn-cdc-reader \
  && install -D -m 0755 target/release/wamn-identity /native-output/wamn-identity
 
-# ---- edge box binary: aarch64 release, cross-compiled ----------------------
-# docs/history/edge.md 4.10 option A. The C code in aws-lc-sys and libsqlite3-sys
-# needs the Debian cross compiler; the Rust linker is the same compiler.
+# ---- Cross-compiled aarch64 binary for the edge device ----------------------
+# The Debian cross compiler builds C code in aws-lc-sys and libsqlite3-sys.
+# Rust also uses it as the linker.
 FROM root-source AS build-edge
 ARG WAMN_CHECKOUT_KEY
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/* \
@@ -80,7 +65,7 @@ RUN --mount=type=cache,id=wamn-root-cargo-registry,target=/usr/local/cargo/regis
  && mkdir -p /native-output \
  && aarch64-linux-gnu-strip -o /native-output/wamn-edge target/aarch64-unknown-linux-gnu/release/wamn-edge
 
-# ---- cluster web edge: linux/amd64, separate from the edge box target -------
+# ---- Cluster web service for linux/amd64 ------------------------------------
 FROM root-source AS build-edge-web
 ARG WAMN_CHECKOUT_KEY
 RUN --mount=type=cache,id=wamn-root-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
@@ -101,8 +86,7 @@ FROM debian:trixie-slim AS host
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build-native /native-output/wamn-host /usr/local/bin/wamn-host
 COPY --from=build-native /native-output/wamn-cdc-reader /usr/local/bin/wamn-cdc-reader
-# The Docker credential helper wash-runtime runs for a registry that the
-# mounted config.json names under credHelpers (docs/plan/component-pull.md).
+# wash-runtime runs this helper for a registry listed under credHelpers in config.json.
 COPY --from=build-native /native-output/docker-credential-wamn /usr/local/bin/docker-credential-wamn
 ENV HOME=/tmp
 ENTRYPOINT ["/usr/local/bin/wamn-host"]
@@ -110,7 +94,7 @@ ENTRYPOINT ["/usr/local/bin/wamn-host"]
 # Workers use the prepared charts included in the selected image.
 FROM root-source AS ctl-deploy
 
-# ---- ctl image: the one-shot control-plane verbs (SR9) ----------------------
+# ---- Base image for the control service -------------------------------------
 FROM debian:trixie-slim AS ctl
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=components /ingress.wasm /usr/local/share/wamn/ingress.wasm
@@ -141,7 +125,7 @@ COPY --from=build-native /native-output/wamn-identity /usr/local/bin/wamn-identi
 ENV HOME=/tmp
 ENTRYPOINT ["/usr/local/bin/wamn-identity"]
 
-# ---- edge box artifact: the stripped aarch64 binary alone ------------------
-# The box runs no container; export the file with --output (header above).
+# ---- Stripped aarch64 binary for the edge device ----------------------------
+# Export the binary with --output.
 FROM scratch AS edge
 COPY --from=build-edge /native-output/wamn-edge /wamn-edge

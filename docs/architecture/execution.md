@@ -27,7 +27,7 @@ The mirror records whether both the project and its env are active.
 The host keeps that answer in its [auth memory](#auth-memory).
 When the mirror reports inactive, every route answers 503 with the code `env-inactive`. This includes anonymous routes.
 A failed read answers 503 `authentication-unavailable`.
-The control host checks the org and project flags for its own routes. An edge box reads no status.
+The control host checks the org and project flags for its own routes. An edge device reads no status.
 The [status routes](#host-run-routes) of the control host write the row.
 
 An attachment with auth policy `none` or `signature` has no principal, so it cannot write.
@@ -626,7 +626,7 @@ The host uses its project platform login to check the token and the active servi
 A connection PAT also needs an active connection whose service principal matches the token.
 Authorization reads the principal’s operation permissions in the target project database.
 The host caches PAT identity in its [auth memory](#auth-memory) and reads role activity on every call.
-Service credentials use their authored application grants and cannot mint a user session.
+Service credentials use their authored application grants and cannot create a user session.
 The route authenticator requires neither the platform operator subject nor a system `admin` role.
 
 The host verifies every org access token and resolves its exact `(iss, sub)` to an active user in the project database.
@@ -670,8 +670,8 @@ Tokens contain no `roles`, `org`, `authority`, or `csrf` claim.
 The `kid` selects a key within the configured issuer.
 
 The token lifetime stays at most 900 seconds.
-Minting anchors expiry to the start of credential validation and records the actual signing time in `iat`.
-A delayed mint cannot restart the lifetime.
+The signer sets expiry from the start of credential validation and records the signing time in `iat`.
+A delay in signing cannot restart the lifetime.
 Renewal requires an active principal, an active org membership, and a live password login.
 Logout, disable, reset, expiry, or renewal replay prevents further renewal.
 Authentication deadlines govern new admission and do not cancel accepted work.

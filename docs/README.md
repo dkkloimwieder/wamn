@@ -7,3 +7,4 @@ WAMN runs application operations from declared packages, compiled components, an
 - [Application schema changes](application-schema-changes.md): migration compatibility, package versions, and recovery after a failed deploy.
 - [Testing](testing/README.md): methods, expected observations, and limits.
 - [Crate structure](structure.md): the rules for crate classes, traits, SQL, names and code.
+- Plans for the [restructure review](plan/review-restructure.md) and the [inventory app](plan/inv-app.md).

@@ -1,5 +1,5 @@
-//! Every governed first-party version identity stays at the MVP `0.1` line,
-//! and the tree holds one version of each WAMN WIT package.
+//! All workspace crates use version `0.1.0`.
+//! The tree holds one version of each WAMN WIT package.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -97,10 +97,8 @@ fn tracked_files(repository: &Path, patterns: &[&str]) -> Result<Vec<PathBuf>, S
         .collect())
 }
 
-/// A WAMN WIT package keeps its own version (`docs/history/operation-ids.md`),
-/// and the tree holds one version of it. Copies of that version may repeat.
-/// A YAML manifest names a package on separate lines (`namespace: wamn`,
-/// `package:`, `version:`), and those count too (`wamn-3vi3`).
+/// The tree can hold multiple copies of a WAMN WIT package at one version.
+/// This rule includes YAML manifests with separate `namespace`, `package`, and `version` keys.
 fn wamn_wit_packages_have_one_version(root: &Path, problems: &mut Problems) {
     let files = match tracked_files(root, &["*.wit"]) {
         Ok(files) => files,
@@ -230,12 +228,12 @@ fn yaml_wamn_packages(
         if item.column != column {
             continue;
         }
-        let slot = match key {
+        let field = match key {
             "namespace" => &mut item.namespace,
             "package" => &mut item.package,
             _ => &mut item.version,
         };
-        *slot = Some(value.to_owned());
+        *field = Some(value.to_owned());
     }
     record(current);
 }

@@ -1,5 +1,5 @@
-//! Arguments and output of the `provision-identity-issuer`,
-//! `grant-project-env-membership` and `revoke-project-env-membership` verbs.
+//! Arguments and output for `create-api-service`, `grant-project-env-membership`,
+//! and `revoke-project-env-membership`.
 
 mod output;
 
