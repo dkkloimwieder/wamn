@@ -113,16 +113,6 @@ pub fn subject_token(raw: &str) -> &str {
     raw
 }
 
-/// The filter for one captured entity.
-pub fn entity_filter(
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-    env: &wamn_registry::EnvName,
-    entity: &str,
-) -> String {
-    wamn_registry::name::event_subject(org, project, env, &format!("{}.>", subject_token(entity)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

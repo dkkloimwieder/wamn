@@ -19,21 +19,6 @@ pub fn app_release_name(
     format!("r-{slug}-{}", &hash[..crate::name::HASH_LEN])
 }
 
-/// The durable event consumer for an application and source.
-pub fn app_event_consumer(
-    app: &crate::AppName,
-    package: &wamn_package::PackageName,
-    entity: &str,
-) -> String {
-    let identity = format!(
-        "{}:{app}{}:{package}{}:{entity}",
-        app.as_str().len(),
-        package.as_str().len(),
-        entity.len(),
-    );
-    format!("app_{}", hex::encode(sha256(identity.as_bytes())))
-}
-
 /// Name the durable pull consumer of an application's data-change workflow.
 pub fn workflow_event_consumer(
     app: &crate::AppName,

@@ -15,7 +15,6 @@
 //!   release hostname as unavailable.
 //! - [`invocation_trace`]: restores host-captured tracing context when native
 //!   dispatch polls host callbacks.
-//! - [`component_imports`]: a compiled component's ordered world imports.
 //! - [`operation`]: the workload operation dispatch plugin and shared node types.
 //!
 //! This crate refuses to depend on:
@@ -50,22 +49,3 @@ pub use engine::{
     build_engine_with_host_memory, default_host_memory_budgets, host_memory_budgets,
 };
 pub use wash_runtime::plugin::HostPlugin;
-
-use wash_runtime::engine::Engine;
-use wash_runtime::wasmtime::component::Component;
-
-/// Compile a component and return the interface instance type of each top-level import, in order.
-pub fn component_imports(
-    engine: &Engine,
-    wasm: &[u8],
-    label: &str,
-) -> anyhow::Result<wamn_component_policy::ComponentImports> {
-    let component = Component::new(engine.inner(), wasm)
-        .map_err(|error| anyhow::anyhow!("compile {label}: {error}"))?;
-    let raw = component.engine();
-    let component_type = component.component_type();
-    let imports = component_type
-        .imports(raw)
-        .map(|(name, item)| wamn_component_policy::instance_type(name, item.implements).to_owned());
-    Ok(wamn_component_policy::ComponentImports::new(imports))
-}
