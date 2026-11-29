@@ -171,28 +171,6 @@ async fn app_login_refusals() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn query_login_refusals() -> anyhow::Result<()> {
-    let project = database::project().await?;
-    let login = WorkloadRoleFamily::Query.login_name();
-    let mut admin = project.admin().await?;
-    common::assert_no_grant_options(&mut admin, login).await?;
-    let reached = common::mapped_logins_reached(&mut admin, login).await?;
-    assert!(
-        reached.is_empty(),
-        "{login} reaches mapped platform logins: {reached:?}"
-    );
-    let writes = common::writes_outside(&mut admin, login, None).await?;
-    assert!(
-        writes.is_empty(),
-        "{login} writes beyond its transaction identity: {writes:?}"
-    );
-    let checked = login_refusals(&project, login, false, &[]).await?;
-    println!("{login}: {checked} refused actions");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
 async fn platform_login_refusals() -> anyhow::Result<()> {
     let project = database::project().await?;
     let login = WorkloadRoleFamily::Platform.login_name();

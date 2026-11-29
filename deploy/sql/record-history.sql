@@ -107,7 +107,7 @@ DO $identity_grants$
 DECLARE writer text;
 BEGIN
     FOR writer IN SELECT rolname FROM pg_roles WHERE rolname IN
-        ('wamn_app', 'wamn_query', 'wamn_platform',
+        ('wamn_app', 'wamn_platform',
          'wamn_system', 'wamn_system_reader', 'wamn_control', 'wamn_identity_issuer', 'wamn_apply') LOOP
         EXECUTE format('GRANT USAGE ON SCHEMA platform, wamn_authority TO %I', writer);
         IF writer <> current_user THEN

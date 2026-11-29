@@ -395,9 +395,9 @@ A failed apply keeps the previous environment timing settings. If a project fail
 New projects later in the file stay reserved without applied configuration.
 An omitted project schema mode follows the environment's disposable setting.
 Use `--disposable` on the first apply for an environment that can be reset.
-The project chart declares one PostgreSQL Cluster and five managed logins per project.
+The project chart declares one PostgreSQL Cluster and four managed logins per project.
 The environment YAML sets the database size for all projects. The installation values pin the PostgreSQL image.
-Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs its five login certificates and its replication certificate.
+Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).

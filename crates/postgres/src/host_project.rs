@@ -88,7 +88,6 @@ impl WamnPostgres {
             let directory = credential_directory(std::path::Path::new(DATABASE_DIR), secret)?;
             let username: wamn_role::LoginName = match class {
                 AuthorityClass::GuestSql => wamn_role::APP_LOGIN,
-                AuthorityClass::DynamicSql => wamn_role::QUERY_LOGIN,
                 AuthorityClass::Platform => wamn_role::PLATFORM_LOGIN,
             }
             .parse()?;

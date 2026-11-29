@@ -415,8 +415,6 @@ CREATE TABLE platform.file (
     exposure              text NOT NULL DEFAULT 'app'
                               CHECK (exposure IN ('private', 'app', 'public')),
     url                   text,
-    width                 integer CHECK (width > 0),
-    height                integer CHECK (height > 0),
     created_at            timestamptz NOT NULL,
     created_by            uuid NOT NULL
         CONSTRAINT file_created_by_fkey
@@ -437,7 +435,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF NOT EXISTS (
         SELECT FROM platform.connection
-        WHERE id = NEW.connection_id AND active AND integration_type IN ('gcs', 's3', 'disk')
+        WHERE id = NEW.connection_id AND active AND integration_type IN ('gcs', 's3')
     ) THEN
         RAISE EXCEPTION 'file_connection_requires_host_store' USING ERRCODE = '23514';
     END IF;
@@ -485,35 +483,13 @@ CREATE TABLE platform.number_counter (
         REFERENCES platform.number_sequence (id) ON DELETE RESTRICT
 );
 
--- Display and view settings, resolved from least to most specific target. A
--- locked row stops overrides at more specific targets.
-CREATE TABLE platform.setting (
-    target_type text NOT NULL,
-    target_id   text NOT NULL CHECK (target_id <> ''),
-    key        text NOT NULL CHECK (key <> ''),
-    value      jsonb NOT NULL,
-    locked     boolean NOT NULL DEFAULT false,
-    created_at timestamptz NOT NULL,
-    created_by uuid NOT NULL
-        CONSTRAINT setting_created_by_fkey
-        REFERENCES platform."user" (id) ON DELETE RESTRICT,
-    updated_at timestamptz NOT NULL,
-    updated_by uuid NOT NULL
-        CONSTRAINT setting_updated_by_fkey
-        REFERENCES platform."user" (id) ON DELETE RESTRICT,
-    PRIMARY KEY (target_type, target_id, key),
-    CONSTRAINT setting_target_type_check
-        CHECK (target_type IN ('org', 'project', 'app', 'role', 'user'))
-);
-
 GRANT SELECT ON platform.external_system, platform.connection TO wamn_app;
 
 -- The stamp trigger of each table, and the SELECT of wamn_app.
 DO $platform_configuration$
 DECLARE relation text;
 BEGIN
-  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence',
-                                  'number_counter', 'setting'] LOOP
+  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence', 'number_counter'] LOOP
     EXECUTE format('CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON platform.%I '
                    'FOR EACH ROW EXECUTE FUNCTION '
                    'wamn_history.stamp_row(''created_at'', ''created_by'', ''updated_at'', ''updated_by'')',
@@ -526,7 +502,7 @@ END $platform_configuration$;
 DO $platform_configuration_history$
 DECLARE relation text;
 BEGIN
-  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence', 'setting'] LOOP
+  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence'] LOOP
     PERFORM wamn_history.create_history_table('platform', relation);
     EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
                    'ON platform.%I FOR EACH ROW EXECUTE FUNCTION '
@@ -534,23 +510,6 @@ BEGIN
                    relation);
   END LOOP;
 END $platform_configuration_history$;
-
--- PostgreSQL owns timezone syntax, including abbreviations and POSIX expressions.
--- Report an invalid zone without aborting the caller's operation transaction.
-CREATE OR REPLACE FUNCTION platform.valid_timezone(zone text)
-RETURNS boolean
-LANGUAGE plpgsql STABLE STRICT
-SET search_path = pg_catalog
-AS $$
-BEGIN
-    PERFORM transaction_timestamp() AT TIME ZONE zone;
-    RETURN true;
-EXCEPTION WHEN invalid_parameter_value THEN
-    RETURN false;
-END;
-$$;
-REVOKE ALL ON FUNCTION platform.valid_timezone(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION platform.valid_timezone(text) TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- NUMBER COUNTERS (docs/plan/platform-config.md, Numbering and

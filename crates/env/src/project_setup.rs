@@ -51,34 +51,6 @@ pub fn grant_workload_login_sql(
     grants
 }
 
-/// Grant the dynamic SQL role reads without inheriting any application writer.
-pub fn grant_dynamic_sql_surface_sql() -> String {
-    let role = escape_identifier(wamn_role::QUERY_ROLE);
-    format!(
-        "{} DO $read$ DECLARE target record; relation record; \
-         private_relations CONSTANT name[] := ARRAY[ \
-           'credential', 'credential_history', 'oauth_token', 'oauth_authorization', 'pat', 'pat_history', \
-           'connection_event', 'connection_event_type', 'connection_event_outcome']; BEGIN \
-         FOR target IN SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' AND nspname NOT IN ('information_schema', 'wamn_history') LOOP \
-           EXECUTE format('GRANT USAGE ON SCHEMA %I TO {role}', target.nspname); \
-           FOR relation IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace \
-             WHERE n.nspname=target.nspname AND c.relkind IN ('r','p','v','m','f') \
-             AND NOT (n.nspname='platform' AND c.relname = ANY(private_relations)) LOOP \
-             EXECUTE format('GRANT SELECT ON %I.%I TO {role}', target.nspname, relation.relname); \
-           END LOOP; \
-         END LOOP; \
-         FOR target IN SELECT c.oid::regclass AS relation FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace \
-           WHERE n.nspname='platform' AND c.relname = ANY(private_relations) LOOP \
-           EXECUTE format('REVOKE ALL ON %s FROM {role}', target.relation); \
-         END LOOP; END $read$; \
-         REVOKE ALL ON platform.tx_identity, platform.login_principal FROM {role}; \
-         GRANT INSERT ON platform.tx_identity TO {role}; \
-         GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), wamn_authority.current_principal_id(), \
-           wamn_authority.current_role(), wamn_authority.current_app() TO {role};",
-        ensure_project_roles_sql()
-    )
-}
-
 /// Grant the host's platform work and retention within one project database.
 pub fn grant_platform_surface_sql() -> String {
     let role = escape_identifier(wamn_role::PLATFORM_ROLE);
@@ -130,7 +102,6 @@ pub fn ensure_project_roles_sql() -> &'static str {
 
 pub fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
     match family {
-        WorkloadRoleFamily::Query => Some(grant_dynamic_sql_surface_sql()),
         WorkloadRoleFamily::Platform => Some(grant_platform_surface_sql()),
         _ => None,
     }
