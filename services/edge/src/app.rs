@@ -24,7 +24,7 @@ pub struct EdgeApp {
 impl EdgeApp {
     /// Load every component of `release` under a new [`EdgePolicy`].
     pub async fn load(engine: Arc<Engine>, release: &EdgeRelease) -> anyhow::Result<Self> {
-        let policy = Arc::new(EdgePolicy::new(release.components(), release.release())?);
+        let policy = Arc::new(EdgePolicy::new(release.components())?);
         let world = policy.world();
         let host_interfaces = world
             .imports

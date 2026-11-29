@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use postgres_protocol::escape;
-use postgres_protocol::escape::escape_literal;
+use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::{PgConnection, Row as _};
 use tracing::Instrument as _;
 use wamn_app::database::SqlError;
@@ -12,8 +12,52 @@ use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_principal::PrincipalId;
 use wamn_registry::AppName;
+use wamn_role::{
+    APP_ROLE, APPLY_ROLE, CONTROL_ROLE, IDENTITY_ISSUER_ROLE, PLATFORM_ROLE, SYSTEM_READER_ROLE,
+    SYSTEM_ROLE,
+};
 
 use crate::map_pg_error;
+
+/// Allow a role to bind and read its own transaction identity through the authority functions.
+pub fn grant_identity_surface_sql(role: &str) -> String {
+    let role = escape_identifier(role);
+    format!(
+        "GRANT USAGE ON SCHEMA platform, wamn_authority TO {role}; \
+         REVOKE ALL ON platform.tx_identity, platform.login_principal FROM {role}; \
+         GRANT INSERT ON platform.tx_identity TO {role}; \
+         GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), \
+           wamn_authority.current_principal_id(), wamn_authority.current_role(), \
+           wamn_authority.current_app() TO {role};"
+    )
+}
+
+/// Install the history schema and grant identity access to roles that already exist.
+pub fn record_history_sql() -> String {
+    let mut sql = String::from(include_str!("../../../deploy/sql/record-history.sql"));
+    sql.push_str("\nDO $identity_grants$ BEGIN\n");
+    for role in [
+        APP_ROLE,
+        PLATFORM_ROLE,
+        SYSTEM_ROLE,
+        SYSTEM_READER_ROLE,
+        CONTROL_ROLE,
+        IDENTITY_ISSUER_ROLE,
+        APPLY_ROLE,
+    ] {
+        writeln!(
+            sql,
+            "IF {role} <> current_user AND EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = {role}) THEN
+                 {grant}
+             END IF;",
+            role = escape_literal(role),
+            grant = grant_identity_surface_sql(role),
+        )
+        .expect("writing to String cannot fail");
+    }
+    sql.push_str("END $identity_grants$;\n");
+    sql
+}
 
 /// Bind one caller to the open transaction before running protected SQL.
 pub async fn bind_transaction_identity(

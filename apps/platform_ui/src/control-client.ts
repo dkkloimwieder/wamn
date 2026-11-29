@@ -1,6 +1,6 @@
 import document from "../../target/wamn/platform_ui/control.openapi.json";
 import type { Transport } from "@wamn/web-runtime";
-import type * as Api from "./generated/wamn_control_org/types.gen.js";
+import type * as Api from "./generated/control/types.gen.js";
 import { hostOperations, requestFields, resultFields, type OperationResult } from "./host-client";
 import { value } from "./outcome";
 

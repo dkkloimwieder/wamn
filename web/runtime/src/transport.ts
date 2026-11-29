@@ -8,6 +8,7 @@
 import * as z from "zod/mini";
 
 import { encodeReadQuery } from "./readQuery.js";
+import { requestSignal } from "./request-signal.js";
 import type { InvokeOptions, JsonValue, Outcome, ResponseContract, WireRequest } from "./wire.js";
 
 /** One HTTP reply, as the transport reads it. */
@@ -197,7 +198,6 @@ export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: Tra
     async invoke(request: WireRequest, options?: InvokeOptions): Promise<Outcome<JsonValue>> {
       const read = request.method === "GET";
       const init: RequestInit = { method: request.method, credentials: "include" };
-      if (options?.signal !== undefined) init.signal = options.signal;
       let target = request.template;
       if (read) {
         // A read carries its one request element in the query string.
@@ -216,7 +216,7 @@ export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: Tra
       const requestId = read ? null : itemRequestId(request.items[0]);
       let reply: HttpReply;
       try {
-        const response = await call(`${baseUrl}${target}`, init);
+        const response = await call(`${baseUrl}${target}`, { ...init, signal: requestSignal(options?.signal) });
         reply = { status: response.status, body: await response.text() };
       } catch (error) {
         return uncertain(`the request did not complete: ${String(error)}`);

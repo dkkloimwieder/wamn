@@ -407,6 +407,13 @@ fn unavailable() -> Response<Full<Bytes>> {
     )
 }
 
+fn refusal_response(status: StatusCode, error: impl serde::Serialize) -> Response<Full<Bytes>> {
+    serde_json::to_vec(&wamn_identity_protocol::wire::RefusalBody { error }).map_or_else(
+        |_| unavailable(),
+        |body| response(status, "application/json", body),
+    )
+}
+
 fn response(
     status: StatusCode,
     content_type: &'static str,

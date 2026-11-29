@@ -93,11 +93,12 @@ export function hostOperations(document: unknown) {
       transport: Transport,
       items: readonly [RequestItem<Data>],
       options?: InvokeOptions,
+      requestId?: string,
     ): Promise<Outcome<Members<ValueIn<Response[number]>>>> =>
       callOperation(
         transport,
         operationBinding,
-        route.method === "GET" ? items : [{ request_id: crypto.randomUUID(), value: items[0] }],
+        route.method === "GET" ? items : [{ request_id: requestId ?? crypto.randomUUID(), value: items[0] }],
         options,
       );
 
@@ -128,7 +129,11 @@ export function hostOperations(document: unknown) {
 }
 
 export function outcomeMessage(outcome: Exclude<Outcome<unknown>, { status: "completed" }>): string {
-  if (outcome.status === "refused") return outcome.text ?? outcome.code ?? "The operation was refused.";
+  if (outcome.status === "refused") {
+    if (outcome.text) return outcome.text;
+    const words = outcome.code?.replace(/[_-]+/g, " ").trim();
+    return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}.` : "The operation was refused.";
+  }
   if (outcome.status === "uncertain") return `The result is unknown: ${outcome.reason}`;
   return `The operation completed in part: ${JSON.stringify(outcome.failedOutcome)}`;
 }

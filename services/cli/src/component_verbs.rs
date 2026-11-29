@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::operation_verbs::ControlHost;
 use crate::route_request::request as route_request;
 use anyhow::{Context as _, ensure};
 use clap::{Args, Subcommand};
@@ -11,9 +12,6 @@ use wamn_routes::{HostAttachment, HostRouteSet};
 /// A route request with a separate, write-only credential file.
 #[derive(Debug, Args)]
 pub struct ConfigurationArgs {
-    /// Base URL of the control host for the organization.
-    #[arg(long, env = "WAMN_CONTROL_URL", hide_env_values = true)]
-    pub host_url: String,
     /// The caller's session token.
     #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
     pub token: String,
@@ -112,7 +110,11 @@ fn request(args: &ConfigurationArgs, operation: &str) -> anyhow::Result<Value> {
 /// Call one route with the caller's token and print its response.
 pub async fn configuration(args: ConfigurationArgs, operation: &str) -> anyhow::Result<()> {
     let value = request(&args, operation)?;
-    call(&args.host_url, &args.token, operation, &value).await
+    let result = ControlHost::from_env(Some(args.token))?
+        .call(operation, &value)
+        .await?;
+    println!("{result}");
+    Ok(())
 }
 
 /// Call a control route with an already assembled request value.
@@ -191,21 +193,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args() -> ConfigurationArgs {
-        ConfigurationArgs {
-            host_url: "https://control.example".into(),
-            token: "session".into(),
-            file: PathBuf::from("/tmp/request.json"),
-            credential_file: None,
-        }
-    }
-
     #[test]
     fn reads_send_the_canonical_query_and_no_body() {
         let value = json!({"project":"app","env":"dev","name":"erp"});
         let request = route_request(
-            &args().host_url,
-            &args().token,
+            "https://control.example",
+            "session",
             route("connection.get").unwrap(),
             &value,
         )
@@ -230,8 +223,8 @@ mod tests {
     async fn writes_send_one_request_element_and_keep_credentials_out_of_the_url() {
         let value = json!({"project":"app","env":"dev","name":"erp","credential":"private-value"});
         let request = route_request(
-            &args().host_url,
-            &args().token,
+            "https://control.example",
+            "session",
             route("connection.set_credential").unwrap(),
             &value,
         )

@@ -6302,6 +6302,7 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "tracing",
  "wac-graph",
+ "wamn-build-output",
  "wamn-codegen",
  "wamn-component-policy",
  "wamn-connection-type",
@@ -6315,6 +6316,18 @@ dependencies = [
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
  "wat",
+]
+
+[[package]]
+name = "wamn-build-output"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wamn-digest",
+ "wamn-package",
 ]
 
 [[package]]
@@ -6349,6 +6362,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "http-body-util",
@@ -6364,7 +6378,6 @@ dependencies = [
  "wamn-digest",
  "wamn-env",
  "wamn-http-client",
- "wamn-identity",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-oci",
@@ -6400,6 +6413,7 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "url",
  "uuid",
+ "wamn-build-output",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-fixture-package",
@@ -6941,7 +6955,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "subtle",
  "url",
  "uuid",
@@ -7277,7 +7290,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "wamn-build",
- "wamn-codegen",
+ "wamn-build-output",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-edge-document",
@@ -7372,6 +7385,7 @@ dependencies = [
  "testcontainers",
  "tokio",
  "url",
+ "wamn-build-output",
  "wamn-codegen",
  "wamn-component-policy",
  "wamn-digest",
@@ -8863,7 +8877,7 @@ dependencies = [
  "tokio",
  "toml 1.1.6+spec-1.1.0",
  "wamn-build",
- "wamn-codegen",
+ "wamn-build-output",
  "wamn-component-admission",
  "wamn-component-policy",
  "wamn-digest",

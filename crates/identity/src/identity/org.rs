@@ -114,7 +114,32 @@ pub(super) async fn require_active_project(
     Ok(())
 }
 
-const ENV_IN_PROJECT_SQL: &str = crate::identity_sql::ENV_IN_PROJECT_SQL;
+const ENV_IN_PROJECT_SQL: &str = "SELECT EXISTS (SELECT 1 FROM registry.project_env \
+    WHERE org = $1 AND project = $2 AND env = $3 AND active)";
+
+/// Require an active environment assignment to the project.
+pub async fn require_env_in_project(
+    client: &mut sqlx::PgConnection,
+    org: &wamn_registry::OrgId,
+    project: &wamn_registry::ProjectId,
+    env: &wamn_registry::EnvName,
+) -> Result<(), IdentityError> {
+    let found: bool = sqlx::query_scalar(ENV_IN_PROJECT_SQL)
+        .bind(org.as_str())
+        .bind(project.as_str())
+        .bind(env.as_str())
+        .fetch_one(client)
+        .await
+        .map_err(|error| database_error(&error))?;
+    if !found {
+        return Err(IdentityError::refused(
+            IdentityErrorType::NotFound,
+            IdentityRefusal::EnvNotFound,
+            format!("environment {project}/{env} is not an environment of org {org}"),
+        ));
+    }
+    Ok(())
+}
 
 /// Grant a membership of one environment of the org to an active org member.
 /// An environment outside the org is refused.
@@ -126,21 +151,7 @@ pub async fn grant_member(
     env: &wamn_registry::EnvName,
 ) -> Result<(), IdentityError> {
     active_member(client, principal_id, org).await?;
-    let found: bool = sqlx::query(ENV_IN_PROJECT_SQL)
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .bind(env.as_str())
-        .fetch_one(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?
-        .get(0);
-    if !found {
-        return Err(IdentityError::refused(
-            IdentityErrorType::NotFound,
-            IdentityRefusal::EnvNotFound,
-            format!("environment {project}/{env} is not an environment of org {org}"),
-        ));
-    }
+    require_env_in_project(client, org, project, env).await?;
     super::grant_project_env_membership(client, principal_id, org, project, env).await
 }
 
@@ -458,7 +469,8 @@ pub async fn org_users_page(
         .collect()
 }
 
-const PROJECT_ENVS_SQL: &str = crate::identity_sql::PROJECT_ENVS_SQL;
+const PROJECT_ENVS_SQL: &str = "SELECT env, e.active FROM registry.project_env p JOIN registry.env e USING (org,env) WHERE p.org = $1 AND p.project = $2 AND p.active \
+    AND ($3::text IS NULL OR env > $3) ORDER BY env LIMIT $4";
 
 /// The environments of one project of `org`.
 pub async fn project_envs(
@@ -505,7 +517,15 @@ pub async fn project_envs_page(
 /// Every user with a membership or a project role in the project, with the
 /// administrative grants that cover the project. An environment `$8` keeps
 /// only its members and only its name in `envs`.
-const PROJECT_MEMBERS_SQL: &str = crate::identity_sql::PROJECT_MEMBERS_SQL;
+const PROJECT_MEMBERS_SQL: &str = "SELECT p.id,p.email,p.display_name, \
+    EXISTS (SELECT FROM identity.org_role r WHERE r.principal_id=p.id AND r.org=$1 AND r.role=$4), \
+    identity.is_project_admin(p.id,$1,$2) AND $3='project-admin', \
+    ARRAY(SELECT e.env FROM registry.project_env e WHERE e.org=$1 AND e.project=$2 AND e.active \
+      AND ($8::text IS NULL OR e.env=$8) AND identity.has_project_access(p.id,$1,e.env,$2) ORDER BY e.env) \
+    FROM identity.principal p WHERE p.type='user' \
+    AND EXISTS (SELECT FROM registry.project_env e WHERE e.org=$1 AND e.project=$2 AND e.active \
+      AND ($8::text IS NULL OR e.env=$8) AND identity.has_project_access(p.id,$1,e.env,$2)) \
+    AND ($5::text IS NULL OR (p.email,p.id)>($5,$6)) ORDER BY p.email,p.id LIMIT $7";
 
 /// Read a keyset page, or all rows when the limit is absent. An environment
 /// keeps only its members.

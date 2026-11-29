@@ -5,8 +5,11 @@ use wamn_registry::AppName;
 pub mod exposure;
 mod host_route;
 pub mod host_wire;
+#[path = "http_route_data/mod.rs"]
 pub mod http_route_data;
 pub mod read_query;
+#[cfg(test)]
+mod read_query_tests;
 mod route_identity;
 
 pub use host_route::{

@@ -3,12 +3,9 @@ DO $connect$ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_identity_issuer', current_database());
 END $connect$;
 
-GRANT USAGE ON SCHEMA identity, registry, platform, wamn_authority, wamn_history TO wamn_identity_issuer;
+GRANT USAGE ON SCHEMA identity, registry, wamn_history TO wamn_identity_issuer;
 GRANT EXECUTE ON FUNCTION wamn_history.row_image(record) TO wamn_identity_issuer;
 GRANT INSERT ON identity.principal_history, identity.password_credential_history TO wamn_identity_issuer;
-GRANT INSERT ON platform.tx_identity TO wamn_identity_issuer;
-GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), wamn_authority.current_principal_id(),
-    wamn_authority.current_role(), wamn_authority.current_app() TO wamn_identity_issuer;
 GRANT SELECT, INSERT, UPDATE, DELETE ON identity.session_key, identity.session_signing_state TO wamn_identity_issuer;
 GRANT SELECT, INSERT ON identity.nats_key TO wamn_identity_issuer;
 GRANT UPDATE (project_count, issued_at, claim_limits, reserved_disk_bytes, published)

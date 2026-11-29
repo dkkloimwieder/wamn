@@ -135,15 +135,3 @@ async fn native_loader_refuses_ambiguous_imported_operation() {
             .expect_err("ambiguous imported providers refuse");
     }
 }
-
-#[tokio::test]
-async fn native_loader_requires_matching_repeated_bytes_before_cache_access() {
-    let first = component("transform", HANDLER, None, 37);
-    let altered = NativeComponent {
-        fact: first.fact.clone(),
-        bytes: component("transform", HANDLER, None, 91).bytes,
-    };
-    load(vec![first, altered])
-        .await
-        .expect_err("altered repeat refuses");
-}

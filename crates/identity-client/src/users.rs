@@ -4,12 +4,14 @@ use std::{fmt, path::Path};
 
 use anyhow::Context as _;
 use hyper::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use url::Url;
 use wamn_http_client::HttpResponse;
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, RefreshAccount};
-use wamn_identity_protocol::wire::{PrincipalRequest, UserRequest, UserResponse};
+use wamn_identity_protocol::wire::{
+    IdentityRefusalCode, PrincipalRequest, RefusalBody, UserRequest, UserResponse,
+};
 
 use super::{IdentityHttp, service_endpoint};
 
@@ -68,7 +70,7 @@ impl UserClient {
         let status = response.status();
         let body = read_response(response).await?;
         if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
-            && let Ok(refusal) = serde_json::from_slice::<RefusalBody>(&body)
+            && let Ok(refusal) = serde_json::from_slice::<RefusalBody<String>>(&body)
         {
             return Err(UserRefused(refusal.error).into());
         }
@@ -121,10 +123,12 @@ impl UserClient {
         let status = response.status();
         let body = read_response(response).await?;
         let refusal = serde_json::from_slice::<RefusalBody>(&body).ok();
-        match (status, refusal.as_ref().map(|body| body.error.as_str())) {
+        match (status, refusal.map(|body| body.error)) {
             (StatusCode::NO_CONTENT, _) => Ok(DisableOutcome::Disabled),
-            (StatusCode::NOT_FOUND, Some("user_not_found")) => Ok(DisableOutcome::UserNotFound),
-            (StatusCode::CONFLICT, Some("user_in_another_org")) => {
+            (StatusCode::NOT_FOUND, Some(IdentityRefusalCode::UserNotFound)) => {
+                Ok(DisableOutcome::UserNotFound)
+            }
+            (StatusCode::CONFLICT, Some(IdentityRefusalCode::UserInAnotherOrg)) => {
                 Ok(DisableOutcome::UserInAnotherOrg)
             }
             _ => anyhow::bail!("identity did not disable the user: {status}"),
@@ -158,13 +162,7 @@ async fn read_response(mut response: HttpResponse) -> anyhow::Result<Vec<u8>> {
     Ok(body)
 }
 
-#[derive(Deserialize)]
-struct RefusalBody {
-    error: String,
-}
-
-/// Identity refused the user, with identity's reason: for example an email
-/// that the identity rules refuse, or a disabled user.
+/// Identity refused to create or reuse the user and returned a reason.
 #[derive(Debug)]
 pub struct UserRefused(pub String);
 

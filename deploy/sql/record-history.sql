@@ -1,8 +1,7 @@
 -- Record history: the platform stamp trigger function, the history table
 -- function, and the log trigger function.
 --
--- This file carries no transaction of its own. CATALOG_SCHEMA_SQL composes it
--- into the catalog bootstrap. Each applier owns its transaction.
+-- This file carries no transaction of its own. Each applier owns its transaction.
 --
 -- wamn_history.stamp_row() is a BEFORE INSERT OR UPDATE row trigger function.
 -- Its trigger arguments name the selected stamp columns, a subset of
@@ -102,26 +101,7 @@ $$;
 REVOKE ALL ON FUNCTION wamn_authority.current_principal_id(),
     wamn_authority.current_role(), wamn_authority.current_app() FROM PUBLIC;
 
--- Existing writer roles can bind their own transaction. None can read the table.
-DO $identity_grants$
-DECLARE writer text;
-BEGIN
-    FOR writer IN SELECT rolname FROM pg_roles WHERE rolname IN
-        ('wamn_app', 'wamn_platform',
-         'wamn_system', 'wamn_system_reader', 'wamn_control', 'wamn_identity_issuer', 'wamn_apply') LOOP
-        EXECUTE format('GRANT USAGE ON SCHEMA platform, wamn_authority TO %I', writer);
-        IF writer <> current_user THEN
-            EXECUTE format('REVOKE ALL ON platform.tx_identity, platform.login_principal FROM %I', writer);
-            EXECUTE format('GRANT INSERT ON platform.tx_identity TO %I', writer);
-        END IF;
-        EXECUTE format('GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), '
-            'wamn_authority.current_principal_id(), wamn_authority.current_role(), '
-            'wamn_authority.current_app() TO %I', writer);
-    END LOOP;
-END
-$identity_grants$;
-
--- Test setups drop catalog and apply CATALOG_SCHEMA_SQL again on the same
+-- Test setups drop catalog and apply the catalog bootstrap again on the same
 -- database. wamn_history stays, so the schema and function DDL is idempotent.
 CREATE SCHEMA IF NOT EXISTS wamn_history;
 REVOKE ALL ON SCHEMA wamn_history FROM PUBLIC;

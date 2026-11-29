@@ -1,6 +1,7 @@
 import { createSignal, Show } from "solid-js";
 import { AlertDialog, Icon } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
+import { errorMessage } from "./outcome";
 
 export function ConfirmAction(props: { label: string; description: string; run: () => Promise<void> }) {
   const [open, setOpen] = createSignal(false);
@@ -14,7 +15,7 @@ export function ConfirmAction(props: { label: string; description: string; run: 
       await props.run();
       setOpen(false);
     } catch (error) {
-      setTrouble(String(error));
+      setTrouble(errorMessage(error));
     } finally {
       setPending(false);
     }

@@ -41,7 +41,7 @@ toml.workspace = true
 regex = "1"
 tempfile.workspace = true
 wamn-digest.workspace = true
-wamn-codegen.workspace = true
+wamn-build-output.workspace = true
 wamn-platform-install.workspace = true
 wamn-oci.workspace = true
 wash-runtime = { workspace = true, features = ["oci"] }

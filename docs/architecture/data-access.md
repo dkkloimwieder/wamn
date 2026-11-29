@@ -603,7 +603,7 @@ Two packages of one application can declare one sequence name only with one defa
 If the patterns differ, env apply refuses before it writes anything, and the refusal names the application, the sequence, and the two packages.
 The `apps` map of `env.yaml` decides which packages form one application.
 The test reads only the package declarations, so a row with an edited pattern does not refuse.
-`wamn dev --config env.yaml` deploys through the same control routes.
+`wamn dev --env env.yaml` deploys through the same control routes.
 Environment apply creates the number sequence rows.
 
 ### Setting a counter
@@ -696,7 +696,7 @@ A stamp column needs no default, because the trigger sets every selected value.
 ### Stamp trigger
 
 [`deploy/sql/record-history.sql`](../../deploy/sql/record-history.sql) creates schema `wamn_history` and the trigger function `wamn_history.stamp_row`.
-The `CATALOG_SCHEMA_SQL` composition carries the file, and the file applies again without error.
+The catalog bootstrap includes the file. The file applies again without error.
 The function reads the actor from `wamn_authority.current_principal_id()` and the time from `transaction_timestamp()`.
 Every stamp in one transaction carries the same instant, and that instant is not the commit time.
 
@@ -791,7 +791,7 @@ The log function calls `row_image` with the authority of the writer.
 `record-history.sql` therefore grants `USAGE` on `wamn_history` and `EXECUTE` on `row_image` and `timestamptz_image` to `wamn_db_owner`.
 Package provisioning grants the same history privileges and schema `CREATE` to the restricted migration login, which owns its generated functions.
 [`deploy/sql/record-history-app-grants.sql`](../../deploy/sql/record-history-app-grants.sql) grants the same three privileges to `wamn_app`.
-`CATALOG_SCHEMA_SQL` composes it after `record-history.sql`.
+The catalog bootstrap applies it after the record history schema and its transaction identity grants.
 Project initialization installs these shared helpers and grants before package migrations run.
 Package apply uses the installed helpers.
 The system database never applies it, so the system database has no `wamn_app` grant.
@@ -1122,9 +1122,8 @@ Project reactivation explicitly deletes capture gaps before deleting the old rea
 The system logs changes to the identity authority relations listed above and to `identity.password_credential`.
 History keeps the actor, operation, and row changes. A control route binds its sealed operation id.
 
-The `SYSTEM_SCHEMA_SQL` composition in [platform installation](../../crates/platform-install/src/lib.rs) installs `record-history.sql` before [`deploy/sql/system-schema.sql`](../../deploy/sql/system-schema.sql).
+Platform installation installs the record history schema and its transaction identity grants before the system schema. [Platform installation](../../crates/platform-install/src/lib.rs), [System schema](../../deploy/sql/system-schema.sql)
 Initialization creates the `NOLOGIN` owner roles before installing these helpers.
-`SYSTEM_SCHEMA_SQL` does not carry `record-history-app-grants.sql`.
 
 `identity.principal.type` is `user` or `platform`.
 A `platform` row carries its `wamn:<component>` name in `subject` and `display_name`.

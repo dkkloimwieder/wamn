@@ -35,7 +35,7 @@ pub async fn prepare(url: url::Url, family: WorkloadRoleFamily) -> Fixture {
     )
     .await;
     for batch in [
-        wamn_env::project_setup::CATALOG_SCHEMA_SQL,
+        wamn_env::project_setup::catalog_schema_sql(),
         wamn_env::project_setup::APP_SCHEMA_SQL,
         include_str!("../../../../deploy/sql/run-state.sql"),
         include_str!("../../../../deploy/sql/run-queue.sql"),

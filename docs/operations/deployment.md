@@ -99,6 +99,8 @@ wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart
 `cargo xtask build-platform` writes the bundle's digest reference to `chart.ref` in the bundle folder.
 `wamn platform deploy` records the reference in `wamn-org-inputs`, and `wamn org create` uses it for control's `chart` setting.
 
+If the chart registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths for preflight and deploy.
+
 The published application bundle includes the infrastructure, platform, org, environment, and project charts.
 Helm installs cert-manager, trust-manager, CloudNativePG, and the ingress controller before the platform.
 On a fresh cluster, `wamn platform deploy` starts cert-manager before it adds trust-manager to the infrastructure release.
@@ -329,7 +331,7 @@ To refresh the evidence during a source deploy, pass `--refresh-describe` with `
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
 Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry auth file you created for `wamn org create`.
-`WASH_OCI_CA_PATHS` supplies optional registry certificates as comma-separated PEM file paths.
+`WAMN_OCI_CA_PATHS` supplies optional registry certificates as colon-separated PEM file paths.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
 `wamn publish` uses the existing build output and starts no Job.
@@ -388,7 +390,7 @@ Host, project, and app release records go in `wamn-helm-<org>--<env>`.
 Their workloads and credentials go in `<org>--<env>`. This layout requires a fresh installation.
 The kstatus watcher retains `list` and `watch` on the non-Secret kinds that environment and application charts render.
 
-`wamn env apply env.yaml` holds one environment lock.
+`wamn env apply --env env.yaml` holds one environment lock.
 The worker requires an existing environment registration before it reserves projects.
 The worker reserves the selected projects, asks identity to publish the environment account, and writes the host and admin credential Secrets.
 It upgrades one project chart per project and runs that project's SQL in file order.
@@ -427,11 +429,11 @@ It removes the project's CDC credential Secret. Identity revokes the project's N
 For the last active project, the worker removes the host group and the shared host credentials.
 If you reactivate a project with a retained deployment, run `wamn env apply` to issue a new CDC credential and restart the reader.
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
-Use `wamn revoke-pat --project PROJECT --env ENV --prefix PREFIX` from an org admin session.
+Use `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX` from an org admin session.
 Other lifecycle operations take the coordinate and read the registry.
 Helm history records the applied release. The top package's deploy section pins its dependency closure.
 The configuration export contains no code selection.
-Run `wamn env apply env.yaml` before deploying the application.
+Run `wamn env apply --env env.yaml` before deploying the application.
 Use the source directory or set `RELEASE_DIGEST` to the full digest of a published release.
 
 ```bash
@@ -713,7 +715,7 @@ Platform deployment performs no application pass.
 The optional `client` field pins an application web artifact: `client = {package = "example", web = "<full web digest>"}`.
 The web digest is `sha256:` and 64 lowercase hexadecimal digits, as `wamn web push` prints it.
 Without `client`, the host serves no application web client, even when the release contains one client package.
-`wamn web upload --web` pulls the artifact by digest from the repository in `--artifact-base` and writes its files to the bucket.
+`wamn web upload --web` pulls the artifact by digest from `<org-origin>/wamn/packages` and writes its files to the bucket.
 The app Service annotation carries the client package and web digest from the revision values.
 
 The same immutable web artifact can serve more than one environment.
@@ -859,7 +861,7 @@ Both verbs use that URL and the caller's session token.
 The target user is named by principal UUID:
 
 ```bash
-wamn grant-role --host-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
+wamn grant-role --app-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
   --user-id <principal UUID> --role <authored role>
 ```
 
@@ -874,20 +876,20 @@ Create an API service and its PAT through control with `wamn create-api-service`
 
 ### Project environment membership
 
-Set `WAMN_CONTROL_URL` to the control host URL for the organization.
-Set `WAMN_TOKEN` to a session token with project administrator authority.
+Set `WAMN_CONTROL_URL` to the control URL for the org in the environment file.
+Set `WAMN_TOKEN` to a session token for the same org with project administrator authority.
 Set `PRINCIPAL_ID` to the UUID of an active member of the organization.
-Replace `fixture` and `dev` with the target project and environment.
+Replace `fixture` and `env.yaml` with the target project and environment file.
 To grant membership, run this command.
 
 ```bash
-wamn grant-project-env-membership --project fixture --env dev --principal-id "$PRINCIPAL_ID"
+wamn grant-project-env-membership --project fixture --env env.yaml --principal-id "$PRINCIPAL_ID"
 ```
 
 To revoke membership, run this command.
 
 ```bash
-wamn revoke-project-env-membership --project fixture --env dev --principal-id "$PRINCIPAL_ID"
+wamn revoke-project-env-membership --project fixture --env env.yaml --principal-id "$PRINCIPAL_ID"
 ```
 
 ### Authored roles
@@ -903,7 +905,7 @@ The verbs refuse `admin`.
 Select an operation for an authored role with `wamn grant-permission`:
 
 ```bash
-wamn grant-permission --host-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
+wamn grant-permission --app-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
   --role <role> \
   --operation <package>:<interface>/<operation>
 ```
@@ -1040,7 +1042,7 @@ The platform chart denies ingress by default and allows the specific callers of 
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
-The rule excludes fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
+The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 
 ## Kubernetes credentials
 

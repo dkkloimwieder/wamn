@@ -26,8 +26,8 @@
 --
 -- RECORD HISTORY: every table carries created_at, created_by, updated_at, and
 -- updated_by as NOT NULL columns, and a wamn_record_history_stamp trigger that calls
--- wamn_history.stamp_row(). An applier installs deploy/sql/record-history.sql
--- first. CATALOG_SCHEMA_SQL carries it, so an applier that applies the catalog
+-- wamn_history.stamp_row(). An applier installs the record history schema
+-- first. The catalog bootstrap includes it, so an applier that applies the catalog
 -- schema first already has it.
 -- The tables listed in HISTORY TABLES keep an unlimited log. Its wamn_record_history_log trigger
 -- writes each row change to <table>_history.

@@ -17,7 +17,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Display;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -38,7 +37,7 @@ use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
 use wamn_kubernetes::org_resources;
-use wamn_oci::package_artifact::OCI_CA_PATHS_ENV;
+use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
 use wamn_package::PackageName;
 use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_platform_install::org::Provider;
@@ -172,13 +171,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     let registry_auth_file = std::env::var_os("WAMN_REGISTRY_AUTH_FILE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let oci_ca_paths = std::env::var_os(OCI_CA_PATHS_ENV)
-        .as_deref()
-        .into_iter()
-        .flat_map(|paths| paths.as_bytes().split(|&byte| byte == b','))
-        .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
-        .collect::<Vec<_>>();
+    let oci_ca_paths = parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref());
     let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths, None)?;
     let mut tally = Tally::default();
     let (rendered, deploy_bases, pod_registry) =
@@ -394,6 +387,8 @@ async fn render(
     let inbox = name::nats_user_inbox(STAND_IN_NATS_KEY);
     let nats_url = wamn_platform_install::org::field(control, "nats_url")?;
     let identity_issuer = wamn_platform_install::org::field(control, "identity_issuer")?;
+    let workload_network =
+        wamn_platform_install::org::WorkloadNetwork::deserialize(&control["workload_network"])?;
     let insecure_registry = registry_uses_http(registry, Some(&pod_registry));
     let host_values = host::host_values(
         org_id,
@@ -407,6 +402,7 @@ async fn render(
         )]),
         nats_url,
         identity_issuer,
+        workload_network.host_http_port,
         registry_token_metadata,
         insecure_registry,
         &[],
@@ -510,6 +506,7 @@ async fn render(
         &integration_base,
         &component_base,
     )?;
+    app_values["workloadNetwork"] = serde_yaml::to_value(&workload_network)?;
     operation::use_pod_registry(chart, &mut app_values, Some(&pod_registry))?;
     let app_file = directory.join("app-values.yaml");
     std::fs::write(&app_file, serde_yaml::to_string(&app_values)?)?;

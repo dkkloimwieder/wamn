@@ -15,10 +15,11 @@ use wamn_identity::workload_identity;
 use wamn_identity_protocol::nats::{
     Account, EnsureAccount, RefreshAccount, SignHostUser, SignUser, SignedUser, UserPurpose,
 };
+use wamn_identity_protocol::wire::IdentityRefusalCode;
 use wamn_kubernetes_client::client::{KubernetesApi, ServiceAccountIdentity};
 use wamn_registry::{EnvName, OrgId, name};
 
-use crate::{IdentityServiceError, Inner, response, unavailable};
+use crate::{IdentityServiceError, Inner, refusal_response, response, unavailable};
 
 const PLATFORM_NAMESPACE: &str = "platform";
 const OPERATOR_SECRET: &str = "wamn-nats-operator";
@@ -247,11 +248,9 @@ pub(super) async fn ensure_account(
         Err(error) if error.is_scope_refused() => scope_refused(event),
         Err(error) if error.is_limit_refused() => {
             tracing::warn!(error = ?error, "NATS environment limits refused");
-            response(
+            refusal_response(
                 StatusCode::CONFLICT,
-                "application/json",
-                br#"{"error":"NATS environment limits conflict with usage or store capacity"}"#
-                    .to_vec(),
+                IdentityRefusalCode::NatsLimitsConflict,
             )
         }
         Err(error) => signing_error(&error),

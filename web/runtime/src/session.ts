@@ -7,6 +7,7 @@
  */
 
 import * as z from "zod/mini";
+import { requestSignal } from "./request-signal.js";
 
 /** The user id and expiry times of the session token and login, in Unix seconds. */
 export interface SessionTimes {
@@ -30,13 +31,14 @@ const TIMES = z.looseObject({
   login_expires_at: z.number(),
 });
 
-async function post(path: string, body: unknown, options: SessionOptions): Promise<Response> {
+async function post(path: string, body: unknown, options: SessionOptions, signal = requestSignal()): Promise<Response> {
   const call = options.fetch ?? globalThis.fetch;
   return call(`${options.baseUrl ?? ""}${path}`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -125,22 +127,20 @@ class Unreachable extends Error {}
  * refuses, because the login ended or the browser holds no session.
  */
 export async function renew(aud: string, options: SessionOptions = {}): Promise<SessionTimes | null> {
-  let response: Response;
+  const signal = requestSignal();
+  let response: Response | undefined;
   try {
-    response = await post("/password/renew", { aud }, options);
+    response = await post("/password/renew", { aud }, options, signal);
+    if (response.status === 401) return null;
+    if (response.status >= 500) throw new Unreachable(refusedBy("/password/renew", response).message);
+    if (!response.ok) throw refusedBy("/password/renew", response);
+    return await times(response);
   } catch (error) {
-    throw new Unreachable(`/password/renew did not answer: ${String(error)}`);
+    if (response === undefined || signal.aborted) {
+      throw new Unreachable(`/password/renew did not answer: ${String(signal.reason ?? error)}`);
+    }
+    throw error;
   }
-  if (response.status === 401) {
-    return null;
-  }
-  if (response.status >= 500) {
-    throw new Unreachable(refusedBy("/password/renew", response).message);
-  }
-  if (!response.ok) {
-    throw refusedBy("/password/renew", response);
-  }
-  return times(response);
 }
 
 /** End the login. Identity revokes it and the web proxy clears the cookies. */
@@ -171,7 +171,7 @@ export interface KeeperOptions extends SessionOptions {
 export interface SessionKeeper {
   /** Sign in, and keep the new session. It throws when the service refuses. */
   signIn(email: string, password: string): Promise<void>;
-  /** Sign out, and stop renewing. */
+  /** Sign out and stop renewing. If sign-out fails, keep the session and throw. */
   signOut(): Promise<void>;
   /** Stop renewing, and keep the session as it is. */
   stop(): void;
@@ -204,10 +204,10 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The attempts since the identity service last answered, and the state last reported.
   let retries = 0;
-  let reported: SessionState["status"] | null = null;
+  let reported: SessionState | null = null;
 
   function report(state: SessionState): void {
-    reported = state.status;
+    reported = state;
     options.onState(state);
   }
 
@@ -241,7 +241,7 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
       return;
     }
     retries += 1;
-    if (reported !== "signedIn" && reported !== "unreachable") {
+    if (reported?.status !== "signedIn" && reported?.status !== "unreachable") {
       report({ status: "unreachable", reason: error.message });
     }
     const delay = Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST);
@@ -291,7 +291,8 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
           report({ status: "signedOut" });
         }
       } catch (error) {
-        fail(current, error);
+        if (reported?.status === "signedIn") keep(current, reported);
+        throw error;
       }
     },
     stop() {

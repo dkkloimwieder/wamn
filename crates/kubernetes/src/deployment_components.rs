@@ -22,6 +22,7 @@ use wamn_kubernetes_client::client::{
 };
 use wamn_registry::{AppName, Triple, name};
 
+use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
 use crate::{Target, helm};
 
 /// Wait for reader pods, including pods left by an interrupted Deployment delete.
@@ -325,7 +326,7 @@ fn workload_serves(expected: &Value, deployment: &DynamicObject, set: &DynamicOb
     let Some(generation) = set.metadata.generation.filter(|generation| *generation > 0) else {
         return false;
     };
-    ["wamn.package-digest", "wamn.release-revision"]
+    [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION]
         .iter()
         .all(|key| {
             revision[key]
@@ -780,7 +781,7 @@ mod rollout_tests {
     #[test]
     fn only_the_owned_current_template_ready_at_its_generation_serves() {
         let expected = json!({
-            "metadata":{"annotations":{"wamn.package-digest":"new","wamn.release-revision":"2"}},
+            "metadata":{"annotations":{PACKAGE_DIGEST_ANNOTATION:"new",RELEASE_REVISION_ANNOTATION:"2"}},
             "spec":{"replicas":1,"template":{"spec":{"components":[{"image":"new","poolSize":0,"localResources":{"allowedIpNameLookups":[]}}]}}},
         });
         let deployment: DynamicObject = serde_json::from_value(json!({

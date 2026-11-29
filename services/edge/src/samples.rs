@@ -6,26 +6,6 @@ use sqlx::Row as _;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS sample (
-    id INTEGER PRIMARY KEY,
-    sample_key TEXT NOT NULL UNIQUE,
-    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id),
-    captured_at TEXT NOT NULL,
-    body TEXT NOT NULL,
-    forwarded_at INTEGER,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT,
-    refused_at INTEGER,
-    resolved_basis TEXT,
-    resolved_at INTEGER,
-    CHECK (forwarded_at IS NULL OR refused_at IS NULL),
-    CHECK (refused_at IS NULL OR last_error IS NOT NULL),
-    CHECK ((resolved_basis IS NULL) = (resolved_at IS NULL)),
-    CHECK (resolved_at IS NULL OR refused_at IS NOT NULL)
-) STRICT;
-";
-
 /// One stored sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -53,12 +33,11 @@ pub struct SampleStore {
 }
 
 impl SampleStore {
-    pub async fn open(store: EdgeStore) -> anyhow::Result<Self> {
-        sqlx::raw_sql(SCHEMA).execute(store.pool()).await?;
-        Ok(Self {
+    pub fn new(store: EdgeStore) -> Self {
+        Self {
             store,
             stored: Arc::default(),
-        })
+        }
     }
 
     pub(crate) fn notify_stored(&self) {

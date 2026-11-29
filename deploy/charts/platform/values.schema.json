@@ -7,6 +7,31 @@
       "type": "string",
       "enum": ["Warn", "Deny"]
     },
+    "workloadNetwork": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hostHttpPort", "excludedIpv4Ranges"],
+      "properties": {
+        "hostHttpPort": {
+          "const": 9191
+        },
+        "excludedIpv4Ranges": {
+          "const": [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "224.0.0.0/4",
+            "240.0.0.0/4"
+          ]
+        }
+      }
+    },
     "provider": {
       "type": "string",
       "enum": [
@@ -377,6 +402,7 @@
     "provider",
     "platformDomain",
     "registry",
+    "workloadNetwork",
     "global"
   ],
   "if": {

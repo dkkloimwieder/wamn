@@ -292,7 +292,7 @@ impl Org {
             scratch,
         };
         let mut command = env.org.command();
-        command.args(["env", "apply"]).arg(&env.file);
+        command.args(["env", "apply", "--env"]).arg(&env.file);
         run(command).await?;
         Ok(env)
     }
@@ -371,7 +371,7 @@ impl App {
         let host = env.public_host()?;
         let mount = name::app_mount(&env.triple.project, &app.parse()?);
         let (caller, bearer) =
-            prepare_caller(org, &env.triple, source, &env.app_api_url(app)?).await?;
+            prepare_caller(org, &env.triple, &env.file, source, &env.app_api_url(app)?).await?;
         let routes = Routes {
             endpoint: format!("http://{}{mount}api", outputs.web_address),
             host,
@@ -397,8 +397,9 @@ impl App {
 pub(super) async fn prepare_caller(
     org: &Org,
     triple: &Triple,
+    env_file: &Path,
     source: &Path,
-    host_url: &str,
+    app_url: &str,
 ) -> anyhow::Result<(PrincipalId, String)> {
     let package = source
         .file_name()
@@ -438,13 +439,13 @@ pub(super) async fn prepare_caller(
     }
     let mut command = org.command();
     command
-        .args(["create-role", "--host-url", host_url])
+        .args(["create-role", "--app-url", app_url])
         .args(["--role", CALLER_ROLE]);
     run(command).await?;
     for operation in &operations {
         let mut command = org.command();
         command
-            .args(["grant-permission", "--host-url", host_url])
+            .args(["grant-permission", "--app-url", app_url])
             .args(["--role", CALLER_ROLE, "--operation", operation]);
         run(command).await?;
     }
@@ -453,7 +454,9 @@ pub(super) async fn prepare_caller(
     let mut command = org.command();
     command
         .args(["create-api-service", "--project", triple.project.as_str()])
-        .args(["--env", triple.env.as_str(), "--name", triple.env.as_str()])
+        .arg("--env")
+        .arg(env_file)
+        .args(["--name", triple.env.as_str()])
         .args(["--display-name", "Route fixture", "--role", CALLER_ROLE])
         .args(["--lifetime-seconds", "900", "--emit-secret"])
         .arg(&secret);

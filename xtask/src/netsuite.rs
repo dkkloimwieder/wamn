@@ -169,7 +169,7 @@ async fn execute(args: &Args) -> anyhow::Result<()> {
             &[
                 "workflow".as_ref(),
                 "run".as_ref(),
-                "--host-url".as_ref(),
+                "--app-url".as_ref(),
                 args.host_url.as_ref(),
                 "--run-as".as_ref(),
                 "admin".as_ref(),

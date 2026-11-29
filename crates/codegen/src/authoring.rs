@@ -5,8 +5,8 @@
 //! the pinned `kcl` CLI against the `manifest` schema module that ships in this
 //! crate. Generation adds the members it derives, such as each custom
 //! operation's relations, and writes the JSON to the package's
-//! [`output_root`]. The
-//! author states none of them. Consumers read that file, while authored
+//! [output directory](wamn_build_output::output_root).
+//! The author states none of these generated members. Consumers read that file, while authored
 //! publication facts come from the compiled operation description.
 //! Every package under `apps/` authors `wamn.k`.
 //! `compile_authored_manifest` refuses an authored `wamn.json` beside `wamn.k`.
@@ -14,7 +14,7 @@
 
 #[cfg(test)]
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use wamn_package::manifest::AuthoredManifest;
@@ -22,32 +22,11 @@ use wamn_package::manifest::{
     CommandIdempotence, CrudAction, ENVELOPE, PAGE_LIMIT, RAW_BODY_MAXIMUM,
 };
 
-use crate::output_root;
-
-/// The manifest file an author writes.
-pub const AUTHORED_MANIFEST: &str = "wamn.k";
-/// The compiled manifest's logical path, relative to the package root. A
-/// package artifact carries it at this path. In a package tree the file lies
-/// in the package's [`output_root`].
-pub const COMPILED_MANIFEST: &str = "generated/wamn.json";
-/// The compiled manifest's file name in the package's [`output_root`].
-pub(crate) const COMPILED_MANIFEST_NAME: &str = "wamn.json";
 /// A source-root JSON manifest is refused.
 const HAND_WRITTEN_MANIFEST: &str = "wamn.json";
 
 const SCHEMA_MODULE: &str = include_str!("../kcl/manifest/manifest.k");
 const SCHEMA_MODULE_DECLARATION: &str = include_str!("../kcl/manifest/kcl.mod");
-/// Whether the package authors its manifest in `wamn.k`.
-#[must_use]
-pub fn is_authored(package_root: &Path) -> bool {
-    package_root.join(AUTHORED_MANIFEST).is_file()
-}
-
-/// The compiled manifest in the package's [`output_root`].
-#[must_use]
-pub fn package_manifest_path(package_root: &Path) -> PathBuf {
-    output_root(package_root).join(COMPILED_MANIFEST_NAME)
-}
 
 /// Compile a package's `wamn.k` to its authored form: every fact the author
 /// states and no derived member
@@ -94,6 +73,7 @@ mod tests {
     use crate::generate::{
         GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
     };
+    use wamn_build_output::AUTHORED_MANIFEST;
     use wamn_component_policy::PackageManifest;
     use wamn_schema::ir::CatalogIr;
 

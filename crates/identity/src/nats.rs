@@ -3,12 +3,14 @@
 mod claims;
 mod monitor;
 
-use std::{collections::BTreeMap, error, fmt, time::SystemTime};
+use std::{collections::BTreeMap, error, fmt};
 
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
 use wamn_registry::{EnvName, OrgId, name};
 use zeroize::Zeroizing;
+
+use crate::session_token::{self, UnixTimeError};
 
 pub(crate) use claims::{AccountRevision, account_revision};
 pub use claims::{
@@ -390,9 +392,8 @@ fn permissions<const P: usize, const S: usize>(
 }
 
 pub(crate) fn unix_seconds() -> Result<i64, Error> {
-    let elapsed = SystemTime::UNIX_EPOCH
-        .elapsed()
-        .map_err(|source| Error::new("read NATS signing time", source))?;
-    i64::try_from(elapsed.as_secs())
-        .map_err(|source| Error::new("convert NATS signing time", source))
+    session_token::unix_seconds().map_err(|error| match error {
+        UnixTimeError::BeforeEpoch(source) => Error::new("read NATS signing time", source),
+        UnixTimeError::OutOfRange(source) => Error::new("convert NATS signing time", source),
+    })
 }
