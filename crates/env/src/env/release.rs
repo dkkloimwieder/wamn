@@ -12,7 +12,7 @@ use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::{Triple, name};
 
 /// Recover the host release and prepare one upgrade that waits for readiness.
-pub async fn prepare_host_upgrade<'a>(
+pub(super) async fn prepare_host_upgrade<'a>(
     target: &'a Target,
     chart: &Path,
     name: String,
@@ -42,7 +42,7 @@ pub async fn prepare_host_upgrade<'a>(
 
 /// Upgrade one application after release recovery, SQL and workflow checks.
 /// Helm reserves time for rollback within the deploy Job deadline.
-pub async fn apply_app(
+pub(super) async fn apply_app(
     target: &Target,
     chart: &Path,
     name: &str,
@@ -77,7 +77,7 @@ pub async fn apply_app(
 }
 
 /// Submit the project resources before the worker initializes the database and CDC checkpoint.
-pub async fn apply_project(
+pub(super) async fn apply_project(
     target: &Target,
     chart: &Path,
     name: &str,
@@ -101,7 +101,7 @@ pub async fn apply_project(
 }
 
 /// Set the lifecycle values of an installed project.
-pub async fn update_project(
+pub(super) async fn update_project(
     target: &Target,
     chart: &Path,
     name: &str,
@@ -124,7 +124,7 @@ pub async fn update_project(
 }
 
 /// Uninstall the project release. Storage and its ObjectStore are kept by default.
-pub async fn remove_database(
+pub(super) async fn remove_database(
     target: &Target,
     chart: &Path,
     name: &str,
@@ -138,14 +138,16 @@ pub async fn remove_database(
 }
 
 /// The pending host upgrade after preparation completes.
-pub type Upgrade<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+pub(super) type Upgrade<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
 /// Read the host's stamped image from the selected chart.
 pub async fn host_image(chart: &Path) -> anyhow::Result<String> {
-    Ok(crate::release_chart::image_set(chart).await?.host)
+    Ok(wamn_platform_install::release_chart::image_set(chart)
+        .await?
+        .host)
 }
 
-pub async fn wait_database(
+pub(super) async fn wait_database(
     target: &Target,
     owner: &ConnectionConfig,
     capture: &ConnectionConfig,
@@ -171,7 +173,7 @@ pub async fn wait_database(
         .await
 }
 
-pub async fn delete_reader(
+pub(super) async fn delete_reader(
     target: &Target,
     chart: &Path,
     triple: &Triple,

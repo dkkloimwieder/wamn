@@ -627,12 +627,15 @@ fn missing_paged_query_indexes(
                     model.schema, model.table
                 )
             })?;
-        let mut fields = BTreeSet::from([pagination.default_sort.field.as_str()]);
+        let mut fields = BTreeSet::from([model.default_sort.field.as_str()]);
         if let Some(sort) = &query.sort {
             fields.extend(sort.fields.iter().map(String::as_str));
         }
         let tie_breaker = pagination.tie_breaker.field.as_str();
         for field in fields {
+            if field == tie_breaker && crate::key::primary_key(table) == Some(field) {
+                continue;
+            }
             if table.indexes().iter().any(|index| {
                 let [first, second] = index.columns() else {
                     return false;

@@ -2,25 +2,22 @@
 
 use wamn_package::record_history::{HISTORY_TABLE_SUFFIX, is_history_table_name};
 
-use super::{
-    BTreeMap, BTreeSet, OperationType, PublishManifestError, PublishManifestErrorType,
-    RouteContract, RouteContracts, ServingRelation,
-};
+use super::{BTreeMap, BTreeSet, OperationType, RouteContract, RouteContracts, ServingRelation};
 
 /// Collect the compiled operation contracts for the packages in one deployment.
 pub fn route_contracts(
     manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
-) -> Result<RouteContracts, PublishManifestError> {
+) -> RouteContracts {
     let mut types = RouteContracts::new();
     for (package_id, manifest) in manifests {
-        for contract in operation_contracts(manifest)? {
+        for contract in operation_contracts(manifest) {
             types.insert(
                 (package_id.clone(), contract.operation.into()),
                 contract.route,
             );
         }
     }
-    Ok(types)
+    types
 }
 
 /// One generated contract of a package.
@@ -32,65 +29,49 @@ struct PackageContract {
 /// Borrow the operation descriptions compiled into a package document.
 fn operation_contracts(
     manifest: &wamn_component_policy::PackageManifest,
-) -> Result<Vec<PackageContract>, PublishManifestError> {
-    #[derive(serde::Deserialize)]
-    struct Relation<'a> {
-        schema: &'a str,
-        table: &'a str,
-    }
-    let read = || -> anyhow::Result<Vec<PackageContract>> {
-        manifest
-            .compiled_operations
-            .values()
-            .map(|description| {
-                let contract = &description.operation;
-                let reads = if contract.type_.is_read() {
-                    contract
-                        .relations
-                        .iter()
-                        .map(|relation| {
-                            let relation: Relation<'_> = serde::Deserialize::deserialize(relation)?;
-                            let table = if is_history_table_name(relation.table) {
-                                &relation.table[..relation.table.len() - HISTORY_TABLE_SUFFIX.len()]
-                            } else {
-                                relation.table
-                            };
-                            Ok(ServingRelation {
-                                schema: relation.schema.to_owned(),
-                                relation: table.to_owned(),
-                            })
-                        })
-                        .collect::<anyhow::Result<BTreeSet<_>>>()?
-                } else {
-                    BTreeSet::new()
-                };
-                let revision = contract
-                    .record
-                    .as_ref()
-                    .and_then(|record| record["revision_field"].as_str())
-                    .filter(|_| contract.type_ == OperationType::Get)
-                    .map(str::to_owned);
-                let idempotency = (!contract.type_.is_read())
-                    .then(|| wamn_package::client_plan::idempotency_field(&description.input))
-                    .flatten();
-                Ok(PackageContract {
-                    operation: contract.operation.clone(),
-                    route: RouteContract {
-                        type_: contract.type_,
-                        reads,
-                        revision,
-                        idempotency,
-                    },
+) -> impl Iterator<Item = PackageContract> + '_ {
+    manifest.compiled_operations.values().map(|description| {
+        let contract = &description.operation;
+        let reads = if contract.type_.is_read() {
+            contract
+                .relations
+                .iter()
+                .map(|relation| {
+                    let table = relation.table.as_str();
+                    let table = if is_history_table_name(table) {
+                        &table[..table.len() - HISTORY_TABLE_SUFFIX.len()]
+                    } else {
+                        table
+                    };
+                    ServingRelation {
+                        schema: relation.schema.as_str().to_owned(),
+                        relation: table.to_owned(),
+                    }
                 })
-            })
-            .collect()
-    };
-    read().map_err(|source| PublishManifestError {
-        source: Some(source.into()),
-        ..PublishManifestError::new(
-            PublishManifestErrorType::PackageManifest,
-            format!("read compiled operations of {}", manifest.package.id),
-        )
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let revision = contract
+            .record
+            .as_ref()
+            .and_then(|record| record.revision_field.as_ref())
+            .filter(|_| contract.type_ == OperationType::Get)
+            .map(ToString::to_string);
+        let idempotency = contract
+            .idempotency_path
+            .as_ref()
+            .filter(|_| !contract.type_.is_read())
+            .map(ToString::to_string);
+        PackageContract {
+            operation: contract.operation.clone(),
+            route: RouteContract {
+                type_: contract.type_,
+                reads,
+                revision,
+                idempotency,
+            },
+        }
     })
 }
 
@@ -109,8 +90,7 @@ mod tests {
         let manifest = wamn_component_policy::PackageManifest::from_slice(&bytes)
             .expect("parse the compiled platform fixture");
         let mut contracts =
-            super::route_contracts(&BTreeMap::from([(manifest.package.id.clone(), manifest)]))
-                .expect("collect the fixture route contracts");
+            super::route_contracts(&BTreeMap::from([(manifest.package.id.clone(), manifest)]));
         contracts
             .remove(&(
                 "platform_fixture".parse().unwrap(),

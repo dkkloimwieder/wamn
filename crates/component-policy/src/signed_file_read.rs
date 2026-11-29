@@ -29,7 +29,7 @@ pub fn signed_file_reads(
         }
         for field in &reads.fields {
             field.read.lifetime_seconds()?;
-            if !paths.insert(&field.path) || !valid_path(&field.path) {
+            if !paths.insert(&field.path) || !wamn_package::is_contract_path(&field.path) {
                 return Err(SignedFileReadError::new(format!(
                     "invalid or duplicate signed file field {}",
                     field.path
@@ -39,17 +39,6 @@ pub fn signed_file_reads(
         selected = Some(reads);
     }
     Ok(selected)
-}
-
-fn valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.split('.').all(|segment| {
-            let name = segment.strip_suffix("[]").unwrap_or(segment);
-            !name.is_empty()
-                && name.bytes().enumerate().all(|(i, byte)| {
-                    byte == b'_' || byte.is_ascii_lowercase() || (i > 0 && byte.is_ascii_digit())
-                })
-        })
 }
 
 #[cfg(test)]

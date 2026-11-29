@@ -9,7 +9,7 @@ use super::{BTreeMap, insert_bytes};
 use wamn_package::manifest::OperationErrorDetailKey;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, CustomOperationDeclaration,
-    OperationDeclaration, OperationErrorDetailDeclaration, ResultClass,
+    IDEMPOTENCY_KEY_FIELD, OperationDeclaration, OperationErrorDetailDeclaration, ResultClass,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
@@ -80,7 +80,7 @@ fn crud_interface(
             if !table.generated_id {
                 request.push(Field::new("id", Type::String));
             }
-            request.push(Field::new("idempotency-key", Type::String));
+            request.push(Field::new(wit_ident(IDEMPOTENCY_KEY_FIELD), Type::String));
             request.extend(writable_fields(table, operation)?);
         }
         CrudAction::Query => {

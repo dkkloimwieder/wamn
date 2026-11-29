@@ -22,7 +22,9 @@ use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 use wamn_kubernetes::helm::{self, Wait};
 use wamn_platform_install::release_chart::bundle::SelectedChart;
-use wamn_platform_install::release_chart::{POD_REGISTRY, pod_registry_reference};
+use wamn_platform_install::release_chart::{
+    PodRegistry, pod_registry_reference, registry_uses_http,
+};
 use wamn_registry::Triple;
 use wamn_release::release_package::{OpenedPackage, open_package_digest};
 
@@ -248,13 +250,14 @@ pub(super) async fn app(
                         integration_base,
                         component_base,
                     )?;
-                    use_pod_registry(chart, &mut values)?;
+                    let pod_registry = platform.pod_registry.as_ref();
+                    use_pod_registry(chart, &mut values, pod_registry)?;
                     for image in write::workload_images(&values, chart)? {
-                        let (authority, _) = image
-                            .split_once('/')
-                            .with_context(|| format!("image {image} is missing its registry"))?;
-                        let insecure_registry = authority == POD_REGISTRY
-                            || wamn_registry::registry_is_loopback(authority);
+                        ensure!(
+                            image.contains('/'),
+                            "image {image} is missing its registry"
+                        );
+                        let insecure_registry = registry_uses_http(image, pod_registry);
                         platform
                             .packages
                             .require_image(image, insecure_registry)
@@ -278,7 +281,7 @@ pub(super) async fn app(
                     )
                     .await?;
                     env_sql_effects::create_number_sequences(project, &sequences).await?;
-                    wamn_platform_install::deployment::apply_app(
+                    super::release::apply_app(
                         &platform.cluster,
                         chart.directory(),
                         &release,
@@ -352,11 +355,15 @@ pub(super) async fn app(
 pub fn use_pod_registry(
     chart: &SelectedChart,
     values: &mut serde_yaml::Value,
+    pod_registry: Option<&PodRegistry>,
 ) -> anyhow::Result<()> {
-    if let Cow::Owned(image) = pod_registry_reference(chart.image("ingress")?) {
+    if pod_registry.is_none() {
+        return Ok(());
+    }
+    if let Cow::Owned(image) = pod_registry_reference(chart.image("ingress")?, pod_registry) {
         values["platform"]["roles"]["ingress"]["image"] = image.into();
     }
-    if let Cow::Owned(image) = pod_registry_reference(chart.image("workflow")?) {
+    if let Cow::Owned(image) = pod_registry_reference(chart.image("workflow")?, pod_registry) {
         values["platform"]["workflow"]["image"] = image.into();
     }
     for component in values["components"]
@@ -364,7 +371,7 @@ pub fn use_pod_registry(
         .expect("release values contain a component list")
     {
         if let serde_yaml::Value::String(image) = &mut component["image"]
-            && let Cow::Owned(pod_image) = pod_registry_reference(image)
+            && let Cow::Owned(pod_image) = pod_registry_reference(image, pod_registry)
         {
             *image = pod_image;
         }
@@ -442,13 +449,7 @@ pub(super) async fn update_publication(
     values["cdcReader"] = json!({"pause":paused});
     let coord =
         wamn_registry::name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    wamn_platform_install::deployment::update_project(
-        &platform.cluster,
-        &platform.chart,
-        &coord,
-        values,
-    )
-    .await?;
+    super::release::update_project(&platform.cluster, &platform.chart, &coord, values).await?;
     Ok(!schemas.is_empty() && !paused)
 }
 

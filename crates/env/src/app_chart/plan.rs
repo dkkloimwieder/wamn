@@ -9,7 +9,7 @@ use wamn_component_policy::{ComponentDescriptor, PackageManifest};
 use wamn_oci_reference::{ComponentArtifactBase, ComponentArtifactReferenceError};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::manifest::deploy::PublishedComponent;
-use wamn_package::{OperationType, PackageName};
+use wamn_package::{ComponentConnectionType, OperationType, PackageName};
 use wamn_registry::configuration::Client;
 use wamn_routes::http_route_data::RouteDefinition;
 
@@ -169,12 +169,10 @@ fn component_connections<'a>(
     let mut connections = Vec::new();
     for binding in bindings {
         let alias = binding.alias.parse()?;
+        let host_connection_type = ComponentConnectionType::from_import(&binding.interface);
         let selector = component.connections.iter().find(|connection| {
             connection.store_alias.accepts(&alias)
-                && binding.interface.starts_with(&format!(
-                    "{}/",
-                    connection.requirement_type.import_package()
-                ))
+                && host_connection_type == Some(connection.requirement_type)
                 && match &connection.mode {
                     wamn_package::ConnectionMode::ByBinding(packages) => packages
                         .values()
@@ -249,8 +247,8 @@ fn component_connections<'a>(
             selector,
             connection_id: binding.connection_id.clone(),
             mode,
-            interface: if binding.interface.starts_with("wasmcloud:blobstore/") {
-                "wasmcloud:blobstore".into()
+            interface: if host_connection_type == Some(ComponentConnectionType::Blobstore) {
+                ComponentConnectionType::Blobstore.import_package().into()
             } else {
                 binding.interface.clone()
             },
@@ -349,7 +347,8 @@ pub fn host_interfaces<'a>(
             let Some((package, rest)) = import.split_once('/') else {
                 continue;
             };
-            if !["wamn:postgres", "wamn:connection", "wasmcloud:blobstore"].contains(&package) {
+            let postgres = package == "wamn:postgres";
+            if !postgres && !ComponentConnectionType::is_import_package(package) {
                 continue;
             }
             let (namespace, package) = package.split_once(':').context("host import namespace")?;
@@ -361,10 +360,23 @@ pub fn host_interfaces<'a>(
                 entry.0 == version,
                 "two versions of host interface package {namespace}:{package}"
             );
-            entry.1.insert(interface);
+            if postgres || ComponentConnectionType::from_import(import).is_some() {
+                entry.1.insert(interface);
+            }
         }
     }
-    let mut interfaces: Vec<_> = packages.into_iter().map(|((namespace, package), (version, interfaces))| serde_json::json!({"namespace":namespace,"package":package,"version":version,"interfaces":interfaces})).collect();
+    let mut interfaces: Vec<_> = packages
+        .into_iter()
+        .filter(|(_, (_, interfaces))| !interfaces.is_empty())
+        .map(|((namespace, package), (version, interfaces))| {
+            serde_json::json!({
+                "namespace": namespace,
+                "package": package,
+                "version": version,
+                "interfaces": interfaces,
+            })
+        })
+        .collect();
     if has_integrations {
         interfaces.push(serde_json::json!({"namespace":"wamn","package":"integration","version":"0.1.0","interfaces":["bound"]}));
     }

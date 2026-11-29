@@ -320,7 +320,7 @@ Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
 Sample refusals have their own local operator decision. The generic intent resolution commands are removed.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
-Deployment reads the key field (`idempotency`) from the compiled operation contract.
+Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
 It preserves scalar spelling and array order. A retry with changed input is an idempotency conflict.
 
@@ -1101,7 +1101,7 @@ The [key cache](../../crates/authentication/src/access_token.rs) and [key owner]
 
 ## Operator clients
 
-The [client fields](../../crates/package/src/client_fields.rs) describe the fields of each operation from compiled declarations.
+The [client fields](../../crates/codegen/src/generate/client_fields.rs) describe the input and result fields for publication.
 Operation types come from the manifest.
 Record links come from declared relations, keys, and compatible reads.
 The generator never guesses a record from a field name ending in `_id`.

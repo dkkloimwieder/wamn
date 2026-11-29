@@ -10,9 +10,9 @@ use crate::key::KeyType;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
-    AuthoredSqlDeclaration, CrudAction, CursorDirection, CustomOperationDeclaration, DeleteMode,
-    ModelDeclaration, OperationDeclaration, PaginationDeclaration, RecordHistoryColumn,
-    ResultClass, SortDeclaration, TombstoneColumn, rust_identifier,
+    AuthoredSqlDeclaration, CrudAction, CustomOperationDeclaration, DeleteMode, ModelDeclaration,
+    OperationDeclaration, PaginationDeclaration, RecordHistoryColumn, ResultClass, SortDeclaration,
+    SortKey, TombstoneColumn, rust_identifier,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
@@ -52,7 +52,7 @@ impl<'a> ValidatedModel<'a> {
 pub(crate) struct ValidatedAction<'a> {
     pub declaration: &'a OperationDeclaration,
     pub revision: Option<&'a Column>,
-    pub pagination: Option<&'a PaginationDeclaration>,
+    pagination: Option<&'a PaginationDeclaration>,
     delete_mode: Option<DeleteMode>,
 }
 
@@ -166,6 +166,12 @@ fn validate_model<'a>(
             format!("{}.{}.{}", model.schema, model.table, column.name()),
         ));
     }
+    validate_sort_field(
+        table,
+        model_name,
+        model_name.as_str(),
+        &model.default_sort.field,
+    )?;
     let admitted_owners = std::iter::once(&manifest.package.id)
         .chain(
             manifest
@@ -789,7 +795,9 @@ fn validate_query<'a>(
             ));
         }
         for field in &sort.fields {
-            validate_sort_field(table, model_name, &context, field)?;
+            if *field != model.default_sort.field {
+                validate_sort_field(table, model_name, &context, field)?;
+            }
         }
     }
     let limit = operation.limit.as_ref().ok_or_else(|| {
@@ -813,30 +821,20 @@ fn validate_query<'a>(
             format!("{context} requires keyset pagination"),
         )
     })?;
-    if pagination.default_sort.field != "created_at"
-        || pagination.default_sort.direction != CursorDirection::Ascending
-        || pagination.tie_breaker.field != "id"
-        || operation.sort.as_ref().is_some_and(|sort| {
-            !sort.fields.iter().any(|field| field == "created_at")
-                || !sort.directions.contains(&CursorDirection::Ascending)
-        })
+    let default_sort = &model.default_sort;
+    if let Some(sort) = &operation.sort
+        && (!sort.fields.contains(&default_sort.field)
+            || !sort.directions.contains(&default_sort.direction))
     {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
-            format!("{context} requires opaque v1 cursor, created_at ASC, id tie-breaker"),
+            format!("{context} default sort must be one of its declared sorts"),
         ));
     }
-    let created_at = validate_field(table, model_name, "created_at")?;
-    let id = validate_field(table, model_name, "id")?;
-    if created_at.column_type() != SqlValueType::Timestamptz
-        || created_at.nullable()
-        || id.nullable()
-    {
+    if pagination.tie_breaker.field != "id" {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
-            format!(
-                "{context} keyset fields must be a non-null timestamptz and a non-null primary key"
-            ),
+            format!("{context} requires id as the tie-breaker"),
         ));
     }
     if let Some(authored) = &operation.authored_sql {
@@ -846,7 +844,7 @@ fn validate_query<'a>(
                 format!("{context} authored variants require an explicit sort declaration"),
             )
         })?;
-        validate_authored_variants(&context, sort, authored)?;
+        validate_authored_variants(&context, sort, default_sort, authored)?;
     }
     Ok(pagination)
 }
@@ -1299,6 +1297,7 @@ fn validate_sort_field(
 fn validate_authored_variants(
     context: &str,
     sort: &SortDeclaration,
+    default_sort: &SortKey,
     authored: &AuthoredSqlDeclaration,
 ) -> Result<(), GenerateError> {
     let variant_count = sort.fields.len() * sort.directions.len();
@@ -1329,12 +1328,12 @@ fn validate_authored_variants(
         }
     }
     let default_variant = authored.variants.iter().find(|variant| {
-        variant.field == "created_at" && variant.direction == CursorDirection::Ascending
+        variant.field == default_sort.field && variant.direction == default_sort.direction
     });
     if default_variant.map(|variant| variant.path.as_str()) != Some(authored.default.as_str()) {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
-            format!("{context} default SQL must be the created_at ascending variant"),
+            format!("{context} default SQL must be the variant for the default sort"),
         ));
     }
     Ok(())
@@ -1601,6 +1600,7 @@ mod tests {
                 "package": {"id": "view_fixture", "version": "1.0.0"},
                 "models": {"private_item": {
                     "schema": "inventory", "table": "private_item", "owner": "view_fixture",
+                    "default_sort": {"field": "id", "direction": "ascending"},
                     "operations": {}, "audit_log": {"columns": [], "retention": "none"}
                 }},
                 "components": {"inventory": {}},

@@ -8,6 +8,7 @@
       "schema": "file_fixture",
       "table": "document",
       "owner": "file_fixture",
+      "default_sort": {"field": "id", "direction": "ascending"},
       "audit_log": {
         "columns": [],
         "retention": "none"

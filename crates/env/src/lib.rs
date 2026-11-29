@@ -5,6 +5,7 @@ pub mod apply_package;
 pub mod audit_retention;
 pub mod capture_sql;
 pub mod configuration;
+pub mod database_files;
 pub mod env;
 pub mod env_fill;
 pub mod env_org;

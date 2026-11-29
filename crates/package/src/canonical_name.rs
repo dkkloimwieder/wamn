@@ -1,7 +1,7 @@
 //! The canonical name in component and graph facts.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 /// The canonical name in component and graph facts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,71 +19,20 @@ impl fmt::Display for ParseCanonicalNameError {
 }
 impl std::error::Error for ParseCanonicalNameError {}
 
-impl TryFrom<String> for CanonicalName {
-    type Error = ParseCanonicalNameError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+crate::text_name::text_name!(
+    CanonicalName,
+    ParseCanonicalNameError,
+    |value| {
         if value.is_empty() || value.trim() != value || value.as_bytes().contains(&0) {
             return Err(ParseCanonicalNameError);
         }
-        Ok(Self(value.into_boxed_str()))
-    }
-}
-impl FromStr for CanonicalName {
-    type Err = ParseCanonicalNameError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-impl From<CanonicalName> for String {
-    fn from(value: CanonicalName) -> Self {
-        value.0.into()
-    }
-}
-impl fmt::Display for CanonicalName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl CanonicalName {
-    /// Text for a wire or storage boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+    },
+    text
+);
 
 impl std::borrow::Borrow<str> for CanonicalName {
     fn borrow(&self) -> &str {
         self.as_str()
-    }
-}
-impl PartialEq<str> for CanonicalName {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-impl PartialEq<&str> for CanonicalName {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-impl PartialEq<CanonicalName> for str {
-    fn eq(&self, other: &CanonicalName) -> bool {
-        self == other.as_str()
-    }
-}
-impl PartialEq<CanonicalName> for &str {
-    fn eq(&self, other: &CanonicalName) -> bool {
-        *self == other.as_str()
-    }
-}
-impl PartialEq<String> for CanonicalName {
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-impl PartialEq<CanonicalName> for String {
-    fn eq(&self, other: &CanonicalName) -> bool {
-        self.as_str() == other.as_str()
     }
 }
 impl From<crate::registered_operation::RegisteredOperation> for CanonicalName {

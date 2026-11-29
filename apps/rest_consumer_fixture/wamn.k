@@ -6,6 +6,7 @@ manifest.Package {
         item = manifest.Model("item", "rest_consumer_fixture") {
             table = "item"
             owner = "rest_consumer_fixture"
+            default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = []}
             operations = {}
         }

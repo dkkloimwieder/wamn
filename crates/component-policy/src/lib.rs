@@ -160,6 +160,17 @@ pub struct PlatformImportRow {
     pub posture: Posture,
 }
 
+impl PlatformImportRow {
+    const fn connection(type_: wamn_package::ComponentConnectionType) -> Self {
+        let (package, version) = type_.import_package_version();
+        Self {
+            package,
+            version,
+            posture: Posture::Effect,
+        }
+    }
+}
+
 /// The closed platform import registry: the complete set of packages a project
 /// component may import, each with its declared posture.
 ///
@@ -220,16 +231,8 @@ pub const PLATFORM_IMPORT_REGISTRY: [PlatformImportRow; 12] = [
         version: "0.4.0",
         posture: Posture::Effect,
     },
-    PlatformImportRow {
-        package: "wamn:connection",
-        version: "0.1.0",
-        posture: Posture::Effect,
-    },
-    PlatformImportRow {
-        package: "wasmcloud:blobstore",
-        version: "0.1.0",
-        posture: Posture::Effect,
-    },
+    PlatformImportRow::connection(wamn_package::ComponentConnectionType::Http),
+    PlatformImportRow::connection(wamn_package::ComponentConnectionType::Blobstore),
     PlatformImportRow {
         package: "wasi:logging",
         version: "0.1.0-draft",

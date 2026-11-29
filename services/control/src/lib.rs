@@ -28,9 +28,10 @@ use host_route::{HostRouteDelivery, HostRouteHandlers};
 use serde::Deserialize;
 use serde_json::json;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
+use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
 use wamn_identity_client::users::UserClient;
-use wamn_platform_install::database_files::DatabaseFiles;
+use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
 use writer::Writer;
 
 const HTTP_PORT: u16 = 8080;
@@ -55,6 +56,8 @@ pub struct Configuration {
     pub registry: String,
     /// The shared integration origin from the platform installation.
     pub platform_registry: String,
+    /// The registry address that pods use on kind.
+    pub pod_registry: Option<PodRegistry>,
     pub worker_image: String,
     pub chart: PathBuf,
     #[serde(default)]
@@ -108,9 +111,7 @@ impl Configuration {
         namespace: &str,
         database_files: DatabaseFiles,
     ) -> anyhow::Result<Platform> {
-        let insecure_registry = wamn_registry::registry_is_loopback(&self.registry)
-            || self.registry.split('/').next()
-                == Some(wamn_platform_install::release_chart::POD_REGISTRY);
+        let insecure_registry = registry_uses_http(&self.registry, self.pod_registry.as_ref());
         let (package_base, _) = wamn_registry::org_artifact_bases(&self.registry);
         Ok(Platform {
             system_database_url: database.to_json()?,
@@ -123,6 +124,7 @@ impl Configuration {
             )?),
             chart: self.chart.clone(),
             chart_download: None,
+            pod_registry: self.pod_registry.clone(),
             packages: std::sync::Arc::new(wamn_release::deploy_packages::DeployPackages {
                 registry_token_metadata: self.registry_token_metadata,
                 registry_auth_file: REGISTRY_AUTH_FILE.into(),

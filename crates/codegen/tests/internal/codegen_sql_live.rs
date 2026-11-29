@@ -12,11 +12,16 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
     let table = &catalog.tables()[0];
     let relation = table.name();
     let path = format!("generated/sql/{relation}/{statement}.sql");
+    let has_created_at = table
+        .columns()
+        .iter()
+        .any(|column| column.name() == "created_at");
     let manifest = json!({
         "package": {"id": "fixture", "version": "1.0.0"},
         "models": {(relation): {
             "schema": table.schema(), "table": relation, "owner": "fixture",
-            "audit_log": {"columns": if table.columns().iter().any(|column| column.name() == "created_at") { vec!["created_at"] } else { vec![] }, "retention": "none"},
+            "default_sort": {"field": if has_created_at { "created_at" } else { "id" }, "direction": "ascending"},
+            "audit_log": {"columns": if has_created_at { vec!["created_at"] } else { vec![] }, "retention": "none"},
             "operations": operations
         }},
         "connections": {}, "components": {"fixture": {}}
@@ -163,7 +168,6 @@ async fn query_seeks_and_pages_tied_values_in_both_directions() {
         "sort": {"fields": ["created_at", "rank"], "directions": ["ascending", "descending"]},
         "display_field": "rank",
         "pagination": {
-            "default_sort": {"field": "created_at", "direction": "ascending"},
             "tie_breaker": {"field": "id"}
         },
         "limit": {"default": 100, "minimum": 1, "maximum": 100},

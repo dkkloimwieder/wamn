@@ -143,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
             "-p",
             "fixture",
             "--lib",
-            "data::error::tests::generated_update_exclusion_from_postgres",
+            "data::tests::generated_update_exclusion_from_postgres",
             "--",
             "--exact",
             "--ignored",

@@ -8,6 +8,7 @@
       "schema": "inventory",
       "table": "item",
       "owner": "source_fixture",
+      "default_sort": {"field": "id", "direction": "ascending"},
       "server_owned_fields": [],
       "audit_log": {
         "columns": [],
@@ -50,8 +51,7 @@
           }
         ],
         "type": "get",
-        "permission_token": "item.get",
-        "grant": null
+        "visibility": "public"
       }
     }
   }
