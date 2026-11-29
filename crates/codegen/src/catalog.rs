@@ -17,7 +17,7 @@ use wamn_schema::ir::{
     CatalogIr, Column, ColumnGeneration, Constraint, Exclusion, ExclusionAccessMethod,
     ExclusionElement, ExclusionKey, ForeignKeyAction, IdentityMode, Index, IndexColumn,
     IndexDirection, IrError, IrErrorType, Table, View, ViewBaseTable, ViewColumn, ViewColumnOrigin,
-    postgres_default, postgres_type,
+    postgres_type,
 };
 
 /// Stable class of PostgreSQL catalog refusal.
@@ -27,7 +27,6 @@ pub enum PostgresIntrospectionErrorType {
     MissingSchema,
     UnsupportedRelation,
     UnsupportedColumnType,
-    UnsupportedColumnDefault,
     UnsupportedGeneratedColumn,
     UnsupportedIdentity,
     UnsupportedConstraint,
@@ -41,7 +40,6 @@ impl PostgresIntrospectionErrorType {
             Self::MissingSchema => "missing-schema",
             Self::UnsupportedRelation => "unsupported-relation",
             Self::UnsupportedColumnType => "unsupported-column-type",
-            Self::UnsupportedColumnDefault => "unsupported-column-default",
             Self::UnsupportedGeneratedColumn => "unsupported-generated-column",
             Self::UnsupportedIdentity => "unsupported-identity",
             Self::UnsupportedConstraint => "unsupported-constraint",
@@ -494,7 +492,6 @@ fn ir_error(schema: &str, object: &str, error: &IrError) -> PostgresIntrospectio
     let type_ = match error.error_type() {
         IrErrorType::EmptyName => PostgresIntrospectionErrorType::UnsupportedConstraint,
         IrErrorType::UnsupportedType => PostgresIntrospectionErrorType::UnsupportedColumnType,
-        IrErrorType::UnsupportedDefault => PostgresIntrospectionErrorType::UnsupportedColumnDefault,
     };
     refusal(type_, Some(schema), Some(object), error.to_string())
 }
@@ -697,24 +694,21 @@ fn column_row(row: &Row) -> ColumnRow {
 }
 
 fn map_columns(
-    rows: &[&ColumnRow],
+    rows: Vec<ColumnRow>,
+    excluded_relations: &[(&str, &str)],
     tables: &mut BTreeMap<TableKey, TableParts>,
 ) -> Result<BTreeMap<AttributeKey, String>, PostgresIntrospectionError> {
     let mut attributes = BTreeMap::new();
     for row in rows {
+        if relation_is_excluded(excluded_relations, &row.schema, &row.table) {
+            attributes.insert((row.schema, row.table, row.number), row.name);
+            continue;
+        }
         let object = format!("{}.{}", row.table, row.name);
         let column_type = postgres_type(&row.type_name)
             .map_err(|error| ir_error(&row.schema, &object, &error))?;
         let (default, generation) = match (row.identity.as_str(), row.generated.as_str()) {
-            ("", "") => {
-                let default = row
-                    .default_expression
-                    .as_deref()
-                    .map(|expression| postgres_default(column_type, expression))
-                    .transpose()
-                    .map_err(|error| ir_error(&row.schema, &object, &error))?;
-                (default, None)
-            }
+            ("", "") => (row.default_expression.map(String::into_boxed_str), None),
             ("a", "") => {
                 if row.nullable {
                     return Err(refusal(
@@ -748,7 +742,7 @@ fn map_columns(
                 )
             }
             ("", "s") => {
-                let Some(expression) = &row.default_expression else {
+                let Some(expression) = row.default_expression else {
                     return Err(refusal(
                         PostgresIntrospectionErrorType::UnsupportedGeneratedColumn,
                         Some(&row.schema),
@@ -756,7 +750,7 @@ fn map_columns(
                         "stored generated column has no pg_attrdef expression",
                     ));
                 };
-                (None, Some(ColumnGeneration::stored(expression.clone())))
+                (None, Some(ColumnGeneration::stored(expression)))
             }
             ("", "v") => {
                 return Err(refusal(
@@ -778,26 +772,23 @@ fn map_columns(
             }
         };
 
-        let key = (row.schema.clone(), row.table.clone());
+        let key = (row.schema, row.table);
         let Some(table) = tables.get_mut(&key) else {
             return Err(refusal(
                 PostgresIntrospectionErrorType::UnsupportedRelation,
-                Some(&row.schema),
-                Some(&row.table),
+                Some(&key.0),
+                Some(&key.1),
                 "column belongs to a relation that is not an ordinary table",
             ));
         };
         table.columns.push(Column::new(
-            row.name.clone(),
+            row.name.as_str(),
             column_type,
             row.nullable,
             default,
             generation,
         ));
-        attributes.insert(
-            (row.schema.clone(), row.table.clone(), row.number),
-            row.name.clone(),
-        );
+        attributes.insert((key.0, key.1, row.number), row.name);
     }
     Ok(attributes)
 }
@@ -1568,21 +1559,8 @@ pub async fn read_catalog_excluding_relations(
     let views = load_views(client, &schemas, excluded_relations).await?;
     let mut tables = model_relations(&relations);
 
-    let all_columns = load_columns(client, &schemas).await?;
-    let columns = all_columns
-        .iter()
-        .filter(|column| !relation_is_excluded(excluded_relations, &column.schema, &column.table))
-        .collect::<Vec<_>>();
-    let mut attributes = map_columns(&columns, &mut tables)?;
-    for column in all_columns
-        .iter()
-        .filter(|column| relation_is_excluded(excluded_relations, &column.schema, &column.table))
-    {
-        attributes.insert(
-            (column.schema.clone(), column.table.clone(), column.number),
-            column.name.clone(),
-        );
-    }
+    let columns = load_columns(client, &schemas).await?;
+    let mut attributes = map_columns(columns, excluded_relations, &mut tables)?;
     // These platform identity keys are public references outside application schemas.
     for row in sqlx::query(AssertSqlSafe(("SELECT c.relname::text, a.attnum FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'platform' AND c.relname IN ('external_system', 'file', 'user') AND c.relkind = 'r' AND a.attname = 'id' AND a.atttypid = 'uuid'::regtype AND NOT a.attisdropped").to_owned()).into_sql_str()).fetch_all(client).await.map_err(|error| database_error("read the platform reference keys", error))? {
         attributes.insert(("platform".into(), row.get(0), row.get(1)), "id".into());

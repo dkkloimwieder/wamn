@@ -46,7 +46,7 @@ Three operational tables, six master-data tables and ten lookups (including the 
 
 **Identifiers.** Master data, transaction headers and lines use UUIDv7 ids.
 
-- Every uuid key is `id uuid PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). This depends on the platform change in §9.1b: on main the build admits only `gen_random_uuid()` as a uuid default.
+- Every uuid key is `id uuid PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). This depends on the platform change in §9.1b. The build preserves the default expression text from PostgreSQL.
 - Command SQL and seed rows leave `id` out and take the default.
 - A generated create takes the `id` from the caller (`crates/codegen/src/sql.rs::create` binds it), so the caller supplies a UUIDv7.
 
@@ -331,7 +331,7 @@ The catalog requires `created_by` and `updated_by` to reference `platform."user"
 
 ### 9.1b Platform prerequisite: `uuidv7()` defaults
 
-The build admits two default functions by name, `gen_random_uuid()` and `CURRENT_TIMESTAMP` (`crates/schema/src/ir.rs::POSTGRES_SERVER_EXPRESSIONS`); a column with `DEFAULT uuidv7()` refuses. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. Only `wamn-codegen` links the crate that holds the list, so the control and CLI images rebuild and the host does not. The work must be on main before slice A1.
+The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. Only `wamn-codegen` links `wamn-schema`, so the control and CLI images rebuild and the host does not. The work must be on main before slice A1.
 
 ### 9.2 Catalog amendments and subset
 
@@ -365,7 +365,7 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 | Numbering | A numbered field is filled only by a generated insert; a command calls the sequence itself (`crates/codegen/src/generate/numbering.rs`). |
 | Record history | The application declares the stamp columns; the platform generates the stamp and log triggers into `apps/<app>/history/`, numbered after the application's migrations (`crates/codegen/src/history.rs::migrations`). |
 | Grants | The application login has full DML on every table of the schema by default (`crates/env/src/project_migration.rs`). Omitting an operation does not revoke database access. |
-| Column defaults | Admitted on main: `gen_random_uuid()`, `CURRENT_TIMESTAMP`, or a literal of the column's type (`crates/schema/src/ir.rs::postgres_default`). `uuidv7()` is added by §9.1b. |
+| Column defaults | The catalog stores the default expression text that PostgreSQL returns from `pg_get_expr`. `uuidv7()` is added by §9.1b. |
 | Seed | No package seed mechanism. Migrations are plain SQL with no statement policy. |
 | Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised only by the journeys on kind (`tests/journeys`). |
 | Deployment | The CLI and `wamn dev` take the application source (`services/cli/src/app_verbs.rs`, `services/cli/src/dev/command.rs`). No application is selected by name. |

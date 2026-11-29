@@ -7,7 +7,7 @@ use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_package::manifest::{CrudAction, validate_operation_vocabulary};
 use wamn_scalar::SqlValueType;
-use wamn_schema::ir::{CatalogIr, Column, ColumnDefault, Constraint, ConstraintType, Table};
+use wamn_schema::ir::{CatalogIr, Column, Constraint, ConstraintType, Table};
 
 #[path = "support/generation.rs"]
 mod support;
@@ -251,7 +251,7 @@ fn a_revision_carries_the_width_its_column_declares() {
                     "row_version",
                     SqlValueType::Int32,
                     false,
-                    Some(ColumnDefault::int32(1)),
+                    Some("1".into()),
                     None,
                 )
             } else {
@@ -795,7 +795,7 @@ fn inventory_item_fixture() -> (CatalogIr, Value) {
                 "id",
                 SqlValueType::Uuid,
                 false,
-                Some(ColumnDefault::Uuidv7),
+                Some("uuidv7()".into()),
                 None,
             ),
             Column::new("sku", SqlValueType::Text, false, None, None),
@@ -804,21 +804,21 @@ fn inventory_item_fixture() -> (CatalogIr, Value) {
                 "priority",
                 SqlValueType::Int64,
                 false,
-                Some(ColumnDefault::int64(0)),
+                Some("0".into()),
                 None,
             ),
             Column::new(
                 "sequence_number",
                 SqlValueType::Int64,
                 false,
-                Some(ColumnDefault::int64(1)),
+                Some("1".into()),
                 None,
             ),
             Column::new(
                 "created_at",
                 SqlValueType::Timestamptz,
                 false,
-                Some(ColumnDefault::CurrentTimestamp),
+                Some("CURRENT_TIMESTAMP".into()),
                 None,
             ),
         ],
@@ -1683,12 +1683,8 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
     let base = catalog(false);
     let gadget = table(&base, "gadget");
     for (ty, rust, default) in [
-        (SqlValueType::Int32, "i32", ColumnDefault::int32(42)),
-        (
-            SqlValueType::Int64,
-            "i64",
-            ColumnDefault::int64(9_007_199_254_740_993),
-        ),
+        (SqlValueType::Int32, "i32", "42"),
+        (SqlValueType::Int64, "i64", "9007199254740993"),
     ] {
         for generation in [
             None,
@@ -1708,7 +1704,7 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
                             "id",
                             ty,
                             false,
-                            generation.is_none().then(|| default.clone()),
+                            generation.is_none().then(|| default.into()),
                             generation.clone(),
                         )
                     } else {

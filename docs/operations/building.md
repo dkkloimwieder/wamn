@@ -240,7 +240,7 @@ An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a
 The evidence contains SQLx statement descriptions, catalog facts, and ordered history columns.
 An ordinary build needs no database. It refuses missing or stale evidence.
 
-If SQL or the verification schema changes, refresh the evidence with PostgreSQL 18.
+If SQL, the verification schema, or the evidence format changes, refresh the evidence with PostgreSQL 18.
 Set `DATABASE_URL` or pass `--database-url` with a superuser URL.
 The build creates and drops a verification database on the server.
 The server keeps the platform roles that the build creates.

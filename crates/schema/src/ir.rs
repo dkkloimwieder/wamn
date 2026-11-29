@@ -311,7 +311,7 @@ pub struct Column {
     #[serde(rename = "type")]
     ty: SqlValueType,
     nullable: bool,
-    default: Option<ColumnDefault>,
+    default: Option<Box<str>>,
     generation: Option<ColumnGeneration>,
 }
 
@@ -321,7 +321,7 @@ impl Column {
         name: impl Into<Box<str>>,
         column_type: SqlValueType,
         nullable: bool,
-        default: Option<ColumnDefault>,
+        default: Option<Box<str>>,
         generation: Option<ColumnGeneration>,
     ) -> Self {
         Self {
@@ -348,85 +348,14 @@ impl Column {
         self.nullable
     }
 
-    /// Admitted semantic default, if any.
-    ///
-    /// Borrowed rather than copied: a default now carries its VALUE, so the
-    /// enum is no longer `Copy` (`wamn-frru`).
-    pub const fn default(&self) -> Option<&ColumnDefault> {
-        self.default.as_ref()
+    /// Default expression as returned by PostgreSQL's `pg_get_expr`.
+    pub fn default(&self) -> Option<&str> {
+        self.default.as_deref()
     }
 
     /// Server-generated property, if any.
     pub fn generation(&self) -> Option<&ColumnGeneration> {
         self.generation.as_ref()
-    }
-}
-
-/// One admitted column default: a named server function, or a literal of the
-/// column's own type carrying its VALUE.
-///
-/// The variants were once Receiving's own words, `TextOpen`, `TextNotRequired`
-/// and `TextPending`, which put one package's vocabulary in the platform and
-/// refused every other author's word. Three independent agents wrote
-/// `DEFAULT 'scheduled'` for a status column and all three were refused at
-/// Introspect (`wamn-frru`). A default's FORM is platform vocabulary. Its VALUE
-/// is the package's own, and R-A already rules that package-local values expand
-/// under the validator.
-///
-/// The allowlist refuses other expressions and function calls. It also
-/// refuses literals whose type differs from the column's type.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ColumnDefault {
-    Uuidv7,
-    CurrentTimestamp,
-    Text {
-        value: Box<str>,
-    },
-    Boolean {
-        value: bool,
-    },
-    Int32 {
-        value: i32,
-    },
-    Int64 {
-        value: i64,
-    },
-    /// Carried as text, because a numeric default keeps the precision the
-    /// author wrote and `f64` would not.
-    Numeric {
-        value: Box<str>,
-    },
-}
-
-impl ColumnDefault {
-    /// A text literal default.
-    pub fn text(value: impl Into<Box<str>>) -> Self {
-        Self::Text {
-            value: value.into(),
-        }
-    }
-
-    /// A boolean literal default.
-    pub const fn boolean(value: bool) -> Self {
-        Self::Boolean { value }
-    }
-
-    /// An integer literal default.
-    pub const fn int32(value: i32) -> Self {
-        Self::Int32 { value }
-    }
-
-    /// A bigint literal default.
-    pub const fn int64(value: i64) -> Self {
-        Self::Int64 { value }
-    }
-
-    /// A numeric literal default, carried verbatim.
-    pub fn numeric(value: impl Into<Box<str>>) -> Self {
-        Self::Numeric {
-            value: value.into(),
-        }
     }
 }
 
@@ -771,7 +700,6 @@ pub enum IndexDirection {
 pub enum IrErrorType {
     EmptyName,
     UnsupportedType,
-    UnsupportedDefault,
 }
 
 /// Typed IR construction refusal with the offending PostgreSQL input.
@@ -779,7 +707,6 @@ pub enum IrErrorType {
 pub struct IrError {
     type_: IrErrorType,
     input: Box<str>,
-    column_type: Option<SqlValueType>,
 }
 
 impl IrError {
@@ -792,11 +719,6 @@ impl IrError {
     pub fn input(&self) -> &str {
         &self.input
     }
-
-    /// Column type context for a default refusal.
-    pub const fn column_type(&self) -> Option<SqlValueType> {
-        self.column_type
-    }
 }
 
 impl fmt::Display for IrError {
@@ -806,14 +728,6 @@ impl fmt::Display for IrError {
             IrErrorType::UnsupportedType => {
                 write!(formatter, "unsupported PostgreSQL type `{}`", self.input)
             }
-            IrErrorType::UnsupportedDefault => write!(
-                formatter,
-                "unsupported PostgreSQL default `{}` for wamn:postgres type `{}`",
-                self.input,
-                self.column_type
-                    .expect("default refusals always carry type context")
-                    .as_str()
-            ),
         }
     }
 }
@@ -825,122 +739,7 @@ pub fn postgres_type(postgres_name: &str) -> Result<SqlValueType, IrError> {
     wamn_scalar::postgres_type(postgres_name).ok_or_else(|| IrError {
         type_: IrErrorType::UnsupportedType,
         input: postgres_name.into(),
-        column_type: None,
     })
-}
-
-/// Exact typed server expressions shared by defaults and staged expression tests.
-pub(crate) const POSTGRES_SERVER_EXPRESSIONS: &[(SqlValueType, &str, ColumnDefault)] = &[
-    (SqlValueType::Uuid, "uuidv7()", ColumnDefault::Uuidv7),
-    (
-        SqlValueType::Timestamptz,
-        "CURRENT_TIMESTAMP",
-        ColumnDefault::CurrentTimestamp,
-    ),
-];
-
-/// Normalize an admitted `pg_get_expr` default to its semantic IR variant.
-///
-/// The allowlist admits each server expression for the one type it serves.
-/// Everything else must be a LITERAL of the column's own type, optionally cast
-/// to that same type. An expression, any other function call, and a literal of
-/// a different type all refuse, which is the whole wall this allowlist keeps.
-pub fn postgres_default(
-    column_type: SqlValueType,
-    expression: &str,
-) -> Result<ColumnDefault, IrError> {
-    let normalized = expression.trim();
-    let refuse = || IrError {
-        type_: IrErrorType::UnsupportedDefault,
-        input: normalized.into(),
-        column_type: Some(column_type),
-    };
-
-    if let Some((_, _, value)) =
-        POSTGRES_SERVER_EXPRESSIONS
-            .iter()
-            .find(|(expected_type, expression, _)| {
-                *expected_type == column_type && *expression == normalized
-            })
-    {
-        return Ok(value.clone());
-    }
-
-    let literal = strip_own_cast(normalized, column_type).ok_or_else(refuse)?;
-    match column_type {
-        SqlValueType::Text => quoted_value(literal)
-            .map(ColumnDefault::text)
-            .ok_or_else(refuse),
-        SqlValueType::Boolean => match unquoted(literal).to_ascii_lowercase().as_str() {
-            "true" => Ok(ColumnDefault::boolean(true)),
-            "false" => Ok(ColumnDefault::boolean(false)),
-            _ => Err(refuse()),
-        },
-        SqlValueType::Int32 => unquoted(literal)
-            .parse::<i32>()
-            .map(ColumnDefault::int32)
-            .map_err(|_| refuse()),
-        SqlValueType::Int64 => unquoted(literal)
-            .parse::<i64>()
-            .map(ColumnDefault::int64)
-            .map_err(|_| refuse()),
-        SqlValueType::Numeric => {
-            let value = unquoted(literal);
-            if is_numeric_literal(&value) {
-                Ok(ColumnDefault::numeric(value))
-            } else {
-                Err(refuse())
-            }
-        }
-        // Float64, Bytes, Json and Uuid admit no literal default form yet.
-        // Adding one is the same shape as this function's other arms.
-        _ => Err(refuse()),
-    }
-}
-
-/// Remove a trailing `::type` cast when it names the column's OWN type.
-///
-/// A cast to any other type is a type mismatch, not a default, so it refuses by
-/// returning `None` rather than by silently dropping the cast.
-fn strip_own_cast(expression: &str, column_type: SqlValueType) -> Option<&str> {
-    let Some((value, cast)) = expression.rsplit_once("::") else {
-        return Some(expression.trim());
-    };
-    let cast = cast.trim();
-    if postgres_type(cast).ok()? == column_type {
-        Some(value.trim())
-    } else {
-        None
-    }
-}
-
-/// The inside of a single-quoted SQL string, with doubled quotes collapsed.
-fn quoted_value(literal: &str) -> Option<Box<str>> {
-    let inner = literal.strip_prefix('\'')?.strip_suffix('\'')?;
-    // A lone quote inside would have ended the literal, so any quote left here
-    // must be one of a doubled pair.
-    if inner.replace("''", "").contains('\'') {
-        return None;
-    }
-    Some(inner.replace("''", "'").into())
-}
-
-/// A quoted literal's contents, or the bare token when it carries no quotes.
-fn unquoted(literal: &str) -> String {
-    quoted_value(literal).map_or_else(|| literal.to_owned(), str::into_string)
-}
-
-/// A decimal numeric literal, with an optional sign and one optional point.
-fn is_numeric_literal(value: &str) -> bool {
-    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-    let mut parts = digits.split('.');
-    let whole = parts.next().unwrap_or_default();
-    let fraction = parts.next().unwrap_or("0");
-    parts.next().is_none()
-        && !whole.is_empty()
-        && !fraction.is_empty()
-        && whole.bytes().all(|byte| byte.is_ascii_digit())
-        && fraction.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn boxed_strings(values: impl IntoIterator<Item = impl Into<Box<str>>>) -> Box<[Box<str>]> {
@@ -957,7 +756,6 @@ fn nonempty_name(name: impl Into<Box<str>>, object: &'static str) -> Result<Box<
         return Err(IrError {
             type_: IrErrorType::EmptyName,
             input: object.into(),
-            column_type: None,
         });
     }
     Ok(name)

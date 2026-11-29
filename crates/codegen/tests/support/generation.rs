@@ -5,7 +5,7 @@ use wamn_codegen::{
 use wamn_component_policy::PackageManifest;
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_scalar::SqlValueType;
-use wamn_schema::ir::{CatalogIr, Column, ColumnDefault, Constraint, ForeignKeyAction, Table};
+use wamn_schema::ir::{CatalogIr, Column, Constraint, ForeignKeyAction, Table};
 
 pub(super) const QUERY_SOURCES: [AuthoredSql<'static>; 6] = [
     AuthoredSql::new(
@@ -43,7 +43,7 @@ pub(super) fn catalog(add_unused_table: bool) -> CatalogIr {
                 "id",
                 SqlValueType::Uuid,
                 false,
-                Some(ColumnDefault::Uuidv7),
+                Some("uuidv7()".into()),
                 None,
             ),
             Column::new("part_code", SqlValueType::Text, false, None, None),
@@ -52,21 +52,21 @@ pub(super) fn catalog(add_unused_table: bool) -> CatalogIr {
                 "status",
                 SqlValueType::Text,
                 false,
-                Some(ColumnDefault::text("open")),
+                Some("'open'::text".into()),
                 None,
             ),
             Column::new(
                 "row_version",
                 SqlValueType::Int64,
                 false,
-                Some(ColumnDefault::int64(1)),
+                Some("1".into()),
                 None,
             ),
             Column::new(
                 "created_at",
                 SqlValueType::Timestamptz,
                 false,
-                Some(ColumnDefault::CurrentTimestamp),
+                Some("CURRENT_TIMESTAMP".into()),
                 None,
             ),
         ],

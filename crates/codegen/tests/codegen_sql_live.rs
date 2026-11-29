@@ -35,7 +35,7 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn create_returns_database_generated_integer_ids() {
-    use wamn_schema::ir::{ColumnDefault, ColumnGeneration, IdentityMode};
+    use wamn_schema::ir::{ColumnGeneration, IdentityMode};
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
@@ -70,10 +70,7 @@ async fn create_returns_database_generated_integer_ids() {
                             "id",
                             ty,
                             false,
-                            mode.is_none().then(|| match ty {
-                                SqlValueType::Int32 => ColumnDefault::int32(2_147_483_647),
-                                _ => ColumnDefault::int64(9_007_199_254_740_993),
-                            }),
+                            mode.is_none().then(|| expected.into()),
                             mode.map(|mode| ColumnGeneration::Identity { mode }),
                         ),
                         Column::new("label", SqlValueType::Text, true, None, None),
