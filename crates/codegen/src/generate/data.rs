@@ -103,11 +103,6 @@ pub(super) fn emit_model_data(
             )
         });
     let rows = api.operation_rows.iter().map(|row| rust_ident(&row.name));
-    let timestamptz = table
-        .columns
-        .iter()
-        .filter(|column| column.column_type() == SqlValueType::Timestamptz)
-        .map(wamn_schema::ir::Column::name);
     let permissions = compiled.operations.iter().map(|(action, facts)| {
         let name = permission_constant(*action);
         let value = facts.request.permission.as_str();
@@ -142,9 +137,6 @@ pub(super) fn emit_model_data(
         pub mod sql { include!(#include); }
         pub use sql::#row;
         #(pub use sql::#rows;)*
-        /// The `timestamptz` columns of the model's relation.
-        #[allow(dead_code)]
-        pub const TIMESTAMPTZ_COLUMNS: &[&str] = &[#(#timestamptz),*];
         #(#permissions)*
         #(#handlers)*
     };

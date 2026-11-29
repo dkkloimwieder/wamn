@@ -230,15 +230,15 @@ importers:
       '@solidjs/testing-library':
         specifier: 1.0.0-beta.3
         version: 1.0.0-beta.3(@solidjs/web@2.0.0-rc.18(solid-js@2.0.0-rc.18))(solid-js@2.0.0-rc.18)
+      '@solidjs/vite-plugin':
+        specifier: 3.0.0-next.50
+        version: 3.0.0-next.50(@solidjs/web@2.0.0-rc.18(solid-js@2.0.0-rc.18))(solid-js@2.0.0-rc.18)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0))
       '@types/d3-shape':
         specifier: 3.1.8
         version: 3.1.8
       '@types/node':
         specifier: ^24.19.1
         version: 24.19.1
-      '@wamn/vite':
-        specifier: workspace:*
-        version: link:../../web/shell
       jsdom:
         specifier: ^30.1.2
         version: 30.1.2
@@ -261,37 +261,6 @@ importers:
       '@typescript/native':
         specifier: npm:typescript@^7.0.2
         version: typescript@7.0.2
-      typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
-        version: '@typescript/typescript6@6.0.2'
-      vitest:
-        specifier: ^5.0.3
-        version: 5.0.3(@types/node@24.19.1)(@vitest/browser-playwright@5.0.3)(@vitest/ui@5.0.3)(jsdom@30.1.2)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0))
-
-  web/shell:
-    dependencies:
-      '@solidjs/vite-plugin':
-        specifier: 3.0.0-next.50
-        version: 3.0.0-next.50(@solidjs/web@2.0.0-rc.18(solid-js@2.0.0-rc.18))(solid-js@2.0.0-rc.18)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0))
-      '@solidjs/web':
-        specifier: 2.0.0-rc.18
-        version: 2.0.0-rc.18(solid-js@2.0.0-rc.18)
-      solid-js:
-        specifier: 2.0.0-rc.18
-        version: 2.0.0-rc.18
-      vite:
-        specifier: ^8.3.3
-        version: 8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)
-    devDependencies:
-      '@solid-primitives/interaction':
-        specifier: 1.0.0-next.4
-        version: 1.0.0-next.4(patch_hash=6f8e4edec2e9cd7b520e60ae1cc3c85cc5be6fa1c20631a20f9a6c024348572b)(@solidjs/web@2.0.0-rc.18(solid-js@2.0.0-rc.18))(solid-js@2.0.0-rc.18)
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      jsdom:
-        specifier: ^30.1.2
-        version: 30.1.2
       typescript:
         specifier: npm:@typescript/typescript6@^6.0.2
         version: '@typescript/typescript6@6.0.2'

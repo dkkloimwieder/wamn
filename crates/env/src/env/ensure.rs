@@ -74,7 +74,7 @@ pub(super) async fn suspend_project(
         let Some(grace) = grace else {
             return Ok(());
         };
-        // Allow time for the pod list to reflect shutdown, as in drain::wait_stopped.
+        // Allow time for the pod list to reflect shutdown.
         deadline = deadline.max(started + Duration::from_secs(grace.saturating_add(15)));
         next_check = Instant::now() + Duration::from_secs(2);
     }
