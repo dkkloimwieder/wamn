@@ -36,12 +36,10 @@ pub struct ConnectionArgs {
 pub enum ConnectionCommand {
     Write(ConfigurationArgs),
     Test(ConfigurationArgs),
-    Copy(ConfigurationArgs),
     SetCredential(ConfigurationArgs),
     Authorize(ConfigurationArgs),
     Deactivate(ConfigurationArgs),
     Activate(ConfigurationArgs),
-    List(ConfigurationArgs),
     Get(ConfigurationArgs),
 }
 
@@ -164,12 +162,10 @@ pub async fn connection(args: ConnectionArgs) -> anyhow::Result<()> {
     let (operation, args) = match args.command {
         ConnectionCommand::Write(args) => ("connection.write", args),
         ConnectionCommand::Test(args) => ("connection.test", args),
-        ConnectionCommand::Copy(args) => ("connection.copy", args),
         ConnectionCommand::SetCredential(args) => ("connection.set_credential", args),
         ConnectionCommand::Authorize(args) => ("connection.authorize", args),
         ConnectionCommand::Deactivate(args) => ("connection.deactivate", args),
         ConnectionCommand::Activate(args) => ("connection.activate", args),
-        ConnectionCommand::List(args) => ("connection.list", args),
         ConnectionCommand::Get(args) => ("connection.get", args),
     };
     configuration(args, operation).await

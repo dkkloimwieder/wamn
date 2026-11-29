@@ -1,8 +1,12 @@
-//! Local integration builds.
+//! Integration builds and publication.
 
 use std::path::PathBuf;
 
-/// Build a WebAssembly integration.
+use anyhow::Context as _;
+use wamn_oci::package_artifact::PackageRegistry;
+use wamn_registry::{integration_artifact_base, registry_is_loopback};
+
+/// Build and publish a WebAssembly integration.
 #[derive(Debug, clap::Args)]
 pub struct IntegrationArgs {
     #[command(subcommand)]
@@ -11,26 +15,34 @@ pub struct IntegrationArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum IntegrationCommand {
-    /// Build a local integration artifact.
+    /// Build and push an integration to the platform registry.
     Build {
         code: wamn_registry::integration_code::IntegrationCode,
-        /// Repository that contains integrations/<code>.
+        /// Repository that contains apps/guests/<code> or integrations/<code>.
         #[arg(long, default_value = ".")]
         repository: PathBuf,
     },
 }
 
-/// Build the integration and print its artifact digest.
+/// Build and push the integration, then print its manifest digest.
 pub async fn run(args: IntegrationArgs) -> anyhow::Result<()> {
     let IntegrationCommand::Build { code, repository } = args.command;
-    let built =
-        wamn_oci::integration::build(&repository, &code, wamn_build::build_component).await?;
-    println!(
-        "{} {} {} runtime_type={}",
-        built.code,
-        built.digest,
-        built.directory.display(),
-        built.runtime_type,
-    );
+    let origin =
+        std::env::var("WAMN_REGISTRY").context("set WAMN_REGISTRY to the platform registry")?;
+    let registry = PackageRegistry {
+        artifact_base: integration_artifact_base(&origin),
+        credentials: None,
+        registry_auth_file: std::env::var_os("WAMN_REGISTRY_AUTH_FILE")
+            .context("set WAMN_REGISTRY_AUTH_FILE to the platform registry credential file")?
+            .into(),
+        insecure_registry: registry_is_loopback(&origin),
+        oci_ca_paths: std::env::var_os("WAMN_OCI_CA_PATHS")
+            .iter()
+            .flat_map(std::env::split_paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect(),
+    };
+    let digest = wamn_build::integration::build(&repository, &code, &registry).await?;
+    println!("{digest}");
     Ok(())
 }

@@ -277,6 +277,9 @@ impl Repository {
     /// Push one blob under its digest.
     pub async fn push_blob(&self, bytes: Vec<u8>, digest: &str) -> anyhow::Result<()> {
         self.client
+            .store_auth_if_needed(self.reference.resolve_registry(), &self.auth)
+            .await;
+        self.client
             .push_blob(&self.reference, bytes, digest)
             .await?;
         Ok(())
@@ -284,6 +287,9 @@ impl Repository {
 
     /// Push the encoded image manifest to the open reference.
     pub async fn push_image_manifest(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.client
+            .store_auth_if_needed(self.reference.resolve_registry(), &self.auth)
+            .await;
         self.client
             .push_manifest_raw(
                 &self.reference,

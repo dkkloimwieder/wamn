@@ -35,5 +35,3 @@ pub struct Scope {
     pub context: Option<Arc<ReleaseContext>>,
     pub invocation: Option<ConnectionInvocation>,
 }
-
-impl wamn_app::invocation_authority::InvocationAuthority for Scope {}

@@ -2,8 +2,7 @@
 //!
 //! The directory holds `edge-release.json`, the canonical serving manifest,
 //! `grants.json`, `ingress.wasm`, and `<sha256>.wasm` for each component.
-//! The writer copies the pinned ingress guest to `ingress.wasm`.
-//! The edge starts this guest separately from the application.
+//! The edge starts the pinned `ingress.wasm` separately from the application.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +14,7 @@ pub const BUNDLE_FILE_NAME: &str = "edge-release.json";
 pub const GRANTS_FILE_NAME: &str = "grants.json";
 /// The ingress guest file name inside a release bundle directory.
 pub const INGRESS_FILE_NAME: &str = "ingress.wasm";
-/// The one bundle format that the writer writes and the edge reads.
+/// The bundle format that the edge accepts.
 pub const BUNDLE_FORMAT: u32 = 3;
 
 /// `edge-release.json`: the format and the digest of each pinned file.

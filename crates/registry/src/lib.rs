@@ -37,6 +37,11 @@ pub fn org_artifact_bases(origin: &str) -> (String, String) {
     )
 }
 
+/// Return the integration artifact base for a platform registry origin.
+pub fn integration_artifact_base(origin: &str) -> String {
+    format!("{origin}/wamn/integrations")
+}
+
 /// Whether native tools can use HTTP for this registry endpoint.
 pub fn registry_is_loopback(registry: &str) -> bool {
     matches!(

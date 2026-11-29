@@ -38,6 +38,9 @@ enum Resource {
     Database {
         spec: DatabaseSpec,
     },
+    ConfigMap {
+        data: std::collections::BTreeMap<String, String>,
+    },
     #[serde(other)]
     Other,
 }
@@ -46,6 +49,11 @@ enum Resource {
 struct ClusterSpec {
     bootstrap: Bootstrap,
     managed: Managed,
+}
+
+#[derive(Deserialize)]
+struct IdentitySettings {
+    issuer: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +351,8 @@ pub async fn project() -> Result<Project> {
 pub struct System {
     pub postgres: Postgres,
     pub database: String,
+    /// The issuer from the rendered identity settings.
+    pub identity_issuer: String,
     /// The CloudNativePG roles of the rendered system Cluster.
     roles: Vec<ManagedRole>,
     pub control_login: OrgLogin,
@@ -384,7 +394,22 @@ fn declared_extensions(documents: Vec<Resource>) -> Vec<String> {
 /// Install the system database the way the platform SQL and org provisioning Jobs do.
 pub async fn system() -> Result<System> {
     let postgres = start_postgres().await?;
-    let documents = render("platform", None, &["templates/system-database.yaml"])?;
+    let documents = render(
+        "platform",
+        None,
+        &[
+            "templates/system-database.yaml",
+            "templates/identity-settings.yaml",
+        ],
+    )?;
+    let identity_settings = documents
+        .iter()
+        .find_map(|resource| match resource {
+            Resource::ConfigMap { data } => data.get("settings.json"),
+            _ => None,
+        })
+        .context("the platform chart renders no identity settings")?;
+    let identity_settings: IdentitySettings = serde_json::from_str(identity_settings)?;
     cloudnative_pg(&postgres, &documents).await?;
     let Some(spec) = documents.iter().find_map(|resource| match resource {
         Resource::Cluster { spec } => Some(spec),
@@ -426,6 +451,7 @@ pub async fn system() -> Result<System> {
     Ok(System {
         postgres,
         database,
+        identity_issuer: identity_settings.issuer,
         roles,
         control_login,
         extensions: declared_extensions(documents),

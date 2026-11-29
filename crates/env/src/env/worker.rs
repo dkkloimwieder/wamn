@@ -141,7 +141,8 @@ async fn execute(
                     Operation::Deploy => {
                         chart =
                             wamn_platform_install::release_chart::bundle::select(&platform.chart)?;
-                        integration_base = format!("{platform_origin}/wamn/integrations");
+                        integration_base =
+                            wamn_registry::integration_artifact_base(platform_origin);
                         (_, component_base) = wamn_registry::org_artifact_bases(org_origin);
                         operation::App::Deploy {
                             digest: request.release.context("package digest is required")?,
@@ -202,7 +203,6 @@ pub enum Task {
         data: bool,
     },
     Schema {
-        target: String,
         #[serde(default)]
         projects: Vec<wamn_registry::ProjectId>,
         org: Option<wamn_registry::OrgId>,
@@ -332,13 +332,11 @@ pub async fn execute_task(
             Ok(json!({"configured":true}))
         }
         Task::Schema {
-            target,
             projects,
             org: request_org,
             env,
             apply,
         } => {
-            ensure!(target == "project", "unknown platform SQL target");
             let env = env.context("environment is absent")?;
             ensure!(
                 request_org.as_ref() == Some(org),

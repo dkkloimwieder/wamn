@@ -105,14 +105,12 @@ The build refuses a guest that does not match its pin.
 If you change the router on purpose, write its new digest to `apps/guests/ingress/ingress.wasm.sha256`.
 A plain `cargo build` bypasses the source view, so its bytes can depend on the checkout path.
 Use the component builder when you update a pin.
-The release publisher also needs the pinned `ingress` guest.
 The platform build copies it to `ingress.wasm` in the output directory.
-For edge bundle tests, set `WAMN_INGRESS_COMPONENT` to the built guest.
 
 The workload guest `ingress` belongs to no package.
 
 The platform build publishes the pinned route component without an application or dispatcher.
-The publisher uses the same route bytes for each application release.
+Applications on the platform share the pinned route guest.
 Control endpoints run natively and need no HTTP guest artifact.
 The build leaves standard WASI imports unchanged. The host supplies their empty application context.
 
@@ -301,6 +299,21 @@ See [web clients](web-upload.md#build-and-push) for its output, metadata, and re
 The module contains the current default body.
 Its WIT, SQL and input validation stay generated.
 The command refuses an existing implementation or output file.
+
+## Building and pushing an integration
+
+Set `WAMN_REGISTRY` to the platform registry origin.
+Set `WAMN_REGISTRY_AUTH_FILE` to the path of a JSON file with an `auths` object.
+Use the registry host as the entry key.
+If the registry address includes a port, include it in the key.
+For authenticated access, set nonempty `username` and `password` fields in that entry.
+For anonymous access, use an empty object (`{}`) as the entry.
+If the registry uses a private CA, set `WAMN_OCI_CA_PATHS` to the PEM file path.
+Run `wamn integration build <code>` from the repository root.
+The command refuses imports outside the integration policy.
+It pushes the component to `<platform-origin>/wamn/integrations`.
+The command prints the published OCI manifest digest.
+Deployment reads the digest pinned to the integration version.
 
 ## Pushing a package
 

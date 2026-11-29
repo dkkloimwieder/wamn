@@ -5,8 +5,8 @@
 
 pub(super) mod plan;
 use plan::{
-    bind_signed_file_results, ensure_component_package_matches, expected_operation_contracts,
-    host_transaction_exports, validate_component_operation_assignment,
+    bind_signed_file_results, expected_operation_contracts, host_transaction_exports,
+    validate_component_operation_assignment,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,11 +14,9 @@ use std::fmt;
 
 use anyhow::Context as _;
 use wamn_component_policy::{
-    AdmittedComponent, ComponentAdmissionEngine, ComponentAdmissionRequest, ComponentDescriptor,
-    ComponentPackageCoordinate,
+    ComponentAdmissionEngine, ComponentAdmissionRequest, ComponentDescriptor,
 };
-use wamn_package::package_schema::package_metadata;
-use wamn_package::{ComponentConnection, ComponentDeclaration};
+use wamn_package::ComponentDeclaration;
 
 /// Stable prefix for package/component projection refusals.
 pub const COMPONENT_PROJECTION_REFUSAL: &str = "component-projection-refused";
@@ -26,7 +24,6 @@ pub const COMPONENT_PROJECTION_REFUSAL: &str = "component-projection-refused";
 /// Remedy-distinct projector refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentProjectionErrorType {
-    PackageCoordinateMismatch,
     StatementContractInvalid,
     StatementOperationMismatch,
     StatementComponentMismatch,
@@ -35,7 +32,6 @@ pub enum ComponentProjectionErrorType {
 impl ComponentProjectionErrorType {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::PackageCoordinateMismatch => "package-coordinate-mismatch",
             Self::StatementContractInvalid => "statement-contract-invalid",
             Self::StatementOperationMismatch => "statement-operation-mismatch",
             Self::StatementComponentMismatch => "statement-component-mismatch",
@@ -79,124 +75,6 @@ impl fmt::Display for ComponentProjectionError {
 }
 
 impl std::error::Error for ComponentProjectionError {}
-
-/// Exact saved-byte admission reused by later publication.
-///
-/// Fields stay private so callers cannot replace admitted facts, package
-/// evidence, or component bytes independently. The admission deliberately does
-/// not implement `Clone`; retries borrow the same admission.
-pub struct ComponentAdmission {
-    component_bytes: Box<[u8]>,
-    component: AdmittedComponent,
-    connections: Box<[ComponentConnection]>,
-}
-
-impl fmt::Debug for ComponentAdmission {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ComponentAdmission")
-            .field("package_id", &self.component.target.package_id)
-            .field("package_version", &self.component.target.package_version)
-            .field("component", &self.component.component)
-            .field("component_digest", &self.component.component_digest)
-            .field("component_bytes_len", &self.component_bytes.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ComponentAdmission {
-    /// Exact saved bytes, for publish-time application composition.
-    pub fn bytes(&self) -> &[u8] {
-        &self.component_bytes
-    }
-
-    pub fn facts(&self) -> &AdmittedComponent {
-        &self.component
-    }
-
-    /// The admitted descriptor (docs/operations/building.md#reading-a-pushed-package
-    /// ): the facts without their target, and the declared connections sorted
-    /// by store alias, as `push-package` writes it.
-    pub fn descriptor(&self) -> ComponentDescriptor {
-        ComponentDescriptor::new(self.component.clone(), self.connections.to_vec())
-    }
-
-    /// Exact package identity carried by the admitted component facts.
-    pub fn package_id(&self) -> &wamn_package::PackageName {
-        &self.component.target.package_id
-    }
-
-    /// Exact package version carried by the admitted component facts.
-    pub fn package_version(&self) -> &wamn_package::package_version::PackageVersion {
-        &self.component.target.package_version
-    }
-
-    /// Package-local component name bound to the admitted bytes.
-    pub fn component(&self) -> &wamn_package::canonical_name::CanonicalName {
-        &self.component.component
-    }
-
-    /// SHA-256 identity derived from the exact admitted bytes.
-    pub fn component_digest(&self) -> &wamn_digest::Digest {
-        &self.component.component_digest
-    }
-}
-
-/// Strict package inputs for exact component admission.
-#[derive(Debug)]
-pub struct ComponentPackage {
-    manifest: wamn_component_policy::PackageManifest,
-    coordinate: wamn_package::PackageCoordinate,
-}
-
-impl ComponentPackage {
-    pub fn validate(
-        directory: &wamn_package::package_schema::PackageDirectory,
-    ) -> anyhow::Result<Self> {
-        let package = package_metadata::<ComponentDescriptor>(directory)
-            .context("validate strict package directory before component publication")?;
-        let manifest =
-            wamn_component_policy::PackageManifest::from_slice(&directory.manifest_bytes)
-                .context("parse strict package manifest before component publication")?;
-        Ok(Self {
-            manifest,
-            coordinate: package.coordinate,
-        })
-    }
-}
-
-/// Admit the exact supplied package, component, and declaration bytes.
-pub fn admit_component(
-    engine: &dyn ComponentAdmissionEngine,
-    package: &ComponentPackage,
-    component_bytes: Vec<u8>,
-    mut declaration: ComponentDeclaration<ComponentPackageCoordinate>,
-    admitted_platform_packages: BTreeSet<String>,
-    base_digests: BTreeSet<wamn_digest::Digest>,
-) -> anyhow::Result<ComponentAdmission> {
-    declaration.data_change = package
-        .manifest
-        .components
-        .get(declaration.component.as_str())
-        .is_some_and(|component| component.data_change.is_some());
-
-    let (declaration, target) = wamn_component_policy::split_target(declaration);
-    let descriptor = admit(
-        engine,
-        &package.manifest,
-        &component_bytes,
-        declaration,
-        admitted_platform_packages,
-        base_digests,
-    )?;
-    let facts = descriptor.into_admitted(target);
-    ensure_component_package_matches(&facts.component, &package.coordinate)?;
-    Ok(ComponentAdmission {
-        component_bytes: component_bytes.into_boxed_slice(),
-        component: facts.component,
-        connections: facts.connections.into_boxed_slice(),
-    })
-}
 
 /// Admit component bytes and bind the component to the package's operation contract.
 pub(crate) fn admit(

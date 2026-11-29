@@ -542,6 +542,17 @@ Use an explicitly selected cluster, namespace, and environment for the commands 
 
 Set `WAMN_CONTROL_URL` to the control host URL for the organization.
 Set `WAMN_TOKEN` to a session token with project administrator authority.
+
+To list the platform integration types, save `{"project":"fixture"}` in `/private/project.json`.
+Run `wamn integration-type list --file /private/project.json`.
+
+To list external systems, save `{"project":"fixture","env":"dev"}` in `/private/environment.json`.
+Run `wamn external-system list --file /private/environment.json`.
+To create an external system, save `{"project":"fixture","env":"dev","name":"orders"}` in `/private/external-system.json`.
+Run `wamn external-system write --file /private/external-system.json`.
+To remove that external system, run `wamn external-system delete --file /private/external-system.json`.
+Control refuses deletion while another record references the external system.
+
 Create an integration request in `/private/integration.json`:
 
 ```json
@@ -655,9 +666,9 @@ The baseline schema owns fresh installations.
 
 The control routes use project administrator authority.
 The `external_system.*`, `integration.*`, and `connection.*` routes manage their respective identities.
-The matching `wamn` verbs call these routes with a session token.
+The CLI sends each request to control with the session token.
 Each verb reads its JSON request from `--file`.
-The request names the project, and connection requests also name the environment in `env`.
+The request names the project. External system and connection requests also name the environment in `env`.
 The first connection write reads the credential value from `--credential-file`, except for authentication type `none`.
 `connection set-credential` reads later values from that flag too.
 `wamn connection deactivate --file /private/target.json` refuses new calls, removes the connection's OAuth records, and erases its credential keys from the shared project Secret.
@@ -857,6 +868,24 @@ The HTTP owner refuses unknown and disabled users. A grant also refuses a missin
 Service principal email addresses use `<subject>@<platform domain>`.
 Create an API service and its PAT through control with `wamn create-api-service`.
 
+### Project environment membership
+
+Set `WAMN_CONTROL_URL` to the control host URL for the organization.
+Set `WAMN_TOKEN` to a session token with project administrator authority.
+Set `PRINCIPAL_ID` to the UUID of an active member of the organization.
+Replace `fixture` and `dev` with the target project and environment.
+To grant membership, run this command.
+
+```bash
+wamn grant-project-env-membership --project fixture --env dev --principal-id "$PRINCIPAL_ID"
+```
+
+To revoke membership, run this command.
+
+```bash
+wamn revoke-project-env-membership --project fixture --env dev --principal-id "$PRINCIPAL_ID"
+```
+
 ### Authored roles
 
 Create an authored role with `wamn create-role`.
@@ -954,8 +983,8 @@ Supply the environment document with `--env`.
 Control selects its installed chart and pinned worker image. It reads the environment mapping, then starts a Job in that namespace.
 
 ```bash
-wamn platform schema diff --target project --env env.yaml
-wamn platform schema apply --target project --env env.yaml
+wamn platform schema diff --env env.yaml
+wamn platform schema apply --env env.yaml
 ```
 
 Both commands run the installed immutable `control` image.
@@ -981,7 +1010,7 @@ The operation runs no environment provisioning or application activation.
 Fresh environment provisioning installs the catalog and project substrate, then runs every embedded project migration.
 Repeated provisioning runs no pending migration.
 If execution stops, the error reports completed and remaining files.
-Resume with `wamn platform schema apply --target project --env env.yaml` with the same installed worker image.
+Use the same installed worker image when you resume with `wamn platform schema apply --env env.yaml`.
 Application package migrations keep their own streams.
 
 ## Rollback and maintenance

@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use serde_json::Value;
@@ -16,16 +16,18 @@ use wamn_authentication::access_token::{
     AccessTokenError, AccessTokenVerifier, FetchedKeys, KeySource,
 };
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
-use wamn_identity::identity::session_keys::{
-    initialize_session_key, read_active_session_key, session_jwks,
-};
-use wamn_identity::identity::session_token::sign_session_token_in_transaction;
-use wamn_identity_protocol::{PrincipalId, records::AccessTokenClaims};
+use wamn_identity::authentication_event::{ClientAddress, Event, EventType};
+use wamn_identity::identity::issuer::Issuer;
+use wamn_identity::identity::password::issue_invitation;
+use wamn_identity::identity::session_keys::{initialize_session_key, session_jwks};
+use wamn_identity::password::{Password, password_work};
+use wamn_identity::session_exchange::{self, Exchange};
+use wamn_identity_protocol::{PlatformComponent, PrincipalId};
 use wamn_registry::{OrgId, Triple};
+use wamn_test_infrastructure::containers::Postgres;
+use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url};
 
 use super::{Arc, HostRouteDelivery, HostRouteHandlers, Writer};
-
-const ISSUER: &str = "https://identity.example.invalid";
 
 #[derive(Debug)]
 struct PublicKeys(Value);
@@ -110,8 +112,12 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
         "00000000-0000-0000-0000-000000000002".parse()?,
         "00000000-0000-0000-0000-000000000003".parse()?,
     ];
-    let (authenticator, tokens) = control_sessions(&mut admin, &org, &principals).await?;
-    let (address, _server) = serve_control_http(database, org, authenticator).await?;
+    let mut issuer = control_issuer(&system).await?;
+    let identity_issuer = &system.identity_issuer;
+    let (authenticator, tokens) =
+        control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &principals).await?;
+    let (address, _server) =
+        serve_control_http(database, org, identity_issuer, authenticator).await?;
 
     let cases = [
         (
@@ -223,8 +229,12 @@ async fn landing_lists_browser_apps_with_project_access_and_refuses_other_defaul
     .await?;
     seed.commit().await?;
 
-    let (authenticator, tokens) = control_sessions(&mut admin, &org, &[caller]).await?;
-    let (address, _server) = serve_control_http(database, org, authenticator).await?;
+    let mut issuer = control_issuer(&system).await?;
+    let identity_issuer = &system.identity_issuer;
+    let (authenticator, tokens) =
+        control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &[caller]).await?;
+    let (address, _server) =
+        serve_control_http(database, org, identity_issuer, authenticator).await?;
     let (status, mut result) =
         request(address, &tokens[0], "GET /wamn_control/app/mine", "").await?;
     assert_eq!(status, 200, "{result}");
@@ -277,24 +287,16 @@ async fn landing_lists_browser_apps_with_project_access_and_refuses_other_defaul
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, input:web-install, bin:pnpm"]
+#[ignore = "requires: docker, input:web-install, bin:helm, bin:pnpm"]
 async fn generated_org_client_live() -> anyhow::Result<()> {
     use wamn_identity::identity::{create_or_reuse_user, org::invite_member};
     use wamn_identity_protocol::records::MemberGrants;
-    use wamn_platform_install::provision_org::create_org_control_login;
-    use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 
-    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    // Supply the apply group that CloudNativePG creates before org provisioning.
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
-    let url = wamn_test_infrastructure::identity::system(&postgres).await;
-    let mut admin = wamn_postgres::connect(url.as_str()).await?;
+    let system = wamn_test_infrastructure::database::system().await?;
+    let mut admin = system.admin().await?;
     let org: wamn_registry::OrgId = "acme".parse()?;
-    let login = create_org_control_login(&mut admin, &org, SYSTEM_DATABASE).await?;
-    let database = postgres.database_url(SYSTEM_DATABASE, login.login.as_str(), &login.password)?;
+    let login = &system.control_login;
+    let database = system.login_url(login.login.as_str(), &login.password)?;
 
     let mut seed =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
@@ -337,8 +339,12 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
     invite_member(&mut seed, &ann, &org, &MemberGrants::default()).await?;
     seed.commit().await?;
 
-    let (authenticator, tokens) = control_sessions(&mut admin, &org, &[boss, cat]).await?;
-    let (address, _server) = serve_control_http(database.into(), org, authenticator).await?;
+    let mut issuer = control_issuer(&system).await?;
+    let identity_issuer = &system.identity_issuer;
+    let (authenticator, tokens) =
+        control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &[boss, cat]).await?;
+    let (address, _server) =
+        serve_control_http(database.into(), org, identity_issuer, authenticator).await?;
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_ui");
     let status = tokio::task::spawn_blocking(move || {
         Command::new("pnpm")
@@ -367,23 +373,19 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
 }
 
 async fn activity_test_org(
-    postgres: &wamn_test_infrastructure::containers::Postgres,
+    postgres: &Postgres,
+    database_name: &str,
     org: &wamn_registry::OrgId,
 ) -> anyhow::Result<(url::Url, String, PrincipalId)> {
     use wamn_identity::identity::{create_or_reuse_user, org::invite_member};
     use wamn_identity_protocol::records::MemberGrants;
     use wamn_platform_install::provision_org::create_org_control_login;
-    use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
-    let database = wamn_test_infrastructure::identity::system(postgres).await;
+    let database = database_admin_url(postgres, database_name)?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    let login = create_org_control_login(&mut admin, org, SYSTEM_DATABASE).await?;
+    let login = create_org_control_login(&mut admin, org, database_name).await?;
     let control_url =
-        postgres.database_url(SYSTEM_DATABASE, login.login.as_str(), &login.password)?;
+        postgres.database_url(database_name, login.login.as_str(), &login.password)?;
     let mut seed =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
     let email = "owner@example.invalid";
@@ -411,11 +413,18 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_app::native_routes::DeliveryError;
     use wamn_platform_install::provision_org::{OrgActivity, set_activity};
+    use wamn_platform_install::provision_system::SYSTEM_DATABASE;
     use wamn_routes::{HostHandler, HostRouteSet};
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
+    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
+        .execute(&mut cluster)
+        .await?;
+    wamn_test_infrastructure::identity::system(&postgres).await;
     let org: OrgId = "grant-projects".parse()?;
-    let (database, control_url, principal) = activity_test_org(&postgres, &org).await?;
+    let (database, control_url, principal) =
+        activity_test_org(&postgres, SYSTEM_DATABASE, &org).await?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
     let mut seed =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
@@ -425,7 +434,13 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
         .await?;
     seed.commit().await?;
 
-    let delivery = control_delivery(control_url, org.clone(), HashMap::new()).await?;
+    let delivery = control_delivery(
+        control_url,
+        org.clone(),
+        "https://identity.example.invalid",
+        HashMap::new(),
+    )
+    .await?;
     let (id, attachment) = HostRouteSet::Control
         .attachments()
         .find(|(_, attachment)| attachment.route.handler == HostHandler::ProjectAdminGrant)
@@ -471,53 +486,29 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Result<()> {
-    use wamn_identity::authentication_event::{ClientAddress, Event, EventType};
-    use wamn_identity::identity::{issuer::Issuer, password};
-    use wamn_identity::password::{Password, password_work};
-    use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure};
-    use wamn_platform_install::identity_role::grant_identity_issuer_surface_sql;
+    use wamn_identity::session_exchange::ExchangeFailure;
     use wamn_platform_install::provision_org::{OrgActivity, set_activity};
 
-    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = wamn_test_infrastructure::database::system().await?;
     let org = "activity-org".parse()?;
-    let (database, control_url, principal) = activity_test_org(&postgres, &org).await?;
+    let (database, control_url, principal) =
+        activity_test_org(&system.postgres, &system.database, &org).await?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    let (authenticator, tokens) = control_sessions(&mut admin, &org, &[principal]).await?;
-    let (address, _server) = serve_control_http(control_url, org.clone(), authenticator).await?;
+    let mut issuer = control_issuer(&system).await?;
+    let identity_issuer = &system.identity_issuer;
+    let (authenticator, tokens) =
+        control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &[principal]).await?;
+    let (address, _server) =
+        serve_control_http(control_url, org.clone(), identity_issuer, authenticator).await?;
 
     let email = "owner@example.invalid";
     let work = password_work();
-    let passphrase = || {
-        Password::new("warehouse activity fixture password".to_owned())
-            .expect("valid fixture password")
-    };
-    let provisioning = wamn_identity_protocol::PlatformComponent::Provisioning.principal_id();
-    let invitation = password::issue_invitation(&mut admin, &provisioning, &principal).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(grant_identity_issuer_surface_sql()))
-        .execute(&mut admin)
-        .await?;
-    let mut issuer = wamn_postgres::connect(database.as_str()).await?;
-    sqlx::raw_sql("SET ROLE wamn_identity_issuer")
-        .execute(&mut issuer)
-        .await?;
-    Issuer(&mut issuer)
-        .enroll(
-            &work,
-            &principal,
-            invitation.secret(),
-            passphrase(),
-            &mut Event::new(
-                EventType::PasswordEnroll,
-                ClientAddress::Socket("192.0.2.12".parse()?),
-            ),
-        )
-        .await?;
     let envelope = control_session_envelope()?;
     let audience = wamn_registry::name::org_audience(&org);
     let exchange = || Exchange {
-        issuer: ISSUER,
+        issuer: identity_issuer,
         audience: &audience,
         started_at: session_exchange::unix_seconds().expect("current Unix time"),
         envelope: &envelope,
@@ -534,7 +525,7 @@ async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Res
             exchange(),
             &work,
             email,
-            passphrase(),
+            control_session_password(),
             None,
         )
         .await,
@@ -547,7 +538,7 @@ async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Res
         exchange(),
         &work,
         email,
-        passphrase(),
+        control_session_password(),
         None,
     )
     .await
@@ -613,11 +604,12 @@ async fn command_status(
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Result<()> {
-    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = wamn_test_infrastructure::database::system().await?;
     let org = "connection-lock".parse::<OrgId>()?;
-    let (database, control_url, principal) = activity_test_org(&postgres, &org).await?;
+    let (database, control_url, principal) =
+        activity_test_org(&system.postgres, &system.database, &org).await?;
     let mut worker = wamn_postgres::connect(database.as_str()).await?;
     let mut seed =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut worker).await?;
@@ -641,8 +633,17 @@ async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Resul
         .await?;
     seed.commit().await?;
 
-    let (authenticator, tokens) = control_sessions(&mut worker, &org, &[principal]).await?;
-    let [project, _] = mirror_databases(&postgres, principal).await?;
+    let mut issuer = control_issuer(&system).await?;
+    let identity_issuer = &system.identity_issuer;
+    let (authenticator, tokens) = control_sessions(
+        &mut worker,
+        &mut issuer,
+        identity_issuer,
+        &org,
+        &[principal],
+    )
+    .await?;
+    let [project, _] = mirror_databases(&system.postgres, principal).await?;
     let target = Triple::new(org.clone(), "dev".parse()?, "alpha".parse()?);
     let held: bool = sqlx::query_scalar(wamn_postgres::ENV_LOCK_SQL)
         .bind(target.org.as_str())
@@ -656,6 +657,7 @@ async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Resul
     let (address, _server) = serve_control_http_with_projects(
         control_url,
         org,
+        identity_issuer,
         authenticator,
         HashMap::from([(target, project)]),
     )
@@ -688,11 +690,12 @@ async fn assert_mirrors(
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn project_deactivation_refuses_access_and_preserves_its_sibling() -> anyhow::Result<()> {
-    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = wamn_test_infrastructure::database::system().await?;
     let org = "activity-projects".parse::<OrgId>()?;
-    let (database, control_url, principal) = activity_test_org(&postgres, &org).await?;
+    let (database, control_url, principal) =
+        activity_test_org(&system.postgres, &system.database, &org).await?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
     let mut seed =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
@@ -713,18 +716,22 @@ async fn project_deactivation_refuses_access_and_preserves_its_sibling() -> anyh
     .await?;
     seed.commit().await?;
 
-    let (authenticator, tokens) = control_sessions(&mut admin, &org, &[principal]).await?;
+    let mut issuer = control_issuer(&system).await?;
+    let identity_issuer = &system.identity_issuer;
+    let (authenticator, tokens) =
+        control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &[principal]).await?;
     let mut projection = wamn_postgres::connect(&control_url).await?;
     let alpha_target = Triple::new(org.clone(), "dev".parse()?, "alpha".parse()?);
     let beta_target = Triple::new(org.clone(), "dev".parse()?, "beta".parse()?);
-    let [alpha_db, beta_db] = mirror_databases(&postgres, principal).await?;
+    let [alpha_db, beta_db] = mirror_databases(&system.postgres, principal).await?;
     let mut mirrors = [
         wamn_postgres::connect(alpha_db.clone()).await?,
         wamn_postgres::connect(beta_db.clone()).await?,
     ];
     let logins = HashMap::from([(alpha_target.clone(), alpha_db), (beta_target, beta_db)]);
     let (address, _server) =
-        serve_control_http_with_projects(control_url, org, authenticator, logins).await?;
+        serve_control_http_with_projects(control_url, org, identity_issuer, authenticator, logins)
+            .await?;
     let token = &tokens[0];
     let project_input = r#"[{"request_id":"project-status","value":{"project":"alpha"}}]"#;
     let env_input = r#"[{"request_id":"env-status","value":{"project":"beta","env":"dev"}}]"#;
@@ -797,47 +804,72 @@ fn control_session_envelope() -> anyhow::Result<wamn_envelope::encryption::Envel
     envelope.map_err(Into::into)
 }
 
+fn control_session_password() -> Password {
+    Password::new("control session fixture passphrase".to_owned()).expect("valid fixture password")
+}
+
+async fn control_issuer(system: &System) -> anyhow::Result<sqlx::PgConnection> {
+    let login = system.declared_login(wamn_role::IDENTITY_ISSUER_ROLE)?;
+    let url = system.login_url(login, PASSWORD)?;
+    wamn_postgres::connect(url.as_str()).await
+}
+
 async fn control_sessions(
     admin: &mut sqlx::PgConnection,
+    issuer: &mut sqlx::PgConnection,
+    identity_issuer: &str,
     org: &wamn_registry::OrgId,
     principals: &[PrincipalId],
 ) -> anyhow::Result<(ControlRouteAuthenticator, Vec<String>)> {
     let envelope = control_session_envelope()?;
     let audience = wamn_registry::name::org_audience(org);
-    initialize_session_key(admin, ISSUER, &envelope).await?;
-    let jwks = serde_json::to_value(session_jwks(admin, ISSUER).await?)?;
+    initialize_session_key(issuer, identity_issuer, &envelope).await?;
+    let jwks = serde_json::to_value(session_jwks(issuer, identity_issuer).await?)?;
     let verifier = AccessTokenVerifier::new(
-        ISSUER,
-        &format!("{ISSUER}/.well-known/jwks.json"),
+        identity_issuer,
+        &format!("{identity_issuer}/.well-known/jwks.json"),
         &audience,
         &["EdDSA".into()],
         |_| Ok(PublicKeys(jwks)),
     )?;
+    let work = password_work();
+    let provisioning = PlatformComponent::Provisioning.principal_id();
     let mut tokens = Vec::with_capacity(principals.len());
     for principal in principals {
-        let signing_key = read_active_session_key(admin, ISSUER, &envelope).await?;
-        let mut transaction = admin.begin().await?;
-        let signed = sign_session_token_in_transaction(
-            &mut transaction,
-            AccessTokenClaims {
-                iss: ISSUER.into(),
-                sub: *principal,
-                aud: audience.clone(),
-                exp: 0,
-                iat: 0,
-                jti: uuid::Uuid::new_v4().to_string(),
-                client_id: "wamn-web".into(),
+        let email: String =
+            sqlx::query_scalar("SELECT email FROM identity.principal WHERE id = $1")
+                .bind(uuid::Uuid::from(*principal))
+                .fetch_one(&mut *admin)
+                .await?;
+        let invitation = issue_invitation(admin, &provisioning, principal).await?;
+        Issuer(issuer)
+            .enroll(
+                &work,
+                principal,
+                invitation.secret(),
+                control_session_password(),
+                &mut Event::new(
+                    EventType::PasswordEnroll,
+                    ClientAddress::Socket("192.0.2.12".parse()?),
+                ),
+            )
+            .await?;
+        let session = session_exchange::login(
+            &mut Issuer(issuer),
+            Exchange {
+                issuer: identity_issuer,
+                audience: &audience,
+                started_at: session_exchange::unix_seconds().context("current Unix time")?,
+                envelope: &envelope,
             },
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_secs()
-                .try_into()?,
+            &work,
+            &email,
+            control_session_password(),
             None,
-            &signing_key,
         )
-        .await?;
-        transaction.commit().await?;
-        tokens.push(signed.token().to_owned());
+        .await
+        .map_err(|error| anyhow::anyhow!("fixture login failed: {error:?}"))?;
+        tokens.push(session.token.token().to_owned());
     }
     Ok((ControlRouteAuthenticator::new(verifier), tokens))
 }
@@ -845,19 +877,28 @@ async fn control_sessions(
 async fn serve_control_http(
     database: String,
     org: wamn_registry::OrgId,
+    identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
 ) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
-    serve_control_http_with_projects(database, org, authenticator, HashMap::new()).await
+    serve_control_http_with_projects(
+        database,
+        org,
+        identity_issuer,
+        authenticator,
+        HashMap::new(),
+    )
+    .await
 }
 
 async fn serve_control_http_with_projects(
     database: String,
     org: OrgId,
+    identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
     logins: HashMap<Triple, PgConnectOptions>,
 ) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
     let delivery = Arc::new(
-        control_delivery(database, org, logins)
+        control_delivery(database, org, identity_issuer, logins)
             .await?
             .with_control_authenticator(Arc::new(authenticator)),
     );
@@ -884,6 +925,7 @@ async fn serve_control_http_with_projects(
 async fn control_delivery(
     database: String,
     org: OrgId,
+    identity_issuer: &str,
     logins: HashMap<Triple, PgConnectOptions>,
 ) -> anyhow::Result<HostRouteDelivery> {
     let control = wamn_postgres::pool(&database, 3).await?;
@@ -900,7 +942,7 @@ async fn control_delivery(
         control,
         writer: Writer::new(database, writer),
         identity: None,
-        issuer: ISSUER.into(),
+        issuer: identity_issuer.into(),
     }))
 }
 
