@@ -1,11 +1,8 @@
 //! The identity issuer role and its database privileges.
 
 use postgres_protocol::escape::escape_identifier;
-use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
 use wamn_role::IDENTITY_ISSUER_ROLE;
-
-use crate::provision_system::SYSTEM_DATABASE;
 
 /// Reads for the identity issuer.
 pub const IDENTITY_ISSUER_READ_COLUMNS: [(&str, &str, &[&str]); 9] = [
@@ -134,42 +131,6 @@ pub const IDENTITY_ISSUER_PASSWORD_COLUMNS: &[(&str, &str, &[&str])] = &[
     ("renewal_credential", "INSERT", &["token_hash", "login_id"]),
     ("renewal_credential", "UPDATE", &["consumed_at"]),
 ];
-
-/// Refuse an issuer outside the HTTPS identity contract.
-pub fn validate_identity_issuer(issuer: &str) -> anyhow::Result<()> {
-    let parsed = url::Url::parse(issuer)?;
-    anyhow::ensure!(
-        parsed.scheme() == "https"
-            && parsed.host_str().is_some()
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-            && parsed.query().is_none()
-            && parsed.fragment().is_none()
-            && !issuer.chars().any(char::is_whitespace),
-        "invalid HTTPS issuer"
-    );
-    Ok(())
-}
-
-/// Derive the login of one issuer.
-pub fn identity_issuer_login(issuer: &str) -> anyhow::Result<wamn_role::LoginName> {
-    validate_identity_issuer(issuer)?;
-    let mut digest = Sha256::new();
-    for field in [
-        "wamn.identity-issuer.identity.v0.1",
-        "issuer",
-        issuer,
-        "database",
-        SYSTEM_DATABASE,
-    ] {
-        digest.update(u64::try_from(field.len())?.to_be_bytes());
-        digest.update(field.as_bytes());
-    }
-    Ok(wamn_registry::name::credential_login(
-        IDENTITY_ISSUER_ROLE,
-        &hex::encode(digest.finalize())[..40],
-    ))
-}
 
 /// Grant the issuer surface after the cluster role and system store exist.
 pub fn grants_sql() -> String {

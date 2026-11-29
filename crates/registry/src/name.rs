@@ -4,6 +4,9 @@ use crate::instance_suffix::InstanceSuffix;
 use crate::platform_domain::PlatformDomain;
 use wamn_digest::sha256;
 
+/// Database that holds the control store and the identity issuer data.
+pub const SYSTEM_DATABASE: &str = "wamn_system";
+
 /// Check whether a resource name can be used as a single path segment.
 pub fn valid_resource_segment(value: &str) -> bool {
     !value.is_empty()

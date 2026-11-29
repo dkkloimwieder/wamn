@@ -5,6 +5,7 @@
 /// stored in the clear as the index key, the whole string only as a digest.
 pub const PAT_TOKEN_PREFIX: &str = "wamn_pat_";
 
+pub mod issuer;
 pub mod nats;
 pub mod pat_prefix;
 pub mod records;
