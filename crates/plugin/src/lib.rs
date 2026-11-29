@@ -20,7 +20,6 @@ pub mod admission;
 pub mod blobstore;
 pub mod bound_http;
 mod file_catalog;
-pub mod file_connections;
 mod host;
 pub mod host_policy;
 pub mod invocation;

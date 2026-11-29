@@ -13,9 +13,8 @@ mod signed_file_read;
 
 pub use component_facts::{
     AdmittedComponent, AdmittedComponentEffect, AdmittedComponentFacts, AdmittedComponentOperation,
-    AdmittedComponentParameter, AdmittedComponentPort, ComponentDescriptor,
-    ComponentEffectProvenance, ComponentFactError, ComponentFactErrorType,
-    ComponentPackageCoordinate, ComponentSchema, normalize_component_fact,
+    AdmittedComponentParameter, AdmittedComponentPort, ComponentDescriptor, ComponentFactError,
+    ComponentFactErrorType, ComponentPackageCoordinate, ComponentSchema, normalize_component_fact,
     validate_committed_result_schema, verify_stored_effect_projection,
 };
 pub use signed_file_read::signed_file_reads;
@@ -53,15 +52,6 @@ pub struct ComponentAdmissionRequest {
     /// The component digest of each base the package manifest pins in
     /// `base_dependencies`. A composed component embeds only these bases.
     pub base_digests: BTreeSet<wamn_digest::Digest>,
-}
-
-/// Check a component against the runtime's import and export rules.
-pub trait ComponentAdmissionEngine: Send + Sync {
-    fn validate(
-        &self,
-        bytes: &[u8],
-        request: ComponentAdmissionRequest,
-    ) -> anyhow::Result<ComponentDescriptor>;
 }
 
 /// Validates exact component bytes against their declaration and import policy.
@@ -358,18 +348,6 @@ pub struct ProjectImportError {
     imports: Box<[String]>,
 }
 
-impl ProjectImportError {
-    /// Stable refusal class for callers that must not match display text.
-    pub fn error_type(&self) -> ProjectImportErrorType {
-        self.type_
-    }
-
-    /// Exact registry entry or component imports that were refused.
-    pub fn imports(&self) -> &[String] {
-        &self.imports
-    }
-}
-
 impl std::fmt::Display for ProjectImportError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.type_ {
@@ -398,7 +376,7 @@ impl std::error::Error for ProjectImportError {}
 /// its package is also in the grant. Ambient rows need no grant. An interface
 /// in [`APP_DENIED_INTERFACES`] is refused even with its grant.
 pub fn analyze_project(
-    imports: &ComponentImports,
+    imports: &[String],
     admitted_platform_packages: &BTreeSet<String>,
     label: &str,
 ) -> Result<PolicyReport, ProjectImportError> {
@@ -434,7 +412,7 @@ pub fn analyze_project(
             Some(Posture::Ambient) => false,
             Some(Posture::Effect) => !admitted_platform_packages.contains(import_pkg(name)),
         })
-        .map(str::to_owned)
+        .cloned()
         .collect();
     if denied.is_empty() {
         Ok(PolicyReport)
@@ -530,21 +508,24 @@ mod tests {
 
     #[test]
     fn integration_profile_grants_only_bound_sockets_and_ambient_imports() {
-        let imports = ComponentImports::new(
-            [
-                "wamn:integration/bound@0.1.0",
-                "wasi:sockets/tcp@0.2.12",
-                "wasi:io/streams@0.2.12",
-            ]
-            .map(str::to_owned),
-        );
-        analyze(&imports, PolicyProfile::Integration, "integration").expect("bound sockets");
+        let imports = [
+            "wamn:integration/bound@0.1.0",
+            "wasi:sockets/tcp@0.2.12",
+            "wasi:io/streams@0.2.12",
+        ]
+        .map(str::to_owned);
         analyze_project(
             &imports,
             &BTreeSet::from(["wamn:integration".to_owned()]),
             "application",
         )
         .expect_err("application has no sockets or binding");
+        analyze(
+            &ComponentImports::new(imports),
+            PolicyProfile::Integration,
+            "integration",
+        )
+        .expect("bound sockets");
         for effect in [
             "wamn:postgres/statements@0.4.0",
             "wasmcloud:blobstore/blobstore@0.1.0",
@@ -648,22 +629,21 @@ mod tests {
     #[test]
     fn project_policy_is_exact_and_has_no_namespace_wildcard() {
         let admitted = BTreeSet::from(["wamn:postgres".to_string()]);
-        let imports = ComponentImports::new([
+        let imports = [
             "wasi:io/streams@0.2.12".to_string(),
             "wasi:clocks/monotonic-clock@0.2.12".to_string(),
             "wasi:random/random@0.2.12".to_string(),
             "wasi:logging/logging@0.1.0-draft".to_string(),
             "wamn:postgres/statements@0.4.0".to_string(),
             "wamn:node/types@0.2.0".to_string(),
-        ]);
+        ];
 
         assert!(analyze_project(&imports, &admitted, "project-node").is_ok());
 
-        let ambient = ComponentImports::new(
-            super::AMBIENT_CLI_INTERFACES
-                .iter()
-                .map(|interface| format!("{interface}@0.2.12")),
-        );
+        let ambient: Vec<_> = super::AMBIENT_CLI_INTERFACES
+            .iter()
+            .map(|interface| format!("{interface}@0.2.12"))
+            .collect();
         assert!(analyze_project(&ambient, &BTreeSet::new(), "project-node").is_ok());
         for version in ["0.2.9", "0.2.13", "0.2.4294967296", "0.2.12-rc.1"] {
             let import = format!("wasi:io/streams@{version}");
@@ -671,35 +651,31 @@ mod tests {
             assert!(!integration_import(&import));
         }
         assert!(integration_import("wasi:io/streams@0.2.12"));
-        let drifted = ComponentImports::new(["wasi:cli/environment@0.3.0".to_owned()]);
+        let drifted = ["wasi:cli/environment@0.3.0".to_owned()];
         assert!(analyze_project(&drifted, &BTreeSet::new(), "project-node").is_err());
 
         // Same import list, one authored version off: refused.
-        let drifted = ComponentImports::new(["wamn:node/types@0.1.0".to_string()]);
+        let drifted = ["wamn:node/types@0.1.0".to_string()];
         let error = analyze_project(&drifted, &admitted, "project-node")
             .expect_err("a drifted authored version must refuse");
-        assert_eq!(error.error_type(), ProjectImportErrorType::UnadmittedImport);
+        assert_eq!(error.type_, ProjectImportErrorType::UnadmittedImport);
     }
 
     #[test]
     fn project_policy_refuses_every_unlisted_authority_surface() {
-        let imports = ComponentImports::new([
+        let imports = [
             format!("wasi:filesystem/types@{WASI_VERSION}"),
             format!("wasi:sockets/tcp@{WASI_VERSION}"),
             format!("wasi:http/outgoing-handler@{WASI_VERSION}"),
             format!("wasi:cli/run@{WASI_VERSION}"),
             "wamn:postgres/client@0.1.0".to_string(),
             "other:host/process@1.0.0".to_string(),
-        ]);
+        ];
 
-        for import in imports.iter() {
-            let error = analyze_project(
-                &ComponentImports::new([import.to_owned()]),
-                &BTreeSet::new(),
-                "project-node",
-            )
-            .expect_err("unlisted authority must refuse");
-            assert_eq!(error.error_type(), ProjectImportErrorType::UnadmittedImport);
+        for import in imports {
+            let error = analyze_project(&[import], &BTreeSet::new(), "project-node")
+                .expect_err("unlisted authority must refuse");
+            assert_eq!(error.type_, ProjectImportErrorType::UnadmittedImport);
         }
     }
 
@@ -765,15 +741,15 @@ mod tests {
     /// must not widen anyone's grant — this is the test that says so.
     #[test]
     fn an_effect_without_a_grant_is_refused_but_an_ambient_is_not() {
-        let effect = ComponentImports::new([STATEMENTS_INTERFACE.to_string()]);
+        let effect = [STATEMENTS_INTERFACE.to_string()];
         let error = analyze_project(&effect, &BTreeSet::new(), "project-node")
             .expect_err("an ungranted effect must refuse");
-        assert_eq!(error.error_type(), ProjectImportErrorType::UnadmittedImport);
+        assert_eq!(error.type_, ProjectImportErrorType::UnadmittedImport);
 
         let granted = BTreeSet::from(["wamn:postgres".to_string()]);
         assert!(analyze_project(&effect, &granted, "project-node").is_ok());
 
-        let ambient = ComponentImports::new(["wamn:node/types@0.2.0".to_string()]);
+        let ambient = ["wamn:node/types@0.2.0".to_string()];
         assert!(
             analyze_project(&ambient, &BTreeSet::new(), "project-node").is_ok(),
             "an ambient row needs no grant"
@@ -784,16 +760,9 @@ mod tests {
     fn project_platform_registry_rejects_wildcards_and_interface_names() {
         for entry in ["wamn:*", "wamn:postgres/client", "wamn:postgres@0.1.0"] {
             let admitted = BTreeSet::from([entry.to_string()]);
-            let error = analyze_project(
-                &ComponentImports::new(Vec::new()),
-                &admitted,
-                "project-node",
-            )
-            .expect_err("the platform registry must contain exact package names");
-            assert_eq!(
-                error.error_type(),
-                ProjectImportErrorType::InvalidPlatformImport
-            );
+            let error = analyze_project(&[], &admitted, "project-node")
+                .expect_err("the platform registry must contain exact package names");
+            assert_eq!(error.type_, ProjectImportErrorType::InvalidPlatformImport);
         }
     }
 
@@ -801,18 +770,16 @@ mod tests {
     fn a_labelled_import_is_admitted_by_its_interface_instance_type() {
         const STATEMENTS: &str = STATEMENTS_INTERFACE;
         let granted = BTreeSet::from(["wamn:postgres".to_string()]);
-        let labelled = ComponentImports::new(
-            [("sql-0", Some(STATEMENTS)), ("sql-1", Some(STATEMENTS))]
-                .map(|(name, implements)| instance_type(name, implements).to_string()),
-        );
+        let labelled = [("sql-0", Some(STATEMENTS)), ("sql-1", Some(STATEMENTS))]
+            .map(|(name, implements)| instance_type(name, implements).to_string());
         assert!(analyze_project(&labelled, &granted, "project-node").is_ok());
         let error = analyze_project(&labelled, &BTreeSet::new(), "project-node")
             .expect_err("a labelled effect still needs its package grant");
-        assert_eq!(error.imports(), [STATEMENTS, STATEMENTS]);
+        assert_eq!(error.imports.as_ref(), [STATEMENTS, STATEMENTS]);
 
-        let unlabelled = ComponentImports::new([instance_type("sql-0", None).to_string()]);
+        let unlabelled = [instance_type("sql-0", None).to_string()];
         let error = analyze_project(&unlabelled, &granted, "project-node")
             .expect_err("a label without an interface identifies no platform import");
-        assert_eq!(error.imports(), ["sql-0"]);
+        assert_eq!(error.imports.as_ref(), ["sql-0"]);
     }
 }

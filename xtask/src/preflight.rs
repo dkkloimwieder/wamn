@@ -499,7 +499,6 @@ async fn render(
         &[],
         &integration_base,
         &component_base,
-        wamn_http::wasm_authority::wasm_authority_port,
     )?;
     operation::use_pod_registry(chart, &mut app_values)?;
     let app_file = directory.join("app-values.yaml");
@@ -508,7 +507,7 @@ async fn render(
         template(
             directory,
             "app",
-            &wamn_env::release_chart::release_name(org_id, project, env, &app)?,
+            &wamn_registry::resource_names::app_release_name(org_id, project, env, &app),
             &charts.join("app"),
             &helm_namespace,
             &[&app_file],
@@ -612,7 +611,7 @@ async fn app_manifest(root: &Path) -> anyhow::Result<PackageManifest> {
 /// Build a published manifest with placeholder registry digests.
 fn published_manifest(output: &Path) -> anyhow::Result<PackageManifest> {
     let mut verified = wamn_release::release_package::verify_package(
-        &wamn_component_admission::ReleaseComponentAdmission,
+        &wamn_component_admission::EngineComponentAdmission,
         output,
     )?;
     let base_packages = verified

@@ -36,14 +36,12 @@ impl Execution {
             .context("environment is absent")?
             .parse()?;
         api.namespace = self.logins.namespace(&env).await?;
-        let coordinate = wamn_env::env_names::project_env_resource_name(
-            &self.org,
-            &input["project"]
-                .as_str()
-                .context("project is absent")?
-                .parse()?,
-            &env,
-        )?;
+        let project = input["project"]
+            .as_str()
+            .context("project is absent")?
+            .parse()?;
+        wamn_platform_install::env::validate_project_env(&self.org, &project, &env)?;
+        let coordinate = wamn_registry::name::project_env_resource_name(&self.org, &project, &env);
         if operation.as_str().ends_with("operation_status") {
             let request: JobStatusRequest = serde_json::from_str(payload)?;
             let _ = (request.project, request.env);
@@ -159,7 +157,6 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
             &config.registry,
             &config.platform_registry,
             task,
-            wamn_http::wasm_authority::wasm_authority_port,
             &mut release,
         )
         .await

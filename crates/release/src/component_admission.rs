@@ -13,9 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use anyhow::Context as _;
-use wamn_component_policy::{
-    ComponentAdmissionEngine, ComponentAdmissionRequest, ComponentDescriptor,
-};
+use wamn_component_policy::{ComponentAdmission, ComponentAdmissionRequest, ComponentDescriptor};
 use wamn_package::ComponentDeclaration;
 
 /// Stable prefix for package/component projection refusals.
@@ -78,7 +76,7 @@ impl std::error::Error for ComponentProjectionError {}
 
 /// Admit component bytes and bind the component to the package's operation contract.
 pub(crate) fn admit(
-    engine: &dyn ComponentAdmissionEngine,
+    engine: &dyn ComponentAdmission,
     package_manifest: &wamn_component_policy::PackageManifest,
     component_bytes: &[u8],
     declaration: ComponentDeclaration,
@@ -87,7 +85,7 @@ pub(crate) fn admit(
 ) -> anyhow::Result<ComponentDescriptor> {
     wamn_component_policy::validate_app_member(component_bytes)
         .context("refuse application-owned entry authority")?;
-    let mut admitted = engine.validate(
+    let mut admitted = engine.admit(
         component_bytes,
         ComponentAdmissionRequest {
             declaration,

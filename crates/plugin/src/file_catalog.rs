@@ -2,20 +2,52 @@
 
 use sqlx::Row as _;
 use uuid::Uuid;
-use wamn_blobstore::file_route::{
-    Exposure, FileError, FileExposure, FileInsert, FileRecord, FileRefusal, failed, refused,
-    valid_media_type,
-};
 use wamn_identity_protocol::{AuthorityClass, PrincipalId};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::{AppName, ProjectId};
 
 use wamn_postgres::WamnPostgres;
 
+use crate::blobstore::file_route::{
+    Exposure, FileError, FileRefusal, failed, refused, valid_media_type,
+};
 use crate::operation_sql::administration_transaction;
 
-const FILE_COLUMNS: &str =
-    "id::text, connection_id::text, media_type, size, exposure, url, blob_key";
+const FILE_COLUMNS: &str = "id::text, connection_id, media_type, size, exposure, url, blob_key";
+
+/// Metadata returned by the short catalog read.
+#[derive(Debug, Clone)]
+pub(crate) struct FileRecord {
+    pub(crate) id: Uuid,
+    pub(crate) connection_id: Uuid,
+    pub(crate) media_type: String,
+    pub(crate) size: i64,
+    pub(crate) exposure: Exposure,
+    pub(crate) url: Option<String>,
+    pub(crate) blob_key: String,
+}
+
+/// Metadata for the row inserted after an upload is staged.
+#[derive(Debug)]
+pub(crate) struct FileInsert<'a> {
+    pub(crate) id: Uuid,
+    pub(crate) app: &'a AppName,
+    pub(crate) connection_id: Uuid,
+    pub(crate) name: &'a str,
+    pub(crate) media_type: &'a str,
+    pub(crate) size: i64,
+    pub(crate) sha256: &'a wamn_digest::Digest,
+    pub(crate) blob_key: &'a str,
+}
+
+/// Exposure and URL to write for one file.
+#[derive(Debug)]
+pub(crate) struct FileExposure<'a> {
+    pub(crate) app: &'a AppName,
+    pub(crate) id: Uuid,
+    pub(crate) exposure: Exposure,
+    pub(crate) url: Option<&'a str>,
+}
 
 /// Hold a file's session lock on the configured platform login until drop.
 pub(crate) async fn lock(
@@ -75,7 +107,7 @@ pub(crate) async fn insert(
 ) -> Result<(), FileError> {
     administration_transaction(postgres, project, principal, operation, async |client| {
         sqlx::query(
-            "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3::text::uuid,$4,$5,$6,$7,$8,'app')",
+            "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3,$4,$5,$6,$7,$8,'app')",
         )
         .bind(file.id.to_string())
         .bind(file.app.as_str())

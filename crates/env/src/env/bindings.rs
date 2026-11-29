@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::app_chart::{binding::Binding, resolved_connection::ResolvedConnection};
-use crate::env_sql_effects::PostgresSession;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{ConnectionDeclaration, ConnectionMode};
 
@@ -43,8 +44,8 @@ impl From<anyhow::Error> for BindingError {
 
 /// Read project authority without creating or changing a connection.
 pub(super) async fn analyse(
-    system: &PostgresSession,
-    project: &PostgresSession,
+    system: &LifecycleLock,
+    project: &LifecycleLock,
     document: &EnvDocument,
     packages: impl IntoIterator<Item = &PackageManifest>,
 ) -> Result<Vec<Binding>, BindingError> {
@@ -61,7 +62,7 @@ pub(super) async fn analyse(
                     .any(|package| definition.packages.contains(&package.package.id))
         })
         .collect();
-    let env_target = system.env_target(&document.triple()).await?;
+    let env_target = env_sql_effects::env_target(system, &document.triple()).await?;
     if matches!(&env_target, Some(None)) {
         return Err(refuse(
             "env_target_missing",
@@ -80,8 +81,7 @@ pub(super) async fn analyse(
                 .any(|integration| integration.as_str() == *name)
         })
     }) {
-        let connection = project
-            .connection_binding(name)
+        let connection = env_sql_effects::connection_binding(project, name)
             .await?
             .ok_or_else(|| refuse("connection_unavailable", name))?;
         let connection_target = connection.target.as_str();
@@ -97,15 +97,15 @@ pub(super) async fn analyse(
                 ),
             ));
         }
-        let row = system
-            .integration_binding(
-                &document.triple(),
-                &document.settings.target,
-                version.version,
-                &connection,
-            )
-            .await?
-            .ok_or_else(|| refuse("connection_unavailable", name))?;
+        let row = env_sql_effects::integration_binding(
+            system,
+            &document.triple(),
+            &document.settings.target,
+            version.version,
+            &connection,
+        )
+        .await?
+        .ok_or_else(|| refuse("connection_unavailable", name))?;
         if row.exclusive && row.placement == "cloud" {
             return Err(refuse(
                 "exclusive_connection_requires_local_target",
@@ -207,7 +207,12 @@ pub(super) async fn analyse(
                         p.components
                             .iter()
                             .filter(|(_, c)| c.connections.contains(&name))
-                            .map(|(component, _)| format!("{}-{component}", p.package.id))
+                            .map(|(component, _)| {
+                                crate::app_chart::plan::component_name(
+                                    &p.package.id,
+                                    &component.clone().into(),
+                                )
+                            })
                     })
                     .collect(),
                 runtime_type: if runtime == "host" {

@@ -5,7 +5,6 @@ use uuid::Uuid;
 use wamn_app::app_config::{
     AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
 };
-use wamn_blobstore::file_route::{FileError, FileRefusal};
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Response as HttpResponse};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::connection_facts::ConnectionCache as _;
@@ -16,7 +15,8 @@ use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, W
 use wamn_registry::Triple;
 
 use super::{AppBinding, ConnectionError, ConnectionHttp, InvocationScopes, Request};
-use crate::file_connections::RegistryFileConnections;
+use crate::blobstore::file_route::tests::open_file_binding;
+use crate::blobstore::file_route::{FileError, FileRefusal, FileRoutes};
 use crate::host_policy::CONNECTION_HOST_POLICY;
 
 #[derive(Debug)]
@@ -150,11 +150,13 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
         }],
     });
     let authorization = Arc::new(wamn_authentication::authorization::Authorization::new(
-        pools,
+        Arc::clone(&pools),
     ));
     let facts = Arc::clone(&authorization).facts(Arc::clone(&app))?;
     let scopes = Arc::new(InvocationScopes::default());
     let context = Arc::new(ReleaseContext::new(Arc::clone(&app), Arc::clone(&facts))?);
+    let storage = Arc::new(wamn_blobstore::client::ObjectStorage::default());
+    let files = FileRoutes::new(Arc::clone(&context), pools, Arc::clone(&storage));
     scopes.update::<Scope, _>("scope", |scope| {
         scope.context = Some(context);
         scope.invocation = Some(ConnectionInvocation::for_operation(&app, &operation).unwrap());
@@ -176,11 +178,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
         body: None,
         idempotency_key: None,
     };
-    let blobstore = crate::blobstore::WamnBlobstore::new(Arc::clone(&http.scopes), Arc::default());
-    let file_connections = RegistryFileConnections {
-        release: Arc::clone(&app),
-        facts: Arc::clone(&facts),
-    };
+    let blobstore = crate::blobstore::WamnBlobstore::new(Arc::clone(&http.scopes), storage);
     let file_binding = "files".parse()?;
     assert_eq!(http.send("scope", request()).await?.status, 204);
     assert!(
@@ -189,9 +187,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
             .is_ok()
     );
     let container = blobstore.container_for("scope", &file_binding).await?;
-    file_connections
-        .lookup(&app.app, Some(&file_binding), None)
-        .await?;
+    open_file_binding(&files, &app.app, &file_binding).await?;
 
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
@@ -221,9 +217,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
         Err(wamn_blobstore::store::StoreError::Refused { .. })
     ));
     assert!(matches!(
-        file_connections
-            .lookup(&app.app, Some(&file_binding), None)
-            .await,
+        open_file_binding(&files, &app.app, &file_binding).await,
         Err(FileError {
             refusal: Some(FileRefusal::BindingRefused),
             ..

@@ -48,7 +48,7 @@
 --   project's authorization state is written BY the platform, never by the
 --   project's own SQL. There is no wamn_app writer to lose today: the write path
 --   is platform-pending — 4.2 (wamn-0xd) resolves the identity from these rows and
---   the first-party identity authority (wamn-ctc8) mints them, both on a
+--   the first-party identity authority (wamn-ctc8) issues them, both on a
 --   platform identity, not on this grant. The application advances
 --   number_counter through platform.bump_counter, platform.assign_counter and
 --   platform.set_counter, the three routines it can EXECUTE in this schema.
@@ -82,7 +82,7 @@ GRANT USAGE ON SCHEMA platform TO wamn_app;
 -- `type` names the type of principal: a user, a service (a station or an
 -- integration), or a platform component. It has no default, so every insert
 -- names its type. A platform row carries its `wamn:<component>` name in
--- `display_name` and the id that `wamn-identity-protocol` derives from that name.
+-- `display_name` and the fixed id from its seed row.
 -- `user_platform_principal_check` pins each (display_name, id) pair and
 -- refuses a `wamn:` name on any other type. The schema seeds
 -- the platform rows and the workflow service before installing their triggers.
@@ -118,19 +118,20 @@ CREATE TABLE platform."user" (
                     ELSE display_name IS NULL OR display_name NOT LIKE 'wamn:%'
                END)
 );
+-- Rust reads each seed row's name and UUID from its first two fields.
 INSERT INTO platform."user"
     (id, issuer, sub, type, email, display_name, created_at, created_by, updated_at, updated_by)
 SELECT id::uuid, CASE WHEN type = 'service' THEN 'wamn' ELSE 'wamn:platform' END,
        CASE WHEN type = 'service' THEN display_name ELSE id END, type, email, display_name,
        transaction_timestamp(), '770df186-ac15-579e-b46b-c297cae2011b'::uuid,
        transaction_timestamp(), '770df186-ac15-579e-b46b-c297cae2011b'::uuid
-FROM (VALUES
-    ('770df186-ac15-579e-b46b-c297cae2011b', 'platform', 'provisioning@platform.invalid', 'wamn:provisioning'),
-    ('7695180f-4b9a-581f-84ef-d7e9cdbd2b77', 'platform', 'apply-package@platform.invalid', 'wamn:apply-package'),
-    ('d318d033-29ea-5cb0-ab56-24340413fbcc', 'platform', 'executor@platform.invalid', 'wamn:executor'),
-    ('34cbd151-990e-5800-93be-4fba8878b943', 'platform', 'audit-retention@platform.invalid', 'wamn:audit-retention'),
-    ('42b638ce-4892-52a4-95a9-316c4c0e820d', 'service', 'workflow@platform.invalid', 'workflow')
-) AS seed(id, type, email, display_name);
+FROM (VALUES -- Principal seed rows.
+    ('wamn:provisioning', '770df186-ac15-579e-b46b-c297cae2011b', 'platform', 'provisioning@platform.invalid'),
+    ('wamn:apply-package', '7695180f-4b9a-581f-84ef-d7e9cdbd2b77', 'platform', 'apply-package@platform.invalid'),
+    ('wamn:executor', 'd318d033-29ea-5cb0-ab56-24340413fbcc', 'platform', 'executor@platform.invalid'),
+    ('wamn:audit-retention', '34cbd151-990e-5800-93be-4fba8878b943', 'platform', 'audit-retention@platform.invalid'),
+    ('workflow', '42b638ce-4892-52a4-95a9-316c4c0e820d', 'service', 'workflow@platform.invalid')
+) AS seed(display_name, id, type, email);
 
 -- Install stamp keys now that the project principals exist.
 ALTER TABLE platform."user"

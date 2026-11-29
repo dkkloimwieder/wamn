@@ -1,5 +1,6 @@
 //! Verified PostgreSQL connections from explicit component configuration.
 
+mod acl_roles;
 pub mod advisory_lock;
 mod connection_guard;
 mod connection_options;
@@ -13,6 +14,7 @@ pub mod package_migrations;
 pub mod platform_identity;
 pub mod provisioning_transaction;
 
+pub use acl_roles::{ensure_acl_roles_sql, role_bootstrap_lock_sql};
 pub use platform_identity::{bind_platform_principal, bind_platform_principal_sql};
 
 pub use connection_guard::ConnectionGuard;
@@ -55,3 +57,7 @@ pub const ENV_LOCK_SQL: &str =
 /// Transaction-scoped exclusion for integration mutations. Params: org, environment.
 pub const ENV_TRANSACTION_LOCK_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtextextended('wamn-env/' || $1 || '/' || $2, 0))";
+
+/// Exclusion for package and project schema changes.
+pub const PACKAGE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
+     'wamn.package.data-access:' || current_database(), 0))";

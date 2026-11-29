@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionFacts};
 use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_connection_type::{BlobstoreDefinition, BlobstoreProvider, RuntimeType};
-use wamn_registry::integration_code::IntegrationCode;
 use wamn_storage::client::{self, StoreClient};
 
 use crate::files::{FileStorageError, FileStorageErrorType, StoredFiles};
@@ -39,34 +39,17 @@ impl ObjectStorage {
         &self,
         facts: &Arc<ConnectionFacts>,
         id: uuid::Uuid,
-        integration_type: &IntegrationCode,
         read_only: bool,
     ) -> anyhow::Result<Arc<BoundContainer>> {
         let answer = active_answer(facts, &id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("connection disabled"))?;
+            .context("connection disabled")?;
         anyhow::ensure!(
             facts.runtime_type(&id) == Some(RuntimeType::Host),
             "not a native store"
         );
-        let bound = BlobstoreDefinition::parse_for(
-            &answer.generation.parameters,
-            client::provider(integration_type)?,
-        )?;
-        let client = self.client(facts, id, &answer, &bound).await?;
-        Ok(Arc::new(
-            BoundContainer::new(
-                client.store.clone(),
-                bound.container,
-                bound.prefix,
-                ConnectionAuthority::Live {
-                    facts: Arc::clone(facts),
-                    id,
-                    generation: answer.fact.active_generation,
-                },
-            )
-            .with_read_only(read_only),
-        ))
+        let (container, _, _) = self.bind(facts, id, read_only, &answer).await?;
+        Ok(Arc::new(container))
     }
 
     /// Open file storage after the native host authorizes its package binding.
@@ -78,7 +61,6 @@ impl ObjectStorage {
         deadline: tokio::time::Instant,
     ) -> Result<StoredFiles, FileStorageError> {
         let open = async {
-            use anyhow::Context as _;
             let release = &context.release;
             let facts = &context.connections;
             anyhow::ensure!(
@@ -93,27 +75,7 @@ impl ObjectStorage {
             let answer = active_answer(facts, &id)
                 .await?
                 .context("file connection disabled")?;
-            let configuration = &answer.generation;
-            anyhow::ensure!(
-                matches!(configuration.integration_type.as_str(), "s3" | "gcs"),
-                "not a file connection"
-            );
-            let bound = BlobstoreDefinition::parse_for(
-                &configuration.parameters,
-                client::provider(&configuration.integration_type)?,
-            )?;
-            let client = self.client(facts, id, &answer, &bound).await?;
-            let container = BoundContainer::new(
-                client.store.clone(),
-                bound.container,
-                bound.prefix,
-                ConnectionAuthority::Live {
-                    facts: Arc::clone(facts),
-                    id,
-                    generation: answer.fact.active_generation,
-                },
-            )
-            .with_read_only(read_only);
+            let (container, client, bound) = self.bind(facts, id, read_only, &answer).await?;
             Ok::<_, anyhow::Error>(StoredFiles::new(
                 container,
                 client.signer.clone(),
@@ -137,6 +99,31 @@ impl ObjectStorage {
         })
     }
 
+    async fn bind(
+        &self,
+        facts: &Arc<ConnectionFacts>,
+        id: uuid::Uuid,
+        read_only: bool,
+        answer: &ConnectionAnswer,
+    ) -> anyhow::Result<(BoundContainer, Arc<StoreClient>, BlobstoreDefinition)> {
+        let generation = &answer.generation;
+        let bound =
+            BlobstoreDefinition::parse_for(&generation.parameters, &generation.integration_type)?;
+        let client = self.client(facts, id, answer, &bound).await?;
+        let container = BoundContainer::new(
+            client.store.clone(),
+            Arc::clone(&bound.container),
+            Arc::clone(&bound.prefix),
+            ConnectionAuthority::Live {
+                facts: Arc::clone(facts),
+                id,
+                generation: answer.fact.active_generation,
+            },
+        )
+        .with_read_only(read_only);
+        Ok((container, client, bound))
+    }
+
     async fn client(
         &self,
         facts: &ConnectionFacts,
@@ -144,15 +131,13 @@ impl ObjectStorage {
         answer: &ConnectionAnswer,
         bound: &BlobstoreDefinition,
     ) -> anyhow::Result<Arc<StoreClient>> {
-        use anyhow::Context as _;
-
         let key = (id, answer.fact.active_generation);
         if let Some(client) = self.stores.get(&key) {
             return Ok(client);
         }
-        let secret = if bound.provider == BlobstoreProvider::S3 {
-            Some(
-                facts
+        let client = match &bound.provider {
+            BlobstoreProvider::S3 { endpoint } => {
+                let secret = facts
                     .secret(
                         answer
                             .fact
@@ -160,24 +145,16 @@ impl ObjectStorage {
                             .context("storage credential unavailable")?,
                         None,
                     )
-                    .await?,
-            )
-        } else {
-            None
+                    .await?;
+                self.stores.try_get_with(key, || {
+                    client::s3(endpoint, &bound.container, secret.expose()).map(Arc::new)
+                })
+            }
+            BlobstoreProvider::Gcs => self
+                .stores
+                .try_get_with(key, || client::gcs(&bound.container).map(Arc::new)),
         };
-        self.stores
-            .try_get_with(key, || {
-                let client = match bound.provider {
-                    BlobstoreProvider::S3 => client::s3(
-                        bound.endpoint.as_deref().expect("validated s3 endpoint"),
-                        &bound.container,
-                        secret.as_deref().expect("s3 credential loaded").expose(),
-                    )?,
-                    BlobstoreProvider::Gcs => client::gcs(&bound.container)?,
-                };
-                Ok::<_, anyhow::Error>(Arc::new(client))
-            })
-            .map_err(|error| anyhow::anyhow!("storage client construction failed: {error}"))
+        client.map_err(|error| anyhow::anyhow!("storage client construction failed: {error}"))
     }
 }
 

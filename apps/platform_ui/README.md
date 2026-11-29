@@ -42,7 +42,7 @@ Each environment uses one status read. A failed read shows Unknown tiles with th
 
 The left pane follows the address through organization, project, and environment contexts, including direct links, history navigation, and reloads.
 SidebarContextSwitcher shows the current context, searches sibling choices, and returns to the parent.
-At the organization level, Projects expands to held projects from `control.mine`. Only org admins see Users.
+At the organization level, Projects expands to held projects from `control.mine`. Org admins and project admins see Users.
 Project context shows expandable Environments and Members. Environment context shows Workloads, Live releases, and Members.
 Environment membership screens filter members and view grants and revocations to the current environment.
 A viewer with one held project opens that project directly when entering Control. The parent action still returns to the organization.

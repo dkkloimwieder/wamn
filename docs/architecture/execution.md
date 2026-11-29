@@ -13,7 +13,7 @@ The host compares the route, operation, permissions, graph, and release facts be
 The engine owns HTTP authentication and the generated `wamn:operation` binding.
 The separate HTTP component reads released route data through `wasi:config` and calls typed application exports through that binding.
 The cloud implements the operation boundary over PostgreSQL. The edge implements it over its own SQLx SQLite store.
-`RouteAuthenticator` reads the credential of a protected route.
+`RouteAuthenticator` checks environment admission and reads the credential of a protected route.
 The cloud uses [`PlatformRouteAuthenticator`](../../crates/authentication/src/route_authentication.rs), and the edge refuses protected routes until its identity design is defined.
 Publish decides authorization, and the runtime trusts the loaded release.
 An application's components compose at build into one component, so a call inside an application reaches no host.
@@ -203,6 +203,7 @@ Every page repeats authorization. Pages reflect current data, so an email change
 The native HTTP contract is version 0.10.0. `env.status` returns the whole result.
 
 `control.mine` reads `wamn_system` through the `control` login of the org.
+An org member can read this summary. The console shows administrative pages only to org admins and project admins.
 
 The two landing routes are open to org members. App discovery uses current project access in each environment.
 Org administration routes need a current `org-admin` row of the caller in the token's org. They answer 403 `permission-denied` without it.
@@ -1111,7 +1112,7 @@ An `int64` and a `numeric` are strings in TypeScript, because that is what the w
 
 The [web runtime](../../web/runtime/) uses the API URL that the platform UI supplies.
 It builds each request and classifies each reply.
-The OpenAPI extension `x-wamn-contract` lists the operation's declared refusals.
+The OpenAPI extension `x-wamn-contract` states who can call the operation and lists its declared refusals.
 The browser sends the session cookie and can replace it between calls.
 Each read sends a separate GET with `cache: "no-store"` to bypass the browser's HTTP cache.
 The browser trusts the platform to enforce the fields inside a reply.

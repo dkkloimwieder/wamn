@@ -93,7 +93,6 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
         &[binding],
         &integration_repository,
         &app_repository,
-        |_| Ok(502),
     )?;
     assert_eq!(values["namespace"].as_str(), Some("acme--dev"));
     let mut images = workload_images(&values, &chart)?;

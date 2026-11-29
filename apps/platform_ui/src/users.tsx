@@ -1,19 +1,20 @@
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Button, FieldError, Input } from "@wfe/components/fields";
 import { Field, FieldValue, FormGrid, Icon, Label } from "@wfe/components";
 import { FormView, type CustomFieldProps, type FormDescription } from "@wfe/generator";
-import { createServerPage, Records } from "./records";
+import { createLoad, createServerPage, Records } from "./records";
 import { emailError } from "./email";
 import { createForm } from "@wfe/form";
 import {
   controlFields,
   envRoutes,
+  listAdministeredProjects,
   member,
   orgAdmin,
-  project,
   projectAdmin,
   user,
+  type AdministeredProjectCursor,
   type EnvListResultEnvs,
   type MemberListResultMembers,
   type ProjectListResultProjects,
@@ -24,7 +25,7 @@ import { MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { envSegment } from "./address";
 import { value } from "./outcome";
-import type { ScreenProps, ShellSection } from "./shell";
+import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 function Users(props: ScreenProps): JSX.Element {
   const page = createServerPage<UserListResultUsers>(async (input) => {
@@ -97,13 +98,10 @@ function InviteUser(props: ScreenProps): JSX.Element {
         const invited = value(
           await user.invite(props.transport, [
             {
-              request_id: crypto.randomUUID(),
-              value: {
-                ...snapshot,
-                memberships: [],
-                project_admins: [],
-                org_admin: false,
-              },
+              ...snapshot,
+              memberships: [],
+              project_admins: [],
+              org_admin: false,
             },
           ]),
         );
@@ -140,7 +138,7 @@ function InviteUser(props: ScreenProps): JSX.Element {
 
 interface ProjectAccess {
   readonly project: string;
-  readonly state: ProjectListResultProjects["state"];
+  readonly state?: ProjectListResultProjects["state"];
   readonly envs: readonly EnvListResultEnvs[];
   readonly member?: MemberListResultMembers;
 }
@@ -151,14 +149,10 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
   const [selectedUser, setSelectedUser] = createSignal<UserListResultUsers>();
   const [projects, setProjects] = createSignal<readonly ProjectAccess[]>([]);
   const [missing, setMissing] = createSignal(false);
-  const [trouble, setTrouble] = createSignal<string>();
+  const { active, trouble, setTrouble, run } = createLoad();
   const [pending, setPending] = createSignal(false);
-  let active = true;
   let refreshGeneration = 0;
-  onCleanup(() => {
-    active = false;
-  });
-  const readAccess = async (listed: readonly ProjectListResultProjects[]) => {
+  const readAccess = async (listed: readonly { name: string; state?: ProjectAccess["state"] }[]) => {
     return Promise.all(
       listed
         .filter((entry) => !props.params.project || entry.name === props.params.project)
@@ -176,8 +170,8 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
         }),
     );
   };
-  const projectPage = createServerPage<ProjectAccess>(async (input) => {
-    const result = value(await project.list(props.transport, [input]));
+  const projectPage = createServerPage<ProjectAccess, AdministeredProjectCursor>(async (input) => {
+    const result = await listAdministeredProjects(props.transport, input);
     return { ...result, rows: await readAccess(result.projects) };
   });
   const refresh = async () => {
@@ -186,7 +180,7 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
     const found = value(await user.list(props.transport, [{}])).users.find(
       (entry) => entry.principal_id === principalId(),
     );
-    if (!active || current !== refreshGeneration) return;
+    if (!active() || current !== refreshGeneration) return;
     setMissing(!found);
     if (!found) return;
     setSelectedUser(found);
@@ -196,24 +190,22 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
       await projectPage.refresh().catch(() => {});
       return;
     }
-    const listed = value(await project.list(props.transport, [{}])).projects;
+    const { projects: listed } = await listAdministeredProjects(props.transport);
+    if (!active() || current !== refreshGeneration) return;
     if (props.params.project && !listed.some((entry) => entry.name === props.params.project)) {
       setMissing(true);
       return;
     }
     const access = await readAccess(listed);
-    if (active && current === refreshGeneration) setProjects(access);
+    if (active() && current === refreshGeneration) setProjects(access);
   };
   createEffect(
     () => [props.transport, props.params.principal, props.params.project, props.table],
     () => {
-      let current = true;
       projectPage.reset();
-      void refresh().catch((error: unknown) => {
-        if (active && current) setTrouble(String(error));
-      });
+      const cancel = run(refresh);
       return () => {
-        current = false;
+        cancel();
         refreshGeneration++;
       };
     },
@@ -226,9 +218,9 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
       value(await invoke());
       await refresh();
     } catch (error) {
-      if (active) setTrouble(String(error));
+      if (active()) setTrouble(String(error));
     } finally {
-      if (active) setPending(false);
+      if (active()) setPending(false);
     }
   };
   const access = () => projects().find((entry) => entry.project === props.params.project);
@@ -255,7 +247,7 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
                         onClick={() =>
                           void write(() =>
                             (current().status === "active" ? user.deactivate : user.activate)(props.transport, [
-                              { request_id: crypto.randomUUID(), value: { principal_id: principalId() } },
+                              { principal_id: principalId() },
                             ]),
                           )
                         }
@@ -273,7 +265,7 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
                         onClick={() =>
                           void write(() =>
                             (current().org_admin ? orgAdmin.revoke : orgAdmin.grant)(props.transport, [
-                              { request_id: crypto.randomUUID(), value: { principal_id: principalId() } },
+                              { principal_id: principalId() },
                             ]),
                           )
                         }
@@ -382,12 +374,7 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
                             void write(() =>
                               (entry().member?.project_admin ? projectAdmin.revoke : projectAdmin.grant)(
                                 props.transport,
-                                [
-                                  {
-                                    request_id: crypto.randomUUID(),
-                                    value: { project: entry().project, principal_id: principalId() },
-                                  },
-                                ],
+                                [{ project: entry().project, principal_id: principalId() }],
                               ),
                             )
                           }
@@ -447,10 +434,7 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
                           onClick={() =>
                             void write(() =>
                               member.revoke(props.transport, [
-                                {
-                                  request_id: crypto.randomUUID(),
-                                  value: { project: cell.row.project, env: cell.row.name, principal_id: principalId() },
-                                },
+                                { project: cell.row.project, env: cell.row.name, principal_id: principalId() },
                               ]),
                             )
                           }
@@ -470,29 +454,35 @@ function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.
   );
 }
 
+export const userPages = {
+  list: { path: "users", label: "Users", operation: user.list.route.operation, component: Users, scroll: "content" },
+  invite: { path: "invite-user", label: "Invite user", operation: user.invite.route.operation, component: InviteUser },
+  detail: { path: "users/:principal", operation: user.list.route.operation, component: User },
+  projects: {
+    path: "users/:principal/projects",
+    label: "Project access",
+    operation: user.list.route.operation,
+    component: (props) => <User {...props} table="projects" />,
+    scroll: "content",
+  },
+  memberships: {
+    path: "users/:principal/memberships",
+    label: "Memberships",
+    operation: user.list.route.operation,
+    component: (props) => <User {...props} table="memberships" />,
+    scroll: "content",
+  },
+} satisfies Record<string, ShellRoute>;
+
 export const userSections: readonly ShellSection[] = [
   {
-    label: "Users",
-    screens: [
-      { path: "users", label: "Users", operation: user.list.route.operation, component: Users, scroll: "content" },
-    ],
+    label: userPages.list.label,
+    screens: [userPages.list],
     routes: [
-      { path: "invite-user", label: "Invite user", operation: user.invite.route.operation, component: InviteUser },
-      { path: "users/:principal", operation: user.list.route.operation, component: User },
-      {
-        path: "users/:principal/projects",
-        label: "Project access",
-        operation: user.list.route.operation,
-        component: (props) => <User {...props} table="projects" />,
-        scroll: "content",
-      },
-      {
-        path: "users/:principal/memberships",
-        label: "Memberships",
-        operation: user.list.route.operation,
-        component: (props) => <User {...props} table="memberships" />,
-        scroll: "content",
-      },
+      userPages.invite,
+      userPages.detail,
+      userPages.projects,
+      userPages.memberships,
       {
         path: "users/:principal/projects/:project",
         operation: user.list.route.operation,
@@ -502,7 +492,7 @@ export const userSections: readonly ShellSection[] = [
       {
         path: "users/:principal/memberships/grant",
         label: "Grant membership",
-        operation: user.list.route.operation,
+        operation: member.grant.route.operation,
         component: (props) => (
           <GrantMembership {...props} returnTo={`users/${encodeURIComponent(props.params.principal!)}/memberships`} />
         ),
@@ -510,7 +500,7 @@ export const userSections: readonly ShellSection[] = [
       {
         path: "users/:principal/projects/:project/grant",
         label: "Grant membership",
-        operation: user.list.route.operation,
+        operation: member.grant.route.operation,
         component: (props) => (
           <GrantMembership
             {...props}

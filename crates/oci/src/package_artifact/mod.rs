@@ -3,10 +3,10 @@
 //! A package artifact is the one owner of the component facts of its package,
 //! and the OCI registry is the one owner of package facts: no database holds a
 //! package row. `push-package` pushes an artifact only after every test
-//! passed, so its existence is the proof. This crate pulls an artifact by its
-//! full digest or by its tag `<package_id>-<version>`, tests the manifest and
-//! every layer against its digest. The first layer contains the published
-//! package document, including the admitted component facts.
+//! passed. This crate pulls an artifact by its full digest or by its tag
+//! `<package_id>-<version>`. The OCI client checks the manifest and each layer
+//! against their digests. The first layer contains the published package
+//! document, including the admitted component facts.
 //!
 //! `wamn-release` packs and pushes package artifacts with [`Repository`].
 //!
@@ -423,15 +423,6 @@ impl Repository {
         {
             Ok((bytes, digest)) => {
                 let digest: wamn_digest::Digest = digest.parse()?;
-                ensure!(
-                    bytes_sha256(&bytes) == digest
-                        && self
-                            .reference
-                            .digest()
-                            .is_none_or(|named| named == digest.to_string()),
-                    "the manifest of package artifact {} does not hash to {digest}",
-                    self.reference
-                );
                 Ok(Some((bytes.to_vec(), digest)))
             }
             Err(error) if artifact_is_absent(&error) => Ok(None),
@@ -523,12 +514,7 @@ impl Repository {
         let bytes = registry_pull::blob(&self.client, &self.reference, layer, deadline)
             .await
             .with_context(|| format!("pull a layer of package artifact {}", self.reference))?;
-        ensure!(
-            bytes_sha256(&bytes) == layer.digest.parse::<wamn_digest::Digest>()?,
-            "a layer of package artifact {} does not hash to {}",
-            self.reference,
-            layer.digest
-        );
+        layer.digest.parse::<wamn_digest::Digest>()?;
         Ok(PackedLayer {
             media_type: layer.media_type.clone(),
             annotations: layer

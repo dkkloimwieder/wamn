@@ -1,9 +1,9 @@
 //! Repair lost capture positions and record operator resynchronization.
 //! Recovery keeps the reader stopped. Control restarts it after closing the gap.
 
-use super::plan::pg_lsn;
 use crate::env::database::{MISSING_CAPTURE_REASON, PendingCaptureGap};
-use crate::env_sql_effects::{self, PostgresSession};
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 
 use chrono::{DateTime, Utc};
 
@@ -63,7 +63,7 @@ pub(super) async fn recover_capture_gap(
     instance: &wamn_registry::instance_suffix::InstanceSuffix,
     admin_database_url: &str,
     platform: &super::super::Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     phase: &crate::env::operation_phase::Phase<'_>,
 ) -> anyhow::Result<RecoveredCaptureGap> {
     validate_project_env_cdc(&args.org, &args.project, &args.env)
@@ -72,7 +72,7 @@ pub(super) async fn recover_capture_gap(
     let replication_name = cdc_object_name(&args.org, &args.project, &args.env, instance);
     let database = project_env_database_name(&args.org, &args.project, &args.env, instance);
 
-    let registered_at = system.capture_registration(&triple).await?;
+    let registered_at = env_sql_effects::capture_registration(system, &triple).await?;
     let stream = wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
     let (status, mut admin) =
         env_sql_effects::inspect_capture(admin_database_url, &database, &replication_name, &triple)
@@ -87,12 +87,15 @@ pub(super) async fn recover_capture_gap(
         },
     )
     .await?;
-    let last = platform
-        .broker
-        .last_capture_event(&platform.nats_url, &credentials, &stream, &triple)
-        .await?;
+    let last = wamn_broker::deployment::last_capture_event(
+        &platform.nats_url,
+        &credentials,
+        &stream,
+        &triple,
+    )
+    .await?;
     let start_lsn = if reason == MISSING_CAPTURE_REASON {
-        last.map(|(lsn, _)| pg_lsn(lsn))
+        last.map(|(lsn, _)| format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF))
     } else {
         status.confirmed
     };
@@ -105,16 +108,18 @@ pub(super) async fn recover_capture_gap(
         .await?;
 
     let end_lsn = env_sql_effects::repair_capture(&mut admin, &replication_name).await?;
-    let created_at = system
-        .record_capture_gap(&PendingCaptureGap {
+    let created_at = env_sql_effects::record_capture_gap(
+        system,
+        &PendingCaptureGap {
             triple: &triple,
             name: &replication_name,
             reason: &reason,
             start_lsn: start_lsn.as_deref(),
             start_at,
             end_lsn: &end_lsn,
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     Ok(RecoveredCaptureGap {
         triple,

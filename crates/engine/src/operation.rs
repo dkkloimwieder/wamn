@@ -38,6 +38,9 @@ mod bindings {
 
 pub use bindings::wamn::node::types as node_types;
 
+/// The host plugin identifier for application operations.
+pub const OPERATION_ID: &str = "wamn-operation";
+
 impl From<ResultSigningError> for node_types::NodeError {
     fn from(ResultSigningError { code, message }: ResultSigningError) -> Self {
         Self::Terminal(node_types::ErrorDetail { message, code })
@@ -205,7 +208,7 @@ impl ComponentTarget {
 #[async_trait::async_trait]
 impl HostPlugin for WamnOperation {
     fn id(&self) -> &'static str {
-        "wamn-operation"
+        OPERATION_ID
     }
 
     fn world(&self) -> WitWorld {

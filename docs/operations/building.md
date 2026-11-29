@@ -191,7 +191,7 @@ With `--stamp-only`, the command reads the published UI without a local bundle.
 
 `cargo xtask --help` lists repository tasks. The `justfile` calls those commands.
 Use `wamn build` for application packages.
-Run the ingress contract tests with `cargo test --manifest-path apps/Cargo.toml --locked --offline -p ingress --test adversarial`.
+Run the ingress contract tests with `cargo test --manifest-path apps/Cargo.toml --locked --offline -p ingress --lib`.
 `cargo xtask netsuite-live` runs the two [NetSuite operator workflows](../../apps/netsuite/README.md#owner-run-live-calls).
 [mise.toml](../../mise.toml) pins kind and other repository tools with download checksums.
 Run `mise install` to install them, then activate mise or use `mise exec -- <command>`.
@@ -339,7 +339,7 @@ A digest prefix is refused.
 A line that starts with `-` shows the value in the first artifact, and a line that starts with `+` shows the value in the second.
 Identical documents print nothing.
 Both commands inspect the registry directly. The project database records the digest of each installed package.
-They test each layer against its digest.
+The OCI client makes sure that each layer matches its digest.
 They accept these registry flags: `--artifact-base`, `--registry-auth-file`, `--insecure-registry` and `--oci-ca-path`.
 
 ```bash

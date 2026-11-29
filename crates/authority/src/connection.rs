@@ -11,6 +11,8 @@ pub enum ConnectionError {
     AttestationInvalid,
     CredentialUnavailable,
     Timeout,
+    ClientUnavailable,
+    ResponseLost,
     Transport(String),
     Unauthorized,
 }

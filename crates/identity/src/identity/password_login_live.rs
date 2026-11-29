@@ -1,5 +1,6 @@
 //! Renewal storage, revocation races and the targeted issuer on real PostgreSQL.
 
+use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
 use crate::identity::password_login as login;
 use crate::identity::{create_or_reuse_user, disable_principal};
 use crate::password_login::Renewal;
@@ -43,25 +44,35 @@ async fn create(client: &mut Client, user: &PrincipalId) -> Renewal {
     tx.commit().await.unwrap();
     issued
 }
-async fn rotate(client: &mut Client, secret: &str) -> Option<Renewal> {
-    let mut tx = common::transaction(
-        client,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+fn renewal_event() -> Event {
+    Event::new(
+        EventType::SessionRenew,
+        ClientAddress::Socket("192.0.2.12".parse().unwrap()),
     )
-    .await
-    .unwrap();
-    let result = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, secret)
-        .await
-        .unwrap();
+}
+
+async fn rotate_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &PrincipalId,
+    secret: &str,
+) -> Option<Renewal> {
+    let (_, login) =
+        login::authenticate_renewal(tx, user, ISSUER, AUDIENCE, secret, &mut renewal_event())
+            .await
+            .unwrap()?;
+    Some(login::rotate_login(tx, login).await.unwrap())
+}
+
+async fn rotate(client: &mut Client, user: &PrincipalId, secret: &str) -> Option<Renewal> {
+    let mut tx = client.begin().await.unwrap();
+    let result = rotate_in_transaction(&mut tx, user, secret).await;
     tx.commit().await.unwrap();
-    result.ok()
+    result
 }
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
-    use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
     use crate::identity::{issuer::Issuer, org, session_keys};
     use crate::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction};
     use std::io::Write as _;
@@ -103,11 +114,8 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
         started_at: session_exchange::unix_seconds().unwrap(),
         envelope: &envelope,
     };
-    let renewal_event = || {
-        let mut event = Event::new(
-            EventType::SessionRenew,
-            ClientAddress::Socket("192.0.2.12".parse().unwrap()),
-        );
+    let org_renewal_event = || {
+        let mut event = renewal_event();
         event.org = Some(org.clone());
         event
     };
@@ -129,45 +137,42 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
         hash.parse::<wamn_digest::Digest>().unwrap(),
         wamn_digest::bytes_sha256(first.secret().as_bytes())
     );
-    let mut tx = common::transaction(
-        &mut issuer,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
-    )
-    .await
-    .unwrap();
-    assert!(
-        login::rotate_login_decision(&mut tx, "https://other.invalid", AUDIENCE, first.secret())
+    for (issuer_url, audience) in [
+        ("https://other.invalid", AUDIENCE),
+        (ISSUER, "other-instance"),
+    ] {
+        let mut tx = issuer.begin().await.unwrap();
+        assert!(
+            login::authenticate_renewal(
+                &mut tx,
+                &user,
+                issuer_url,
+                audience,
+                first.secret(),
+                &mut renewal_event(),
+            )
             .await
             .unwrap()
-            .is_err()
-    );
-    assert!(
-        login::rotate_login_decision(&mut tx, ISSUER, "other-instance", first.secret())
-            .await
-            .unwrap()
-            .is_err()
-    );
-    tx.commit().await.unwrap();
-    let mut tx = common::transaction(
-        &mut issuer,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
-    )
-    .await
-    .unwrap();
-    let rolled_back = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, first.secret())
+            .is_none()
+        );
+        tx.commit().await.unwrap();
+    }
+    let mut tx = issuer.begin().await.unwrap();
+    let rolled_back = rotate_in_transaction(&mut tx, &user, first.secret())
         .await
-        .unwrap()
         .unwrap();
     tx.rollback().await.unwrap();
-    assert!(rotate(&mut issuer, rolled_back.secret()).await.is_none());
+    assert!(
+        rotate(&mut issuer, &user, rolled_back.secret())
+            .await
+            .is_none()
+    );
     let session = session_exchange::renewal(
         &mut Issuer(&mut issuer),
         exchange(),
         RenewalAction::Renew,
         first.secret(),
-        &mut renewal_event(),
+        &mut org_renewal_event(),
     )
     .await
     .unwrap()
@@ -209,7 +214,7 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
             .await
             .is_err()
     );
-    assert!(rotate(&mut issuer, second.secret()).await.is_none());
+    assert!(rotate(&mut issuer, &user, second.secret()).await.is_none());
     assert_eq!(
         sqlx::query("SELECT count(*) FROM identity.renewal_credential")
             .fetch_one(&mut owner)
@@ -243,7 +248,7 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
             .await
             .is_err()
     );
-    assert!(rotate(&mut issuer, active.secret()).await.is_none());
+    assert!(rotate(&mut issuer, &user, active.secret()).await.is_none());
     // The issuer can rotate and revoke, but cannot rewrite account binding or deadlines.
     let error =
         sqlx::raw_sql("UPDATE identity.password_login SET expires_at=expires_at+interval '1 hour'")
@@ -292,16 +297,18 @@ async fn inactivity_absolute_expiry_and_bounded_cleanup() {
     let user = user(&mut owner).await;
     let idle = create(&mut owner, &user).await;
     sqlx::query("UPDATE identity.password_login SET authenticated_at=authenticated_at-interval '1 hour',expires_at=expires_at-interval '1 hour',renewal_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1::text::uuid").bind(&idle.login.id).execute(&mut owner).await.map(|result| result.rows_affected()).unwrap();
-    assert!(rotate(&mut owner, idle.secret()).await.is_none());
+    assert!(rotate(&mut owner, &user, idle.secret()).await.is_none());
     let final_credential = create(&mut owner, &user).await;
     sqlx::query("UPDATE identity.password_login SET authenticated_at=authenticated_at-interval '7 hours 55 minutes',expires_at=expires_at-interval '7 hours 55 minutes',renewal_expires_at=expires_at-interval '7 hours 55 minutes' WHERE id=$1::text::uuid").bind(&final_credential.login.id).execute(&mut owner).await.map(|result| result.rows_affected()).unwrap();
-    let last = rotate(&mut owner, final_credential.secret()).await.unwrap();
+    let last = rotate(&mut owner, &user, final_credential.secret())
+        .await
+        .unwrap();
     assert!(sqlx::query("SELECT renewal_expires_at=expires_at FROM identity.password_login WHERE id=$1::text::uuid").bind(&last.login.id).fetch_one(&mut owner).await.unwrap().get::<bool, _>(0));
     for _ in 0..99 {
         create(&mut owner, &user).await;
     }
     sqlx::raw_sql("UPDATE identity.password_login SET authenticated_at=authenticated_at-interval '9 hours',expires_at=expires_at-interval '9 hours',renewal_expires_at=renewal_expires_at-interval '9 hours'").execute(&mut owner).await.map(drop).unwrap();
-    assert!(rotate(&mut owner, last.secret()).await.is_none());
+    assert!(rotate(&mut owner, &user, last.secret()).await.is_none());
     let mut issuer = connect(db.as_str(), "wamn_identity_issuer").await;
     let mut tx = common::transaction(
         &mut issuer,
@@ -360,20 +367,23 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
     let user = user(&mut first).await;
     let issued = create(&mut first, &user).await;
     let mut tx = first.begin().await.unwrap();
-    let replacement = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, issued.secret())
+    let replacement = rotate_in_transaction(&mut tx, &user, issued.secret())
         .await
-        .unwrap()
         .unwrap();
     let pid: i32 = sqlx::query("SELECT pg_backend_pid()")
         .fetch_one(&mut second)
         .await
         .unwrap()
         .get(0);
-    let racing = tokio::spawn(async move { rotate(&mut second, issued.secret()).await });
+    let racing = tokio::spawn(async move { rotate(&mut second, &user, issued.secret()).await });
     wait_blocked(&mut observer, pid).await;
     tx.commit().await.unwrap();
     assert!(racing.await.unwrap().is_none());
-    assert!(rotate(&mut first, replacement.secret()).await.is_none());
+    assert!(
+        rotate(&mut first, &user, replacement.secret())
+            .await
+            .is_none()
+    );
 
     let issued = create(&mut first, &user).await;
     let mut second = connect(db.as_str(), "wamn_system").await;
@@ -383,9 +393,8 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
         .unwrap()
         .get(0);
     let mut tx = first.begin().await.unwrap();
-    let replacement = login::rotate_login_decision(&mut tx, ISSUER, AUDIENCE, issued.secret())
+    let replacement = rotate_in_transaction(&mut tx, &user, issued.secret())
         .await
-        .unwrap()
         .unwrap();
     let racing = tokio::spawn(async move {
         let mut tx = second.begin().await.unwrap();
@@ -397,7 +406,11 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
     wait_blocked(&mut observer, pid).await;
     tx.commit().await.unwrap();
     racing.await.unwrap();
-    assert!(rotate(&mut first, replacement.secret()).await.is_none());
+    assert!(
+        rotate(&mut first, &user, replacement.secret())
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -428,17 +441,17 @@ async fn disable_waits_for_issuance_and_reenable_cannot_restore_a_family() {
     wait_blocked(&mut observer, pid).await;
     tx.commit().await.unwrap();
     racing.await.unwrap();
-    assert!(rotate(&mut first, issued.secret()).await.is_none());
+    assert!(rotate(&mut first, &user, issued.secret()).await.is_none());
     sqlx::query("UPDATE identity.principal SET active=true WHERE id=$1::text::uuid")
         .bind(user.to_string().as_str())
         .execute(&mut first)
         .await
         .map(|result| result.rows_affected())
         .unwrap();
-    assert!(rotate(&mut first, issued.secret()).await.is_none());
+    assert!(rotate(&mut first, &user, issued.secret()).await.is_none());
     let fresh = create(&mut first, &user).await;
     let mut tx = first.begin().await.unwrap();
     login::revoke_all(&mut tx, &user).await.unwrap();
     tx.commit().await.unwrap();
-    assert!(rotate(&mut first, fresh.secret()).await.is_none());
+    assert!(rotate(&mut first, &user, fresh.secret()).await.is_none());
 }

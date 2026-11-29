@@ -6,7 +6,7 @@ use anyhow::{Context as _, ensure};
 
 use wamn_component_policy::PackageManifest;
 use wamn_package::package_schema::{PackageDirectory, package_metadata};
-use wamn_postgres::bind_platform_principal;
+use wamn_postgres::{PACKAGE_LOCK_SQL, bind_platform_principal};
 use wamn_principal::PlatformComponent;
 
 mod entity_maps;
@@ -18,9 +18,6 @@ mod package_version;
 pub use error::{APPLY_PACKAGE_REFUSAL, ApplyPackageError, PACKAGE_ARTIFACT_REQUIRED_REFUSAL};
 pub use package_version::{LOCK_PACKAGE_SQL, load_applied_package, read_package_migrations};
 use wamn_release::package_source::PackageRoot;
-
-pub const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
-     'wamn.package.data-access:' || current_database(), 0))";
 
 /// Package bytes and migration policy prepared before database mutation.
 #[derive(Debug)]
@@ -83,6 +80,16 @@ async fn apply(
     package: PreparedPackage,
 ) -> anyhow::Result<()> {
     let plan = package_metadata::<wamn_component_policy::ComponentDescriptor>(&package.directory)?;
+    let schemas = plan
+        .models
+        .iter()
+        .map(|model| model.schema.as_str())
+        .chain(
+            plan.cdc_excluded_relations
+                .iter()
+                .map(|relation| relation.schema.as_str()),
+        )
+        .collect::<BTreeSet<_>>();
     let package_id = plan.coordinate.package_id();
     let package_version = plan.coordinate.package_version();
     let coordinate = format!("{package_id}@{package_version}");
@@ -109,7 +116,7 @@ async fn apply(
         "migration and catalog connections name different databases"
     );
     // The executing backend owns exclusion, including while a cancelled SQL statement finishes.
-    wamn_postgres::migrations::lock_session(&mut executor, LOCK_SQL, &[]).await?;
+    wamn_postgres::migrations::lock_session(&mut executor, PACKAGE_LOCK_SQL, &[]).await?;
     wamn_postgres::migrations::lock_session(
         &mut executor,
         LOCK_PACKAGE_SQL,
@@ -146,11 +153,11 @@ async fn apply(
     .await?;
     let table = crate::project_migration::history_table(project_env_key, package_id);
     wamn_postgres::migrations::prepare_history(&mut tx, &table, &login).await?;
-    ensure_model_schemas(&mut tx, &plan, &login).await?;
+    ensure_model_schemas(&mut tx, &schemas, &login).await?;
     tx.commit().await?;
     wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;
     let mut tx = migration::begin(client).await?;
-    entity_maps::reconcile_entity_maps(&mut tx, &plan, &package.manifest).await?;
+    entity_maps::reconcile_entity_maps(&mut tx, &schemas, &plan, &package.manifest).await?;
     package_version::record_package_schema(&mut tx, &plan.coordinate, artifact_digest).await?;
     if applied.is_none() {
         operation_grants::ensure_admin_role(&mut tx, project_env_key).await?;
@@ -202,21 +209,11 @@ pub(crate) async fn bind_apply_package_principal(
 
 async fn ensure_model_schemas(
     connection: &mut sqlx::PgConnection,
-    plan: &wamn_package::package_schema::PackageMetadata,
+    schemas: &BTreeSet<&str>,
     login: &wamn_role::LoginName,
 ) -> anyhow::Result<()> {
-    let schemas = plan
-        .models
-        .iter()
-        .map(|model| model.schema.as_str())
-        .chain(
-            plan.cdc_excluded_relations
-                .iter()
-                .map(|relation| relation.schema.as_str()),
-        )
-        .collect::<BTreeSet<_>>();
     for schema in schemas {
-        let schema = crate::schema::BareSchemaName::new(schema)?;
+        let schema = crate::schema::BareSchemaName::new(*schema)?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE SCHEMA IF NOT EXISTS {} AUTHORIZATION {}",
             schema.quoted(),

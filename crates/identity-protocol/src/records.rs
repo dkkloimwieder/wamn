@@ -111,6 +111,9 @@ impl PatRecord {
     }
 }
 
+/// Client ID for web sessions.
+pub const WEB_CLIENT_ID: &str = "wamn-web";
+
 /// RFC 9068 claims issued to the web client, without authorization or cookie state.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

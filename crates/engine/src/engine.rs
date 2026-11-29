@@ -7,13 +7,13 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use wash_runtime::engine::guest_memory::GuestMemoryMode;
-pub use wash_runtime::engine::host_memory::HostMemoryBudgets;
+use wash_runtime::engine::host_memory::HostMemoryBudgets;
 use wash_runtime::engine::{Engine, WasmProposal};
 use wash_runtime::host::egress_policy::EgressAddressPolicy;
 use wash_runtime::host::quota::PolicyMeters;
 use wash_runtime::sockets::policy::{EgressMode, SocketPolicy};
 
-/// Platform heap ceiling (S1 acceptance: 256 MiB, enforced).
+/// Default ceiling for each guest linear memory.
 ///
 /// This becomes `HostMemoryBudgets::default_heap_memory`, which wasmCloud
 /// installs as the pooling allocator's `max_memory_size`. It bounds each
@@ -70,7 +70,7 @@ pub fn core_instances_of_component(component_bytes: &[u8]) -> anyhow::Result<u32
 }
 
 /// WAMN's compiled default host-memory configuration.
-pub fn default_host_memory_budgets() -> HostMemoryBudgets {
+fn default_host_memory_budgets() -> HostMemoryBudgets {
     host_memory_budgets(MEMORY_CAP_BYTES, DEFAULT_CORE_INSTANCES)
         .expect("compiled host-memory defaults are nonzero and fit in u64")
 }
@@ -106,7 +106,7 @@ fn host_socket_policy(egress_mode: EgressMode) -> SocketPolicy {
 }
 
 /// Build the platform engine with an explicit host-level socket policy.
-pub fn build_engine_with_socket_policy(
+fn build_engine_with_socket_policy(
     proposals: &[WasmProposal],
     socket_policy: SocketPolicy,
 ) -> anyhow::Result<Engine> {
@@ -477,48 +477,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The `wasi:sockets` subset the socket guest imports, at the version the
-    /// engine links. The error-code enum and the address variants must match
-    /// the host's case lists exactly, or the component does not link.
-    const SOCKETS_SUBSET_WIT: &str = r"
-package wasi:sockets@0.2.12;
-
-interface network {
-  resource network;
-  enum error-code {
-    unknown, access-denied, not-supported, invalid-argument, out-of-memory, timeout,
-    concurrency-conflict, not-in-progress, would-block, invalid-state, new-socket-limit,
-    address-not-bindable, address-in-use, remote-unreachable, connection-refused,
-    connection-reset, connection-aborted, datagram-too-large, name-unresolvable,
-    temporary-resolver-failure, permanent-resolver-failure,
-  }
-  enum ip-address-family { ipv4, ipv6 }
-  type ipv4-address = tuple<u8, u8, u8, u8>;
-  type ipv6-address = tuple<u16, u16, u16, u16, u16, u16, u16, u16>;
-  record ipv4-socket-address { port: u16, address: ipv4-address }
-  record ipv6-socket-address { port: u16, flow-info: u32, address: ipv6-address, scope-id: u32 }
-  variant ip-socket-address { ipv4(ipv4-socket-address), ipv6(ipv6-socket-address) }
-}
-
-interface instance-network {
-  use network.{network};
-  instance-network: func() -> network;
-}
-
-interface tcp {
-  use network.{network, error-code, ip-socket-address};
-  resource tcp-socket {
-    start-connect: func(network: borrow<network>, remote-address: ip-socket-address) -> result<_, error-code>;
-  }
-}
-
-interface tcp-create-socket {
-  use network.{error-code, ip-address-family};
-  use tcp.{tcp-socket};
-  create-tcp-socket: func(address-family: ip-address-family) -> result<tcp-socket, error-code>;
-}
-";
-
     const SOCKET_GUEST_WORLD: &str = "package test:socket-guest; world guest { \
         import wasi:sockets/instance-network@0.2.12; \
         import wasi:sockets/tcp-create-socket@0.2.12; \
@@ -560,8 +518,17 @@ interface tcp-create-socket {
     pub(crate) fn socket_guest_bytes() -> Vec<u8> {
         let mut resolve = Resolve::new();
         resolve
-            .push_str("wasi-sockets.wit", SOCKETS_SUBSET_WIT)
-            .expect("the wasi:sockets subset parses");
+            .push_str(
+                "io.wit",
+                include_str!("../../../apps/guests/modbus/wit/deps/io.wit"),
+            )
+            .expect("the Modbus guest I/O WIT parses");
+        resolve
+            .push_str(
+                "sockets.wit",
+                include_str!("../../../apps/guests/modbus/wit/deps/sockets.wit"),
+            )
+            .expect("the Modbus guest socket WIT parses");
         let package = resolve
             .push_str("guest.wit", SOCKET_GUEST_WORLD)
             .expect("the socket guest world parses");

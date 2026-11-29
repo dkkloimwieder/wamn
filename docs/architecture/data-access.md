@@ -402,7 +402,9 @@ The host returns that UUID as `begun::new(string)` only for a new operation.
 The application reads the id and never supplies it.
 The host binds the identity before it inserts the write-log claim in a new transaction for that operation.
 The host stores the hash bytes unchanged and returns stored result text unchanged as `begun::finished` on replay.
-The entry returns that text and runs no work. `finished` leaves no operation open, so another begin is allowed immediately.
+Ingress adds the current `request_id` and signs answers that contain a `value`.
+Ingress returns the answer without invoking the operation again.
+The host leaves no operation open, so ingress can start another operation immediately.
 
 The host projects each base route's operation id and idempotency key path through `wamn:ingress/routing@0.1.0`.
 The server hashes the parsed request element with sorted object keys.
@@ -913,7 +915,7 @@ Administrative SQL and test fixtures also bind `(wamn_authority.current_identity
 `platform."user".type` is `user`, `service`, or `platform`, and it has no default.
 Users have `user` rows, stations and integrations have `service` rows, and platform components have `platform` rows.
 The type does not change how a principal authenticates.
-A `platform` row carries its `wamn:<component>` name in `display_name` and its derived id.
+A `platform` row carries its `wamn:<component>` name in `display_name` and its ID from the project SQL seed row.
 Its email is `<component>@<platform-domain>`.
 The `user_platform_principal_check` constraint pins each name and id pair, and it refuses a `wamn:` name on another type.
 `wamn_app` has only `SELECT` on `platform."user"`.
@@ -1073,7 +1075,7 @@ These system database paths pin a backend across statements or transactions.
 
 | File and symbol | Session state |
 | --- | --- |
-| `crates/env/src/registry/lifecycle_lock.rs` — `LifecycleLock::acquire_env`, `start` | Session advisory lock and `idle_session_timeout` across worker lifecycle operations. The worker opens this connection in `crates/env/src/env_sql_effects.rs::lock_env`. |
+| `crates/env/src/registry/lifecycle_lock.rs` | The worker calls `LifecycleLock::open`. The session uses an advisory lock and `idle_session_timeout` during lifecycle operations. |
 | `crates/platform-install/src/platform_database.rs` — `lock_org_login` | The org SQL Job holds a session advisory lock across role changes and Secret writes in `provision_org::provision`. |
 | `crates/identity/src/identity/session_keys.rs` — `rotate_session_keys` | Direct maintenance session serializes scheduled signing-key rotation with a session advisory lock. |
 | `crates/identity/src/identity/nats_store.rs` — `ensure_env` | E5.7 uses the pinned workload connection for the per-env account advisory lock, including publication after commit. |
@@ -1125,7 +1127,8 @@ Initialization creates the `NOLOGIN` owner roles before installing these helpers
 `SYSTEM_SCHEMA_SQL` does not carry `record-history-app-grants.sql`.
 
 `identity.principal.type` is `user` or `platform`.
-A `platform` row carries its `wamn:<component>` name in `subject` and in `display_name`, and its derived id.
+A `platform` row carries its `wamn:<component>` name in `subject` and `display_name`.
+The system SQL seed row defines its ID.
 The `principal_platform_principal_check` constraint pins that subject, display name, and id.
 It also refuses a `wamn:` display name on another type, and the subject pattern of another type refuses a colon.
 The schema seeds `wamn:provisioning`, `wamn:identity-service`, and `wamn:apply-package` under the provisioning principal.

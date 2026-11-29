@@ -3,6 +3,31 @@
 use crate::PrincipalId;
 use serde::{Deserialize, Serialize};
 
+pub const PASSWORD_ENROLL_PATH: &str = "/password/enroll";
+pub const PASSWORD_SESSION_PATH: &str = "/password/session";
+pub const PASSWORD_RECOVER_PATH: &str = "/password/recover";
+pub const PASSWORD_RESET_PATH: &str = "/password/reset";
+pub const PASSWORD_RENEW_PATH: &str = "/password/renew";
+pub const PASSWORD_LOGOUT_PATH: &str = "/password/logout";
+pub const PASSWORD_LOGOUT_ALL_PATH: &str = "/password/logout-all";
+
+/// The session credentials and deadlines that identity returns on login or renewal.
+#[derive(Deserialize, Serialize)]
+pub struct SessionResponse<S = String> {
+    pub sub: PrincipalId,
+    pub access_token: S,
+    pub token_type: S,
+    pub expires_at: i64,
+    pub renewal_token: S,
+    pub login_expires_at: i64,
+}
+
+impl<S> std::fmt::Debug for SessionResponse<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionResponse").finish_non_exhaustive()
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatResponse<S = String> {

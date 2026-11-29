@@ -79,7 +79,6 @@ async fn execute(
     platform_origin: &str,
     platform: &Platform,
     (operation, request, phase): (Operation, Request, Option<&Phase<'_>>),
-    authority_port: super::write::AuthorityPort,
     release: &mut Option<WorkloadRelease>,
 ) -> anyhow::Result<Value> {
     let triple = Triple::new(org.clone(), request.env, request.project);
@@ -152,7 +151,6 @@ async fn execute(
                             integration_base: &integration_base,
                             component_base: &component_base,
                             chart: &chart,
-                            authority_port,
                         }
                     }
                     Operation::Apply => operation::App::Apply(
@@ -214,7 +212,6 @@ pub async fn execute_task(
     org_origin: &str,
     platform_origin: &str,
     request: Task,
-    authority: super::write::AuthorityPort,
     release: &mut Option<WorkloadRelease>,
 ) -> anyhow::Result<Value> {
     let env = match &request {
@@ -260,7 +257,6 @@ pub async fn execute_task(
                 platform_origin,
                 &platform,
                 (operation, request, phase.as_ref()),
-                authority,
                 release,
             );
             match (&phase, &jobs) {

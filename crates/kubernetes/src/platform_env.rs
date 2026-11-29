@@ -1,17 +1,8 @@
-//! Render and observe named Helm and CloudNativePG resources.
+//! Wait for CloudNativePG to apply a Database.
 
-use anyhow::Context as _;
-use serde_json::Value;
 use std::time::Duration;
 
 use crate::Target;
-
-pub fn resource(objects: Vec<Value>, type_: &str) -> anyhow::Result<Value> {
-    objects
-        .into_iter()
-        .find(|object| object["kind"] == type_)
-        .context("chart did not render the requested resource")
-}
 
 /// Wait for CloudNativePG to apply the current generation of a named database.
 ///

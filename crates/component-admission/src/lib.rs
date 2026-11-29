@@ -7,14 +7,16 @@ use wamn_package::canonical_name::CanonicalName;
 
 use wamn_component_policy::{
     AdmittedComponentEffect, ComponentAdmission, ComponentAdmissionRequest, ComponentDescriptor,
-    ComponentEffectProvenance, normalize_component_fact,
+    normalize_component_fact,
 };
 use wamn_engine::build_engine;
 use wamn_engine::operation::node_types;
 use wash_runtime::engine::Engine;
-use wash_runtime::wasmtime::component::Component;
-use wash_runtime::wasmtime::component::types::ComponentItem;
+use wash_runtime::wasmtime;
+use wash_runtime::wasmtime::component::types::{self, ComponentFunc, ComponentItem};
+use wash_runtime::wasmtime::component::{Component, Type};
 
+const NODE_HANDLER: &str = "wamn:node/handler@0.2.0";
 const HANDLER_SIGNATURE: &str =
     "wamn:node/handler@0.2.0::run(node-context, string) -> result<emission, node-error>";
 
@@ -47,17 +49,16 @@ pub enum ComponentAdmissionErrorType {
 /// Contextual refusal from the byte-to-catalog-fact boundary.
 #[derive(Debug)]
 pub struct ComponentAdmissionError {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The type is part of the debug output.")
+    )]
     type_: ComponentAdmissionErrorType,
     component: Box<str>,
     source: anyhow::Error,
 }
 
 impl ComponentAdmissionError {
-    /// Stable refusal class for callers that must not match display text.
-    pub fn error_type(&self) -> ComponentAdmissionErrorType {
-        self.type_
-    }
-
     fn new(
         type_: ComponentAdmissionErrorType,
         component: &str,
@@ -109,97 +110,6 @@ pub fn validate_component_admission(
     })?;
     let raw = component.engine();
     let component_type = component.component_type();
-    let validate_handler_signature = |export: &str, item: ComponentItem| -> anyhow::Result<()> {
-        let ComponentItem::ComponentInstance(instance) = item else {
-            anyhow::bail!("item is not an interface instance");
-        };
-        let Some(run) = instance.get_export(raw, "run") else {
-            anyhow::bail!("interface does not export run");
-        };
-        let ComponentItem::ComponentFunc(run) = run.ty else {
-            anyhow::bail!("interface member run is not a component function");
-        };
-        let params: Vec<_> = run.params().collect();
-        if params
-            .get(1)
-            .is_some_and(|(_, ty)| !matches!(ty, wash_runtime::wasmtime::component::Type::String))
-        {
-            anyhow::ensure!(run.async_(), "typed operations must be async");
-            anyhow::ensure!(
-                params.len() == 2,
-                "typed operation must accept node-context and one input"
-            );
-            anyhow::ensure!(
-                matches!(
-                    params[1].1,
-                    wash_runtime::wasmtime::component::Type::List(_)
-                        | wash_runtime::wasmtime::component::Type::Record(_)
-                ),
-                "typed operation input must be an owned list or record"
-            );
-            anyhow::ensure!(
-                owned_operation_value(&params[1].1),
-                "typed operations cannot transfer store-owned resources"
-            );
-            let results: Vec<_> = run.results().collect();
-            let [wash_runtime::wasmtime::component::Type::Result(result)] = results.as_slice()
-            else {
-                anyhow::bail!("typed operation must return one result");
-            };
-            // Derive context and refusal types from the same WIT as the host bindings.
-            let reference = Component::new(
-                engine.inner(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/node-contract.wasm")),
-            )?;
-            let ComponentItem::ComponentInstance(handler) = reference
-                .component_type()
-                .get_export(raw, "wamn:node/handler@0.2.0")
-                .context("node reference has no handler")?
-                .ty
-            else {
-                anyhow::bail!("node reference handler is not an interface")
-            };
-            let ComponentItem::ComponentFunc(handler) = handler
-                .get_export(raw, "run")
-                .context("node reference has no run")?
-                .ty
-            else {
-                anyhow::bail!("node reference run is not a function")
-            };
-            anyhow::ensure!(
-                params[0].1 == handler.params().next().expect("node context").1,
-                "typed operation must accept node-context"
-            );
-            let Some(wash_runtime::wasmtime::component::Type::Result(reference_result)) =
-                handler.results().next()
-            else {
-                anyhow::bail!("node reference must return result")
-            };
-            anyhow::ensure!(
-                result.err() == reference_result.err(),
-                "typed operation must retain node-error"
-            );
-            anyhow::ensure!(
-                matches!(
-                    result.ok(),
-                    Some(
-                        wash_runtime::wasmtime::component::Type::List(_)
-                            | wash_runtime::wasmtime::component::Type::Record(_)
-                    )
-                ) && result.ok().as_ref().is_some_and(owned_operation_value),
-                "typed operation must return an owned list or record"
-            );
-            return Ok(());
-        }
-        if run.async_() && export == "wamn:node/handler@0.2.0" {
-            anyhow::bail!("run uses the async ABI without a typed contract");
-        }
-        run.typecheck::<
-            (&node_types::NodeContext, &str),
-            (Result<node_types::Emission, node_types::NodeError>,),
-        >(&component_type.instance_type())
-        .map_err(anyhow::Error::from)
-    };
     let embedded = embedded_components(component_bytes).map_err(|source| {
         ComponentAdmissionError::new(
             ComponentAdmissionErrorType::InvalidComponentBytes,
@@ -207,7 +117,124 @@ pub fn validate_component_admission(
             source,
         )
     })?;
-    let declared_exports: BTreeSet<_> = request.declaration.operations.keys().cloned().collect();
+    let declared = check_exports(&component_type, raw, &request.declaration, &embedded)?;
+    let imports = check_imports(&component_type, raw, &request, &embedded, &declared)?;
+
+    let component_digest = wamn_digest::bytes_sha256(component_bytes);
+    let effects = derive_effects(&imports);
+    normalize_component_fact(request.declaration, component_digest, imports, effects).map_err(
+        |source| {
+            ComponentAdmissionError::new(
+                ComponentAdmissionErrorType::InvalidComponentFacts,
+                component_name.as_str(),
+                source,
+            )
+        },
+    )
+}
+
+fn check_run_signature(
+    raw: &wasmtime::Engine,
+    component_type: &types::Component,
+    reference_run: &mut Option<ComponentFunc>,
+    export: &str,
+    item: &ComponentItem,
+) -> anyhow::Result<()> {
+    let ComponentItem::ComponentInstance(instance) = item else {
+        anyhow::bail!("item is not an interface instance");
+    };
+    let Some(run) = instance.get_export(raw, "run") else {
+        anyhow::bail!("interface does not export run");
+    };
+    let ComponentItem::ComponentFunc(run) = run.ty else {
+        anyhow::bail!("interface member run is not a component function");
+    };
+    let params: Vec<_> = run.params().collect();
+    if params
+        .get(1)
+        .is_some_and(|(_, ty)| !matches!(ty, Type::String))
+    {
+        anyhow::ensure!(run.async_(), "typed operations must be async");
+        anyhow::ensure!(
+            params.len() == 2,
+            "typed operation must accept node-context and one input"
+        );
+        anyhow::ensure!(
+            matches!(params[1].1, Type::List(_) | Type::Record(_)),
+            "typed operation input must be an owned list or record"
+        );
+        anyhow::ensure!(
+            owned_operation_value(&params[1].1),
+            "typed operations cannot transfer store-owned resources"
+        );
+        let results: Vec<_> = run.results().collect();
+        let [Type::Result(result)] = results.as_slice() else {
+            anyhow::bail!("typed operation must return one result");
+        };
+        let handler = match reference_run {
+            Some(run) => run,
+            None => reference_run.insert(node_reference_run(raw)?),
+        };
+        anyhow::ensure!(
+            params[0].1 == handler.params().next().expect("node context").1,
+            "typed operation must accept node-context"
+        );
+        let Some(Type::Result(reference_result)) = handler.results().next() else {
+            anyhow::bail!("node reference must return result")
+        };
+        anyhow::ensure!(
+            result.err() == reference_result.err(),
+            "typed operation must retain node-error"
+        );
+        anyhow::ensure!(
+            matches!(result.ok(), Some(Type::List(_) | Type::Record(_)))
+                && result.ok().as_ref().is_some_and(owned_operation_value),
+            "typed operation must return an owned list or record"
+        );
+        return Ok(());
+    }
+    if run.async_() && export == NODE_HANDLER {
+        anyhow::bail!("run uses the async ABI without a typed contract");
+    }
+    run.typecheck::<
+        (&node_types::NodeContext, &str),
+        (Result<node_types::Emission, node_types::NodeError>,),
+    >(&component_type.instance_type())
+    .map_err(anyhow::Error::from)
+}
+
+fn node_reference_run(raw: &wasmtime::Engine) -> anyhow::Result<ComponentFunc> {
+    // Derive context and refusal types from the same WIT as the host bindings.
+    let reference = Component::new(
+        raw,
+        include_bytes!(concat!(env!("OUT_DIR"), "/node-contract.wasm")),
+    )?;
+    let ComponentItem::ComponentInstance(handler) = reference
+        .component_type()
+        .get_export(raw, NODE_HANDLER)
+        .context("node reference has no handler")?
+        .ty
+    else {
+        anyhow::bail!("node reference handler is not an interface")
+    };
+    let ComponentItem::ComponentFunc(handler) = handler
+        .get_export(raw, "run")
+        .context("node reference has no run")?
+        .ty
+    else {
+        anyhow::bail!("node reference run is not a function")
+    };
+    Ok(handler)
+}
+
+fn check_exports(
+    component_type: &types::Component,
+    raw: &wasmtime::Engine,
+    declaration: &wamn_package::ComponentDeclaration,
+    embedded: &EmbeddedComponents,
+) -> Result<BTreeSet<CanonicalName>, ComponentAdmissionError> {
+    let component_name = declaration.component.as_str();
+    let declared_exports: BTreeSet<_> = declaration.operations.keys().cloned().collect();
     let byte_exports: BTreeSet<_> = component_type
         .exports(raw)
         .map(|(name, _)| name.parse::<CanonicalName>())
@@ -215,7 +242,7 @@ pub fn validate_component_admission(
         .map_err(|source| {
             ComponentAdmissionError::new(
                 ComponentAdmissionErrorType::InvalidComponentFacts,
-                component_name.as_str(),
+                component_name,
                 source,
             )
         })?;
@@ -234,26 +261,39 @@ pub fn validate_component_admission(
     if !missing.is_empty() || !extra.is_empty() {
         return Err(ComponentAdmissionError::new(
             ComponentAdmissionErrorType::OperationExportMismatch,
-            component_name.as_str(),
+            component_name,
             anyhow::anyhow!(
                 "declared handler exports differ from component bytes: missing={missing:?}, extra={extra:?}"
             ),
         ));
     }
+    // Only typed exports need the reference. Reuse it for all of them.
+    let mut reference_run = None;
     for export in &declared_exports {
         let item = component_type
             .get_export(raw, export.as_str())
             .expect("the byte exports contain every declared operation");
-        if let Err(error) = validate_handler_signature(export.as_str(), item.ty) {
-            return Err(operation_signature_mismatch(
-                component_name.as_str(),
-                export.as_str(),
-                error,
-            ));
-        }
+        check_run_signature(
+            raw,
+            component_type,
+            &mut reference_run,
+            export.as_str(),
+            &item.ty,
+        )
+        .map_err(|error| operation_signature_mismatch(component_name, export.as_str(), error))?;
     }
-    // Policy and facts key each import by its interface instance type, so two
-    // named instances of one interface share one platform import entry.
+    Ok(declared_exports)
+}
+
+fn check_imports(
+    component_type: &types::Component,
+    raw: &wasmtime::Engine,
+    request: &ComponentAdmissionRequest,
+    embedded: &EmbeddedComponents,
+    declared_exports: &BTreeSet<CanonicalName>,
+) -> Result<Vec<String>, ComponentAdmissionError> {
+    let component_name = request.declaration.component.as_str();
+    // Two named instances of one interface share one platform import entry.
     let imports = component_type
         .imports(raw)
         .map(|(name, item)| wamn_component_policy::instance_type(name, item.implements).to_owned())
@@ -278,7 +318,7 @@ pub fn validate_component_admission(
     if !unpinned_bases.is_empty() {
         return Err(ComponentAdmissionError::new(
             ComponentAdmissionErrorType::OperationDependencyMismatch,
-            component_name.as_str(),
+            component_name,
             anyhow::anyhow!(
                 "composed bases are not pinned in the package manifest's base_dependencies: {unpinned_bases:?}"
             ),
@@ -294,45 +334,29 @@ pub fn validate_component_admission(
     if !byte_dependency_imports.is_empty() {
         return Err(ComponentAdmissionError::new(
             ComponentAdmissionErrorType::OperationDependencyMismatch,
-            component_name.as_str(),
+            component_name,
             anyhow::anyhow!(
                 "declared operation dependencies differ from component imports: missing=[], extra={byte_dependency_imports:?}"
             ),
         ));
     }
-    let policy_imports = wamn_component_policy::ComponentImports::new(imports.iter().cloned());
     wamn_component_policy::analyze_project(
-        &policy_imports,
+        &imports,
         &request.admitted_platform_packages,
-        component_name.as_str(),
+        component_name,
     )
     .map_err(|source| {
         ComponentAdmissionError::new(
             ComponentAdmissionErrorType::ImportPolicyRefused,
-            component_name.as_str(),
+            component_name,
             source,
         )
     })?;
-
-    let component_digest = wamn_digest::bytes_sha256(component_bytes);
-    normalize_component_fact(
-        request.declaration,
-        component_digest,
-        imports,
-        derive_effects(&policy_imports),
-    )
-    .map_err(|source| {
-        ComponentAdmissionError::new(
-            ComponentAdmissionErrorType::InvalidComponentFacts,
-            component_name.as_str(),
-            source,
-        )
-    })
+    Ok(imports)
 }
 
 // Nested calls use separate stores. Only owned values can cross that boundary.
-fn owned_operation_value(ty: &wash_runtime::wasmtime::component::Type) -> bool {
-    use wash_runtime::wasmtime::component::Type;
+fn owned_operation_value(ty: &Type) -> bool {
     match ty {
         Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) | Type::ErrorContext => {
             false
@@ -392,30 +416,11 @@ fn operation_signature_mismatch(
     )
 }
 
-/// Group the audited imports into the authority packages that leave the host,
-/// union the posture of the declared operation dependencies.
-///
-/// Called with the policy import list after exact operation dependencies have
-/// been removed, so every remaining package is authority-free or an admitted
-/// platform import. `effectful_dependencies` carries the other half of the
-/// union: a wrapper with an empty import list reaches an effect
-/// through the operations it calls, and an empty projection declares it pure.
-///
-/// A dependency contributes its PACKAGE and no interface, so its fact carries
-/// the INHERITED provenance and the audited-imports test stays with the
-/// IMPORTED one. The interface this component imports is the dependency
-/// operation itself, and `wamn_component_policy` excludes an operation-dependency
-/// import from the effect interfaces by rule. The package never collides with
-/// a platform package: an operation dependency is by construction an
-/// unregistered package.
-fn derive_effects(
-    imports: &wamn_component_policy::ComponentImports,
-) -> Vec<AdmittedComponentEffect> {
+/// Group audited effect interfaces by their package.
+fn derive_effects(imports: &[String]) -> Vec<AdmittedComponentEffect> {
     let mut grouped: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    for name in imports.iter() {
-        // Posture comes from the registry row matched on package AND version.
-        // Grouping stays package-grain because the persisted projection is
-        // package-grain; only the classification moved.
+    for name in imports {
+        // The registry matches both the package and the version.
         if wamn_component_policy::import_posture(name)
             == Some(wamn_component_policy::Posture::Effect)
         {
@@ -431,7 +436,6 @@ fn derive_effects(
             package: package
                 .parse()
                 .expect("an admitted WIT package has a canonical name"),
-            provenance: ComponentEffectProvenance::Imported,
             interfaces: interfaces.into_iter().collect(),
         })
         .collect()
@@ -498,22 +502,6 @@ fn top_level_exports(component_bytes: &[u8]) -> anyhow::Result<Vec<String>> {
         }
     }
     Ok(exports)
-}
-
-/// Validates publication inputs with the native component engine.
-#[derive(Debug)]
-pub struct ReleaseComponentAdmission;
-
-impl wamn_component_policy::ComponentAdmissionEngine for ReleaseComponentAdmission {
-    fn validate(
-        &self,
-        bytes: &[u8],
-        request: ComponentAdmissionRequest,
-    ) -> anyhow::Result<ComponentDescriptor> {
-        let engine = build_engine(&[]).context("build component admission engine")?;
-        validate_component_admission(&engine, bytes, request)
-            .context("validate exact component bytes")
-    }
 }
 
 #[cfg(test)]
@@ -727,14 +715,14 @@ mod tests {
         let error = validate_component_admission(&engine, &bytes, request())
             .expect_err("modbus needs a grant");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
         let bytes = component_bytes("import wamn:integration/bound@0.1.0;");
         let error = validate_component_admission(&engine, &bytes, granted)
             .expect_err("private binding never reaches applications");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
     }
@@ -779,7 +767,7 @@ mod tests {
         let error = validate_component_admission(&engine, &missing, request())
             .expect_err("missing declared handler export refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationExportMismatch
         );
 
@@ -795,7 +783,7 @@ mod tests {
         let error = validate_component_admission(&engine, &extra, request())
             .expect_err("undeclared handler export refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationExportMismatch
         );
     }
@@ -813,7 +801,7 @@ mod tests {
         let error = validate_component_admission(&engine, &wrong, request())
             .expect_err("an export without the live handler signature refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationSignatureMismatch
         );
     }
@@ -824,7 +812,7 @@ mod tests {
         let error = validate_component_admission(&engine, b"not-wasm", request())
             .expect_err("malformed bytes must refuse");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::InvalidComponentBytes
         );
     }
@@ -947,7 +935,7 @@ mod tests {
                 result.expect("owned typed values are admitted");
             } else {
                 assert_eq!(
-                    result.unwrap_err().error_type(),
+                    result.unwrap_err().type_,
                     ComponentAdmissionErrorType::OperationSignatureMismatch
                 );
             }
@@ -1032,7 +1020,7 @@ mod tests {
         let error = validate_component_admission(&engine, &bytes, request())
             .expect_err("socket import must refuse");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
     }
@@ -1062,7 +1050,7 @@ mod tests {
         let error = validate_component_admission(&engine, &reexporting, request_pinning(&base))
             .expect_err("an export of no embedded member refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationExportMismatch
         );
 
@@ -1114,7 +1102,7 @@ mod tests {
         )
         .expect_err("a composed base that the manifest does not pin refuses");
         assert_eq!(
-            unpinned.error_type(),
+            unpinned.type_,
             ComponentAdmissionErrorType::OperationDependencyMismatch
         );
 
@@ -1126,7 +1114,7 @@ mod tests {
             validate_component_admission(&engine, &composed(&component_bytes(""), &base), other)
                 .expect_err("a base embedded under another digest than the pin refuses");
         assert_eq!(
-            other.error_type(),
+            other.type_,
             ComponentAdmissionErrorType::OperationDependencyMismatch
         );
 
@@ -1140,7 +1128,7 @@ mod tests {
         )
         .expect_err("a base operation left as an import refuses");
         assert_eq!(
-            imported.error_type(),
+            imported.type_,
             ComponentAdmissionErrorType::OperationDependencyMismatch
         );
     }
@@ -1183,12 +1171,10 @@ mod tests {
             vec![
                 AdmittedComponentEffect {
                     package: "wamn:connection".parse().unwrap(),
-                    provenance: ComponentEffectProvenance::Imported,
                     interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
                 },
                 AdmittedComponentEffect {
                     package: "wamn:postgres".parse().unwrap(),
-                    provenance: ComponentEffectProvenance::Imported,
                     interfaces: vec!["wamn:postgres/statements@0.4.0".to_string()],
                 },
             ]
@@ -1237,7 +1223,7 @@ mod tests {
         let error = validate_component_admission(&engine, &bytes, request)
             .expect_err("undeclared connection authority must refuse");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::InvalidComponentFacts
         );
     }
