@@ -12,4 +12,4 @@ export {
 export { createTransport, transportFetch } from "./transport.js";
 export { encodeReadQuery } from "./readQuery.js";
 export { enroll, keepSession, recover, resetPassword, type SessionState } from "./session.js";
-export { offlineSettings, opensOffline, savedUser, savedView, type SavedView } from "./saved-user.js";
+export { opensOffline, savedUser, savedView, type SavedView } from "./saved-user.js";

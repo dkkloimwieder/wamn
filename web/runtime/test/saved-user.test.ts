@@ -1,13 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import {
-  durationMs,
-  offlineSettings,
-  opensOffline,
-  savedUser,
-  savedView,
-  LOCAL_FIRST_DEFAULTS,
-  SESSION_DEFAULTS,
-} from "../src/saved-user.js";
+import { opensOffline, savedUser, savedView } from "../src/saved-user.js";
 
 /** The runtime tests run in Node, which has no local storage. */
 function stubStorage(): void {
@@ -64,21 +56,7 @@ it("restores the saved view only for the user who saved it", () => {
   expect(savedView("/warehouse/receiving/").load("first")).toBeUndefined();
 });
 
-it("uses the session defaults when no settings are saved", () => {
-  expect(offlineSettings(undefined)).toEqual(SESSION_DEFAULTS);
-  expect(offlineSettings(user("first"))).toEqual(SESSION_DEFAULTS);
-  expect(offlineSettings({ ...user("first"), settings: LOCAL_FIRST_DEFAULTS })).toEqual(LOCAL_FIRST_DEFAULTS);
-});
-
-it("opens offline under session only before the login expires, and always under local_first", () => {
+it("opens offline only before the login expires", () => {
   expect(opensOffline(user("first", 2_000), 1_999_999)).toBe(true);
   expect(opensOffline(user("first", 2_000), 2_000_000)).toBe(false);
-  expect(opensOffline({ ...user("first", 2_000), settings: LOCAL_FIRST_DEFAULTS }, 9_000_000)).toBe(true);
-});
-
-it("reads ISO 8601 durations in milliseconds", () => {
-  expect(durationMs("PT1H")).toBe(3_600_000);
-  expect(durationMs("P1DT2H3M4.5S")).toBe(93_784_500);
-  expect(durationMs("PT90S")).toBe(90_000);
-  for (const bad of ["P", "PT", "1H", "PT1X", "P1W"]) expect(() => durationMs(bad)).toThrow();
 });

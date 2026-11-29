@@ -9,13 +9,12 @@
     "./bundle": "./bundle.ts"
   },
   "scripts": {
-    "lint": "pnpm --workspace-root run wfe:build && tsc --project tsconfig.json",
-    "test": "pnpm --workspace-root run wfe:build && vitest run"
+    "lint": "tsc --project tsconfig.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@solidjs/vite-plugin": "3.0.0-next.50",
     "@solidjs/web": "2.0.0-rc.18",
-    "@wfe/sync": "workspace:*",
     "solid-js": "2.0.0-rc.18",
     "vite": "^8.3.3"
   },
