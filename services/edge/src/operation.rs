@@ -1,7 +1,7 @@
 //! HTTP and device calls use one operation boundary over the edge's durable store.
 
 use crate::app::EdgeApp;
-use crate::native_operation::{OperationCall, OperationClosure, invoke_operation, node_types};
+use crate::native_operation::{OperationCall, invoke_operation};
 use crate::policy::EdgeFacts;
 use crate::release::EdgeRelease;
 use crate::store::{Claim, EdgeStore};
@@ -12,6 +12,7 @@ use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{authorize_registered_operation, bounded_node_deadline_ms};
 use wamn_engine::entry_operation::operation::{self, Begun, Refusal};
 use wamn_engine::entry_operation::postgres_types::PgError;
+use wamn_engine::operation::node_types;
 use wamn_package::canonical_name::CanonicalName;
 use wash_runtime::engine::ctx::{ActiveCtx, extract_active_ctx};
 use wash_runtime::engine::workload::WorkloadItem;
@@ -67,10 +68,11 @@ impl EdgeOperation {
         write: bool,
     ) -> Result<AuthorizedCall, Refusal> {
         let manifest = self.release.release().manifest();
-        let fact = manifest
-            .components
+        let fact = self
+            .release
+            .components()
             .iter()
-            .find_map(|component| component.descriptor.operations.get(&operation))
+            .find_map(|component| component.operations.get(&operation))
             .ok_or(Refusal::UnknownOperation)?;
         if write
             && manifest
@@ -129,15 +131,15 @@ impl EdgeOperation {
         context: node_types::NodeContext,
         input: &serde_json::Value,
     ) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
-        let components = self.release.components();
-        let component = components
+        let component = self
+            .release
+            .components()
             .iter()
             .find(|component| component.operations.contains_key(&authorized.operation))
             .context("operation is outside the release")?;
         invoke_operation(
-            &self.app,
+            &self.app.native,
             OperationCall {
-                closure: OperationClosure::Released(components),
                 component,
                 operation: &authorized.operation,
                 deadline_ms: bounded_node_deadline_ms(context.deadline_ms),

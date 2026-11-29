@@ -19,15 +19,12 @@ Application migration declarations select qualified schemas.
 Guest SQL names relations without schema qualification and uses the host-selected `search_path`.
 Guest input cannot choose a database, schema, or database role.
 
-The release pins one runtime schema per SQL-bearing application in each serving component's `runtime-schema` field.
-Publication derives this schema from the application's models and internal relations, including models that use a base package's schema.
-A SQL wrapper can name the base relations it uses as models owned by the base, with no model operations.
-Those references select the base schema and leave table ownership with the base.
-Declared SQL relations must use that same schema.
-Publication refuses an application that spans multiple schemas.
-The host binds the pinned schema before it opens the application's transactions, including transactions shared by composed members.
-Two applications in one release each resolve unqualified SQL only in their own schema.
-For a release without the field, the host uses its process-wide `WAMN_SCHEMA` fallback.
+Deployment sets one runtime schema for each SQL-bearing application in its workload configuration.
+It derives the schema from the models, internal relations and declared SQL relations of the application and its composed bases.
+An application can declare models that refer to base relations without defining model operations.
+The base retains ownership of those tables.
+Deployment refuses an application that spans multiple schemas.
+The host uses the configured schema for unqualified SQL in the application's transactions.
 
 Package migrations run through SQLx under one restricted login for the project database.
 PostgreSQL ownership and privileges govern their effects.

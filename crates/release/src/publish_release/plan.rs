@@ -45,23 +45,6 @@ pub(super) fn validate_request(
     Ok(())
 }
 
-/// Derive the one schema that an application's SQL resolves against.
-pub(crate) fn app_runtime_schema(
-    manifest: &wamn_component_policy::PackageManifest,
-    manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
-    components: &BTreeSet<ServingComponent>,
-) -> anyhow::Result<Option<String>> {
-    runtime_schema(manifest, manifests, |dependency| {
-        has_base_exports(
-            dependency,
-            components
-                .iter()
-                .filter(|component| component.package_id == manifest.package.id)
-                .flat_map(|component| component.descriptor.operations.keys()),
-        )
-    })
-}
-
 fn has_base_exports<'a>(
     dependency: &wamn_package::manifest::BaseDependencyRequirement,
     mut operations: impl Iterator<Item = &'a wamn_package::canonical_name::CanonicalName>,
@@ -198,39 +181,32 @@ pub fn app_dependency_permissions(
     Ok(permissions)
 }
 
-pub(super) fn pin_runtime_schemas(
-    components: BTreeSet<ServingComponent>,
+/// Make sure that integration permissions name operations in the released bases.
+pub(super) fn validate_integration_permissions(
+    components: &BTreeSet<ServingComponent>,
     manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
-) -> Result<BTreeSet<ServingComponent>, PublishManifestError> {
+) -> Result<(), PublishManifestError> {
     let dependency_manifests = manifests.iter().collect();
-    let schemas = manifests
-        .iter()
-        .map(|(id, manifest)| {
-            if manifest.base_dependencies.values().any(|dependency| {
-                dependency.package.as_str() == "wamn_integration"
-                    && has_base_exports(
-                        dependency,
-                        components
-                            .iter()
-                            .filter(|component| &component.package_id == id)
-                            .flat_map(|component| component.descriptor.operations.keys()),
-                    )
-            }) {
-                app_dependency_permissions(manifest, &dependency_manifests)?;
-            }
-            app_runtime_schema(manifest, manifests, &components).map(|schema| (id.clone(), schema))
-        })
-        .collect::<anyhow::Result<BTreeMap<_, _>>>()
-        .map_err(|error| {
-            PublishManifestError::new(PublishManifestErrorType::PackageManifest, error.to_string())
-        })?;
-    Ok(components
-        .into_iter()
-        .map(|mut component| {
-            component.runtime_schema = schemas.get(&component.package_id).cloned().flatten();
-            component
-        })
-        .collect())
+    for (id, manifest) in manifests {
+        if manifest.base_dependencies.values().any(|dependency| {
+            dependency.package.as_str() == "wamn_integration"
+                && has_base_exports(
+                    dependency,
+                    components
+                        .iter()
+                        .filter(|component| &component.package_id == id)
+                        .flat_map(|component| component.descriptor.operations.keys()),
+                )
+        }) {
+            app_dependency_permissions(manifest, &dependency_manifests).map_err(|error| {
+                PublishManifestError::new(
+                    PublishManifestErrorType::PackageManifest,
+                    error.to_string(),
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Project admitted components into the edge bundle format.
