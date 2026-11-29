@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use wamn_identity_protocol::records::AccessTokenClaims;
+use wamn_registry::{OrgId, name::org_audience};
 
 // The Job deadline is fifteen minutes. Allow time for scheduling and status delivery.
 const POLL_LIMIT: Duration = Duration::from_mins(16);
@@ -14,26 +17,35 @@ pub(crate) struct ControlHost {
 }
 
 impl ControlHost {
-    pub(crate) fn from_env() -> anyhow::Result<Self> {
+    pub(crate) fn from_env(token: Option<String>) -> anyhow::Result<Self> {
         let url = std::env::var("WAMN_CONTROL_URL").context("set WAMN_CONTROL_URL")?;
         ensure!(!url.trim().is_empty(), "WAMN_CONTROL_URL is empty");
-        let token = std::env::var("WAMN_TOKEN").context("set WAMN_TOKEN for the control host")?;
+        let token = token
+            .map_or_else(|| std::env::var("WAMN_TOKEN"), Ok)
+            .context("set WAMN_TOKEN for the control host")?;
         ensure!(!token.trim().is_empty(), "WAMN_TOKEN is empty");
         Ok(Self { url, token })
     }
 
-    pub(crate) async fn call(&self, operation: &str, value: &Value) -> anyhow::Result<Value> {
-        crate::component_verbs::invoke(&self.url, &self.token, operation, value).await
+    pub(crate) fn for_org_from_env(token: Option<String>, org: &OrgId) -> anyhow::Result<Self> {
+        let host = Self::from_env(token)?;
+        // Read the audience to check the selected org. Control verifies the token.
+        let claims: AccessTokenClaims = host
+            .token
+            .split_once('.')
+            .and_then(|(_, rest)| rest.split_once('.'))
+            .and_then(|(payload, _)| URL_SAFE_NO_PAD.decode(payload).ok())
+            .and_then(|payload| serde_json::from_slice(&payload).ok())
+            .context("read the org audience in the selected session token")?;
+        ensure!(
+            claims.aud == org_audience(org),
+            "the selected session token is for a different org than {org}"
+        );
+        Ok(host)
     }
 
-    pub(crate) async fn run(
-        &self,
-        operation: &str,
-        coordinate: &wamn_registry::Triple,
-        value: Value,
-    ) -> anyhow::Result<()> {
-        self.project(operation, &coordinate.project, &coordinate.env, value)
-            .await
+    pub(crate) async fn call(&self, operation: &str, value: &Value) -> anyhow::Result<Value> {
+        crate::component_verbs::invoke(&self.url, &self.token, operation, value).await
     }
 
     pub(crate) async fn project(

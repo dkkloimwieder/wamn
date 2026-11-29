@@ -11,7 +11,7 @@ use wamn_package::canonical_name::CanonicalName;
 pub struct Host {
     /// Application API base URL, including /<project>/<app>/api.
     #[arg(long)]
-    host_url: String,
+    app_url: String,
     #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
     token: String,
 }
@@ -104,7 +104,7 @@ pub async fn run(command: WorkflowCommand) -> anyhow::Result<()> {
             )
         }
     };
-    let answer = invoke(&host.host_url, &host.token, operation, &input).await?;
+    let answer = invoke(&host.app_url, &host.token, operation, &input).await?;
     if operation == "workflow.run" {
         println!(
             "{}",

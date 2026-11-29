@@ -13,13 +13,13 @@ path = "src/bin/wamn.rs"
 wamn-routes.workspace = true
 wamn-package.workspace = true
 wamn-build.workspace = true
-wamn-identity.workspace = true
 wamn-digest.workspace = true
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "signal", "sync", "time"] }
 serde_json = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+base64.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }

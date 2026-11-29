@@ -70,8 +70,13 @@ pub async fn run(command: SchemaCommand) -> anyhow::Result<()> {
                 answer.trim() == args.project.as_str(),
                 "project confirmation differs"
             );
-            return ControlHost::from_env()?
-                .run("schema.reset", &document.triple(), json!({}))
+            return ControlHost::from_env(None)?
+                .project(
+                    "schema.reset",
+                    &document.settings.project,
+                    &document.settings.env,
+                    json!({}),
+                )
                 .await;
         }
         SchemaCommand::Diff(args) => (args, false),
@@ -83,10 +88,11 @@ pub async fn run(command: SchemaCommand) -> anyhow::Result<()> {
         "schema apply requires --release"
     );
     let triple = file.triple(file.app_project(&args.app)?);
-    let host = ControlHost::from_env()?;
-    host.run(
+    let host = ControlHost::from_env(None)?;
+    host.project(
         if apply { "schema.apply" } else { "schema.diff" },
-        &triple,
+        &triple.project,
+        &triple.env,
         json!({"app":args.app,"release":args.release}),
     )
     .await

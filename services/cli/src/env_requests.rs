@@ -3,8 +3,12 @@ use crate::operation_verbs::{ControlHost, parse_coordinate};
 use anyhow::{Context as _, ensure};
 use clap::{Args, Subcommand};
 use serde_json::json;
-use std::{io::IsTerminal as _, path::PathBuf};
-use wamn_registry::{EnvName, OrgId};
+use std::{
+    io::IsTerminal as _,
+    path::{Path, PathBuf},
+};
+use wamn_env::env::document::EnvFile;
+use wamn_registry::{EnvName, OrgId, ProjectId, Triple};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -36,7 +40,9 @@ fn parse_env(coordinate: &str) -> anyhow::Result<EnvCoordinate> {
 
 #[derive(Debug, Args)]
 pub struct Apply {
-    pub file: PathBuf,
+    /// The target environment file.
+    #[arg(long)]
+    pub env: PathBuf,
     #[arg(long)]
     pub app: Option<wamn_registry::AppName>,
     #[arg(long)]
@@ -44,7 +50,8 @@ pub struct Apply {
 }
 #[derive(Debug, Args)]
 pub struct DeactivateProject {
-    pub coordinate: String,
+    #[arg(value_name = "ORG/ENV/PROJECT", value_parser = parse_coordinate)]
+    pub coordinate: wamn_registry::Triple,
     #[arg(long)]
     pub data: bool,
     /// The full org/env/project coordinate for data deletion.
@@ -55,17 +62,25 @@ pub struct DeactivateProject {
 pub struct RevokePat {
     #[arg(long)]
     pub project: wamn_registry::ProjectId,
+    /// The target environment file.
     #[arg(long)]
-    pub env: wamn_registry::EnvName,
+    pub env: PathBuf,
     #[arg(long)]
     pub prefix: wamn_identity_protocol::pat_prefix::PatPrefix,
 }
 
+pub(crate) fn project_coordinate(file: &Path, project: ProjectId) -> anyhow::Result<Triple> {
+    let EnvFile { org, env, .. } = EnvFile::compile(file)?;
+    wamn_platform_install::env::validate_project_env(&org, &project, &env)?;
+    Ok(Triple::new(org, env, project))
+}
+
 pub async fn revoke_pat(args: RevokePat) -> anyhow::Result<()> {
-    let result = ControlHost::from_env()?
+    let target = project_coordinate(&args.env, args.project)?;
+    let result = ControlHost::for_org_from_env(None, &target.org)?
         .call(
             "pat.revoke",
-            &json!({"project":args.project,"env":args.env,"token_prefix":args.prefix}),
+            &json!({"project":target.project,"env":target.env,"token_prefix":args.prefix}),
         )
         .await?;
     println!("{result}");
@@ -84,7 +99,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             .await;
         }
         Command::Apply(args) => {
-            let document = wamn_env::env::document::EnvFile::compile(&args.file)?;
+            let document = EnvFile::compile(&args.env)?;
             let project = match &args.app {
                 Some(app) => document.app_project(app)?,
                 None => &document.projects[0].name,
@@ -97,8 +112,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             )
         }
         Command::DeactivateProject(args) => {
-            let triple = parse_coordinate(&args.coordinate)?;
             if args.data {
+                let coordinate = args.coordinate.to_string();
                 let answer = if let Some(confirm) = args.confirm {
                     confirm
                 } else {
@@ -106,20 +121,24 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                         std::io::stdin().is_terminal(),
                         "data deletion requires a terminal confirmation"
                     );
-                    eprintln!("Type {} to delete its data:", args.coordinate);
+                    eprintln!("Type {coordinate} to delete its data:");
                     let mut answer = String::new();
                     std::io::stdin().read_line(&mut answer)?;
                     answer
                 };
                 ensure!(
-                    answer.trim() == args.coordinate,
+                    answer.trim() == coordinate,
                     "environment confirmation differs"
                 );
             }
-            ("project_env.deactivate", triple, json!({"data":args.data}))
+            (
+                "project_env.deactivate",
+                args.coordinate,
+                json!({"data":args.data}),
+            )
         }
     };
-    ControlHost::from_env()?
+    ControlHost::from_env(None)?
         .env(operation, &triple, value)
         .await
         .context("environment lifecycle")
