@@ -19,13 +19,11 @@ pub mod stage;
 pub mod worker;
 pub mod write;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use wamn_kubernetes::Target;
 use wamn_platform_install::{database_files::DatabaseFiles, release_chart::bundle::SelectedChart};
-
-type ChartSelector = fn(&Path) -> anyhow::Result<Arc<SelectedChart>>;
 
 /// The platform inputs of the lifecycle verbs.
 #[derive(Debug)]
@@ -41,9 +39,8 @@ pub struct Platform {
     /// A stamped release chart directory.
     pub chart: PathBuf,
     /// Keep fetched chart files alive for this operation.
-    pub chart_download: Option<Arc<SelectedChart>>,
+    pub chart_download: Option<SelectedChart>,
     pub packages: Arc<wamn_release::deploy_packages::DeployPackages>,
-    pub select_chart: ChartSelector,
     /// `<registry>/<repository>` for published and installed package artifacts.
     pub package_artifact_base: Option<String>,
     /// The identity issuer address for project user rows and NATS signing requests.
@@ -53,7 +50,6 @@ pub struct Platform {
     /// Provider for the host's OAuth wrapping key.
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
     /// The event broker for application capture and entity consumers.
-    pub events: Option<wamn_event::deploy_broker::EventBroker>,
     pub broker: Arc<dyn wamn_event::deploy_broker::DeploymentBroker>,
 }
 

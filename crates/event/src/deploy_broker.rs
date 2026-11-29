@@ -15,6 +15,15 @@ pub struct EventBroker {
     pub dup_window_secs: u64,
 }
 
+impl Default for EventBroker {
+    fn default() -> Self {
+        Self {
+            stream_replicas: 1,
+            dup_window_secs: 120,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait DeploymentBroker: Debug + Send + Sync {
     fn credentials_inbox(&self, credentials: &str) -> anyhow::Result<String>;

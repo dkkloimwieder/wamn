@@ -18,7 +18,8 @@ pub(crate) const PLATFORM: &str = "platform";
 const ORG_INPUTS: &str = "wamn-org-inputs";
 const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
 pub(crate) const PROVISION_JOB: &str = "wamn-provision-org";
-const SQL_CONFIG_PATH: &str = "/etc/wamn/system-sql/database.json";
+/// Path to the mounted system database configuration.
+pub const SQL_CONFIG_PATH: &str = "/etc/wamn/system-sql/database.json";
 pub(crate) const DEADLINE: Duration = Duration::from_secs(300);
 
 /// The org chart and the cluster selected by the administrator.
@@ -229,13 +230,7 @@ pub fn env_provision_job(
         EnvSqlStep::Record => "provision-env",
         EnvSqlStep::PublishWorker => "provision-env-worker",
     };
-    let mut args = vec![
-        verb,
-        org.as_str(),
-        env.as_str(),
-        "--database",
-        SQL_CONFIG_PATH,
-    ];
+    let mut args = vec![verb, org.as_str(), env.as_str()];
     if prod {
         args.push("--prod");
     }
@@ -252,12 +247,7 @@ pub fn env_provision_job(
 }
 
 fn sql_job(org: &OrgId, image: &str, database: &ConnectionConfig, verb: &str) -> Value {
-    let mut job = platform_sql_job(
-        SQL_ACCOUNT,
-        image,
-        database,
-        &[verb, org.as_str(), "--database", SQL_CONFIG_PATH],
-    );
+    let mut job = platform_sql_job(SQL_ACCOUNT, image, database, &[verb, org.as_str()]);
     job["metadata"] = json!({"name": PROVISION_JOB});
     job
 }

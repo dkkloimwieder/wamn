@@ -122,7 +122,7 @@ impl Execution {
             &name,
             &worker.image,
             &["/usr/local/bin/wamn-control"],
-            &["--settings", crate::SETTINGS_FILE, "worker"],
+            &["worker"],
         );
         job["metadata"]["namespace"] = api.namespace.as_str().into();
         job["metadata"]["annotations"] =

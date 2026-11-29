@@ -116,7 +116,6 @@ pub fn org_values(
                 "worker_image": image,
                 "chart": app_chart,
                 "registry_token_metadata": provider != LOCAL_PROVIDER,
-                "events": {"stream_replicas": 1, "dup_window_secs": 120},
                 "oauth_encryption": oauth_encryption,
             },
         },

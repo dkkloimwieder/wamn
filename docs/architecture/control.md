@@ -5,7 +5,7 @@ It authenticates org sessions and checks current authority before each operation
 It has no application release, route guest, runtime operator registration, or host heartbeat.
 The org chart deploys the `control` image.
 
-Start the service with `wamn-control --settings /etc/wamn/control/settings.json platform`.
+Start the service with `wamn-control platform`. Control reads `/etc/wamn/control/settings.json`.
 The org chart renders the control settings and mounts the org control login and system database CA.
 Environment provisioning prepares the worker settings and the environment apply login.
 Both database fields use `wamn-postgres::ConnectionConfig`.
@@ -26,7 +26,6 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | `platform_registry` | Platform origin for integration components |
 | `registry_token_metadata` | Use the metadata credential source for registry reads |
 | `oci_ca_paths` | Mounted registry trust bundles |
-| `events` | Optional event policy with `stream_replicas` and `dup_window_secs` |
 | `oauth_encryption` | Optional envelope encryption configuration |
 
 Control listens on port 8080. The org Service forwards port 80 to the named `http` port on the control pod.

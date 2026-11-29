@@ -53,8 +53,6 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - provision-system
-            - --database
-            - /etc/wamn/system-sql/database.json
             - --platform-domain
             - {{ required "Set platformDomain to the platform email domain." .Values.platformDomain | quote }}
           volumeMounts:

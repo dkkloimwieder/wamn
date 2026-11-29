@@ -73,8 +73,8 @@ use wamn_identity_client::users::UserClient;
 use wamn_identity_protocol::PrincipalId;
 use wamn_postgres::ConnectionInput;
 
-use crate::Writer;
 use crate::paging::{ListPage, Order};
+use crate::writer::Writer;
 
 /// Why an org route did not answer.
 #[derive(Debug)]
@@ -692,8 +692,6 @@ impl ControlRoutes<'_> {
                 let mut writer = self.writer.lock().await?;
                 let mut transaction = self.begin(&mut writer, attachment, caller).await?;
                 create_project(&mut transaction, self.org, &project).await?;
-                crate::control_sql::check_project_roles(&mut transaction, self.org, &project)
-                    .await?;
                 transaction.commit().await?;
                 Ok(
                     serde_json::to_value(ProjectCreated { project })

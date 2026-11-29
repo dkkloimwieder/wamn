@@ -194,7 +194,7 @@ fn manifest(
         name,
         &worker.image,
         &["/usr/local/bin/wamn-control"],
-        &["--settings", crate::SETTINGS_FILE, "worker"],
+        &["worker"],
     );
     job["metadata"]["namespace"] = namespace.into();
     let command = operation.map_or("project-env-phase", Operation::command);
