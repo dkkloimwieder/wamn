@@ -45,8 +45,12 @@ function refusedBy(path: string, response: Response): Error {
 }
 
 async function times(response: Response): Promise<SessionTimes> {
-  const document = TIMES.parse(await response.json());
-  return { userId: document.sub, expiresAt: document.expires_at, loginExpiresAt: document.login_expires_at };
+  const parsed = TIMES.safeParse(await response.json().catch(() => undefined));
+  if (!parsed.success) {
+    throw new Error("The session reply could not be read.");
+  }
+  const { sub, expires_at, login_expires_at } = parsed.data;
+  return { userId: sub, expiresAt: expires_at, loginExpiresAt: login_expires_at };
 }
 
 /**
@@ -155,24 +159,12 @@ export type SessionState =
   | { readonly status: "unreachable"; readonly reason: string }
   | { readonly status: "failed"; readonly reason: string };
 
-/** The clock the keeper schedules against. */
-export interface Clock {
-  /** The current time, in milliseconds since the Unix epoch. */
-  now(): number;
-  /** Run once after the delay, in milliseconds. The result cancels it. */
-  after(delay: number, run: () => void): () => void;
-}
-
 /** What the keeper needs besides the identity service. */
 export interface KeeperOptions extends SessionOptions {
   /** The org audience of the deployment. */
   readonly aud: string;
   /** Called on every change of the session. */
   readonly onState: (state: SessionState) => void;
-  /** The clock to schedule against. The system clock is the default. */
-  readonly clock?: Clock;
-  /** Run on each return of the network. The result stops it. The browser online event is the default. */
-  readonly online?: (run: () => void) => () => void;
 }
 
 /** The running keeper of one session. */
@@ -194,20 +186,6 @@ const RETRY_FIRST = 5_000;
 /** The longest wait between two attempts, in milliseconds. */
 const RETRY_MOST = 60_000;
 
-const SYSTEM_CLOCK: Clock = {
-  now: () => Date.now(),
-  after: (delay, run) => {
-    const handle = setTimeout(run, delay);
-    return () => clearTimeout(handle);
-  },
-};
-
-function browserOnline(run: () => void): () => void {
-  if (typeof window === "undefined") return () => undefined;
-  window.addEventListener("online", run);
-  return () => window.removeEventListener("online", run);
-}
-
 /**
  * Keep one cookie session alive.
  *
@@ -219,11 +197,11 @@ function browserOnline(run: () => void): () => void {
  * stops, so the page asks again rather than guess.
  */
 export function keepSession(options: KeeperOptions): SessionKeeper {
-  const clock = options.clock ?? SYSTEM_CLOCK;
+  const onlineTarget = typeof window === "undefined" ? undefined : window;
   // Each start, sign in, sign out and stop moves the generation, so a reply
   // that arrives after one of them changes nothing.
   let generation = 0;
-  let cancel: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   // The attempts since the identity service last answered, and the state last reported.
   let retries = 0;
   let reported: SessionState["status"] | null = null;
@@ -234,8 +212,8 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
   }
 
   function halt(): number {
-    cancel?.();
-    cancel = null;
+    clearTimeout(timer);
+    timer = undefined;
     retries = 0;
     generation += 1;
     return generation;
@@ -247,8 +225,8 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     }
     retries = 0;
     report({ status: "signedIn", ...session });
-    const delay = Math.max(0, session.expiresAt * 1000 - RENEW_BEFORE - clock.now());
-    cancel = clock.after(delay, () => void renewal(current));
+    const delay = Math.max(0, session.expiresAt * 1000 - RENEW_BEFORE - Date.now());
+    timer = setTimeout(() => void renewal(current), delay);
   }
 
   function fail(current: number, error: unknown): void {
@@ -266,11 +244,12 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     if (reported !== "signedIn" && reported !== "unreachable") {
       report({ status: "unreachable", reason: error.message });
     }
-    cancel = clock.after(Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST), () => void renewal(current));
+    const delay = Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST);
+    timer = setTimeout(() => void renewal(current), delay);
   }
 
   async function renewal(current: number): Promise<void> {
-    cancel = null;
+    timer = undefined;
     try {
       const session = await renew(options.aud, options);
       if (current !== generation) {
@@ -288,12 +267,13 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     }
   }
 
-  const stopOnline = (options.online ?? browserOnline)(() => {
-    if (retries > 0 && cancel !== null) {
-      cancel();
+  function retryOnline(): void {
+    if (retries > 0 && timer !== undefined) {
+      clearTimeout(timer);
       void renewal(generation);
     }
-  });
+  }
+  onlineTarget?.addEventListener("online", retryOnline);
   void renewal(halt());
 
   return {
@@ -315,7 +295,7 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
       }
     },
     stop() {
-      stopOnline();
+      onlineTarget?.removeEventListener("online", retryOnline);
       halt();
     },
   };

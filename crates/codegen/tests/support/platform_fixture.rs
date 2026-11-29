@@ -1,10 +1,11 @@
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_scalar::SqlValueType;
 
-use serde_json::Value;
-use wamn_codegen::{
-    AuthoredSql, GeneratedPackage, GenerationInput, StatementTransactionality, generate,
+use crate::generate::{
+    AuthoredSql, GeneratedPackage, GenerationInput, StatementTransactionality, generate_described,
+    sql_corpus,
 };
+use serde_json::Value;
 use wamn_schema::ir::{
     CatalogIr, Column, Constraint, ForeignKeyAction, Index, IndexColumn, IndexDirection, Table,
     View, ViewBaseTable, ViewColumn, ViewColumnOrigin,
@@ -65,12 +66,11 @@ pub(crate) fn try_generate_with_sql(
         .map(|(path, bytes)| AuthoredSql::new(path, bytes))
         .filter(|source| paths.contains(source.path()))
         .collect::<Vec<_>>();
-    generate(&GenerationInput::new(
-        catalog,
-        &manifest,
-        &sources,
-        &StatementTransactionality::default(),
-    ))
+    parsed.validate()?;
+    let transactionality = StatementTransactionality::default();
+    let input = GenerationInput::new(catalog, &sources, &transactionality);
+    let corpus = sql_corpus(&input, &parsed)?;
+    generate_described(&input, &parsed, &corpus)
 }
 
 pub(crate) fn catalog() -> CatalogIr {

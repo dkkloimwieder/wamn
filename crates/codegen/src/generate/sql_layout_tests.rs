@@ -1,8 +1,11 @@
 //! Compile generated SQL accessors against the guest library in both output layouts.
 
-use super::{AuthoredSql, GenerationInput, StatementTransactionality, generate};
+use super::{
+    AuthoredSql, GenerationInput, StatementTransactionality, generate_described, sql_corpus,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use wamn_component_policy::PackageManifest;
 
 /// The guest library and the directories of every library Cargo built with it.
 ///
@@ -96,6 +99,8 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
             "operations": {"get": {"permission": "location.get", "result": "one"}}
         }}, "components": {"data": {}}, "connections": {}
     })).unwrap();
+    let manifest = PackageManifest::from_slice(&manifest).unwrap();
+    manifest.validate().unwrap();
     let sources = [AuthoredSql::new(
         "query/location.sql",
         b"SELECT 1::integer AS value",
@@ -109,9 +114,10 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         (build.as_path(), build.as_path()),
         (unpacked.join("generated").as_path(), unpacked.as_path()),
     ] {
-        let input = GenerationInput::new(&catalog, &manifest, &sources, &transactionality)
+        let input = GenerationInput::new(&catalog, &sources, &transactionality)
             .with_output_paths(generated_root, authored_root);
-        let package = generate(&input).unwrap();
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let package = generate_described(&input, &manifest, &corpus).unwrap();
         for file in package.files() {
             let path =
                 generated_root.join(Path::new(file.path()).strip_prefix("generated").unwrap());

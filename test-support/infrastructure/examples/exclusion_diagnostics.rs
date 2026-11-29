@@ -1,70 +1,15 @@
 //! Generate real exclusion diagnostics and run the fixture error-mapping test.
 
-use std::collections::BTreeSet;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
-use wamn_codegen::{
-    AuthoredSql, GenerationInput, StatementTransactionality, generate, introspect_package,
+use wamn_codegen::build::{
+    BuildRequest, DescribeMode, default_output_root, generate_prepared, prepare_source,
 };
 use wamn_test_infrastructure::{containers, scratch::ScratchRoot};
-
-fn sql_paths(value: &Value, paths: &mut BTreeSet<String>) {
-    match value {
-        Value::String(path)
-            if Path::new(path)
-                .extension()
-                .is_some_and(|extension| extension == "sql") =>
-        {
-            paths.insert(path.clone());
-        }
-        Value::Array(values) => {
-            for value in values {
-                sql_paths(value, paths);
-            }
-        }
-        Value::Object(values) => {
-            for value in values.values() {
-                sql_paths(value, paths);
-            }
-        }
-        _ => {}
-    }
-}
-
-async fn generate_fixture(url: &str, package: &Path) -> anyhow::Result<()> {
-    let manifest_path = wamn_codegen::package_manifest_path(package);
-    let manifest_bytes = std::fs::read(&manifest_path)?;
-    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
-    let catalog = introspect_package(url, package).await?;
-    let mut paths = BTreeSet::new();
-    sql_paths(&manifest, &mut paths);
-    let sources = paths
-        .into_iter()
-        .map(|path| {
-            let bytes = std::fs::read(package.join(&path))?;
-            Ok((path, bytes))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let authored = sources
-        .iter()
-        .map(|(path, bytes)| AuthoredSql::new(path, bytes))
-        .collect::<Vec<_>>();
-    let generated = generate(&GenerationInput::new(
-        &catalog,
-        &manifest_bytes,
-        &authored,
-        &StatementTransactionality::default(),
-    ))?;
-    for file in generated.files() {
-        let path = package.join(file.path());
-        std::fs::create_dir_all(path.parent().context("generated file parent")?)?;
-        std::fs::write(path, file.bytes())?;
-    }
-    Ok(())
-}
 
 async fn diagnostic(client: &mut sqlx::PgConnection, update: &str) -> anyhow::Result<Value> {
     sqlx::raw_sql("SET ROLE wamn_app")
@@ -101,13 +46,7 @@ async fn main() -> anyhow::Result<()> {
     // Copy tracked source bytes, including current edits, without build output.
     let listed = Command::new("git")
         .current_dir(&root)
-        .args([
-            "ls-files",
-            "-z",
-            "apps",
-            "wit/wamn-postgres-0.4",
-            "rust-toolchain.toml",
-        ])
+        .args(["ls-files", "-z", "apps", "rust-toolchain.toml"])
         .output()?;
     ensure!(listed.status.success(), "list application fixture files");
     for name in listed
@@ -120,32 +59,61 @@ async fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(destination.parent().context("fixture file parent")?)?;
         std::fs::copy(root.join(name), destination)?;
     }
+    for entry in [
+        "Cargo.toml",
+        "crates",
+        "services",
+        "test-support",
+        "tests",
+        "wit",
+        "xtask",
+    ] {
+        symlink(root.join(entry), scratch.path().join(entry))?;
+    }
+
+    let package = scratch.path().join("apps/platform_fixture");
+    let migration = package.join("migrations/0001_initial.sql");
+    let mut sql = std::fs::read_to_string(&migration)?;
+    sql.push_str(
+        "\nCREATE EXTENSION btree_gist;\n\
+         ALTER TABLE inventory.widget ADD CONSTRAINT widget_maker_id_excl \
+         EXCLUDE USING gist (maker_id WITH =);\n",
+    );
+    std::fs::write(&migration, &sql)?;
+
     let server = containers::start_postgres().await?;
     let database =
         wamn_test_infrastructure::identity::project(&server, "exclusion_diagnostics").await;
-    let mut client = wamn_postgres::connect(database.as_str()).await?;
+    let source = prepare_source(&package)?;
+    let request = BuildRequest::new(
+        &package,
+        &default_output_root(&package),
+        DescribeMode::Refresh(server.admin_url()),
+    );
+    generate_prepared(&request, &source, &[], None).await?;
 
-    sqlx::raw_sql("CREATE SCHEMA inventory; CREATE EXTENSION btree_gist; GRANT USAGE ON SCHEMA inventory TO wamn_app;").execute(&mut client).await.map(drop)?;
-    sqlx::raw_sql(include_str!(
-        "../../../apps/platform_fixture/migrations/0001_initial.sql"
-    ))
-    .execute(&mut client)
-    .await
-    .map(drop)?;
-    sqlx::raw_sql("GRANT SELECT, UPDATE ON inventory.widget TO wamn_app;
+    let mut client = wamn_postgres::connect(database.as_str()).await?;
+    sqlx::raw_sql("CREATE SCHEMA inventory; GRANT USAGE ON SCHEMA inventory TO wamn_app;")
+        .execute(&mut client)
+        .await
+        .map(drop)?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut client)
+        .await
+        .map(drop)?;
+    sqlx::raw_sql(
+        "GRANT SELECT, UPDATE ON inventory.widget TO wamn_app;
         INSERT INTO inventory.widget_maker (id, name)
         VALUES ('00000000-0000-4000-8000-000000000f01', 'first maker'),
                ('00000000-0000-4000-8000-000000000f02', 'second maker');
         INSERT INTO inventory.widget (code, maker_id)
         VALUES ('priority', '00000000-0000-4000-8000-000000000f01'),
-               ('standard', '00000000-0000-4000-8000-000000000f02');
-        ALTER TABLE inventory.widget ADD CONSTRAINT widget_maker_id_excl EXCLUDE USING gist (maker_id WITH =);").execute(&mut client).await.map(drop)?;
-    let fixture = diagnostic(&mut client, "UPDATE inventory.widget SET maker_id = (SELECT maker_id FROM inventory.widget WHERE code = 'priority') WHERE code = 'standard'").await?;
-    generate_fixture(
-        database.as_str(),
-        &scratch.path().join("apps/platform_fixture"),
+               ('standard', '00000000-0000-4000-8000-000000000f02');",
     )
-    .await?;
+    .execute(&mut client)
+    .await
+    .map(drop)?;
+    let fixture = diagnostic(&mut client, "UPDATE inventory.widget SET maker_id = (SELECT maker_id FROM inventory.widget WHERE code = 'priority') WHERE code = 'standard'").await?;
     let diagnostics = scratch.path().join("exclusion-diagnostics.json");
     std::fs::write(
         &diagnostics,

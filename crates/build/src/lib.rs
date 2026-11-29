@@ -262,6 +262,20 @@ pub fn source_dependencies(
 }
 
 #[cfg(test)]
+mod tests {
+    use super::development_version;
+
+    #[test]
+    fn development_versions_require_a_content_digest() {
+        let digest = wamn_digest::bytes_sha256(b"source");
+        let version = development_version(&"1.0.0".parse().unwrap(), &digest).unwrap();
+        assert!(wamn_oci::package_artifact::is_dev_tag(
+            &version.as_str().parse().unwrap()
+        ));
+    }
+}
+
+#[cfg(test)]
 mod source_dependency_tests {
     use std::fmt::Write as _;
 

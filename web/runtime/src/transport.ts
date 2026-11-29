@@ -5,7 +5,6 @@
  * The transport classifies reply shapes and trusts the platform to enforce field contracts.
  */
 
-import { en } from "zod/locales";
 import * as z from "zod/mini";
 
 import { encodeReadQuery } from "./readQuery.js";
@@ -43,11 +42,6 @@ interface TransportOptions {
   /** The fetch to call. The global one is the default. */
   readonly fetch?: typeof globalThis.fetch;
 }
-
-// zod/mini carries no messages of its own. The generated forms show a refused
-// value's message to the operator, so every page reads the English ones. Each
-// page loads this module, because every call goes through it.
-z.config(en());
 
 /** One submitted item, as far as the transport reads it. */
 const ITEM = z.looseObject({

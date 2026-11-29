@@ -22,7 +22,7 @@ use wamn_schema::ir::{
 
 /// Stable class of PostgreSQL catalog refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PostgresIntrospectionErrorType {
+enum PostgresIntrospectionErrorType {
     Database,
     MissingSchema,
     UnsupportedRelation,
@@ -50,7 +50,7 @@ impl PostgresIntrospectionErrorType {
 
 /// Contextual refusal at the PostgreSQL catalog boundary.
 #[derive(Debug)]
-pub struct PostgresIntrospectionError {
+pub(crate) struct PostgresIntrospectionError {
     type_: PostgresIntrospectionErrorType,
     schema: Option<Box<str>>,
     object: Option<Box<str>>,
@@ -60,23 +60,9 @@ pub struct PostgresIntrospectionError {
 
 impl PostgresIntrospectionError {
     /// Stable refusal class.
-    pub const fn error_type(&self) -> PostgresIntrospectionErrorType {
+    #[cfg(test)]
+    const fn error_type(&self) -> PostgresIntrospectionErrorType {
         self.type_
-    }
-
-    /// Configured schema involved in the refusal, if any.
-    pub fn schema(&self) -> Option<&str> {
-        self.schema.as_deref()
-    }
-
-    /// Unqualified catalog object involved in the refusal, if any.
-    pub fn object(&self) -> Option<&str> {
-        self.object.as_deref()
-    }
-
-    /// Stable contextual detail supplied by the reader.
-    pub fn detail(&self) -> &str {
-        &self.detail
     }
 }
 
@@ -1527,7 +1513,8 @@ fn map_indexes(
 }
 
 /// Read explicitly configured application schemas from PostgreSQL 18.
-pub async fn read_catalog(
+#[cfg(test)]
+async fn read_catalog(
     client: &Client,
     app_schemas: &[&str],
 ) -> Result<CatalogIr, PostgresIntrospectionError> {
@@ -1538,7 +1525,7 @@ pub async fn read_catalog(
 /// host-owned relations from the package IR.
 ///
 /// The reader skips history tables and the host-owned relations that the caller names.
-pub async fn read_catalog_excluding_relations(
+pub(crate) async fn read_catalog_excluding_relations(
     client: &Client,
     app_schemas: &[&str],
     excluded_relations: &[(&str, &str)],
@@ -1710,3 +1697,15 @@ mod file_reference_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/catalog_live.rs"]
+mod catalog_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/file_reference_live.rs"]
+mod file_reference_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/provenance_live.rs"]
+mod provenance_live;

@@ -61,7 +61,7 @@ impl MigrationDatabase {
 
     /// Project the managed credential without changing an explicit operator connection.
     pub fn configuration(self, input: &str) -> anyhow::Result<String> {
-        let input = crate::configuration(input)?;
+        let input = crate::connection_options::configuration(input)?;
         if !input.trim_start().starts_with('{') {
             return Ok(input.into_owned());
         }

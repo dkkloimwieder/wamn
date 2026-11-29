@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use wamn_app::app_config::{AppConfig, AppConnection};
-use wamn_authority::effect_span::{EffectGraph, EffectSource};
+use wamn_authority::effect_span::EffectGraph;
 
 /// Host-attested identity of one component invocation.
 ///
@@ -87,7 +87,7 @@ impl ConnectionInvocation {
             ),
         };
         EffectGraph {
-            source: EffectSource::Package(&self.package_id),
+            package_id: &self.package_id,
             graph_id,
             graph_version,
             node_id,
