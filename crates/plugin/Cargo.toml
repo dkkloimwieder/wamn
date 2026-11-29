@@ -22,7 +22,6 @@ serde = { workspace = true, features = ["derive"] }
 wamn-authentication = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-boon.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true }
 http-body-util.workspace = true

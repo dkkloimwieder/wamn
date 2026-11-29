@@ -19,6 +19,9 @@ pub use route_identity::{route_attachment_id, route_path};
 /// The route configuration key read by the HTTP component.
 pub const HTTP_ROUTES_CONFIG: &str = "wamn.http.routes";
 
+/// Maximum request body size in bytes for buffered host routes.
+pub const HOST_ROUTE_BODY_LIMIT: usize = 1024 * 1024;
+
 /// The native ingress path reserved for an application's Request workflows.
 pub fn workflow_http_prefix(app: &AppName) -> String {
     format!("/api/{app}/flow")

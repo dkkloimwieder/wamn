@@ -8,6 +8,7 @@
 use std::fmt;
 use std::sync::Arc;
 use wamn_identity::identity::control::{control_projects_page, is_org_admin};
+use wamn_routes::HOST_ROUTE_BODY_LIMIT;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wamn_routes::HostRouteSet;
@@ -361,10 +362,7 @@ impl HostRouteDelivery {
             .collect::<Vec<_>>();
         let query = request.uri().query().unwrap_or_default().to_owned();
         let read = attachment.route.type_.is_read();
-        let maximum = attachment.definition["raw-body-bytes"]["maximum"]
-            .as_u64()
-            .unwrap_or(1024 * 1024);
-        let bytes = match read_limited(request.into_body(), maximum).await {
+        let bytes = match read_limited(request.into_body(), HOST_ROUTE_BODY_LIMIT as u64).await {
             Ok(bytes) => bytes,
             Err(ReadError::Invalid(_error)) => {
                 return json_response(400, &json!({"error":{"code":"invalid-body"}}));
@@ -395,18 +393,6 @@ impl HostRouteDelivery {
                 Err(_) => return json_response(400, &json!({"error":{"code":"malformed-json"}})),
             }
         };
-        if let Some(schema) = attachment.definition.get("input-schema") {
-            let mut schemas = boon::Schemas::new();
-            let mut compiler = boon::Compiler::new();
-            let location = "https://wamn.invalid/platform-input";
-            let valid = compiler.add_resource(location, schema.clone()).is_ok()
-                && compiler
-                    .compile(location, &mut schemas)
-                    .is_ok_and(|index| schemas.validate(&payload, index).is_ok());
-            if !valid {
-                return json_response(400, &json!({"error":{"code":"invalid-input"}}));
-            }
-        }
         match self.deliver(id, &payload.to_string(), caller).await {
             Ok(body) => match serde_json::from_str(&body) {
                 Ok(body) => json_response(200, &body),

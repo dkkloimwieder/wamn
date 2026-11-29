@@ -8,17 +8,7 @@
 import * as z from "zod/mini";
 
 import { encodeReadQuery } from "./readQuery.js";
-import type { InvokeOptions, JsonValue, OperationRoute, Outcome, ResponseContract, WireRequest } from "./wire.js";
-
-/** Run an SDK write through the caller's authenticated transport. */
-export function transportFetch(transport: Transport, route: OperationRoute): typeof fetch {
-  return async (input, init) => {
-    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    const items: readonly JsonValue[] = await request.json();
-    const outcome = await transport.invoke({ ...route, items }, { signal: request.signal });
-    return Response.json(outcome);
-  };
-}
+import type { InvokeOptions, JsonValue, Outcome, ResponseContract, WireRequest } from "./wire.js";
 
 /** One HTTP reply, as the transport reads it. */
 interface HttpReply {

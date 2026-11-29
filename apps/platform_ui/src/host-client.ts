@@ -1,6 +1,5 @@
 import {
   callOperation,
-  transportFetch,
   type InvokeOptions,
   type JsonValue,
   type OperationBinding,
@@ -8,8 +7,6 @@ import {
   type ResponseContract,
   type Transport,
 } from "@wamn/web-runtime";
-import { createClient } from "./generated/wamn_control_org/client/index.js";
-import { createClientConfig } from "./client-config";
 
 interface HostOperation {
   operationId: string;
@@ -17,7 +14,6 @@ interface HostOperation {
 }
 
 type HostDocument = { paths: Record<string, { get?: HostOperation; post?: HostOperation; put?: HostOperation }> };
-type SdkOperation = (...args: never[]) => Promise<unknown>;
 
 type Members<T> = unknown extends T
   ? JsonValue
@@ -27,18 +23,15 @@ type Members<T> = unknown extends T
       ? { [Key in keyof T]: Members<T[Key]> }
       : T;
 
-type RequestItem<F extends SdkOperation> =
-  NonNullable<Parameters<F>[0]> extends { body: readonly (infer Item)[] }
-    ? Members<Item>
-    : NonNullable<Parameters<F>[0]> extends { query?: infer Query }
-      ? [NonNullable<Query>] extends [never]
-        ? Record<string, never>
-        : Members<NonNullable<Query>>
-      : Record<string, never>;
+type RequestItem<Data> = Data extends { body: readonly (infer Item)[] }
+  ? Members<Item>
+  : Data extends { query?: infer Query }
+    ? [NonNullable<Query>] extends [never]
+      ? Record<string, never>
+      : Members<NonNullable<Query>>
+    : Record<string, never>;
 
 type ValueIn<Row> = Row extends { value: infer Value } ? Value : never;
-type ResponseData<F extends SdkOperation> = Extract<Awaited<ReturnType<F>>, { data: readonly unknown[] }>["data"];
-type Result<F extends SdkOperation> = Members<ValueIn<ResponseData<F>[number]>>;
 
 export type OperationResult<F extends (transport: Transport, items: never) => Promise<Outcome<unknown>>> = Extract<
   Awaited<ReturnType<F>>,
@@ -60,41 +53,17 @@ export function hostOperations(document: unknown) {
     if (put) bindings.set(name, binding(path, put, "PUT"));
   }
 
-  return function bind<F extends SdkOperation>(name: string, operation: F) {
+  return function bind<Data, Response extends readonly unknown[]>(name: string) {
     const operationBinding = bindings.get(name);
     if (!operationBinding) throw new Error(`Missing host operation ${name}`);
     const { route } = operationBinding;
 
-    const invoke = async (
+    const invoke = (
       transport: Transport,
-      items: readonly RequestItem<F>[],
+      items: readonly RequestItem<Data>[],
       options?: InvokeOptions,
-    ): Promise<Outcome<Result<F>>> => {
-      if (route.method === "GET") return callOperation(transport, operationBinding, items, options);
-
-      const client = createClient(
-        createClientConfig({
-          // The transport supplies the authenticated origin.
-          baseUrl: "https://wamn.invalid",
-          fetch: transportFetch(transport, route),
-        }),
-      );
-      const send = operation as unknown as (options: {
-        client: typeof client;
-        body: readonly RequestItem<F>[];
-        signal?: AbortSignal;
-        responseStyle: "data";
-        throwOnError: true;
-      }) => Promise<unknown>;
-      // The transport supplies the operation outcome as the response body.
-      return (await send({
-        client,
-        body: items,
-        signal: options?.signal,
-        responseStyle: "data",
-        throwOnError: true,
-      })) as Outcome<Result<F>>;
-    };
+    ): Promise<Outcome<Members<ValueIn<Response[number]>>>> =>
+      callOperation(transport, operationBinding, items, options);
 
     return Object.assign(invoke, { route });
   };
