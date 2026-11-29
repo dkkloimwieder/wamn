@@ -130,7 +130,7 @@ impl EnvFile {
                 "duplicate project {}",
                 project.name
             );
-            wamn_platform_install::env::validate_project_env(&self.org, &project.name, &self.env)?;
+            wamn_registry::name::validate_project_env(&self.org, &project.name, &self.env)?;
             super::plan::require_apps(&project.apps, &self.connections)?;
             for name in project.apps.keys() {
                 ensure!(apps.insert(name), "duplicate application {name}");

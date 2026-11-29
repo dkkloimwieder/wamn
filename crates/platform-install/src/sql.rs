@@ -18,15 +18,3 @@ pub fn ensure_system_roles_sql() -> &'static str {
     });
     &SQL
 }
-
-/// System identity relations read by the environment reader.
-pub const IDENTITY_READER_RELATIONS: [&str; 4] = [
-    "principal",
-    "project_env_membership",
-    "project_role",
-    "password_login",
-];
-
-/// Session admission tests the active org membership (`wamn-ms1sn.2`).
-pub const IDENTITY_READER_COLUMNS: [(&str, &[&str]); 1] =
-    [("org_membership", &["principal_id", "org", "active"])];

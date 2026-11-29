@@ -275,13 +275,8 @@ async fn remove_capture(
     lines: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
-    wamn_platform_install::deployment::delete_reader(
-        &platform.cluster,
-        &platform.chart,
-        triple,
-        reader_release,
-    )
-    .await?;
+    super::release::delete_reader(&platform.cluster, &platform.chart, triple, reader_release)
+        .await?;
     lines.push(format!(
         "deleted the CDC reader of {triple} (or it was gone)"
     ));
@@ -334,13 +329,7 @@ async fn remove_release(
 ) -> anyhow::Result<Vec<String>> {
     let mut lines = Vec::new();
     if release_present {
-        wamn_platform_install::deployment::remove_database(
-            &platform.cluster,
-            &platform.chart,
-            release,
-            data,
-        )
-        .await?;
+        super::release::remove_database(&platform.cluster, &platform.chart, release, data).await?;
         lines.push("uninstalled the project release".into());
     }
     if data {

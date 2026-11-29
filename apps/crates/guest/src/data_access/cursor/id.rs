@@ -187,6 +187,23 @@ mod uuid_tests {
                 .expect("its own cursor decodes");
         assert_eq!(key.0, "2026-08-29T12:34:56.000000Z");
         assert_eq!(id.0, ID);
+
+        for timestamp in [
+            "-0001-01-01T00:00:00.000000Z",
+            "+10000-01-01T00:00:00.000000Z",
+        ] {
+            let encoded = encode_with_id(
+                "created_at",
+                Direction::Ascending,
+                &TimestampTz(timestamp.to_owned()),
+                &Uuid(ID.to_owned()),
+            )
+            .unwrap();
+            let (key, _) =
+                decode_with_id::<TimestampTz, Uuid>(&encoded, "created_at", Direction::Ascending)
+                    .unwrap();
+            assert_eq!(key.0, timestamp);
+        }
     }
 
     #[test]

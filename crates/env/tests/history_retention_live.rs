@@ -76,6 +76,7 @@ fn write_package(root: &Path) {
                     "schema": SCHEMA,
                     "table": table,
                     "owner": PACKAGE_ID,
+                    "default_sort": {"field": "id", "direction": "ascending"},
                     "audit_log": {"columns": [], "retention": retention},
                     "operations": {}
                 }),

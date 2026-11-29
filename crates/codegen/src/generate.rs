@@ -31,7 +31,7 @@ use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, CrudAction, CursorDirection, CustomOperationDeclaration,
     DeleteMode, ModelDeclaration, OperationDeclaration, OperationErrorDetailDeclaration,
-    RecordHistoryColumn, StaticSqlFetch, TombstoneColumn,
+    RecordHistoryColumn, SortKey, StaticSqlFetch, TombstoneColumn,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
@@ -388,7 +388,7 @@ fn custom_operation_constraint_origin(
 
 fn query_variants<'a>(
     operation: &'a OperationDeclaration,
-    pagination: &'a wamn_package::manifest::PaginationDeclaration,
+    default_sort: &'a SortKey,
 ) -> Vec<(&'a str, CursorDirection)> {
     if let Some(authored) = &operation.authored_sql {
         return authored
@@ -398,12 +398,7 @@ fn query_variants<'a>(
             .collect();
     }
     operation.sort.as_ref().map_or_else(
-        || {
-            vec![(
-                pagination.default_sort.field.as_str(),
-                pagination.default_sort.direction,
-            )]
-        },
+        || vec![(default_sort.field.as_str(), default_sort.direction)],
         |sort| {
             sort.fields
                 .iter()
@@ -1053,6 +1048,7 @@ mod tests {
             "package": {"id": "base", "version": "1.0.0"},
             "models": {"record": {
                 "schema": "records", "table": "record", "owner": "base",
+                "default_sort": {"field": "created_at", "direction": "ascending"},
                 "audit_log": {"columns": ["created_at", "created_by"], "retention": "none"},
                 "fields": {"created_by": {"role": "actor"}},
                 "operations": {"get": {"permission": "record.get", "result": "one"}}
@@ -1068,6 +1064,7 @@ mod tests {
             }},
             "models": {"record": {
                 "schema": "records", "table": "record", "owner": "base",
+                "default_sort": {"field": "created_at", "direction": "ascending"},
                 "operations": {"get": {"permission": "record.get", "result": "one"}}
             }},
             "connections": {}, "components": {"data": {}}
@@ -1133,6 +1130,7 @@ mod tests {
             "schema": "application",
             "table": "widget",
             "owner": "widgets",
+            "default_sort": {"field": "status", "direction": "ascending"},
             "operations": {},
         }))
         .expect("model");

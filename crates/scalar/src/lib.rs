@@ -100,6 +100,18 @@ pub fn canonical_timestamptz(value: &str) -> Option<String> {
         .map(|parsed| format_timestamptz(parsed.to_utc()))
 }
 
+/// Format a cursor timestamp in UTC with six fractional digits.
+///
+/// Signed years outside the RFC 3339 range use the PostgreSQL host format.
+#[must_use]
+pub fn cursor_timestamptz(value: &str) -> Option<String> {
+    if value.starts_with(['+', '-']) {
+        value.parse().ok().map(format_timestamptz)
+    } else {
+        canonical_timestamptz(value)
+    }
+}
+
 /// Format a decoded timestamp in UTC with six fractional digits.
 #[must_use]
 pub fn format_timestamptz(value: chrono::DateTime<chrono::Utc>) -> String {

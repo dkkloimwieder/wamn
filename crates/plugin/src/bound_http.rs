@@ -377,18 +377,17 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
                 let outcome = match &result {
                     Ok(_) => EffectOutcome::Responded,
                     Err(ConnectionError::Timeout) => EffectOutcome::Timeout,
-                    Err(ConnectionError::Transport(detail))
-                        if detail == "connection-client-unavailable" =>
-                    {
-                        EffectOutcome::RefusedBeforeDispatch
-                    }
-                    Err(ConnectionError::Transport(detail))
-                        if detail == "connection-response-lost" =>
-                    {
-                        EffectOutcome::ResponseLost
-                    }
+                    Err(ConnectionError::ResponseLost) => EffectOutcome::ResponseLost,
                     Err(ConnectionError::Transport(_)) => EffectOutcome::EffectUncertain,
-                    Err(_) => EffectOutcome::RefusedBeforeDispatch,
+                    Err(
+                        ConnectionError::ClientUnavailable
+                        | ConnectionError::Unbound
+                        | ConnectionError::Incompatible
+                        | ConnectionError::AuthorityDenied
+                        | ConnectionError::AttestationInvalid
+                        | ConnectionError::CredentialUnavailable
+                        | ConnectionError::Unauthorized,
+                    ) => EffectOutcome::RefusedBeforeDispatch,
                 };
                 observed.settle(outcome);
                 Ok(result.map_err(wit_error))
@@ -404,6 +403,12 @@ fn wit_error(error: ConnectionError) -> http::ConnectionError {
         ConnectionError::AttestationInvalid => http::ConnectionError::AttestationInvalid,
         ConnectionError::CredentialUnavailable => http::ConnectionError::CredentialUnavailable,
         ConnectionError::Timeout => http::ConnectionError::Timeout,
+        ConnectionError::ClientUnavailable => {
+            http::ConnectionError::Transport("connection-client-unavailable".into())
+        }
+        ConnectionError::ResponseLost => {
+            http::ConnectionError::Transport("connection-response-lost".into())
+        }
         ConnectionError::Transport(detail) => http::ConnectionError::Transport(detail),
         ConnectionError::Unauthorized => http::ConnectionError::Unauthorized,
     }

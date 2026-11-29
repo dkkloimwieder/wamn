@@ -1,10 +1,8 @@
 use crate::data::widget;
 use wamn_guest::postgres_statements::{Connection, Transaction};
 
-use crate::detail;
-
 mod archive {
-    use super::{Transaction, detail, widget};
+    use super::{Transaction, widget};
     use crate::exports::platform_fixture::widget::archive as contract;
     mod operation {
         use super::contract;
@@ -21,11 +19,7 @@ mod archive {
         widget::archive(transaction, &request.id, request.expected_edit_version)
             .await
             .map(|row| operation::row!(row, contract::ArchiveResult))
-            .map_err(|error| {
-                operation::map_error(error.error_type().literal(), |key| {
-                    detail(&error, "widget.archive", key)
-                })
-            })
+            .map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))
     }
     operation::export_operation!(
         crate::Component,
@@ -66,7 +60,7 @@ mod hold {
 }
 
 mod list {
-    use super::{Connection, detail, widget};
+    use super::{Connection, widget};
     use crate::exports::platform_fixture::widget::list as contract;
     mod operation {
         use super::contract;
@@ -90,11 +84,7 @@ mod list {
                     .map(|row| operation::row!(row, contract::ListRow))
                     .collect(),
             })
-            .map_err(|error| {
-                operation::map_error(error.error_type().literal(), |key| {
-                    detail(&error, "widget.list", key)
-                })
-            })
+            .map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))
     }
     operation::export_operation!(
         crate::Component,
@@ -107,7 +97,7 @@ mod list {
 }
 
 mod record_batch {
-    use super::{Transaction, detail, widget};
+    use super::{Transaction, widget};
     use crate::exports::platform_fixture::widget::record_batch as contract;
     mod operation {
         use super::contract;
@@ -140,11 +130,7 @@ mod record_batch {
         widget::record_batch(transaction, &batch)
             .await
             .map(|row| operation::row!(row, contract::RecordBatchResult))
-            .map_err(|error| {
-                operation::map_error(error.error_type().literal(), |key| {
-                    detail(&error, "widget.record_batch", key)
-                })
-            })
+            .map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))
     }
     operation::export_operation!(
         crate::Component,

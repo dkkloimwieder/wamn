@@ -39,6 +39,15 @@ fn strict_manifest_and_ir_references_fail_loudly() {
     assert_eq!(error.error_type(), GenerateErrorType::UnknownRelation);
     assert_eq!(error.object(), Some("inventory.missing"));
 
+    let mut model = manifest();
+    model["models"]["gadget"]["operations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("query");
+    model["models"]["gadget"]["default_sort"]["field"] = json!("missing");
+    let error = run(&ir, &model, &[]).unwrap_err();
+    assert_eq!(error.error_type(), GenerateErrorType::UnknownColumn);
+
     let mut unknown_action = manifest();
     unknown_action["models"]["gadget"]["operations"]["merge"] =
         json!({"permission": "gadget.merge", "result": "one"});
@@ -836,6 +845,7 @@ fn inventory_item_fixture() -> (CatalogIr, Value) {
                 "schema": "inventory",
                 "table": "inventory_item",
                 "owner": "wamn_inventory",
+                "default_sort": {"field": "created_at", "direction": "ascending"},
                 "server_owned_fields": ["sequence_number"],
                 "audit_log": {"columns": ["created_at"], "retention": "none"},
                 "delete_mode": "hard",

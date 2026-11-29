@@ -18,7 +18,7 @@ use super::{AccessorBind, WamnApi, query_variants, sql};
 use crate::key::KeyType;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestError as GenerateError;
-use wamn_package::manifest::{CrudAction, OperationDeclaration, rust_type_identifier};
+use wamn_package::manifest::{CrudAction, OperationDeclaration, SortKey, rust_type_identifier};
 use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from the package manifest and migration IR; do not edit.\n\n";
@@ -86,6 +86,7 @@ fn constraints(action: CrudAction) -> TokenStream {
 pub(super) fn emit_model_data(
     files: &mut BTreeMap<String, Vec<u8>>,
     compiled: &super::operations::ModelDescription<'_>,
+    default_sort: &SortKey,
 ) -> Result<(), GenerateError> {
     let model_name = compiled.name;
     let table = &compiled.shape;
@@ -120,6 +121,7 @@ pub(super) fn emit_model_data(
                     &model_type,
                     table,
                     facts.validated,
+                    default_sort,
                     compiled.feed,
                 ),
                 CrudAction::Create => emit_create(
@@ -465,6 +467,7 @@ fn emit_query(
     model_type: &str,
     table: &super::operations::ModelShape<'_>,
     facts: &super::validation::ValidatedAction<'_>,
+    default_sort: &SortKey,
     feed: bool,
 ) -> Result<TokenStream, GenerateError> {
     let operation = facts.declaration;
@@ -507,7 +510,7 @@ fn emit_query(
         quote!(let (feed_cursor, rows) = feed::page::<_, _, #id_type>(MODEL, rows, |row| row.feed_cursor, #live_row)?;)
     });
     let feed_wrap = feed.then(|| quote!(.map(|page| page.with_feed_cursor(feed_cursor))));
-    let arms = query_variants(operation, pagination).into_iter().map(|(field, direction)| {
+    let arms = query_variants(operation, default_sort).into_iter().map(|(field, direction)| {
         let direction_name = sql::direction_name(direction);
         let direction = direction_tokens(direction);
         let function = rust_ident(&["query_", field, "_", direction_name].concat());
@@ -536,8 +539,8 @@ fn emit_query(
             }
         })
     }).collect::<Result<Vec<_>, GenerateError>>()?;
-    let default_field = &pagination.default_sort.field;
-    let default_direction = direction_tokens(pagination.default_sort.direction);
+    let default_field = &default_sort.field;
+    let default_direction = direction_tokens(default_sort.direction);
     let range = operation
         .filters
         .iter()

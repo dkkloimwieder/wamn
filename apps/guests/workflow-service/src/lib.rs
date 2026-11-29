@@ -12,6 +12,7 @@ mod bindings {
             "../../../wit/wamn-workflow",
             "../../../wit/wasi-cli",
             "../../../wit/wasi-clocks",
+            "../../../wit/wasmcloud-nats",
             "wit",
         ],
         generate_all,

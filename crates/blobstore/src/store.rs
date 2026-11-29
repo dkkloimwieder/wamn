@@ -218,6 +218,15 @@ impl BoundContainer {
         &self.container
     }
 
+    pub(super) fn generation(&self) -> i64 {
+        let ConnectionAuthority::Live { generation, .. } = &self.authority;
+        *generation
+    }
+
+    pub(super) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
     /// Write `body` at the caller's key, overwriting any existing object.
     ///
     /// The caller supplies the key and this never generates one, so a

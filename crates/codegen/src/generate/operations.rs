@@ -192,7 +192,7 @@ pub(super) fn emit_model(
     };
     emit_model_wit(files, &compiled)?;
     emit_model_adapters(files, &compiled)?;
-    super::data::emit_model_data(files, &compiled)?;
+    super::data::emit_model_data(files, &compiled, &model.default_sort)?;
     super::component::emit_model_component(files, &compiled)?;
     emit_projection(files, paths, &compiled)
 }
@@ -613,7 +613,7 @@ pub(super) fn emit_operation_sql(
                 .map(|variant| variant.path.clone())
                 .collect());
         }
-        let variants = query_variants(operation, facts.pagination()?);
+        let variants = query_variants(operation, &model.default_sort);
         let feed = model.feed_enabled();
         let mut statements = Vec::with_capacity(variants.len() + 1);
         for (field, direction) in variants {
@@ -1094,7 +1094,7 @@ fn input_contract(
                     opaque: true,
                     invalid: "invalid_input".to_owned(),
                 },
-                default_sort: pagination.default_sort.clone(),
+                default_sort: model.default_sort.clone(),
                 tie_breaker: pagination.tie_breaker.clone(),
             });
             input.limit = operation.limit.as_ref().map(page_limit_contract);

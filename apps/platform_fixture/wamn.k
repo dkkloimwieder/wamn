@@ -15,24 +15,28 @@ manifest.Package {
         feed_line = manifest.Model("feed_line", _schema) {
             table = "feed_line"
             owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = [], retention = "P30D"}
             operations = {}
         }
         feed_order = manifest.Model("feed_order", _schema) {
             table = "feed_order"
             owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = [], retention = "P30D"}
             operations = {}
         }
         feed_item = manifest.Model("feed_item", _schema) {
             table = "feed_item"
             owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = [], retention = "P30D"}
             operations = {}
         }
         counter = manifest.Model("counter", _schema) {
             table = "counter"
             owner = "platform_fixture"
+            default_sort = {field = "created_at", direction = "ascending"}
             server_owned_fields = ["id", "edit_version"]
             audit_log = {columns = ["created_at"], retention = "P30D"}
             delete_mode = "hard"
@@ -51,6 +55,7 @@ manifest.Package {
         numbered_label = manifest.Model("numbered_label", _schema) {
             table = "numbered_label"
             owner = "platform_fixture"
+            default_sort = {field = "created_at", direction = "ascending"}
             server_owned_fields = ["number", "edit_version"]
             fields = {
                 number = {number = "record_label"}
@@ -65,6 +70,7 @@ manifest.Package {
         widget = manifest.Model("widget", _schema) {
             table = "widget"
             owner = "platform_fixture"
+            default_sort = {field = "created_at", direction = "ascending"}
             server_owned_fields = ["edit_version"]
             field_text = {
                 code = {label = "Widget code", description = "The code an operator types to find one widget."}
@@ -94,6 +100,7 @@ manifest.Package {
         widget_maker = manifest.Model("widget_maker", _schema) {
             table = "widget_maker"
             owner = "platform_fixture"
+            default_sort = {field = "created_at", direction = "ascending"}
             server_owned_fields = ["edit_version"]
             audit_log = {columns = ["created_at"]}
             operations: {
@@ -116,6 +123,7 @@ manifest.Package {
         widget_tag = manifest.Model("widget_tag", _schema) {
             table = "widget_tag"
             owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
             server_owned_fields = ["edit_version"]
             audit_log = {columns = [], retention = "P30D"}
             operations: {

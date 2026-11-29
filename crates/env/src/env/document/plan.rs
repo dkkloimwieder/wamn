@@ -88,7 +88,7 @@ impl EnvDocument {
     }
 
     pub(super) fn require_valid(&self) -> anyhow::Result<()> {
-        wamn_platform_install::env::validate_project_env(
+        wamn_registry::name::validate_project_env(
             &self.settings.org,
             &self.settings.project,
             &self.settings.env,

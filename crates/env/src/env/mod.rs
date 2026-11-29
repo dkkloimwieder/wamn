@@ -13,6 +13,7 @@ pub mod ensure;
 pub mod lifecycle;
 pub mod operation;
 mod operation_phase;
+pub mod release;
 pub mod runtime;
 pub mod sql;
 pub mod stage;
@@ -23,7 +24,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use wamn_kubernetes::Target;
-use wamn_platform_install::{database_files::DatabaseFiles, release_chart::bundle::SelectedChart};
+use wamn_platform_install::release_chart::{PodRegistry, bundle::SelectedChart};
+
+use crate::database_files::DatabaseFiles;
 
 /// The platform inputs of the lifecycle verbs.
 #[derive(Debug)]
@@ -40,6 +43,8 @@ pub struct Platform {
     pub chart: PathBuf,
     /// Keep fetched chart files alive for this operation.
     pub chart_download: Option<SelectedChart>,
+    /// The registry address that pods use on kind.
+    pub pod_registry: Option<PodRegistry>,
     pub packages: Arc<wamn_release::deploy_packages::DeployPackages>,
     /// `<registry>/<repository>` for published and installed package artifacts.
     pub package_artifact_base: Option<String>,

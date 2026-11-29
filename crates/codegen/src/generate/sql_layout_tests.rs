@@ -70,13 +70,7 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         "location",
         vec![
             Column::new("id", wamn_scalar::SqlValueType::Uuid, false, None, None),
-            Column::new(
-                "created_at",
-                wamn_scalar::SqlValueType::Timestamptz,
-                false,
-                Some("CURRENT_TIMESTAMP".into()),
-                None,
-            ),
+            Column::new("label", wamn_scalar::SqlValueType::Text, false, None, None),
         ],
         vec![Constraint::primary_key("location_pkey", ["id"]).unwrap()],
         Vec::new(),
@@ -95,11 +89,21 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         }},
         "models": {"location": {
             "schema": "warehouse", "table": "location", "owner": "sql_layout",
-            "audit_log": {"columns": ["created_at"], "retention": "none"},
-            "operations": {"get": {"permission": "location.get", "result": "one"}}
+            "default_sort": {"field": "label", "direction": "descending"},
+            "audit_log": {"columns": [], "retention": "none"},
+            "operations": {
+                "get": {"permission": "location.get", "result": "one"},
+                "query": {
+                    "permission": "location.query", "result": "page", "feed": false,
+                    "pagination": {
+                        "tie_breaker": {"field": "id"}
+                    },
+                    "limit": {"default": 100, "minimum": 1, "maximum": 100}
+                }
+            }
         }}, "components": {"data": {}}, "connections": {}
     })).unwrap();
-    let manifest = PackageManifest::from_slice(&manifest).unwrap();
+    let manifest = PackageManifest::from_authored_slice(&manifest).unwrap();
     manifest.validate().unwrap();
     let sources = [AuthoredSql::new(
         "query/location.sql",

@@ -6,12 +6,14 @@ manifest.Package {
         setting = manifest.Model("setting", "wamn_integration") {
             table = "setting"
             owner = "wamn_integration"
+            default_sort = {field = "key", direction = "ascending"}
             audit_log = {columns = []}
             operations = {}
         }
         log = manifest.Model("log", "wamn_integration") {
             table = "log"
             owner = "wamn_integration"
+            default_sort = {field = "recorded_at", direction = "ascending"}
             audit_log = {columns = []}
             operations = {}
         }

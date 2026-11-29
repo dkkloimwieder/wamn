@@ -402,6 +402,7 @@ async fn authored_feed_refuses_a_base_table_without_history() {
     let original = r#"widget_tag = manifest.Model("widget_tag", _schema) {
             table = "widget_tag"
             owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
             server_owned_fields = ["edit_version"]
             audit_log = {columns = [], retention = "P30D"}"#;
     edit_manifest(&workspace, original, &original.replace("P30D", "none"));

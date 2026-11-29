@@ -18,6 +18,9 @@ data:
   appChart: {{ .Values.appChart | quote }}
   provider: {{ .Values.provider | quote }}
   registry: {{ .Values.registry | quote }}
+  {{- if and (eq .Values.provider "kind") (or .Values.podRegistry .Values.registryEndpoint) }}
+  podRegistry: {{ .Values.podRegistry | default "wamn-registry.platform.svc.cluster.local:5000" | quote }}
+  {{- end }}
   registryEgress: {{ .Values.registryEgress | toJson | quote }}
   postgresImage: {{ .Values.postgres.image | quote }}
   {{- range $family, $name := $poolers.names }}

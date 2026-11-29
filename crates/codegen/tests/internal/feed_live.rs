@@ -31,6 +31,7 @@ async fn install_feed(
         {name} = manifest.Model("{name}", "app") {{
             table = "{name}"
             owner = "fixture"
+            default_sort = {{field = "id", direction = "ascending"}}
             audit_log = {{columns = [], retention = "P30D"}}
             operations = {{}}
         }}"#

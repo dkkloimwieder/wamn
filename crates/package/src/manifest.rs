@@ -2266,7 +2266,17 @@ mod tests {
     fn authored_private_operations_refuse_permission_tokens() {
         let mut document = serde_json::json!({
             "package": {"id": "files", "version": "1.0.0"},
-            "models": {}, "connections": {}, "components": {"files": {}},
+            "models": {"document": {
+                "schema": "files", "table": "document", "owner": "files",
+                "default_sort": {"field": "id", "direction": "ascending"},
+                "audit_log": {"columns": [], "retention": "none"},
+                "operations": {"query": {
+                    "permission": "document.query", "result": "page", "feed": false,
+                    "pagination": {
+                        "tie_breaker": {"field": "id"}
+                    }
+                }}
+            }}, "connections": {}, "components": {"files": {}},
             "custom_operations": {"file.read": {
                 "type": "command", "visibility": "public", "permission": "file.read",
                 "idempotent_by": "stateless", "input": {"fields": []},
@@ -2276,6 +2286,27 @@ mod tests {
         });
         super::PackageManifest::<()>::from_authored_slice(&serde_json::to_vec(&document).unwrap())
             .unwrap();
+
+        let model = "/models/document";
+        let parse_compiled = |document: &serde_json::Value| {
+            super::PackageManifest::<()>::from_slice(&serde_json::to_vec(document).unwrap())
+        };
+        assert!(parse_compiled(&document).is_ok());
+        let default_sort = document
+            .pointer_mut(model)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("default_sort")
+            .unwrap();
+        for replacement in [None, Some(serde_json::Value::Null)] {
+            if let Some(replacement) = replacement {
+                document.pointer_mut(model).unwrap()["default_sort"] = replacement;
+            }
+            assert!(parse_compiled(&document).is_err());
+        }
+        document.pointer_mut(model).unwrap()["default_sort"] = default_sort;
+
         document["custom_operations"]["file.read"]["visibility"] = serde_json::json!("private");
         let error = super::PackageManifest::<()>::from_authored_slice(
             &serde_json::to_vec(&document).unwrap(),
@@ -2399,6 +2430,7 @@ pub struct ModelDeclaration {
     pub schema: SourceName,
     pub table: SourceName,
     pub owner: crate::PackageName,
+    pub default_sort: SortKey,
     #[serde(default)]
     pub field_owners: BTreeMap<String, crate::PackageName>,
     #[serde(default)]
@@ -2781,7 +2813,6 @@ pub struct SortDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaginationDeclaration {
-    pub default_sort: SortKey,
     pub tie_breaker: TieBreakerDeclaration,
 }
 

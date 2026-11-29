@@ -13,14 +13,13 @@ use crate::blobstore::file_route::{
 };
 use crate::operation_sql::administration_transaction;
 
-const FILE_COLUMNS: &str =
-    "id::text, connection_id::text, media_type, size, exposure, url, blob_key";
+const FILE_COLUMNS: &str = "id::text, connection_id, media_type, size, exposure, url, blob_key";
 
 /// Metadata returned by the short catalog read.
 #[derive(Debug, Clone)]
 pub(crate) struct FileRecord {
     pub(crate) id: Uuid,
-    pub(crate) connection_id: String,
+    pub(crate) connection_id: Uuid,
     pub(crate) media_type: String,
     pub(crate) size: i64,
     pub(crate) exposure: Exposure,
@@ -33,7 +32,7 @@ pub(crate) struct FileRecord {
 pub(crate) struct FileInsert<'a> {
     pub(crate) id: Uuid,
     pub(crate) app: &'a AppName,
-    pub(crate) connection_id: &'a str,
+    pub(crate) connection_id: Uuid,
     pub(crate) name: &'a str,
     pub(crate) media_type: &'a str,
     pub(crate) size: i64,
@@ -108,7 +107,7 @@ pub(crate) async fn insert(
 ) -> Result<(), FileError> {
     administration_transaction(postgres, project, principal, operation, async |client| {
         sqlx::query(
-            "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3::text::uuid,$4,$5,$6,$7,$8,'app')",
+            "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3,$4,$5,$6,$7,$8,'app')",
         )
         .bind(file.id.to_string())
         .bind(file.app.as_str())

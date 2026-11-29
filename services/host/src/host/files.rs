@@ -15,17 +15,13 @@ use wamn_connection::invocation::ReleaseContext;
 use wamn_package::{SignedFileField, SignedFileResultClass};
 use wamn_plugin::OperationHost;
 use wamn_plugin::blobstore::file_route::FileRoutes;
-use wamn_plugin::file_connections::RegistryFileConnections;
 use wamn_postgres::WamnPostgres;
 
-pub(super) struct Routes {
-    pub(super) files: FileRoutes,
-    pub(super) app: super::host_route::HostRouteDelivery,
-}
+use super::host_route::HostRouteDelivery;
 
 struct AppFiles {
     app: Arc<AppConfig>,
-    routes: tokio::sync::OnceCell<Arc<Routes>>,
+    routes: tokio::sync::OnceCell<Arc<HostRouteDelivery>>,
 }
 
 pub(super) struct Files {
@@ -78,7 +74,7 @@ impl Files {
             .remove(workload);
     }
 
-    pub(super) async fn routes(&self, workload: &str) -> anyhow::Result<Arc<Routes>> {
+    pub(super) async fn routes(&self, workload: &str) -> anyhow::Result<Arc<HostRouteDelivery>> {
         let state = self
             .apps
             .read()
@@ -95,26 +91,18 @@ impl Files {
                     .context("file database was unloaded")?;
                 let app = &state.app;
                 let facts = Arc::clone(&self.authorization).facts(Arc::clone(app))?;
-                let context = Arc::new(ReleaseContext::new(Arc::clone(app), Arc::clone(&facts))?);
-                let connections = Arc::new(RegistryFileConnections {
-                    release: Arc::clone(app),
-                    facts,
-                });
-                let app_routes = super::host_route::HostRouteDelivery::new(
+                let context = Arc::new(ReleaseContext::new(Arc::clone(app), facts)?);
+                let files = FileRoutes::new(
+                    context,
+                    Arc::clone(&self.database),
+                    Arc::clone(&self.storage),
+                );
+                Ok(Arc::new(HostRouteDelivery::new(
+                    files,
                     postgres,
                     Arc::clone(&self.authorization),
                     Arc::clone(app),
-                );
-                Ok(Arc::new(Routes {
-                    files: FileRoutes::new(
-                        context,
-                        Arc::clone(&self.database),
-                        Arc::clone(&self.storage),
-                        connections,
-                        app.project.clone(),
-                    ),
-                    app: app_routes,
-                }))
+                )))
             })
             .await
             .map(Arc::clone)

@@ -1,10 +1,8 @@
 use crate::data::widget_maker;
 use wamn_guest::postgres_statements::Connection;
 
-use crate::detail;
-
 mod list {
-    use super::{Connection, detail, widget_maker};
+    use super::{Connection, widget_maker};
     use crate::exports::platform_fixture::widget_maker::list as contract;
     mod operation {
         use super::contract;
@@ -26,11 +24,7 @@ mod list {
                     .map(|row| operation::row!(row, contract::ListRow))
                     .collect(),
             })
-            .map_err(|error| {
-                operation::map_error(error.error_type().literal(), |key| {
-                    detail(&error, "widget_maker.list", key)
-                })
-            })
+            .map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))
     }
     operation::export_operation!(
         crate::Component,

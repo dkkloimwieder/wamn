@@ -4,13 +4,10 @@
 //! package, and this crate authors no SQL. The generated operations are
 //! generated whole, in [`generated`]. The custom operations are authored here.
 
-mod error;
 mod scalar;
 mod statements;
 pub mod widget;
 pub mod widget_maker;
-
-pub use error::AccessError;
 
 /// Count the records present when a sequence-only command runs.
 ///
@@ -40,6 +37,10 @@ pub async fn hold(
 
 /// The generated operations, one module for each model, and their refusal.
 #[expect(
+    dead_code,
+    reason = "generated data includes accessors for every declared sequence"
+)]
+#[expect(
     unused_imports,
     reason = "generated data exposes row types for every declared operation"
 )]
@@ -56,4 +57,48 @@ pub mod generated {
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/wamn/platform_fixture/data/mod.rs"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use wamn_guest::postgres_statements::StatementErrorType;
+
+    use crate::data::generated::error::{Constraints, Error};
+    use crate::data::generated::widget::sql;
+
+    // The exclusion diagnostics example supplies actual PostgreSQL diagnostics,
+    // and generates the fixture again with the exclusion the diagnostics name.
+    #[test]
+    #[ignore = "requires: env:WAMN_EXCLUSION_DIAGNOSTICS"]
+    fn generated_update_exclusion_from_postgres() {
+        let path = std::env::var_os("WAMN_EXCLUSION_DIAGNOSTICS")
+            .filter(|value| !value.is_empty())
+            .expect("WAMN_EXCLUSION_DIAGNOSTICS must name the disposable PostgreSQL diagnostics");
+        let diagnostics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).expect("read the diagnostics"))
+                .expect("the diagnostics are JSON");
+        let diagnostic = &diagnostics["fixture"];
+        assert_eq!(diagnostic["sqlstate"], "23P01");
+        let constraint = diagnostic["constraint"]
+            .as_str()
+            .expect("server constraint name");
+        let update = Constraints {
+            unique: sql::UPDATE_UNIQUE_CONSTRAINTS,
+            foreign_key: sql::UPDATE_FOREIGN_KEY_CONSTRAINTS,
+            check: sql::UPDATE_CHECK_CONSTRAINTS,
+            exclusion: sql::UPDATE_EXCLUSION_CONSTRAINTS,
+        };
+        let error = Error::from_parts(
+            StatementErrorType::ExclusionViolation,
+            Some(constraint),
+            &update,
+            "widget.update",
+        );
+        assert_eq!(
+            error,
+            Error::ExclusionViolation {
+                constraint: "widget_maker_id_excl".to_owned()
+            }
+        );
+    }
 }

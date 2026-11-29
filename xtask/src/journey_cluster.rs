@@ -89,13 +89,13 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         .await?;
         out
     };
-    let (values, base_domain) = platform_values(&bundle, &endpoint, &directory)?;
+    let (values, base_domain, oauth_secret) = platform_values(&bundle, &endpoint, &directory)?;
     let registry_auth_file = directory.join("registry-auth.json");
     std::fs::write(
         &registry_auth_file,
         serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY_ADDRESS: {}}}))?,
     )?;
-    ensure_platform_inputs(&client).await?;
+    ensure_platform_inputs(&client, &oauth_secret).await?;
 
     process::run(root, "cargo", &["build", "--locked", "-p", "wamn-cli"]).await?;
     let wamn = cargo_metadata::MetadataCommand::new()
@@ -168,10 +168,14 @@ fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
     directory: &Path,
-) -> anyhow::Result<(PathBuf, String)> {
+) -> anyhow::Result<(PathBuf, String, String)> {
     let charts = bundle.join("platform/platform");
-    let mut values: serde_yaml::Mapping =
+    let mut values: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(charts.join("values-kind.yaml"))?)?;
+    values.apply_merge()?;
+    let values = values
+        .as_mapping_mut()
+        .context("kind values must be a mapping")?;
     values.insert(
         "registryEndpoint".into(),
         serde_yaml::to_value(serde_json::json!({
@@ -181,21 +185,30 @@ fn platform_values(
         }))?,
     );
     values.insert("projectOperationAdmission".into(), "Deny".into());
-    let defaults: serde_yaml::Value =
+    let mut defaults: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(charts.join("values.yaml"))?)?;
+    defaults.apply_merge()?;
     let base_domain = values
         .get("platformDomain")
         .unwrap_or(&defaults["platformDomain"])
         .as_str()
         .context("the platform values have no platformDomain")?
         .to_owned();
+    let oauth_secret = values
+        .get("identity")
+        .and_then(|identity| identity.get("oauthSecret"))
+        .unwrap_or(&defaults["identity"]["oauthSecret"])
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .context("the platform values have no identity.oauthSecret")?
+        .to_owned();
     let path = directory.join("platform-kind.yaml");
     std::fs::write(&path, serde_yaml::to_string(&values)?)?;
-    Ok((path, base_domain))
+    Ok((path, base_domain, oauth_secret))
 }
 
 /// Create the platform namespace and the identity encryption key if they are absent.
-async fn ensure_platform_inputs(client: &kube::Client) -> anyhow::Result<()> {
+async fn ensure_platform_inputs(client: &kube::Client, oauth_secret: &str) -> anyhow::Result<()> {
     let namespaces = Api::<Namespace>::all(client.clone());
     if namespaces.get_opt(PLATFORM).await?.is_none() {
         let namespace =
@@ -205,12 +218,12 @@ async fn ensure_platform_inputs(client: &kube::Client) -> anyhow::Result<()> {
             .await?;
     }
     let secrets = Api::<Secret>::namespaced(client.clone(), PLATFORM);
-    if secrets.get_opt("wamn-oauth").await?.is_none() {
+    if secrets.get_opt(oauth_secret).await?.is_none() {
         let mut key = [0_u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
         let secret = Secret {
             metadata: kube::api::ObjectMeta {
-                name: Some("wamn-oauth".to_owned()),
+                name: Some(oauth_secret.to_owned()),
                 ..kube::api::ObjectMeta::default()
             },
             data: Some(

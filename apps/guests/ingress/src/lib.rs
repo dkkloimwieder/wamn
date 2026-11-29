@@ -1,60 +1,61 @@
 //! HTTP adapter from released route data to typed application invocation.
+#![cfg(any(target_arch = "wasm32", test))]
 #![cfg_attr(target_arch = "wasm32", expect(unsafe_code, reason = "wit-bindgen"))]
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-pub use bindings::wamn::ingress::routing::{AuthRejection, Header};
+use bindings::wamn::ingress::routing::{AuthRejection, Header};
 
 /// Cheap request metadata available before reading the body.
 #[derive(Debug, Clone)]
-pub struct RequestHead {
-    pub method: String,
-    pub authority: String,
-    pub target: String,
-    pub headers: Vec<Header>,
+struct RequestHead {
+    method: String,
+    authority: String,
+    target: String,
+    headers: Vec<Header>,
 }
 
 #[path = "../../../../crates/routes/src/http_route_data.rs"]
-pub mod route_data;
-pub use route_data::RouteDefinition;
+mod route_data;
+use route_data::RouteDefinition;
 
 /// Trace context forwarded unchanged to component execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraceContext {
-    pub traceparent: String,
-    pub tracestate: Option<String>,
+struct TraceContext {
+    traceparent: String,
+    tracestate: Option<String>,
 }
 
 /// One request to the released application operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperationRequest<Caller> {
-    pub payload: String,
-    pub caller: Option<Caller>,
-    pub trace: Option<TraceContext>,
+struct OperationRequest<Caller> {
+    payload: String,
+    caller: Option<Caller>,
+    trace: Option<TraceContext>,
     /// The conditional read tag compared by the entry.
-    pub if_none_match: Option<String>,
+    if_none_match: Option<String>,
 }
 
 /// A bounded HTTP response produced by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub body: Vec<u8>,
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
     /// The cache facts of a read that responded or was not modified. None is
-    /// `no-store` with no ETag. Boxed, because every refusal is an
-    /// `HttpResponse` too and most responses carry none.
-    pub read: Option<Box<ReadCache>>,
+    /// `no-store` with no ETag. This field uses a `Box` because most responses
+    /// carry no cache data.
+    read: Option<Box<ReadCache>>,
 }
 
 /// The cache facts of one read response.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadCache {
+struct ReadCache {
     /// The Cache-Control value that the host derived for the route. None is
     /// `no-store`.
-    pub cache_control: Option<String>,
+    cache_control: Option<String>,
     /// The ETag that the host derived for the read.
-    pub etag: Option<String>,
+    etag: Option<String>,
 }
 
 impl HttpResponse {
@@ -63,7 +64,7 @@ impl HttpResponse {
     /// credentials. Every other response is `no-store`. A read with an ETag
     /// also sends it.
     #[must_use]
-    pub fn cache_headers(&self) -> Vec<(&'static str, String)> {
+    fn cache_headers(&self) -> Vec<(&'static str, String)> {
         let read = self.read.as_deref();
         let mut headers = match read.and_then(|read| read.cache_control.as_ref()) {
             Some(value) => vec![
@@ -84,22 +85,11 @@ struct ErrorEnvelope<T> {
     error: T,
 }
 
-/// Adapter-owned body ceilings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdapterLimits {
-    pub body_bytes: usize,
-}
-
-impl Default for AdapterLimits {
-    fn default() -> Self {
-        Self {
-            body_bytes: 1024 * 1024,
-        }
-    }
-}
+/// Maximum raw body size before applying a smaller route limit.
+const BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BodyReadError;
+struct BodyReadError;
 
 impl std::fmt::Display for BodyReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,7 +100,7 @@ impl std::fmt::Display for BodyReadError {
 impl std::error::Error for BodyReadError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderError;
+struct ProviderError;
 
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -122,15 +112,16 @@ impl std::error::Error for ProviderError {}
 
 /// The payload failed route input validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaInvalid {
+struct SchemaInvalid {
     /// The RFC 6901 pointer to the offending value. An empty string points to the root.
-    pub pointer: String,
+    pointer: String,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl SchemaInvalid {
     /// Read the pointer from the refusal.
     #[must_use]
-    pub fn from_refusal(refusal: String) -> Self {
+    fn from_refusal(refusal: String) -> Self {
         Self { pointer: refusal }
     }
 }
@@ -144,11 +135,7 @@ impl std::fmt::Display for SchemaInvalid {
 impl std::error::Error for SchemaInvalid {}
 
 /// Incremental request-body source. A read error prevents invocation.
-#[expect(
-    async_fn_in_trait,
-    reason = "the WASI body future stays local to its request task"
-)]
-pub trait BodyReader {
+trait BodyReader {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyReadError>;
 }
 
@@ -156,11 +143,7 @@ pub trait BodyReader {
 ///
 /// Routing returns definitions, authentication applies the selected policy,
 /// and invocation calls the typed operation through the host.
-#[expect(
-    async_fn_in_trait,
-    reason = "the guest backend runs on the single-threaded component executor"
-)]
-pub trait Backend {
+trait Backend {
     type AuthenticatedCaller;
 
     fn routes(&mut self, method: &str) -> Result<Vec<RouteDefinition>, ProviderError>;
@@ -183,13 +166,12 @@ pub trait Backend {
 }
 
 /// Adapt one HTTP request without accessing graph or run-state storage.
-pub async fn handle_request(
+async fn handle_request(
     backend: &mut impl Backend,
     body: &mut impl BodyReader,
     head: &RequestHead,
-    limits: AdapterLimits,
 ) -> HttpResponse {
-    try_handle(backend, body, head, limits)
+    try_handle(backend, body, head)
         .await
         .unwrap_or_else(|response| response)
 }
@@ -198,11 +180,7 @@ async fn try_handle(
     backend: &mut impl Backend,
     body: &mut impl BodyReader,
     head: &RequestHead,
-    limits: AdapterLimits,
 ) -> Result<HttpResponse, HttpResponse> {
-    if limits.body_bytes == 0 {
-        return Err(error_response(500, "invalid-adapter-limits"));
-    }
     let method =
         normalize_method(&head.method).ok_or_else(|| error_response(405, "method-not-allowed"))?;
     let authority = &head.authority;
@@ -226,7 +204,7 @@ async fn try_handle(
         select_route(routes, &method, path).map_err(|code| error_response(404, code))?;
     let body_limit = usize::try_from(route.body_limit)
         .unwrap_or(usize::MAX)
-        .min(limits.body_bytes);
+        .min(BODY_BYTES);
     let raw_body = read_bounded(body, body_limit).await?;
     let caller = backend
         .authenticate(&route, &head.headers, &raw_body)
@@ -287,7 +265,7 @@ async fn try_handle(
 
 /// Whether a read carries the feed part of a list read, which reads the
 /// changes since a cursor in place of a page (`docs/plan/wamn-sync.md`).
-pub(crate) fn is_feed_read(input: &Value) -> bool {
+fn is_feed_read(input: &Value) -> bool {
     input
         .get(0)
         .and_then(|request_element| request_element.get("feed"))
@@ -423,11 +401,13 @@ fn body_too_large_response(limit: usize) -> HttpResponse {
 #[cfg(target_arch = "wasm32")]
 mod guest;
 
-#[cfg(any(target_arch = "wasm32", test))]
 mod entry_response;
 
 #[path = "../../../../crates/routes/src/read_query.rs"]
 mod read_query;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 #[allow(
     clippy::same_length_and_capacity,

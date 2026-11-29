@@ -193,9 +193,9 @@ async fn execute(
         .map_err(|error| {
             tracing::warn!(error = %error, "trusted HTTP transport failed");
             if error.is_before_dispatch() {
-                ConnectionError::Transport("connection-client-unavailable".to_owned())
+                ConnectionError::ClientUnavailable
             } else if error.is_response_lost() {
-                ConnectionError::Transport("connection-response-lost".into())
+                ConnectionError::ResponseLost
             } else if error.is_timeout() {
                 ConnectionError::Timeout
             } else {
