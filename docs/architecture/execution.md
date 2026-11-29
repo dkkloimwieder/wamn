@@ -1117,34 +1117,13 @@ The HTTP contract uses snake_case member names.
 A bounded list returns items under `rows`. A page returns items under `item` beside `next_cursor`.
 An `int64` and a `numeric` are strings in TypeScript, because that is what the wire carries and a number loses precision above 2^53.
 
-The [web runtime](../../web/runtime/) uses the URL and credentials from the application.
+The [web runtime](../../web/runtime/) uses the API URL that the platform UI supplies.
 It builds each request and classifies each reply.
+The OpenAPI extension `x-wamn-contract` lists the operation's declared refusals.
+The browser sends the session cookie and can replace it between calls.
+Each read sends a separate GET with `cache: "no-store"` to bypass the browser's HTTP cache.
+The browser trusts the platform to enforce the fields inside a reply.
 The runtime tests read the cases in `web/runtime/test/classification-cases.json`.
-The browser transport also sends one write that carries many items, each with its own request identity, and reads one outcome for each item.
-A 200 reply with one outcome for each item classifies each item by the rule of one item, so a refusal marks only its own item.
-Any other reply gives every item the same outcome. The table's `many_cases` state this rule.
-The browser trusts the platform for the values inside a reply, so it holds no schema validator and no copy of the wire spelling rules.
-The runtime also holds what a generated component calls: the state of one read, the members of a draft, and the display text of a declared value.
-
-Each bearer-mode transport holds a [read store](../../web/runtime/src/readCache.ts), keyed by the operation and the canonical GET target.
-Equal reads in flight share one request, and a list stays fresh for its `max-age`.
-A stale entry with an ETag sends `If-None-Match`, and a 304 reuses the stored reply.
-The store keeps only a 200 reply that classifies as completed or refused.
-A read that sends the store's tag calls fetch with `cache: "no-store"`, so its 304 reaches the store.
-A read that the store does not hold, as after a reload, calls fetch with `cache: "no-cache"`. The browser revalidates its own copy, and a 304 saves the body.
-Every operation contract lists its `relations`, and the generated `ResponseContract` carries them as `reads` and `writes`, each a list of `schema.table`.
-A read names every relation that it selects from, and a history table counts as its model table.
-A write names each relation that it inserts into, updates or deletes from. A relation that it only locks is not written.
-A write marks stale only the stored reads that share a relation with it, by the one rule `writeTouches` in the runtime.
-A write whose contract names no relation, or a read whose contract names none, counts as touching, so that pair behaves as before.
-An event workflow runs after the write's response and can write other tables, which the browser cannot see. A stored read of such a table stays fresh until its `max-age` ends, and its ETag then reads the change.
-
-In cookie mode, each read sends a separate GET with `cache: "no-store"`.
-This bypasses the runtime read store and the browser's HTTP cache. The browser can change the session cookie between calls.
-The transport also calls each `onWrite` listener with the write's relations after the write settles.
-A generated detail, a table, an edit cell, the record text in a table's reference column and a form's selector list listen through `afterWrites` with the relations of their own read.
-Each reads again only after a write that touches its relations. In bearer mode, a matching ETag saves the response body.
-A form's own record read does not read again, because the form sends the revision that it read when it opened.
 
 A request type declares writable members, because a caller builds a request and a form library writes into it. A result type keeps its own read only.
 Descriptions state no route or navigation. The application decides what to open.
@@ -1251,7 +1230,8 @@ Cursors remain opaque and reset when filters or sorting change.
 
 A pending command blocks a second submission.
 A confirmed refusal without completion keeps the draft editable.
-Success and confirmed partial completion spend the submission.
+A completed command spends the submission.
+A reply that reports partial completion leaves the command's outcome uncertain.
 Unknown errors, malformed responses, and transport failures retain uncertainty about completion.
 A `schema-invalid` body whose `data` holds only a string `pointer` is a refusal before delivery, and the client reports that pointer.
 
