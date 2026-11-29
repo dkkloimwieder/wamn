@@ -39,24 +39,17 @@ async fn new_user(client: &mut Client, name: &str) -> PrincipalId {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn email_delivery_records_acceptance_and_consumes_failed_credentials() {
     use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
     use crate::{identity::issuer::Issuer, password_requests};
 
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let database = common::system(&postgres).await;
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let database =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let mut owner = connect(database.as_str()).await;
-    let mut admin = wamn_postgres::connect(database.as_str()).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-    ))
-    .execute(&mut admin)
-    .await
-    .unwrap();
-    let mut issuer = wamn_postgres::connect(database.as_str()).await.unwrap();
+    let mut issuer = system.admin().await.unwrap();
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut issuer)
         .await
@@ -490,26 +483,20 @@ async fn concurrent_enrollment_creates_exactly_one_password() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat() {
     use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
     use crate::identity::{password::issue_reset, password_login};
     use crate::{identity::issuer::Issuer, password_requests};
 
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let database = common::system(&postgres).await;
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let database =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let mut client = connect(database.as_str()).await;
     let user = new_user(&mut client, "reset-user").await;
     let other = new_user(&mut client, "reset-other").await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-    ))
-    .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
-    .await
-    .unwrap();
-    let mut issuer = wamn_postgres::connect(database.as_str()).await.unwrap();
+    let mut issuer = system.admin().await.unwrap();
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut issuer)
         .await

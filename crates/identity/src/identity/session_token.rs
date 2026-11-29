@@ -10,7 +10,7 @@ use super::session_keys::{ActiveSessionKey, sign_message};
 ///
 /// The caller retains the signing lock through commit and must not deliver a
 /// token before that commit succeeds. Supplied JWT claim times are always replaced.
-pub async fn sign_session_token_in_transaction(
+pub(crate) async fn sign_session_token_in_transaction(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     claims: AccessTokenClaims,
     validation_started_at: i64,

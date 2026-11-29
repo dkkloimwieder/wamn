@@ -171,10 +171,6 @@ pub fn identity_issuer_login(issuer: &str) -> anyhow::Result<wamn_role::LoginNam
     ))
 }
 
-pub fn grant_identity_issuer_surface_sql() -> String {
-    format!("{} {}", crate::sql::ensure_system_roles_sql(), grants_sql())
-}
-
 /// Grant the issuer surface after the cluster role and system store exist.
 pub fn grants_sql() -> String {
     let role = escape_identifier(IDENTITY_ISSUER_ROLE);

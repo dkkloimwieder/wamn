@@ -30,7 +30,7 @@ pub mod org;
 pub mod password;
 pub mod password_login;
 pub mod session_keys;
-pub mod session_token;
+pub(crate) mod session_token;
 pub mod transaction;
 
 /// The user insert of [`create_or_reuse_user`]. An existing email or subject
