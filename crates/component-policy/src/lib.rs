@@ -15,7 +15,7 @@ pub use component_facts::{
     AdmittedComponent, AdmittedComponentEffect, AdmittedComponentFacts, AdmittedComponentOperation,
     AdmittedComponentParameter, AdmittedComponentPort, ComponentDescriptor,
     ComponentEffectProvenance, ComponentFactError, ComponentFactErrorType,
-    ComponentPackageCoordinate, ComponentSchema, normalize_component_fact, split_target,
+    ComponentPackageCoordinate, ComponentSchema, normalize_component_fact,
     validate_committed_result_schema, verify_stored_effect_projection,
 };
 pub use signed_file_read::signed_file_reads;

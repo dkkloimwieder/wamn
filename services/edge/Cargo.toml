@@ -1,6 +1,6 @@
 [package]
 name = "wamn-edge"
-description = "One application and one device loop on a small box, with the engine and no cloud plugin."
+description = "One application and one device loop on an edge device, with the engine and no cloud plugin."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,7 +18,7 @@ wamn-component-policy.workspace = true
 wamn-package.workspace = true
 wamn-routes.workspace = true
 wamn-http-client.workspace = true
-sqlx = { workspace = true, features = ["sqlite"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 wamn-digest.workspace = true
 # The edge links the engine without cloud service plugins.
 wamn-engine = { workspace = true }
@@ -26,7 +26,7 @@ wamn-engine = { workspace = true }
 wamn-identity-protocol = { workspace = true }
 wamn-role.workspace = true
 # The `sha256:<hex>` spelling of bundle, file and schema digests.
-# The project of the box's environment coordinate (R1).
+# The configured project and environment.
 wamn-registry = { workspace = true }
 # The plain host, its ingress and the route guest's workload. No `oci`.
 wash-runtime = { workspace = true, features = ["wasi-config", "wasm_component_model_implements"] }
@@ -58,8 +58,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
-wamn-component-admission.workspace = true
-wamn-release.workspace = true
 tempfile.workspace = true
 wat = "=1.254.2"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }

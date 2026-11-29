@@ -181,14 +181,9 @@ impl CredentialProvider for StaticCredentialProvider {
                  rather than authenticating as another authority's login"
             )
         })?;
-        if matches!(class, AuthorityClass::GuestSql | AuthorityClass::DynamicSql) {
+        if class == AuthorityClass::GuestSql {
             let key = project_env_key.context("guest SQL requires a project coordinate")?;
             let triple = key.triple();
-            let expected = if class == AuthorityClass::GuestSql {
-                wamn_role::APP_LOGIN
-            } else {
-                wamn_role::QUERY_LOGIN
-            };
             let options: sqlx::postgres::PgConnectOptions =
                 crate::connection_options::configuration(&resolved.database_url)?.parse()?;
             let database = options
@@ -196,7 +191,7 @@ impl CredentialProvider for StaticCredentialProvider {
                 .context("project database is absent")?;
             anyhow::ensure!(
                 &triple.project == project
-                    && options.get_username() == expected
+                    && options.get_username() == wamn_role::APP_LOGIN
                     && wamn_registry::name::project_database_key(database).as_ref() == Some(key)
                     && options.get_host()
                         == wamn_registry::name::project_database_host(

@@ -1,6 +1,5 @@
 use super::{
-    AdmittedComponent, BTreeMap, BTreeSet, ComponentDescriptor, ComponentProjectionError,
-    ComponentProjectionErrorType,
+    BTreeMap, BTreeSet, ComponentDescriptor, ComponentProjectionError, ComponentProjectionErrorType,
 };
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::registered_operation::RegisteredOperation;
@@ -311,26 +310,4 @@ fn insert_expected_operation<'a>(
             ))
         }
     }
-}
-
-pub(super) fn ensure_component_package_matches(
-    component: &AdmittedComponent,
-    package: &wamn_package::PackageCoordinate,
-) -> anyhow::Result<()> {
-    if &component.target.package_id != package.package_id()
-        || &component.target.package_version != package.package_version()
-    {
-        return Err(ComponentProjectionError::new(
-            ComponentProjectionErrorType::PackageCoordinateMismatch,
-            format!(
-                "declaration names {}@{} but package directory names {}@{}",
-                component.target.package_id,
-                component.target.package_version,
-                package.package_id(),
-                package.package_version()
-            ),
-        )
-        .into());
-    }
-    Ok(())
 }

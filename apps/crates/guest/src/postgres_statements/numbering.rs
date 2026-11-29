@@ -6,11 +6,8 @@ use wamn_number_pattern::{
     Counter, DateFormat, Key, Part, Policy, counter_order, date_formats, render_counter,
 };
 
-const SEQUENCE_SQL: &str = "SELECT s.id::text, s.pattern, t.value #>> '{}', jsonb_typeof(t.value), \
-    platform.valid_timezone(COALESCE(t.value #>> '{}', 'UTC')) \
-    FROM platform.number_sequence AS s LEFT JOIN platform.setting AS t \
-    ON t.target_type = 'app' AND t.target_id = s.app AND t.key = 'timezone' \
-    WHERE s.app = (SELECT wamn_authority.current_app()) AND s.name = $1";
+const SEQUENCE_SQL: &str = "SELECT id::text, pattern FROM platform.number_sequence \
+    WHERE app = (SELECT wamn_authority.current_app()) AND name = $1";
 const COUNTER_SQL: &str = "SELECT value FROM platform.number_counter \
     WHERE sequence_id = $1::text::uuid AND counter = $2 AND key_value = $3";
 
@@ -68,9 +65,6 @@ async fn render(
         .into_iter();
     let sequence: String = column(&mut row)?;
     let pattern: String = column(&mut row)?;
-    let timezone: Option<String> = column(&mut row)?;
-    let timezone_type: Option<String> = column(&mut row)?;
-    let timezone_valid: bool = column(&mut row)?;
     let pattern = wamn_number_pattern::parse(&pattern)
         .map_err(|error| refusal("22023", error.to_string()))?;
     for field in pattern.fields() {
@@ -83,16 +77,6 @@ async fn render(
     let formats = date_formats(&pattern).collect::<Vec<_>>();
     let mut dates = BTreeMap::new();
     if !formats.is_empty() {
-        if !timezone_valid {
-            return Err(refusal("22023", "invalid time zone"));
-        }
-        let timezone = match timezone_type.as_deref() {
-            None => "UTC",
-            Some("string") => timezone
-                .as_deref()
-                .ok_or_else(|| refusal("22023", "invalid time zone"))?,
-            _ => return Err(refusal("22023", "invalid time zone")),
-        };
         let iso_year = formats.contains(&DateFormat::Week);
         let mut formats = formats;
         formats.sort_unstable();
@@ -113,8 +97,8 @@ async fn render(
             .join("|");
         let rows = transaction
             .query(
-                "SELECT to_char(transaction_timestamp() AT TIME ZONE $1, $2)",
-                vec![SqlValue::Text(timezone.to_owned()), SqlValue::Text(tokens)],
+                "SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC', $1)",
+                vec![SqlValue::Text(tokens)],
             )
             .await?;
         let mut row = rows

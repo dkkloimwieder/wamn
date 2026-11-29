@@ -3,7 +3,7 @@ DO $roles$
 DECLARE role_name text;
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('wamn_role_bootstrap'));
-    FOREACH role_name IN ARRAY ARRAY['wamn_app', 'wamn_query', 'wamn_platform'] LOOP
+    FOREACH role_name IN ARRAY ARRAY['wamn_app', 'wamn_platform'] LOOP
         IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = role_name) THEN
             EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS', role_name);
         ELSIF EXISTS (SELECT FROM pg_roles WHERE rolname = role_name

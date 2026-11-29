@@ -50,18 +50,17 @@ async fn project_connection_event_grants_and_immutability() -> anyhow::Result<()
     )
     .fetch_all(&mut admin)
     .await?;
+    let app_login = WorkloadRoleFamily::App.login_name();
     for relation in &relations {
-        for family in [WorkloadRoleFamily::App, WorkloadRoleFamily::Query] {
-            let can_read: bool = sqlx::query_scalar(
-                "SELECT has_table_privilege($1::text::name, $2::text::regclass, 'SELECT')
-                  OR has_any_column_privilege($1::text::name, $2::text::regclass, 'SELECT')",
-            )
-            .bind(family.login_name())
-            .bind(relation)
-            .fetch_one(&mut admin)
-            .await?;
-            assert!(!can_read, "{family:?} can read {relation}");
-        }
+        let can_read: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege($1::text::name, $2::text::regclass, 'SELECT')
+              OR has_any_column_privilege($1::text::name, $2::text::regclass, 'SELECT')",
+        )
+        .bind(app_login)
+        .bind(relation)
+        .fetch_one(&mut admin)
+        .await?;
+        assert!(!can_read, "{app_login} can read {relation}");
         let (can_read, can_mutate): (bool, bool) = sqlx::query_as(
             "SELECT has_table_privilege($1::text::name, $2::text::regclass, 'SELECT'),
                     has_table_privilege($1::text::name, $2::text::regclass, 'UPDATE,DELETE,TRUNCATE')",

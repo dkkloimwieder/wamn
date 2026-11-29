@@ -16,18 +16,15 @@ pub async fn grant_model_schema_access(
     schema: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "GRANT USAGE ON SCHEMA {schema} TO {app}, {query}, {platform}; \
+        "GRANT USAGE ON SCHEMA {schema} TO {app}, {platform}; \
          ALTER DEFAULT PRIVILEGES FOR ROLE {login} IN SCHEMA {schema} \
            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {app}; \
          ALTER DEFAULT PRIVILEGES FOR ROLE {login} IN SCHEMA {schema} \
            GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {app}; \
-         ALTER DEFAULT PRIVILEGES FOR ROLE {login} IN SCHEMA {schema} \
-           GRANT SELECT ON TABLES TO {query}; \
          ALTER DEFAULT PRIVILEGES FOR ROLE {login} REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
         schema = postgres_protocol::escape::escape_identifier(schema),
         login = postgres_protocol::escape::escape_identifier(login.as_str()),
         app = postgres_protocol::escape::escape_identifier(wamn_role::APP_ROLE),
-        query = postgres_protocol::escape::escape_identifier(wamn_role::QUERY_ROLE),
         platform = postgres_protocol::escape::escape_identifier(wamn_role::PLATFORM_ROLE),
     )))
     .execute(connection)

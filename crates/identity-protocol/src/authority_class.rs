@@ -20,21 +20,18 @@ use std::fmt;
 pub enum AuthorityClass {
     /// Project component `wamn:postgres` imports.
     GuestSql,
-    /// Dynamic SQL reads use a separate SELECT-only login.
-    DynamicSql,
     /// All host platform work, including retention.
     Platform,
 }
 
 impl AuthorityClass {
     /// Every class, in declaration order, for table-driven tests.
-    pub const ALL: [Self; 3] = [Self::GuestSql, Self::DynamicSql, Self::Platform];
+    pub const ALL: [Self; 2] = [Self::GuestSql, Self::Platform];
 
     /// The stable NOLOGIN ACL role this authority's generations inherit.
     pub const fn acl_role(self) -> &'static str {
         match self {
             Self::GuestSql => wamn_role::APP_ROLE,
-            Self::DynamicSql => wamn_role::QUERY_ROLE,
             Self::Platform => wamn_role::PLATFORM_ROLE,
         }
     }
@@ -46,7 +43,6 @@ impl AuthorityClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GuestSql => "guest-sql",
-            Self::DynamicSql => "dynamic-sql",
             Self::Platform => "platform",
         }
     }

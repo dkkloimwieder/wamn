@@ -193,7 +193,7 @@ async fn read_principal_grants(
             .checkout_guest(project, project_env_key)
             .await
             .context(SqlError::ConnectionUnavailable)?,
-        _ => postgres.checkout_platform(project, class).await?,
+        AuthorityClass::Platform => postgres.checkout_platform(project, class).await?,
     };
     let result = principal_grants(&mut connection, principal)
         .instrument(tracing::info_span!("wamn.auth.perm.query"))

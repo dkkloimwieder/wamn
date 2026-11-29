@@ -229,7 +229,6 @@ impl Postgres {
         let mut admin = PgConnection::connect(self.admin_url()).await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE wamn_app NOLOGIN NOINHERIT; \
-             CREATE ROLE wamn_query NOLOGIN NOINHERIT; \
              CREATE ROLE wamn_platform NOLOGIN NOINHERIT; \
              CREATE ROLE wamn_migration LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'; \
              GRANT wamn_platform TO wamn_migration;"
