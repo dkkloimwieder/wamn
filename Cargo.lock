@@ -6493,7 +6493,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "boon",
  "bytes",
  "clap",
  "http-body-util",
@@ -6769,7 +6768,6 @@ dependencies = [
  "anyhow",
  "async-nats",
  "async-trait",
- "boon",
  "bytes",
  "chrono",
  "clap",
@@ -7181,7 +7179,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "boon",
  "bytes",
  "chrono",
  "futures-util",
