@@ -36,8 +36,9 @@ use wamn_identity::identity::session_keys::{
     active_session_key_exists, initialize_session_key, session_jwks,
 };
 use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
+use wamn_identity_protocol::issuer::identity_issuer_login;
 use wamn_kubernetes_client::client::KubernetesApi;
-use wamn_platform_install::identity_role::identity_issuer_login;
+use wamn_registry::name::SYSTEM_DATABASE;
 
 // Match the public-key client's total fetch bound. No retry or stale response
 // is introduced when TLS, request headers, or the authoritative read stalls.
@@ -88,7 +89,7 @@ impl IdentityConfig {
         if username
             != identity_issuer_login(issuer)
                 .map_err(|_| IdentityServiceError::new("invalid issuer"))?
-            || database != "wamn_system"
+            || database != SYSTEM_DATABASE
         {
             return Err(IdentityServiceError::new(
                 "identity database authority refused",

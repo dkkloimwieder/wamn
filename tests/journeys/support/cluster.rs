@@ -11,7 +11,7 @@ use kube::api::ListParams;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
-pub(crate) use wamn_platform_install::provision_system::SYSTEM_DATABASE;
+pub(crate) use wamn_registry::name::SYSTEM_DATABASE;
 
 pub(crate) const OUTPUTS: &str = "target/journey";
 pub(crate) const PLATFORM: &str = "platform";
