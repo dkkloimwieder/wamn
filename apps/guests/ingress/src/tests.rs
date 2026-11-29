@@ -5,10 +5,9 @@ use futures::executor::block_on;
 use futures::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 
-use ingress::{
-    AdapterLimits, AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse,
-    OperationRequest, ProviderError, ReadCache, RequestHead, RouteDefinition, SchemaInvalid,
-    handle_request,
+use super::{
+    AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse, OperationRequest,
+    ProviderError, ReadCache, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
 };
 
 const AUTHENTICATED_USER_ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -26,12 +25,7 @@ fn health_head_needs_no_route_authentication_or_body() {
     request.target = "/api/health".to_string();
     request.headers.clear();
     let mut body = Chunks::json(&[]);
-    let response = block_on(handle_request(
-        &mut backend,
-        &mut body,
-        &request,
-        AdapterLimits::default(),
-    ));
+    let response = block_on(handle_request(&mut backend, &mut body, &request));
     assert_eq!(response.status, 204);
     assert!(response.body.is_empty());
     assert_eq!(body.reads, 0);
@@ -41,12 +35,7 @@ fn health_head_needs_no_route_authentication_or_body() {
     backend.fault = Fault::None;
     for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
         request.method = method.to_string();
-        let response = block_on(handle_request(
-            &mut backend,
-            &mut body,
-            &request,
-            AdapterLimits::default(),
-        ));
+        let response = block_on(handle_request(&mut backend, &mut body, &request));
         assert_eq!(response.status, 404, "{method}");
     }
 }
@@ -214,13 +203,9 @@ fn head() -> RequestHead {
     }
 }
 
-fn limits() -> AdapterLimits {
-    AdapterLimits { body_bytes: 1024 }
-}
-
-fn request(backend: &mut FakeBackend, head: &RequestHead, bytes: &[u8]) -> ingress::HttpResponse {
+fn request(backend: &mut FakeBackend, head: &RequestHead, bytes: &[u8]) -> HttpResponse {
     let mut body = Chunks::json(&[bytes]);
-    block_on(handle_request(backend, &mut body, head, limits()))
+    block_on(handle_request(backend, &mut body, head))
 }
 
 #[test]
@@ -246,7 +231,7 @@ fn an_authentication_refusal_never_reaches_invocation() {
         code: "unauthorized".to_string(),
     });
     let mut body = Chunks::json(&[br#"{"amount":1}"#]);
-    let output = block_on(handle_request(&mut backend, &mut body, &head(), limits()));
+    let output = block_on(handle_request(&mut backend, &mut body, &head()));
 
     assert_eq!(output.status, 401);
     assert_eq!(body.reads, 2, "authentication follows bounded body reads");
@@ -265,12 +250,7 @@ fn pending_body_resumes_under_the_selected_route_limit() {
         sender.unbounded_send(br#"{"amount":"#.to_vec()).unwrap();
 
         let output = block_on(async {
-            let mut request = Box::pin(handle_request(
-                &mut backend,
-                &mut body,
-                &request_head,
-                limits(),
-            ));
+            let mut request = Box::pin(handle_request(&mut backend, &mut body, &request_head));
             assert!(futures::poll!(request.as_mut()).is_pending());
             sender.unbounded_send(last_chunk.to_vec()).unwrap();
             drop(sender);
@@ -295,7 +275,7 @@ fn cancellation_while_awaiting_the_body_never_starts_invocation() {
     sender.unbounded_send(br#"{"amount":"#.to_vec()).unwrap();
 
     assert!(
-        handle_request(&mut backend, &mut body, &head(), limits())
+        handle_request(&mut backend, &mut body, &head())
             .now_or_never()
             .is_none()
     );
@@ -330,7 +310,7 @@ fn malformed_oversize_and_auth_refusals_never_invoke() {
         }
         let mut body = Chunks::json(&[bytes]);
 
-        let output = block_on(handle_request(&mut backend, &mut body, &head(), limits()));
+        let output = block_on(handle_request(&mut backend, &mut body, &head()));
 
         assert!(matches!(output.status, 400 | 401 | 413), "{name}");
         assert!(
@@ -344,7 +324,7 @@ fn malformed_oversize_and_auth_refusals_never_invoke() {
 }
 
 #[test]
-fn default_raw_body_ceiling_accepts_one_mebibyte_and_refuses_the_next_byte() {
+fn raw_body_ceiling_accepts_one_mebibyte_and_refuses_the_next_byte() {
     const BODY_LIMIT: usize = 1024 * 1024;
 
     let mut selected = route();
@@ -354,12 +334,7 @@ fn default_raw_body_ceiling_accepts_one_mebibyte_and_refuses_the_next_byte() {
     accepted_body[..4].copy_from_slice(b"null");
     let mut backend = FakeBackend::new(selected.clone());
     let mut body = Chunks::json(&[&accepted_body]);
-    let output = block_on(handle_request(
-        &mut backend,
-        &mut body,
-        &head(),
-        AdapterLimits::default(),
-    ));
+    let output = block_on(handle_request(&mut backend, &mut body, &head()));
     assert_eq!(output.status, 200);
     assert_eq!(backend.invocations.len(), 1);
 
@@ -367,12 +342,7 @@ fn default_raw_body_ceiling_accepts_one_mebibyte_and_refuses_the_next_byte() {
     refused_body.push(b' ');
     let mut backend = FakeBackend::new(selected);
     let mut body = Chunks::json(&[&refused_body]);
-    let output = block_on(handle_request(
-        &mut backend,
-        &mut body,
-        &head(),
-        AdapterLimits::default(),
-    ));
+    let output = block_on(handle_request(&mut backend, &mut body, &head()));
     assert_eq!(output.status, 413);
     assert!(backend.invocations.is_empty());
 }
@@ -417,7 +387,7 @@ fn provider_and_body_faults_are_bounded() {
     let mut backend = FakeBackend::new(route());
     backend.fault = Fault::Routes;
     let mut body = Chunks::json(&[br#"{"amount":1}"#]);
-    let output = block_on(handle_request(&mut backend, &mut body, &head(), limits()));
+    let output = block_on(handle_request(&mut backend, &mut body, &head()));
     assert_eq!(output.status, 503);
     assert!(output.read.is_none());
     assert_eq!(body.reads, 0);
@@ -429,7 +399,7 @@ fn provider_and_body_faults_are_bounded() {
         chunks: VecDeque::from([Err(BodyReadError)]),
         reads: 0,
     };
-    let output = block_on(handle_request(&mut backend, &mut body, &head(), limits()));
+    let output = block_on(handle_request(&mut backend, &mut body, &head()));
     assert_eq!(output.status, 400);
     assert!(backend.invocations.is_empty());
 }
@@ -447,7 +417,7 @@ fn a_read_authenticates_its_body_and_accepts_query_parameter_order() {
 
     let mut backend = FakeBackend::new(read.clone());
     let mut body = Chunks::json(&[b"{\"ignored\":true}"]);
-    let output = block_on(handle_request(&mut backend, &mut body, &get, limits()));
+    let output = block_on(handle_request(&mut backend, &mut body, &get));
     assert_eq!(output.status, 200);
     assert_eq!(
         body.reads, 2,

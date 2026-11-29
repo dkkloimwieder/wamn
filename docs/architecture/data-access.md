@@ -397,7 +397,9 @@ The host returns that UUID as `begun::new(string)` only for a new operation.
 The application reads the id and never supplies it.
 The host binds the identity before it inserts the write-log claim in a new transaction for that operation.
 The host stores the hash bytes unchanged and returns stored result text unchanged as `begun::finished` on replay.
-The entry returns that text and runs no work. `finished` leaves no operation open, so another begin is allowed immediately.
+Ingress adds the current `request_id` and signs answers that contain a `value`.
+Ingress returns the answer without invoking the operation again.
+The host leaves no operation open, so ingress can start another operation immediately.
 
 The host projects each base route's operation id and idempotency key path through `wamn:ingress/routing@0.1.0`.
 The server hashes the parsed request element with sorted object keys.

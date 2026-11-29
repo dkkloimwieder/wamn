@@ -9,8 +9,8 @@ use wit_bindgen::rt::async_support::{
 };
 
 use super::{
-    AdapterLimits, AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse,
-    OperationRequest, ProviderError, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
+    AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse, OperationRequest,
+    ProviderError, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
 };
 
 #[path = "entry.rs"]
@@ -28,8 +28,7 @@ impl Guest for Component {
             trailers: None,
             result: None,
         };
-        let response =
-            handle_request(&mut backend, &mut body, &head, AdapterLimits::default()).await;
+        let response = handle_request(&mut backend, &mut body, &head).await;
         drop(body);
         Ok(send_response(response))
     }
