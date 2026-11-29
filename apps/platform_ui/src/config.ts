@@ -6,6 +6,10 @@ export interface Config {
   readonly org: string;
 }
 
+export function orgAudience(org: string): string {
+  return `urn:wamn:org:${org}`;
+}
+
 /** Read the org configuration at the host root. */
 export async function readConfig(): Promise<Config> {
   const response = await fetch(CONFIG_PATH, { cache: "no-cache" });

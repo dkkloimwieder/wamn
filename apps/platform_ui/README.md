@@ -8,7 +8,7 @@ The runtime and compiler use Solid `2.0.0-rc.18`.
 The build refuses Solid 1 modules and imports from the old UI packages.
 
 The shell core owns addresses, permission filtering, navigation, and query values.
-Its tests cover the shell, Control screens, and the generated org client.
+Its tests cover the shell, Control screens, and control requests.
 
 Session renewal and the cookie transport retain one owner in `web/runtime`.
 After sign-in, the host root opens the only available app or the saved default.
@@ -42,7 +42,7 @@ Each environment uses one status read. A failed read shows Unknown tiles with th
 
 The left pane follows the address through organization, project, and environment contexts, including direct links, history navigation, and reloads.
 SidebarContextSwitcher shows the current context, searches sibling choices, and returns to the parent.
-At the organization level, Projects expands to held projects from `control.mine`. Only org admins see Users.
+At the organization level, Projects expands to held projects from `control.mine`. Org admins and project admins see Users.
 Project context shows expandable Environments and Members. Environment context shows Workloads, Live releases, and Members.
 Environment membership screens filter members and view grants and revocations to the current environment.
 A viewer with one held project opens that project directly when entering Control. The parent action still returns to the organization.
@@ -84,7 +84,7 @@ The platform UI is a platform asset with no `wamn.k` or package artifact.
 [Building](../../docs/operations/building.md#platform-ui) owns its build record.
 [Deployment](../../docs/operations/deployment.md#platform-ui-files) describes upload and routing for the org's control host.
 
-To test these UI changes with existing generated clients, run the commands directly from the repository root:
+If the OpenAPI document and types already exist, run these commands from the repository root.
 
 ```sh
 pnpm --filter @wamn/platform-ui exec tsc --noEmit
@@ -93,6 +93,6 @@ pnpm --filter @wamn/platform-ui exec vite build
 pnpm exec prettier --check 'apps/platform_ui/src/**/*.{ts,tsx,css}' 'apps/platform_ui/test/**/*.{ts,tsx,mjs}'
 ```
 
-Run `pnpm --filter @wamn/platform-ui generate:clients` to generate the org client.
-Local lint, test, and build generate the OpenAPI documents and the org client.
+Run `pnpm --filter @wamn/platform-ui generate:clients` to generate the control OpenAPI types.
+Local lint, test, and build generate the OpenAPI documents and the control types.
 The platform build writes the OpenAPI documents before it starts the UI build.

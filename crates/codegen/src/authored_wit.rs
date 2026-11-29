@@ -5,7 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use serde_json::{Map, Value, json};
+use serde::Deserialize as _;
+use serde::de::value::{Error as ValueError, StrDeserializer};
+use wamn_package::OperationType;
+use wamn_package::manifest::AuthoredManifest;
+use wamn_package::manifest::authored::{AuthoredOperation, FieldLabel};
+use wamn_package::manifest::{
+    CommandIdempotence, ContractFieldDeclaration, CustomOperationResultDeclaration,
+    OperationErrorDetailDeclaration, OperationErrorDetailKey, ResultClass, Revision,
+};
+use wamn_scalar::SqlValueType;
 use wit_parser::{Interface, Resolve, Type, TypeDefKind};
 
 pub(crate) const DEPS: &str = "component/wit/deps";
@@ -17,14 +26,13 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
-    pub(crate) fn read(root: &Path, paths: &[PathBuf], document: &mut Value) -> Result<Self> {
-        let namespace = document["package"]["id"]
-            .as_str()
-            .context("package id")?
-            .replace('_', "-");
-        let version = document["package"]["version"]
-            .as_str()
-            .context("package version")?;
+    pub(crate) fn read(
+        root: &Path,
+        paths: &[PathBuf],
+        manifest: &mut AuthoredManifest,
+    ) -> Result<Self> {
+        let namespace = manifest.package.id.as_str().replace('_', "-");
+        let version = manifest.package.version.as_str();
         let mut groups = BTreeMap::new();
         for path in paths.iter().filter_map(|path| path.strip_prefix(DEPS).ok()) {
             let directory = path
@@ -55,11 +63,10 @@ impl Sources {
                 include_str!("../../../wit/wamn-node/package.wit"),
             )?;
         }
-        let version = version.to_owned();
         let mut matched = BTreeSet::new();
         for (group, path) in &sources.groups {
             let mut files = wit_parser::SourceMap::new();
-            files.push_str("package.wit", sources.package_line(group, &version)?);
+            files.push_str("package.wit", sources.package_line(group, version)?);
             let path = root.join(DEPS).join(path);
             let text = fs::read_to_string(&path)?;
             ensure!(
@@ -75,12 +82,10 @@ impl Sources {
             })?)?;
             for (name, interface) in &world.packages[package].interfaces {
                 let interface_name = format!("{group}.{name}");
-                let mut candidates = document
-                    .get_mut("custom_operations")
-                    .and_then(Value::as_object_mut)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(name, _)| name.replace('_', "-") == interface_name);
+                let mut candidates = manifest
+                    .custom_operations
+                    .iter_mut()
+                    .filter(|(name, _)| name.as_str().replace('_', "-") == interface_name);
                 let (local, operation) = candidates.next().with_context(|| {
                     format!("authored WIT interface {interface_name} has no KCL operation")
                 })?;
@@ -93,13 +98,11 @@ impl Sources {
                 matched.insert(local.to_owned());
             }
         }
-        if let Some(operations) = document["custom_operations"].as_object() {
-            for local in operations.keys() {
-                ensure!(
-                    matched.contains(local),
-                    "KCL operation {local} has no authored WIT interface"
-                );
-            }
+        for local in manifest.custom_operations.keys() {
+            ensure!(
+                matched.contains(local),
+                "KCL operation {local} has no authored WIT interface"
+            );
         }
         Ok(sources)
     }
@@ -139,11 +142,11 @@ fn read_operation(
     world: &Resolve,
     interface: &Interface,
     name: &str,
-    operation: &mut Value,
+    operation: &mut AuthoredOperation,
 ) -> Result<()> {
     let request = named_type(interface, name, "request").context("missing request type")?;
     let result = named_type(interface, name, "result");
-    let event = operation["type"] == "event_handler";
+    let event = operation.type_ == OperationType::EventHandler;
     let run = interface
         .functions
         .get("run")
@@ -170,21 +173,32 @@ fn read_operation(
     read_errors(world, interface, name, operation)
 }
 
+pub(crate) fn request_is_wrapped(
+    type_: OperationType,
+    idempotence: Option<&CommandIdempotence>,
+) -> bool {
+    type_ == OperationType::Command
+        && matches!(
+            idempotence,
+            Some(CommandIdempotence::Claim | CommandIdempotence::Stateless)
+        )
+}
+
 fn read_input(
     world: &Resolve,
     interface: &Interface,
     name: &str,
-    operation: &mut Value,
+    operation: &mut AuthoredOperation,
     request: Type,
 ) -> Result<()> {
-    let wrapped = operation["type"] == "command" && operation["idempotent_by"].as_str().is_some();
+    let wrapped = request_is_wrapped(operation.type_, operation.idempotent_by.as_ref());
     let prefix = if wrapped { "value." } else { "" };
-    let feed = operation["feed"] == true;
-    let input = operation["input"].as_object_mut().context("input policy")?;
-    let key = input.remove("key");
-    let guards = take_map(input, "revision_guards");
+    let feed = operation.feed == Some(true);
+    let input = &mut operation.input;
+    let key = input.key.take();
+    let guards = std::mem::take(&mut input.revision_guards);
     let mut request_fields = Vec::new();
-    if let Some(correlation) = input.remove("request_id") {
+    if let Some(correlation) = input.request_id.take() {
         let item = named_type(interface, name, "item").context("missing WIT request item")?;
         ensure!(
             correlation == "request_id"
@@ -195,7 +209,7 @@ fn read_input(
                 ),
             "request correlation needs the WIT request-id field"
         );
-        request_fields.push(json!({"path": "request_id", "type": "text", "nullable": false}));
+        request_fields.push(contract_field("request_id", SqlValueType::Text, false));
     }
     match definition(world, request)? {
         TypeDefKind::Record(record) => {
@@ -219,12 +233,11 @@ fn read_input(
         _ => bail!("request must be a record or the empty request enum"),
     }
     if let Some(key) = key {
-        let key = key.as_str().context("idempotency key field name")?;
         let path = format!("value.{key}");
         ensure!(
-            request_fields.iter().any(|field| field["path"] == path
-                && field["type"] == "text"
-                && field["nullable"] == false),
+            request_fields.iter().any(|field| field.path == path
+                && field.ty == SqlValueType::Text
+                && !field.nullable),
             "idempotency key {key} needs a non-null text input field"
         );
         ensure!(
@@ -233,26 +246,28 @@ fn read_input(
         );
     } else {
         ensure!(
-            operation["idempotent_by"] != "claim",
+            operation.idempotent_by != Some(CommandIdempotence::Claim),
             "declare the WIT idempotency key field in KCL"
         );
     }
-    let input = operation["input"].as_object_mut().context("input policy")?;
-    apply_labels(input, &mut request_fields, prefix)?;
+    apply_labels(
+        std::mem::take(&mut input.labels),
+        &mut request_fields,
+        prefix,
+    )?;
     for (field, target) in guards {
         let path = format!("{prefix}{field}");
         let member = request_fields
             .iter_mut()
-            .find(|member| member["path"] == path)
+            .find(|member| member.path == path)
             .with_context(|| format!("revision guard {field} has no WIT field"))?;
         ensure!(
-            member["revision"] == true,
+            member.revision == Revision::Flag(true),
             "guard {field} needs a WIT revision type"
         );
-        let target = target.as_str().context("revision guard target field")?;
-        member["revision"] = format!("{prefix}{target}").into();
+        member.revision = Revision::Guards(format!("{prefix}{target}"));
     }
-    input.insert("fields".to_owned(), request_fields.into());
+    input.fields = request_fields;
 
     Ok(())
 }
@@ -261,29 +276,29 @@ fn read_result(
     world: &Resolve,
     interface: &Interface,
     name: &str,
-    operation: &mut Value,
+    operation: &mut AuthoredOperation,
     result: Option<Type>,
 ) -> Result<()> {
-    let feed = operation["feed"] == true;
+    let feed = operation.feed == Some(true);
     if let Some(result) = result {
         let row = named_type(interface, name, "row");
         let (class, members) = match (definition(world, result)?, row) {
-            (TypeDefKind::Variant(_), Some(row)) if feed => ("bounded_list", row),
+            (TypeDefKind::Variant(_), Some(row)) if feed => (ResultClass::BoundedList, row),
             (TypeDefKind::Record(record), Some(row)) => {
                 let [carrier] = record.fields.as_slice() else {
                     bail!("list result needs one row carrier");
                 };
                 match (carrier.name.as_str(), carrier.ty) {
                     ("rows", Type::Id(id)) if matches!(world.types[id].kind, TypeDefKind::List(ty) if ty == row) => {
-                        ("bounded_list", row)
+                        (ResultClass::BoundedList, row)
                     }
                     ("value", Type::Id(id)) if matches!(world.types[id].kind, TypeDefKind::Option(ty) if ty == row) => {
-                        ("optional_one", row)
+                        (ResultClass::OptionalOne, row)
                     }
                     _ => bail!("result needs a rows list or an optional value"),
                 }
             }
-            (TypeDefKind::Record(_), None) => ("one", result),
+            (TypeDefKind::Record(_), None) => (ResultClass::One, result),
             _ => bail!("unsupported operation result"),
         };
         let mut fields = Vec::new();
@@ -297,18 +312,16 @@ fn read_result(
                 read_fields(world, field.ty, &public_name(&field.name), &mut fields)?;
             }
         }
-        if operation["result"].is_null() {
-            operation["result"] = json!({});
-        }
-        let output = operation["result"]
-            .as_object_mut()
-            .context("result policy")?;
-        apply_labels(output, &mut fields, "")?;
-        output.insert("fields".to_owned(), fields.into());
-        output.insert("class".to_owned(), class.into());
+        let output = operation.result.take().unwrap_or_default();
+        apply_labels(output.labels, &mut fields, "")?;
+        operation.wit_result = Some(CustomOperationResultDeclaration {
+            class,
+            fields,
+            signed_reads: output.signed_reads,
+        });
     } else {
         ensure!(
-            operation["result"].is_null(),
+            operation.result.is_none(),
             "operation has result policy but no WIT result"
         );
     }
@@ -319,18 +332,18 @@ fn read_errors(
     world: &Resolve,
     interface: &Interface,
     name: &str,
-    operation: &mut Value,
+    operation: &mut AuthoredOperation,
 ) -> Result<()> {
     let errors = named_type(interface, name, "error").context("missing error variant")?;
     let TypeDefKind::Variant(errors) = definition(world, errors)? else {
         bail!("errors must be a WIT variant");
     };
-    let operation = operation.as_object_mut().context("operation policy")?;
-    let mut text = take_map(operation, "error_text");
-    let mut details = Map::new();
+    let mut text = std::mem::take(&mut operation.error_text);
+    let mut details = BTreeMap::new();
     let mut names = Vec::new();
     for case in &errors.cases {
-        let literal = public_name(&case.name);
+        let literal: wamn_package::manifest::source_name::SourceName =
+            public_name(&case.name).parse()?;
         let mut required = Vec::new();
         let mut optional = Vec::new();
         if let Some(payload) = case.ty {
@@ -356,13 +369,19 @@ fn read_errors(
                     "error {literal} field {} has an unsupported payload type",
                     field.name
                 );
-                fields.push(public_name(&field.name));
+                let name = public_name(&field.name);
+                fields.push(OperationErrorDetailKey::deserialize(StrDeserializer::<
+                    ValueError,
+                >::new(
+                    &name
+                ))?);
             }
         }
-        let mut detail = json!({"required": required, "optional": optional});
-        if let Some(text) = text.remove(&literal) {
-            detail["text"] = text;
-        }
+        let detail = OperationErrorDetailDeclaration {
+            required,
+            optional,
+            text: text.remove(&literal),
+        };
         details.insert(literal.clone(), detail);
         names.push(literal);
     }
@@ -371,30 +390,27 @@ fn read_errors(
         "error display text names unknown WIT errors: {:?}",
         text.keys()
     );
-    operation.insert("errors".to_owned(), json!(names));
-    operation.insert("error_details".to_owned(), details.into());
+    operation.errors = names;
+    operation.error_details = details;
     Ok(())
 }
 
-fn take_map(object: &mut Map<String, Value>, name: &str) -> Map<String, Value> {
-    match object.remove(name) {
-        Some(Value::Object(entries)) => entries,
-        _ => Map::new(),
-    }
-}
-
-fn apply_labels(object: &mut Map<String, Value>, fields: &mut [Value], prefix: &str) -> Result<()> {
-    let mut labels = take_map(object, "labels");
+fn apply_labels(
+    mut labels: BTreeMap<String, FieldLabel>,
+    fields: &mut [ContractFieldDeclaration],
+    prefix: &str,
+) -> Result<()> {
     for field in fields {
-        let path = field["path"].as_str().expect("field path");
-        let name = path.strip_prefix(prefix).unwrap_or(path);
-        if let Some(Value::Object(mut label)) = labels.remove(name) {
-            if let Some(reference) = label.get_mut("references")
-                && let Some(name) = reference["narrowed_by"].as_str()
+        let name = field.path.strip_prefix(prefix).unwrap_or(&field.path);
+        if let Some(mut label) = labels.remove(name) {
+            if let Some(reference) = &mut label.references
+                && let Some(name) = &mut reference.narrowed_by
             {
-                reference["narrowed_by"] = format!("{prefix}{name}").into();
+                name.insert_str(0, prefix);
             }
-            field.as_object_mut().expect("field object").extend(label);
+            field.label = label.label;
+            field.description = label.description;
+            field.references = label.references;
         }
     }
     ensure!(
@@ -439,7 +455,12 @@ fn public_name(name: &str) -> String {
     name.replace('-', "_")
 }
 
-fn read_fields(world: &Resolve, ty: Type, path: &str, fields: &mut Vec<Value>) -> Result<()> {
+fn read_fields(
+    world: &Resolve,
+    ty: Type,
+    path: &str,
+    fields: &mut Vec<ContractFieldDeclaration>,
+) -> Result<()> {
     read_field(world, ty, path, false, fields)
 }
 
@@ -448,34 +469,38 @@ fn read_field(
     ty: Type,
     path: &str,
     nullable: bool,
-    fields: &mut Vec<Value>,
+    fields: &mut Vec<ContractFieldDeclaration>,
 ) -> Result<()> {
-    let mut field = json!({"path": path, "nullable": nullable});
-    field["type"] = match ty {
-        Type::Bool => "boolean",
-        Type::S32 => "int32",
-        Type::S64 => "int64",
-        Type::F64 => "float64",
-        Type::String => "text",
+    let mut field = contract_field(path, SqlValueType::Text, nullable);
+    field.ty = match ty {
+        Type::Bool => SqlValueType::Boolean,
+        Type::S32 => SqlValueType::Int32,
+        Type::S64 => SqlValueType::Int64,
+        Type::F64 => SqlValueType::Float64,
+        Type::String => SqlValueType::Text,
         Type::Id(id) => {
             let defined = &world.types[id];
             match (defined.name.as_deref(), &defined.kind) {
-                (Some("uuid"), TypeDefKind::Type(Type::String)) => "uuid",
-                (Some("numeric"), TypeDefKind::Type(Type::String)) => "numeric",
-                (Some("timestamp"), TypeDefKind::Type(Type::String)) => "timestamptz",
+                (Some("uuid"), TypeDefKind::Type(Type::String)) => SqlValueType::Uuid,
+                (Some("numeric"), TypeDefKind::Type(Type::String)) => SqlValueType::Numeric,
+                (Some("timestamp"), TypeDefKind::Type(Type::String)) => SqlValueType::Timestamptz,
                 (
                     Some("revision" | "revision-long"),
                     TypeDefKind::Type(ty @ (Type::S32 | Type::S64)),
                 ) => {
-                    field["revision"] = true.into();
-                    if *ty == Type::S32 { "int32" } else { "int64" }
+                    field.revision = Revision::Flag(true);
+                    if *ty == Type::S32 {
+                        SqlValueType::Int32
+                    } else {
+                        SqlValueType::Int64
+                    }
                 }
-                (Some("json-value"), _) => "json",
+                (Some("json-value"), _) => SqlValueType::Json,
                 (_, TypeDefKind::Type(ty)) => {
                     return read_field(world, *ty, path, nullable, fields);
                 }
                 (_, TypeDefKind::Option(ty)) => return read_field(world, *ty, path, true, fields),
-                (_, TypeDefKind::List(Type::U8)) => "bytes",
+                (_, TypeDefKind::List(Type::U8)) => SqlValueType::Bytes,
                 (_, TypeDefKind::List(ty)) if !nullable => {
                     return read_fields(world, *ty, &format!("{path}[]"), fields);
                 }
@@ -491,21 +516,31 @@ fn read_field(
                     return Ok(());
                 }
                 (_, TypeDefKind::Enum(cases)) => {
-                    field["values"] = json!(
-                        cases
-                            .cases
-                            .iter()
-                            .map(|case| public_name(&case.name))
-                            .collect::<Vec<_>>()
-                    );
-                    "text"
+                    field.values = cases
+                        .cases
+                        .iter()
+                        .map(|case| public_name(&case.name))
+                        .collect();
+                    SqlValueType::Text
                 }
                 _ => bail!("unsupported WIT field {path}"),
             }
         }
         _ => bail!("unsupported WIT field {path}"),
-    }
-    .into();
+    };
     fields.push(field);
     Ok(())
+}
+
+fn contract_field(path: &str, ty: SqlValueType, nullable: bool) -> ContractFieldDeclaration {
+    ContractFieldDeclaration {
+        path: path.to_owned(),
+        ty,
+        nullable,
+        revision: Revision::default(),
+        values: Vec::new(),
+        label: None,
+        description: None,
+        references: None,
+    }
 }

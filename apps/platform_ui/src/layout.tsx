@@ -22,11 +22,6 @@ export default function Layout(props: {
 }): JSX.Element {
   const root = () => `/${props.aud}`;
   const base = () => `${root()}/`;
-  const follow = (path: string) => (event: MouseEvent) => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    props.address.navigate(path);
-  };
   const path = () => props.address.url().pathname.slice(base().length);
   const selected = createMemo(() => {
     for (const section of props.routes)
@@ -142,9 +137,14 @@ export default function Layout(props: {
                             <Breadcrumbs.Current data-ui-text="system">{entry.label.toUpperCase()}</Breadcrumbs.Current>
                           }
                         >
-                          <Breadcrumbs.Link href={entry.href} onClick={follow(entry.href)} data-ui-text="system">
+                          <NavigationLink
+                            as={Breadcrumbs.Link}
+                            href={entry.href}
+                            navigate={props.address.navigate}
+                            data-ui-text="system"
+                          >
                             {entry.label.toUpperCase()}
-                          </Breadcrumbs.Link>
+                          </NavigationLink>
                         </Show>
                       </Breadcrumbs.Item>
                     )}

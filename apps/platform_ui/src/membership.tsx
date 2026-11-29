@@ -1,10 +1,11 @@
-import { createSignal, onCleanup, Show, untrack } from "solid-js";
+import { createSignal, Show, untrack } from "solid-js";
 import { FieldError } from "@wfe/components/fields";
 import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { controlFields, envRoutes, member, project } from "./control-client";
+import { controlFields, envRoutes, listAdministeredProjects, member } from "./control-client";
 import { Page } from "./page";
 import { value } from "./outcome";
+import { createLoad } from "./records";
 import type { ScreenProps } from "./shell";
 
 export function GrantMembership(props: ScreenProps & { returnTo: string }) {
@@ -16,32 +17,21 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
   const [values, setValues] = createSignal(defaults);
   const [projects, setProjects] = createSignal<readonly { name: string; envs: readonly string[] }[]>([]);
   const [loaded, setLoaded] = createSignal(false);
-  const [trouble, setTrouble] = createSignal<string>();
-  let active = true;
-  onCleanup(() => {
-    active = false;
-  });
-  const load = async () => {
+  const { trouble, run } = createLoad();
+  run(async (current) => {
     const names = props.params.project
       ? [props.params.project]
-      : value(await project.list(props.transport, [{}])).projects.map((entry) => entry.name);
+      : (await listAdministeredProjects(props.transport)).projects.map((entry) => entry.name);
     const choices = await Promise.all(
-      names
-        .filter((name) => props.holds(member.grant.route.operation, name))
-        .map(async (name) => ({
-          name,
-          envs: value(await envRoutes.list(props.transport, [{ project: name }])).envs.map(
-            (env) => env.name,
-          ),
-        })),
+      names.map(async (name) => ({
+        name,
+        envs: value(await envRoutes.list(props.transport, [{ project: name }])).envs.map((env) => env.name),
+      })),
     );
-    if (active) {
+    if (current()) {
       setProjects(choices);
       setLoaded(true);
     }
-  };
-  void untrack(load).catch((error: unknown) => {
-    if (active) setTrouble(String(error));
   });
   const form = createForm({
     values,
@@ -53,7 +43,7 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
         : { form: "Enter a user ID and select a project and an environment." },
     onSubmit: async (snapshot, context) => {
       try {
-        value(await member.grant(props.transport, [{ request_id: crypto.randomUUID(), value: snapshot }]));
+        value(await member.grant(props.transport, [snapshot]));
         if (!context.signal.aborted) props.open(props.returnTo);
         return { ok: true };
       } catch (error) {

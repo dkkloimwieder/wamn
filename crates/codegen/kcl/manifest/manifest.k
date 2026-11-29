@@ -3,9 +3,9 @@ The schema module of a package manifest (docs/plan/manifest-authoring.md).
 
 A package's wamn.k imports this module, and the generator compiles wamn.k to
 generated/wamn.json. Each schema lists its keys in the order of the manifest
-reader, crates/codegen/src/manifest.rs. A default here is an authoring default: it fills a value that the
-author did not write, and the compiled JSON states it. An author who sets an
-optional key to None leaves the key out of the compiled JSON.
+reader in crates/package/src/manifest/. The compiler fills omitted request
+bounds, including bounds set to None. For other optional keys, None omits
+the key from the compiled JSON.
 
 The author states a fact once (docs/architecture/data-access.md#manifest-declarations). The SQL
 owns what a statement reads and writes, so no schema here has a relations key:
@@ -112,25 +112,12 @@ schema CustomOperation[name: str]:
     description?: str
     lists?: List
 
-# Whether a command claims its key. Such a command takes the public envelope: a
-# batch of keyed inputs under one raw body bound.
-_claims = lambda idempotent_by: any -> bool {
-    typeof(idempotent_by) == "str" and idempotent_by == "claim"
-}
-
 schema Command[name: str](CustomOperation):
-    """A command. One that takes the public envelope gets the platform's bounds,
-    a raw body of at most 1 MiB and 1 to 100 inputs, and one that claims its key
-    leaves the request id and the key out of its canonical input. Merge the input
-    with the union operator, input: {...}, so that the command fills its bounds."""
+    """A command that claims its key uses the public envelope.
+    Its canonical input omits the request ID and key."""
     type = "command"
     transaction = "explicit_per_input"
     automatic_retry = False
-
-    if _claims(idempotent_by) and not input.raw_body_maximum:
-        input.raw_body_maximum = 1048576
-    if _claims(idempotent_by) and not input.envelope:
-        input.envelope = {minimum = 1, maximum = 100}
 
 schema Projection[name: str](CustomOperation):
     type = "projection"
@@ -209,7 +196,6 @@ schema Query(Operation):
         default_sort = {field = "created_at", direction = "ascending"}
         tie_breaker = {field = "id"}
     }
-    limit = Limit {default = 100, minimum = 1, maximum = 100}
 
 schema Create(Operation):
     """The create operation of a model."""
@@ -326,7 +312,3 @@ schema Package:
                 not model.operations[op] or model.operations[op].permission
             }
         }, "a model operation has no permission: merge the operations with ':', operations: {get: {...}}, so that the model fills each permission"
-        # The same holds for a command's input and its envelope bounds.
-        not custom_operations or all _, operation in custom_operations {
-            operation.type != "command" or not _claims(operation.idempotent_by) or (operation.input.raw_body_maximum and operation.input.envelope)
-        }, "a command that takes the public envelope has no bounds: merge the input with ':', input: {...}, so that the command fills them"

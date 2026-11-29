@@ -426,14 +426,15 @@ impl StoredFiles {
 
 #[cfg(test)]
 mod tests {
-    use super::super::store::test_binding::admitted;
     use super::*;
+    use crate::store::test_binding::ActiveConnection;
     use std::sync::Arc;
 
     use bytes::Bytes;
     use futures_util::TryStreamExt as _;
     use object_store::{
-        ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions,
+        MultipartUpload, ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult, UploadPart,
         memory::InMemory,
         path::Path,
         signer::{Method, Signer},
@@ -445,16 +446,20 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::io::ReadBuf;
-    use wamn_storage::store::Objects;
 
-    fn store(read_only: bool, cdn: Option<&str>) -> (StoredFiles, Arc<InMemory>) {
+    fn store(
+        connection: &ActiveConnection,
+        read_only: bool,
+        cdn: Option<&str>,
+    ) -> (StoredFiles, Arc<InMemory>) {
         let backend = Arc::new(InMemory::new());
-        let bound = admitted(
-            Arc::clone(&backend) as Arc<dyn ObjectStore>,
-            "bucket",
-            "project/app/",
-        )
-        .with_read_only(read_only);
+        let bound = connection
+            .bind(
+                Arc::clone(&backend) as Arc<dyn ObjectStore>,
+                "bucket",
+                "project/app/",
+            )
+            .with_read_only(read_only);
         (
             StoredFiles::new(
                 bound,
@@ -468,8 +473,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn staging_and_get_repair_use_the_bound_prefix() {
-        let (files, backend) = store(false, Some("cdn.example.com"));
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (files, backend) = store(&connection, false, Some("cdn.example.com"));
         let id = Uuid::new_v4();
         let staged = files.stage(id, &b"abc"[..]).await.unwrap();
         assert_eq!(staged.size, 3);
@@ -543,8 +550,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn empty_and_multi_part_uploads_hash_the_transferred_bytes() {
-        let (files, _) = store(false, None);
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (files, _) = store(&connection, false, None);
         for data in [Vec::new(), vec![42; 11 * 1024 * 1024]] {
             let id = Uuid::new_v4();
             let metadata = files.stage(id, data.as_slice()).await.unwrap();
@@ -565,41 +574,77 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn stage_deadline_stops_the_upload_and_its_tasks() {
-        use object_store::limit::LimitStore;
-
+        let connection = ActiveConnection::start().await.expect("active connection");
         for (bytes, expected) in [
             (6 * 1024 * 1024, FileStorageErrorType::Body),
             (11 * 1024 * 1024, FileStorageErrorType::Deadline),
         ] {
-            let (mut files, backend) = store(false, None);
-            // Creation succeeds, but both part uploads and abort wait for a permit.
-            files.bound.store = Objects::new(Arc::new(LimitStore::new(Arc::clone(&backend), 0)));
-            files.deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-            let tasks = tokio::runtime::Handle::current()
-                .metrics()
-                .num_alive_tasks();
-            let body = tokio::io::repeat(42).take(bytes).chain(BrokenBody);
-            assert_eq!(
-                files.stage(Uuid::new_v4(), body).await.unwrap_err().type_,
-                expected
+            let upload_lifetime = Arc::new(());
+            let backend = Arc::new(MetadataOnlyStore {
+                blocked_upload: Some(Arc::clone(&upload_lifetime)),
+                ..MetadataOnlyStore::default()
+            });
+            let files = StoredFiles::new(
+                connection.bind(
+                    Arc::clone(&backend) as Arc<dyn ObjectStore>,
+                    "bucket",
+                    "project/app",
+                ),
+                ObjectSigner::new(Arc::new(RecordingSigner::default())),
+                None,
+                &"dev".parse().unwrap(),
+                tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION,
             );
+            let idle_references = Arc::strong_count(&upload_lifetime);
+            let phase = Mutex::new(UploadPhase::StartingTimer);
+            let body = PauseOnRead {
+                reader: tokio::io::repeat(42).take(bytes).chain(BrokenBody),
+                phase: &phase,
+            };
+
+            // Freeze time while the first poll calculates and starts the timer.
+            let result = {
+                tokio::time::pause();
+                let mut upload = std::pin::pin!(files.stage(Uuid::new_v4(), body));
+                std::future::poll_fn(|cx| {
+                    let result = upload.as_mut().poll(cx);
+                    let mut phase = phase.lock().unwrap();
+                    if matches!(*phase, UploadPhase::StartingTimer) {
+                        tokio::time::resume();
+                        *phase = UploadPhase::ReadingDatabase;
+                    }
+                    result
+                })
+                .await
+            };
+            assert_eq!(result.unwrap_err().type_, expected);
+            assert_eq!(
+                *phase.lock().unwrap(),
+                UploadPhase::ReadingBody,
+                "the upload must start before the deadline"
+            );
+            let now = tokio::time::Instant::now();
             if expected == FileStorageErrorType::Deadline {
-                assert_eq!(tokio::time::Instant::now(), files.deadline);
+                // Tokio rounds up the deadline and advances paused time in whole milliseconds.
+                let latest = files.deadline + Duration::from_millis(2);
+                assert!(
+                    (files.deadline..latest).contains(&now),
+                    "timeout at {now:?} is outside timer precision for {:?}",
+                    files.deadline
+                );
             } else {
-                assert!(tokio::time::Instant::now() < files.deadline);
+                assert!(now < files.deadline);
             }
             tokio::task::yield_now().await;
-            tokio::time::advance(files.deadline - tokio::time::Instant::now()).await;
-            // Let cancellation run without advancing beyond the invocation deadline.
+            tokio::time::sleep_until(files.deadline).await;
             tokio::task::yield_now().await;
-            assert_eq!(tokio::time::Instant::now(), files.deadline);
             assert_eq!(
-                tokio::runtime::Handle::current()
-                    .metrics()
-                    .num_alive_tasks(),
-                tasks
+                Arc::strong_count(&upload_lifetime),
+                idle_references,
+                "the upload and its part tasks must release the upload state"
             );
             assert!(
                 backend
@@ -609,6 +654,36 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            tokio::time::resume();
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum UploadPhase {
+        StartingTimer,
+        ReadingDatabase,
+        ReadingBody,
+    }
+
+    struct PauseOnRead<'a, R> {
+        reader: R,
+        phase: &'a Mutex<UploadPhase>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for PauseOnRead<'_, R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            {
+                let mut phase = self.phase.lock().unwrap();
+                if matches!(*phase, UploadPhase::ReadingDatabase) {
+                    tokio::time::pause();
+                }
+                *phase = UploadPhase::ReadingBody;
+            }
+            Pin::new(&mut self.reader).poll_read(cx, buffer)
         }
     }
 
@@ -625,9 +700,11 @@ mod tests {
             )))
         }
     }
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn failed_and_cancelled_bodies_leave_no_committed_object() {
-        let (files, backend) = store(false, None);
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (mut files, backend) = store(&connection, false, None);
         let too_large = tokio::io::repeat(0).take(MAX_OBJECT_BYTES as u64 + 1);
         let overflow_id = Uuid::new_v4();
         assert_eq!(
@@ -649,11 +726,21 @@ mod tests {
             FileStorageErrorType::Body
         );
         let (body, _sender) = tokio::io::duplex(1024);
-        let operation = files.stage(id, body);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), operation)
-                .await
-                .is_err()
+        let phase = Mutex::new(UploadPhase::ReadingDatabase);
+        files.deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
+        let cancel_at = files.deadline - Duration::from_secs(1);
+        let operation = files.stage(
+            id,
+            PauseOnRead {
+                reader: body,
+                phase: &phase,
+            },
+        );
+        assert!(tokio::time::timeout_at(cancel_at, operation).await.is_err());
+        assert_eq!(
+            *phase.lock().unwrap(),
+            UploadPhase::ReadingBody,
+            "the upload must start before cancellation"
         );
         tokio::task::yield_now().await;
         assert!(
@@ -677,8 +764,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn raw_mutations_cannot_overwrite_or_remove_private_or_public_files() {
-        let (files, _) = store(false, Some("cdn.example.com"));
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (files, _) = store(&connection, false, Some("cdn.example.com"));
         let id = Uuid::new_v4();
         files.bound.put("ordinary", vec![1]).await.unwrap();
         files.stage(id, &b"original"[..]).await.unwrap();
@@ -735,8 +824,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn read_bindings_refuse_all_file_mutations() {
-        let (files, backend) = store(true, Some("cdn.example.com"));
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (files, backend) = store(&connection, true, Some("cdn.example.com"));
         let id = Uuid::new_v4();
         assert_eq!(
             files.stage(id, &b"x"[..]).await.unwrap_err().type_,
@@ -791,6 +882,7 @@ mod tests {
         inner: Arc<InMemory>,
         calls: Mutex<Vec<(&'static str, Path)>>,
         fail_head: std::sync::atomic::AtomicBool,
+        blocked_upload: Option<Arc<()>>,
     }
 
     impl fmt::Display for MetadataOnlyStore {
@@ -813,7 +905,10 @@ mod tests {
             &self,
             path: &Path,
             options: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            if let Some(lifetime) = &self.blocked_upload {
+                return Ok(Box::new(BlockedUpload(Arc::clone(lifetime))));
+            }
             self.inner.put_multipart_opts(path, options).await
         }
         async fn get_opts(
@@ -864,12 +959,37 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct BlockedUpload(Arc<()>);
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for BlockedUpload {
+        fn put_part(&mut self, _: PutPayload) -> UploadPart {
+            let lifetime = Arc::clone(&self.0);
+            Box::pin(async move {
+                let result = std::future::pending().await;
+                drop(lifetime);
+                result
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            std::future::pending().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            std::future::pending().await
+        }
+    }
+
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn expose_and_sign_use_head_and_repair_only_a_missing_live_object() {
+        let connection = ActiveConnection::start().await.expect("active connection");
         for missing_live in [false, true] {
             let backend = Arc::new(MetadataOnlyStore::default());
-            let bound = admitted(
-                Arc::<MetadataOnlyStore>::clone(&backend),
+            let bound = connection.bind(
+                Arc::clone(&backend) as Arc<dyn ObjectStore>,
                 "bucket",
                 "project/app",
             );
@@ -943,13 +1063,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn expose_and_sign_propagate_head_failures_without_repair() {
+        let connection = ActiveConnection::start().await.expect("active connection");
         let backend = Arc::new(MetadataOnlyStore::default());
         backend
             .fail_head
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let bound = admitted(
-            Arc::<MetadataOnlyStore>::clone(&backend),
+        let bound = connection.bind(
+            Arc::clone(&backend) as Arc<dyn ObjectStore>,
             "bucket",
             "project/app",
         );
@@ -993,8 +1115,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn signed_urls_confine_the_key_and_cap_lifetime() {
-        let (mut files, _) = store(false, None);
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (mut files, _) = store(&connection, false, None);
         let signer = Arc::new(RecordingSigner::default());
         files.signer = ObjectSigner::new(Arc::<RecordingSigner>::clone(&signer));
         let id = Uuid::new_v4();
@@ -1034,8 +1158,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
     async fn public_exposure_requires_a_cdn_origin_before_copying() {
-        let (files, backend) = store(false, None);
+        let connection = ActiveConnection::start().await.expect("active connection");
+        let (files, backend) = store(&connection, false, None);
         assert_eq!(
             files
                 .expose(&live_key(&"dev".parse().unwrap(), Uuid::new_v4()))

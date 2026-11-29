@@ -20,29 +20,6 @@ const invitedUser = {
 };
 const completed = (value: unknown, requestId?: string) =>
   new Response(JSON.stringify([{ value, ...(requestId ? { request_id: requestId } : {}) }]));
-describe("Users authority", () => {
-  it.each(["users", "invite-user", `users/${principalId}`])(
-    "shows no page at %s without org authority",
-    async (path) => {
-      const session = identity(true, {
-        org_admin: false,
-        projects: [{ project: "widgets", project_admin: true }],
-      });
-      window.history.pushState({}, "", `/${CONTROL}/${path}`);
-      vi.stubGlobal("fetch", session.fetch);
-      render(() => <Shell title="WAMN" org="acme" controlSections={userSections} />);
-      await screen.findByRole("link", { name: "Go to audience home" });
-      expect(screen.queryByRole("link", { name: "Users" })).toBeNull();
-      {
-        const observed = session.state.calls;
-        expect(observed).toHaveProperty(["length"], 2);
-        expect(observed).toHaveProperty(["0"], "/password/renew");
-        expect(observed).toHaveProperty(["1"], "/api/wamn_control/control/mine");
-      }
-    },
-  );
-});
-
 describe("Users decisions", () => {
   it("requests user pages from the server and reloads from the first cursor", async () => {
     const requests: unknown[] = [];
@@ -221,32 +198,60 @@ describe("Users decisions", () => {
 });
 
 describe("User decisions", () => {
-  it("selects a project and environment on the user membership form and returns after submission", async () => {
+  it.each([true, false])("uses current project grants (org admin at sign-in: %s)", async (orgAdmin) => {
     const writes: unknown[] = [];
+    const project = "widgets";
+    const previousProject = "old-project";
+    const mine = { org_admin: orgAdmin, projects: [{ project: previousProject, project_admin: true }] };
     const fetch: typeof globalThis.fetch = async (url, init) => {
       const path = new URL(String(url), "http://localhost").pathname;
-      if (path.endsWith("/project/list")) return completed({ projects: [{ name: "widgets", state: "active" }] });
+      if (path.endsWith("/project/list"))
+        return mine.org_admin
+          ? completed({ projects: [{ name: previousProject, state: "active" }], next_cursor: "next" })
+          : new Response(null, { status: 403 });
       if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
       if (path.endsWith("/user/list")) return completed({ users: [invitedUser] });
-      if (path.endsWith("/member/list")) return completed({ members: [] });
+      if (path.endsWith("/member/list"))
+        return completed({ members: writes.length ? [{ ...invitedUser, envs: ["dev"], project_admin: false }] : [] });
       const [request] = JSON.parse(String(init?.body));
       writes.push(request.value);
       return completed({ ...request.value, member: true }, request.request_id);
     };
-    renderControl(`users/${principalId}/memberships/grant`, userSections, fetch);
+    renderControl(`users/${principalId}`, userSections, fetch, mine);
+    await screen.findByRole("heading", { name: invitedUser.display_name });
+    if (orgAdmin) {
+      fireEvent.click(screen.getByRole("link", { name: "Project access" }));
+      const initial = within(await screen.findByRole("table", { name: "Project access" }));
+      await initial.findByRole("link", { name: previousProject });
+    }
+    mine.org_admin = false;
+    mine.projects = [
+      { project, project_admin: true },
+      { project: previousProject, project_admin: false },
+    ];
+    if (orgAdmin) fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    else fireEvent.click(screen.getByRole("link", { name: "Project access" }));
+    const access = within(await screen.findByRole("table", { name: "Project access" }));
+    await access.findByRole("link", { name: project });
+    expect(access.queryByRole("link", { name: previousProject })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Previous page" }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("link", { name: "Memberships" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Grant membership" }));
     fireEvent.keyDown(await screen.findByRole("button", { name: "Project" }), { key: "Enter" });
-    fireEvent.keyDown(await screen.findByRole("option", { name: "widgets" }), { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("option", { name: project }), { key: "Enter" });
     flush();
     fireEvent.keyDown(screen.getByRole("button", { name: "Environment" }), { key: "Enter" });
     fireEvent.keyDown(await screen.findByRole("option", { name: "dev" }), { key: "Enter" });
     flush();
     fireEvent.click(screen.getByRole("button", { name: "Grant membership" }));
     await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/users/${principalId}/memberships`));
+    const memberships = within(await screen.findByRole("table", { name: "Memberships" }));
+    await memberships.findByRole("link", { name: "dev" });
     {
       const observed = writes;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "principal_id"], principalId);
-      expect(observed).toHaveProperty(["0", "project"], "widgets");
+      expect(observed).toHaveProperty(["0", "project"], project);
       expect(observed).toHaveProperty(["0", "env"], "dev");
     }
   });

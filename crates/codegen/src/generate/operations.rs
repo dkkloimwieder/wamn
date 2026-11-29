@@ -2,20 +2,22 @@
 
 use super::adapter::{emit_custom_adapter, emit_model_adapters};
 use super::rust::{emit_projection, emit_static_sql_projection, static_sql_rows, wamn_api};
+use super::validation::{ValidatedAction, ValidatedModel};
+use super::wit::access_error_literal;
 use super::wit::emit_model_wit;
 use super::{
     BTreeMap, CHANGES_STATEMENT, CREATE_KEY_FIELD, CREATE_STATEMENT, CURSOR_VERSION, CatalogIr,
     ConstraintType, StatementContract, StatementTransactionality, StatementValueContract, Table,
-    Value, WamnApi, column, constraint_error_code, constraint_field,
-    custom_operation_constraint_origin, json, operation_constraints, operation_exclusions,
-    query_variants, server_owned_fields, sql, writable_path,
+    Value, WamnApi, constraint_error_code, constraint_field, custom_operation_constraint_origin,
+    json, operation_constraints, operation_exclusions, query_variants, server_owned_fields, sql,
+    writable_path,
 };
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{
     ContractFieldDeclaration, CrudAction, CustomOperationDeclaration,
     CustomOperationResultDeclaration, DeleteMode, FieldText, ModelDeclaration,
-    OperationDeclaration, OperationErrorDetailDeclaration, ResultClass,
-    canonical_operation_identity, custom_artifact_stem, rust_type_identifier,
+    OperationErrorDetailDeclaration, PAGE_LIMIT, ResultClass, canonical_operation_identity,
+    custom_artifact_stem, rust_type_identifier,
 };
 use wamn_package::manifest::{
     FieldReference, OperationErrorDetailKey, StaticSqlRelationDeclaration, TombstoneColumn,
@@ -24,32 +26,41 @@ use wamn_package::manifest::{
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
+use wamn_package::operation_contract::{
+    CountInput, ErrorCase, ErrorContract, ErrorDetail, ErrorOrigin, ExplicitNull, FeedCursorInput,
+    FeedInput, FilterInput, IdempotencyInput, InputDeclaration, Omitted, PageCursorInput,
+    PageLimitInput, PaginationInput, QuerySort, RawBodyInput, ScalarInput, SearchInput,
+    ServerOwnedInput, SortInput, WritableInput,
+};
 use wamn_scalar::SqlValueType;
 
 /// Request, result and refusal facts compiled once for a model action.
 #[derive(Debug)]
 pub(super) struct ModelOperation<'a> {
-    pub request: &'a OperationDeclaration,
     pub result: CustomOperationResultDeclaration,
     pub refusals: BTreeMap<
         wamn_package::manifest::AccessOperationErrorLiteral,
         OperationErrorDetailDeclaration,
     >,
-    pub revision: Option<SqlValueType>,
+    pub validated: &'a ValidatedAction<'a>,
     pub guarded_fields: BTreeMap<String, String>,
 }
 
 /// Physical request field facts shared by the guest renderers.
 #[derive(Debug)]
 pub(super) struct ModelShape<'a> {
-    pub columns: &'a [super::Column],
+    pub model: &'a ValidatedModel<'a>,
     pub key: crate::key::KeyType,
     pub generated_id: bool,
 }
 
-impl ModelShape<'_> {
-    pub fn column(&self, name: &str) -> Option<&super::Column> {
-        self.columns.iter().find(|column| column.name() == name)
+impl<'a> ModelShape<'a> {
+    pub fn column(&self, name: &str) -> Result<&'a super::Column, GenerateError> {
+        self.model.column(name)
+    }
+
+    pub fn columns(&self) -> &'a [super::Column] {
+        self.model.table.columns()
     }
 }
 
@@ -100,22 +111,23 @@ pub(super) fn emit_model(
         wamn_package::local_operation::LocalOperation,
         super::OperationDescription,
     >,
-    sql_corpus: &super::SqlCorpus,
+    sql_corpus: &super::SqlCorpus<'_>,
     transactional: &StatementTransactionality,
     operation_sql: &BTreeMap<String, Vec<String>>,
     catalog: &CatalogIr,
     manifest: &PackageManifest,
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    validated: &ValidatedModel<'_>,
 ) -> Result<(), GenerateError> {
-    if model.operations.is_empty() {
+    if validated.operations.is_empty() {
         return Ok(());
     }
 
-    let api = wamn_api(catalog, model_name, model, table, operation_sql);
+    let key = validated.key()?;
+    let api = wamn_api(catalog, model_name, model, validated, key, operation_sql)?;
     let mut compiled = BTreeMap::new();
-    for (action, operation) in &model.operations {
+    for (action, operation) in &validated.operations {
         let (description, facts) = describe_model_operation(
             catalog,
             sql_corpus,
@@ -123,7 +135,8 @@ pub(super) fn emit_model(
             manifest,
             model_name,
             model,
-            table,
+            validated,
+            key,
             *action,
             operation,
             &api,
@@ -150,9 +163,9 @@ pub(super) fn emit_model(
         name: model_name,
         min_lengths: &model.min_lengths,
         shape: ModelShape {
-            columns: table.columns(),
-            key: crate::key::key_type(table)?,
-            generated_id: crate::key::database_generated(table),
+            model: validated,
+            key,
+            generated_id: crate::key::database_generated(validated.table),
         },
         operations: compiled,
         api,
@@ -235,11 +248,9 @@ pub(super) fn compile_custom<'a>(
                 .find(|field| field.revision.is_revision())
         })
         .map(|field| field.ty);
-    let mut request = wamn_package::client_fields::input_fields_of(
-        &serde_json::to_value(&operation.input).expect("validated request serializes"),
-    );
+    let mut request = wamn_package::client_fields::authored_input_fields(&operation.input);
     request.retain(|field| field.path != "request_id");
-    if operation.result.is_some()
+    if crate::authored_wit::request_is_wrapped(operation.type_, operation.idempotent_by.as_ref())
         && let Some(value) = request.iter().position(|field| field.path == "value")
     {
         request = request.remove(value).children;
@@ -268,7 +279,7 @@ pub(super) fn emit_custom_operation(
         wamn_package::local_operation::LocalOperation,
         super::OperationDescription,
     >,
-    sql_corpus: &super::SqlCorpus,
+    sql_corpus: &super::SqlCorpus<'_>,
     transactional: &StatementTransactionality,
     catalog: &CatalogIr,
     manifest: &PackageManifest,
@@ -307,7 +318,7 @@ pub(super) fn emit_custom_operation(
 }
 
 fn describe_custom_operation(
-    sql_corpus: &super::SqlCorpus,
+    sql_corpus: &super::SqlCorpus<'_>,
     transactional: &StatementTransactionality,
     catalog: &CatalogIr,
     manifest: &PackageManifest,
@@ -350,16 +361,13 @@ fn describe_custom_operation(
         statements,
         label: operation.label.clone(),
         description: operation.description.clone(),
-        lists: operation.lists.as_ref().map(|lists| json!(lists)),
+        lists: operation.lists.clone(),
         sync: operation.sync == Some(true),
-        result: compiled
-            .result
-            .as_ref()
-            .map(|result| result_class(result.class).to_owned()),
+        result: compiled.result.as_ref().map(|result| result.class),
         transaction: operation
             .transaction
             .map(|_| "explicit_per_input".to_owned()),
-        idempotent_by: operation.idempotent_by.as_ref().map(|value| json!(value)),
+        idempotent_by: operation.idempotent_by.clone(),
         relations: operation
             .relations
             .iter()
@@ -368,47 +376,50 @@ fn describe_custom_operation(
         record: None,
         operation: operation_id,
     };
-    let mut input_contract = serde_json::Map::new();
-    if let Some(raw_body_maximum) = operation.input.raw_body_maximum {
-        input_contract.insert(
-            "raw_body_bytes".to_owned(),
-            json!({
-                "maximum": raw_body_maximum,
-                "owner": "ingress_pre_parse",
-                "refusal": "http_413",
+    let mut input = InputDeclaration {
+        raw_body_bytes: operation
+            .input
+            .raw_body_maximum
+            .map(|maximum| RawBodyInput {
+                maximum,
+                owner: "ingress_pre_parse".to_owned(),
+                refusal: "http_413".to_owned(),
             }),
-        );
-    }
-    if let Some(envelope) = &operation.input.envelope {
-        input_contract.insert("envelope".to_owned(), count_contract(envelope));
-        input_contract.insert("item_semantics".to_owned(), json!("per_input"));
-    }
-    if let Some(line) = &operation.input.line {
-        input_contract.insert("line".to_owned(), count_contract(line));
-    }
-    input_contract.insert("fields".to_owned(), json!(operation.input.fields));
+        envelope: operation.input.envelope.as_ref().map(count_contract),
+        item_semantics: operation
+            .input
+            .envelope
+            .as_ref()
+            .map(|_| "per_input".to_owned()),
+        line: operation.input.line.as_ref().map(count_contract),
+        fields: Some(operation.input.fields.clone()),
+        ..InputDeclaration::default()
+    };
     if operation.feed == Some(true) {
-        input_contract.insert("envelope".to_owned(), json!({"minimum": 1, "maximum": 1}));
-        input_contract.insert("feed".to_owned(), json!({
-            "cursor": {"encoding": "base64url_unpadded", "opaque": true, "invalid": "invalid_input", "expired": "cursor_expired"},
-            "limit": {"default": 100, "minimum": 1, "maximum": 100, "invalid": "invalid_input"}
-        }));
+        input.envelope = Some(CountInput {
+            limit: wamn_package::manifest::CountLimitDeclaration {
+                minimum: 1,
+                maximum: 1,
+                label: None,
+                description: None,
+            },
+            invalid: None,
+        });
+        input.feed = Some(feed_contract(&PAGE_LIMIT));
     }
 
     Ok(super::OperationDescription {
         operation: operation_contract,
-        input: Value::Object(input_contract),
-        result: serde_json::to_value(&compiled.result).expect("result description serializes"),
-        errors: custom_operation_error_contract(catalog, compiled),
+        input,
+        result: compiled.result.as_deref().cloned(),
+        errors: custom_operation_error_contract(catalog, compiled)?,
     })
 }
 
-/// The contract of one statement, refusing a statement that takes a different
-/// number of parameters than its generated accessor binds.
 fn statement_contract(
     name: &str,
     path: &str,
-    sql_corpus: &super::SqlCorpus,
+    sql_corpus: &super::SqlCorpus<'_>,
     transactional: &StatementTransactionality,
     binds: impl IntoIterator<Item = StatementValueContract>,
     columns: impl IntoIterator<Item = StatementValueContract>,
@@ -463,137 +474,125 @@ fn statement_value_contract(
     }
 }
 
-fn custom_operation_error_contract(catalog: &CatalogIr, compiled: &CustomDescription<'_>) -> Value {
+fn custom_operation_error_contract(
+    catalog: &CatalogIr,
+    compiled: &CustomDescription<'_>,
+) -> Result<ErrorContract, GenerateError> {
     let operation = compiled.declaration;
-    let cases = compiled
-        .refusals
-        .keys()
-        .map(|literal| {
-            let constraint = operation
-                .constraint_errors
-                .iter()
-                .find_map(|(constraint, mapped)| (mapped == literal).then_some(constraint));
-            let mut case = if let Some(constraint) = constraint {
-                let origin =
-                    custom_operation_constraint_origin(catalog, operation, constraint.as_str())
-                        .expect("custom constraint mapping was validated");
-                json!({
-                    "literal": literal,
-                    "from": origin,
-                    "constraint": constraint,
-                })
-            } else {
-                custom_operation_error_origin(operation, literal.as_str())
-            };
-            let detail = compiled.refusals[literal].clone();
-            let case_members = case
-                .as_object_mut()
-                .expect("error contract case is an object");
-            case_members.insert(
-                "detail".to_owned(),
-                error_detail_contract(&detail, compiled.revision),
-            );
-            // Authored text rides on the case, as a label rides on its field.
-            if let Some(text) = detail.text {
-                case_members.insert("text".to_owned(), json!(text));
-            }
-            case
-        })
-        .collect::<Vec<_>>();
-    json!({"closed": true, "cases": cases})
+    let mut cases = Vec::new();
+    for (literal, detail) in &compiled.refusals {
+        let constraint = operation
+            .constraint_errors
+            .iter()
+            .find_map(|(constraint, mapped)| (mapped == literal).then_some(constraint));
+        let (from, automatic) = if let Some(constraint) = constraint {
+            let origin =
+                custom_operation_constraint_origin(catalog, operation, constraint.as_str())
+                    .ok_or_else(|| {
+                        GenerateError::new(
+                            GenerateErrorType::InvalidOperation,
+                            format!("unknown constraint {constraint} mapped to {literal}"),
+                        )
+                    })?;
+            (one_origin(access_error_literal(origin)), None)
+        } else {
+            custom_operation_error_origin(operation, literal.as_str())
+        };
+        cases.push(ErrorCase {
+            literal: literal.to_string(),
+            from: Some(from),
+            constraint: constraint.map(ToString::to_string),
+            automatic,
+            text: detail.text.clone(),
+            detail: error_detail_contract(
+                detail.required.clone(),
+                detail.optional.clone(),
+                compiled.revision,
+            ),
+        });
+    }
+    Ok(ErrorContract {
+        closed: true,
+        cases,
+    })
 }
 
-fn custom_operation_error_origin(operation: &CustomOperationDeclaration, literal: &str) -> Value {
-    match literal {
+fn custom_operation_error_origin(
+    operation: &CustomOperationDeclaration,
+    literal: &str,
+) -> (ErrorOrigin, Option<bool>) {
+    let origin = match literal {
         "invalid_input" => {
-            let mut sources = vec!["malformed_input"];
+            let mut sources = vec!["malformed_input".to_owned()];
             if operation.input.envelope.is_some() {
-                sources.push("envelope_count");
+                sources.push("envelope_count".to_owned());
             }
             if operation.input.line.is_some() {
-                sources.push("line_count");
+                sources.push("line_count".to_owned());
             }
-            json!({"literal": literal, "from": sources})
+            ErrorOrigin::Many(sources)
         }
-        "retry" => json!({
-            "literal": literal,
-            "from": ["serialization_failure", "connection_unavailable"],
-            "automatic": operation.automatic_retry.unwrap_or(false),
-        }),
-        "timeout" => json!({
-            "literal": literal,
-            "from": "statement_timeout",
-        }),
-        "permission_denied" => json!({
-            "literal": literal,
-            "from": "permission_denied",
-        }),
-        "internal_error" => json!({
-            "literal": literal,
-            "from": ["query_error", "undeclared_constraint"],
-        }),
-        "idempotency_conflict" if operation.claims() => json!({
-            "literal": literal,
-            "from": "changed_request",
-        }),
-        _ => json!({
-        "literal": literal,
-        "from": "transaction_invariant",
-        }),
-    }
+        "retry" => {
+            return (
+                many_origins(["serialization_failure", "connection_unavailable"]),
+                Some(operation.automatic_retry.unwrap_or(false)),
+            );
+        }
+        "timeout" => one_origin("statement_timeout"),
+        "permission_denied" => one_origin("permission_denied"),
+        "internal_error" => many_origins(["query_error", "undeclared_constraint"]),
+        "idempotency_conflict" if operation.claims() => one_origin("changed_request"),
+        _ => one_origin("transaction_invariant"),
+    };
+    (origin, None)
+}
+
+fn one_origin(origin: &str) -> ErrorOrigin {
+    ErrorOrigin::One(origin.to_owned())
+}
+
+fn many_origins(origins: impl IntoIterator<Item = &'static str>) -> ErrorOrigin {
+    ErrorOrigin::Many(origins.into_iter().map(str::to_owned).collect())
 }
 
 fn error_detail_contract(
-    detail: &OperationErrorDetailDeclaration,
+    required: Vec<OperationErrorDetailKey>,
+    optional: Vec<OperationErrorDetailKey>,
     revision: Option<SqlValueType>,
-) -> Value {
-    let mut contract = serde_json::Map::new();
-    if !detail.required.is_empty() {
-        contract.insert("required".to_owned(), json!(detail.required));
+) -> ErrorDetail {
+    let types = required
+        .iter()
+        .chain(&optional)
+        .map(|&key| {
+            let ty = match key {
+                OperationErrorDetailKey::ExpectedRowVersion
+                | OperationErrorDetailKey::ObservedRowVersion => {
+                    revision.unwrap_or(SqlValueType::Int64)
+                }
+                _ => SqlValueType::Text,
+            };
+            (key, ty)
+        })
+        .collect();
+    ErrorDetail {
+        required,
+        optional,
+        types,
     }
-    if !detail.optional.is_empty() {
-        contract.insert("optional".to_owned(), json!(detail.optional));
-    }
-    contract.insert(
-        "types".to_owned(),
-        Value::Object(
-            detail
-                .required
-                .iter()
-                .chain(&detail.optional)
-                .map(|key| {
-                    let ty = match key {
-                        OperationErrorDetailKey::ExpectedRowVersion
-                        | OperationErrorDetailKey::ObservedRowVersion => {
-                            revision.unwrap_or(SqlValueType::Int64)
-                        }
-                        _ => SqlValueType::Text,
-                    };
-                    (
-                        serde_json::to_value(key)
-                            .expect("detail key serializes")
-                            .as_str()
-                            .expect("detail name")
-                            .to_owned(),
-                        json!(ty),
-                    )
-                })
-                .collect(),
-        ),
-    );
-    Value::Object(contract)
 }
 
 pub(super) fn emit_operation_sql(
     sql_corpus: &mut BTreeMap<String, Vec<u8>>,
     model_name: &wamn_package::manifest::source_name::SourceName,
-    table: &Table,
+    validated: &ValidatedModel<'_>,
     action: CrudAction,
-    operation: &OperationDeclaration,
+    facts: &ValidatedAction<'_>,
     model: &ModelDeclaration,
 ) -> Result<Vec<String>, GenerateError> {
-    let delete_mode = model.delete_mode;
-    let tombstoned = delete_mode == Some(DeleteMode::Tombstone);
+    let table = validated.table;
+    let key = validated.key()?;
+    let operation = facts.declaration;
+    let tombstoned = validated.tombstoned;
     if action == CrudAction::Query {
         if let Some(authored) = &operation.authored_sql {
             return Ok(authored
@@ -602,7 +601,7 @@ pub(super) fn emit_operation_sql(
                 .map(|variant| variant.path.clone())
                 .collect());
         }
-        let variants = query_variants(operation);
+        let variants = query_variants(operation, facts.pagination()?);
         let feed = model.feed_enabled();
         let mut statements = Vec::with_capacity(variants.len() + 1);
         for (field, direction) in variants {
@@ -611,14 +610,22 @@ pub(super) fn emit_operation_sql(
                     "generated/sql/{model_name}/query_{field}_{}.sql",
                     sql::direction_name(direction)
                 ),
-                sql::query(table, operation, field, direction, tombstoned, feed),
+                sql::query(
+                    validated,
+                    key,
+                    operation,
+                    validated.column(field)?,
+                    direction,
+                    tombstoned,
+                    feed,
+                )?,
             ));
         }
         // The change feed is the last statement of the list read.
         if feed {
             statements.push((
                 format!("generated/sql/{model_name}/{CHANGES_STATEMENT}.sql"),
-                sql::changes(table, operation, tombstoned),
+                sql::changes(validated, key, operation, tombstoned)?,
             ));
         }
         let mut paths = Vec::with_capacity(statements.len());
@@ -637,14 +644,17 @@ pub(super) fn emit_operation_sql(
     }
 
     let sql = match action {
-        CrudAction::Create => sql::create(table, model, operation),
-        CrudAction::Get => sql::get(table, tombstoned),
-        CrudAction::Update => sql::update(table, model, operation, tombstoned),
-        CrudAction::Delete => sql::delete(
-            table,
+        CrudAction::Create => sql::create(validated, model, operation)?,
+        CrudAction::Get => sql::get(table, key, tombstoned),
+        CrudAction::Update => sql::update(
+            validated,
+            key,
+            facts.revision()?,
+            model,
             operation,
-            delete_mode.expect("delete validation requires a declared mode"),
-        ),
+            tombstoned,
+        )?,
+        CrudAction::Delete => sql::delete(table, key, facts.revision()?, facts.delete_mode()?),
         CrudAction::Query => unreachable!("query returned above"),
     };
     let name = if action == CrudAction::Create {
@@ -670,16 +680,19 @@ pub(super) fn emit_operation_sql(
 )]
 fn describe_model_operation<'a>(
     catalog: &CatalogIr,
-    sql_corpus: &super::SqlCorpus,
+    sql_corpus: &super::SqlCorpus<'_>,
     transactional: &StatementTransactionality,
     manifest: &PackageManifest,
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    validated: &ValidatedModel<'_>,
+    key: crate::key::KeyType,
     action: CrudAction,
-    operation: &'a OperationDeclaration,
+    facts: &'a ValidatedAction<'a>,
     wamn_api: &WamnApi,
 ) -> Result<(super::OperationDescription, ModelOperation<'a>), GenerateError> {
+    let table = validated.table;
+    let operation = facts.declaration;
     let operation_id = canonical_operation_identity(
         &manifest.package,
         &wamn_package::local_operation::LocalOperation::try_from(format!(
@@ -760,18 +773,15 @@ fn describe_model_operation<'a>(
     }
     // A get carries its model's revision column, which gives it a strong ETag.
     let revision_field = if action == CrudAction::Get {
-        model.revision_field()
+        validated.revision
     } else {
-        operation.revision_field.as_deref()
+        facts.revision
     };
     if let Some(revision) = revision_field {
-        record.insert("revision_field".to_owned(), json!(revision));
+        record.insert("revision_field".to_owned(), json!(revision.name()));
     }
     if matches!(action, CrudAction::Update | CrudAction::Delete) {
-        let revision = operation
-            .revision_field
-            .as_deref()
-            .expect("mutation validation requires a revision field");
+        let revision = facts.revision()?.name();
         record.insert(
             "revision_input".to_owned(),
             json!(format!("expected_{revision}")),
@@ -782,15 +792,11 @@ fn describe_model_operation<'a>(
         .iter()
         .map(|column| column.name().to_owned())
         .collect::<Vec<_>>();
-    let lists = if action == CrudAction::Query {
-        let mut lists = json!({"model": model_name, "key_field": "id"});
-        if let Some(display) = &operation.display_field {
-            lists["display_field"] = json!(display);
-        }
-        Some(lists)
-    } else {
-        None
-    };
+    let lists = (action == CrudAction::Query).then(|| wamn_package::manifest::ListDeclaration {
+        model: Some(model_name.clone()),
+        key_field: vec!["id".to_owned()],
+        display_field: operation.display_field.clone(),
+    });
     let operation_contract = wamn_package::OperationContract {
         type_: match action {
             CrudAction::Get => wamn_package::OperationType::Get,
@@ -803,7 +809,7 @@ fn describe_model_operation<'a>(
         visibility: Some("public".to_owned()),
         permission_token: Some(operation.permission.clone()),
         grant: Some(operation_id.clone()),
-        result: Some(result_class(operation.result).to_owned()),
+        result: Some(operation.result),
         statements,
         transaction: Some(
             if action == CrudAction::Create {
@@ -818,12 +824,13 @@ fn describe_model_operation<'a>(
         lists,
         sync: false,
         relations: vec![json!(generated_relation_access(
-            model, action, operation, &fields
+            model, action, facts, &fields
         )?)],
-        idempotent_by: (action == CrudAction::Create).then(|| json!("claim")),
+        idempotent_by: (action == CrudAction::Create)
+            .then_some(wamn_package::manifest::CommandIdempotence::Claim),
         operation: operation_id,
     };
-    let mut input = input_contract(manifest, model, table, action, operation);
+    let mut input = input_contract(manifest, model, validated, key, action, facts)?;
     // A list read with a change feed takes the feed part in place of a page
     // request: the cursor a page or a previous feed read returned, and the
     // limit of the page (docs/architecture/execution.md#change-feed).
@@ -831,22 +838,16 @@ fn describe_model_operation<'a>(
         && model.feed_enabled()
         && let Some(limit) = &operation.limit
     {
-        input["feed"] = json!({
-            "cursor": {
-                "encoding": "base64url_unpadded",
-                "opaque": true,
-                "invalid": "invalid_input",
-                "expired": "cursor_expired",
-            },
-            "limit": {
-                "default": limit.default,
-                "minimum": limit.minimum,
-                "maximum": limit.maximum,
-                "invalid": "invalid_input",
-            },
-        });
+        input.feed = Some(feed_contract(limit));
     }
-    let result = crud_result_contract(manifest, model, table, action, operation.result, &columns);
+    let result = crud_result_contract(
+        manifest,
+        model,
+        validated,
+        action,
+        operation.result,
+        &columns,
+    );
     let mut refusals = super::operation_error_details(catalog, table, action, operation, model);
     let guarded_fields = operation_constraints(catalog, table, action, operation, model)
         .into_iter()
@@ -863,34 +864,19 @@ fn describe_model_operation<'a>(
             Some((constraint.name().to_owned(), field))
         })
         .collect();
-    let revision = operation
-        .revision_field
-        .as_deref()
-        .and_then(|name| column(table, name))
-        .map(super::Column::column_type);
     let facts = ModelOperation {
-        request: operation,
         result,
         refusals,
-        revision,
+        validated: facts,
         guarded_fields,
     };
     let description = super::OperationDescription {
         operation: operation_contract,
         input,
-        result: serde_json::to_value(&facts.result).expect("compiled result serializes"),
+        result: Some(facts.result.clone()),
         errors: error_contract(catalog, table, action, model, &facts),
     };
     Ok((description, facts))
-}
-
-fn result_class(class: ResultClass) -> &'static str {
-    match class {
-        ResultClass::One => "one",
-        ResultClass::OptionalOne => "optional_one",
-        ResultClass::Page => "page",
-        ResultClass::BoundedList => "bounded_list",
-    }
 }
 
 fn model_text(model: &ModelDeclaration, column: &str) -> FieldText {
@@ -937,26 +923,15 @@ fn column_reference(
     Some((model_name.clone(), key))
 }
 
-fn model_text_members(model: &ModelDeclaration, column: &str) -> Vec<(String, Value)> {
-    let text = model_text(model, column);
-    text.label
-        .map(|label| ("label".to_owned(), json!(label)))
-        .into_iter()
-        .chain(
-            text.description
-                .map(|description| ("description".to_owned(), json!(description))),
-        )
-        .collect()
-}
-
 fn crud_result_contract(
     manifest: &PackageManifest,
     model: &ModelDeclaration,
-    table: &Table,
+    validated: &ValidatedModel<'_>,
     action: CrudAction,
     class: ResultClass,
     columns: &[StatementValueContract],
 ) -> CustomOperationResultDeclaration {
+    let table = validated.table;
     CustomOperationResultDeclaration {
         class,
         signed_reads: BTreeMap::new(),
@@ -967,7 +942,7 @@ fn crud_result_contract(
                 ty: column.ty,
                 nullable: column.nullable,
                 revision: wamn_package::manifest::Revision::Flag(
-                    model.revision_field() == Some(column.name.as_str())
+                    validated.revision.map(super::Column::name) == Some(column.name.as_str())
                         && !(action == CrudAction::Query
                             && model.feed_enabled()
                             && column.name == "row_version"),
@@ -1001,183 +976,186 @@ fn crud_result_contract(
 fn input_contract(
     manifest: &PackageManifest,
     model: &ModelDeclaration,
-    table: &Table,
+    validated: &ValidatedModel<'_>,
+    key_type: crate::key::KeyType,
     action: CrudAction,
-    operation: &OperationDeclaration,
-) -> Value {
+    facts: &ValidatedAction<'_>,
+) -> Result<InputDeclaration, GenerateError> {
+    let table = validated.table;
+    let operation = facts.declaration;
     let writable = operation
         .writable_fields
         .iter()
         .map(|field| {
-            let column = column(table, field).expect("validation resolved writable fields");
-            // A create that omits a NOT NULL column with no default cannot
-            // take a default, so the omission is refused, not defaulted.
+            let column = validated.column(field)?;
             let omitted = if action == CrudAction::Update {
-                "unchanged"
+                Omitted::Unchanged
             } else if super::omission_refused(column) {
-                "invalid_input"
+                Omitted::InvalidInput
             } else {
-                "postgres_default"
+                Omitted::PostgresDefault
             };
-            let mut declared = json!({
-                "field": field,
-                "path": writable_path(action, field),
-                "type": column.column_type().as_str(),
-                "omitted": omitted,
-                "explicit_null": if column.nullable() { "accepted" } else { "invalid_input" },
-            });
-            // A control the operator fills reads the column's own text, at the
-            // path the input states, which is `change.<field>` on an update.
-            let members = declared.as_object_mut().expect("a writable field object");
-            members.extend(model_text_members(model, field));
-            // The column's own foreign key states the record it names, so a
-            // generated action derives what an authored operation declares.
-            if let Some((referenced, _)) = column_reference(manifest, table, field) {
-                members.insert("references".to_owned(), json!({"model": referenced}));
-            }
-            // A field states the values it accepts: the model's, or the fewer
-            // a create declares, so a client and the route offer only those.
-            if let Some(values) = operation
-                .values
-                .get(field)
-                .or_else(|| model.enum_fields.get(field))
-            {
-                members.insert("values".to_owned(), json!(values));
-            }
-            declared
+            Ok(WritableInput {
+                field: field.clone(),
+                path: writable_path(action, field),
+                ty: column.column_type(),
+                omitted,
+                explicit_null: if column.nullable() {
+                    ExplicitNull::Accepted
+                } else {
+                    ExplicitNull::InvalidInput
+                },
+                text: model_text(model, field),
+                references: column_reference(manifest, table, field).map(|(model, _)| {
+                    FieldReference {
+                        model,
+                        narrowed_by: None,
+                    }
+                }),
+                values: operation
+                    .values
+                    .get(field)
+                    .or_else(|| model.enum_fields.get(field))
+                    .cloned(),
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, GenerateError>>()?;
     let mut server_owned = server_owned_fields(model, table);
     if action != CrudAction::Create {
-        // A row locator is an input even when the database generated it.
         server_owned.retain(|field| *field != "id");
     }
-    let mut common = json!({
-        "server_owned_fields": {
-            "fields": server_owned,
-            "if_supplied": "invalid_input",
-        },
-        "writable_fields": writable,
-    });
-    // A read carries no request identity: its one request element travels in a GET query
-    // string, and its outcomes match its request elements by list position.
-    if !matches!(action, CrudAction::Get | CrudAction::Query) {
-        common["request_id"] = json!({"type": "string", "required": true});
+    let mut input = InputDeclaration {
+        server_owned_fields: Some(ServerOwnedInput {
+            fields: server_owned.into_iter().map(str::to_owned).collect(),
+            if_supplied: "invalid_input".to_owned(),
+        }),
+        writable_fields: Some(writable),
+        ..InputDeclaration::default()
+    };
+    let scalar = |ty: &str| ScalarInput {
+        ty: ty.to_owned(),
+        required: true,
+        field: None,
+        revision: wamn_package::manifest::Revision::default(),
+        text: FieldText::default(),
+    };
+    if action.changes_records() {
+        input
+            .scalar_inputs
+            .insert("request_id".to_owned(), scalar("string"));
     }
-    // The key input and a filter both name a model column, so both read that
-    // column's text. The revision input names one too, and it is deliberately
-    // left silent: no screen renders it, because the plan reserves it.
-    let mut key = json!({
-        "type": column(table, "id").expect("validated id column").column_type().as_str(),
-        "required": true,
-    });
-    key.as_object_mut()
-        .expect("the key input object")
-        .extend(model_text_members(model, "id"));
+    let generated = crate::key::database_generated(table);
+    if action != CrudAction::Query && !(action == CrudAction::Create && generated) {
+        input.scalar_inputs.insert(
+            "id".to_owned(),
+            ScalarInput {
+                text: model_text(model, "id"),
+                ..scalar(key_type.column_type().as_str())
+            },
+        );
+    }
     match action {
-        CrudAction::Get => merge_json(common, &json!({"id": key})),
-        CrudAction::Query => query_search(
-            operation,
-            merge_json(
-                common,
-                &json!({
-                    "filters": operation.filters.iter().map(|filter| {
-                        let column = column(table, &filter.field).expect("validated filter column");
-                        let mut declared = json!({
-                            "field": filter.field,
-                            "binding": filter.match_mode.binding(),
-                            "type": column.column_type().as_str(),
-                        });
-                        let members = declared.as_object_mut().expect("a filter object");
-                        if !filter.match_mode.is_exact() {
-                            members.insert("match".to_owned(), json!(filter.match_mode.as_str()));
-                        }
-                        if filter.required {
-                            members.insert("required".to_owned(), json!(true));
-                        }
-                        if let Some(default) = filter.default {
-                            members.insert(
-                                "default".to_owned(),
-                                json!({"last_days": default.last_days}),
-                            );
-                        }
-                        members.extend(model_text_members(model, &filter.field));
-                        if let Some(values) = model.enum_fields.get(&filter.field) {
-                            members.insert("values".to_owned(), json!(values));
-                        }
-                        declared
-                    }).collect::<Vec<_>>(),
-                    "sort": operation.sort.as_ref().map(|sort| json!({
-                        "fields": sort.fields,
-                        "directions": sort.directions,
-                        "max_fields": 1,
-                    })),
-                    "pagination": operation.pagination.as_ref().map(|pagination| json!({
-                        "type": "keyset",
-                        "cursor": {
-                            "version": CURSOR_VERSION,
-                            "payload": "canonical_compact_json",
-                            "encoding": "base64url_unpadded",
-                            "opaque": true,
-                            "invalid": "invalid_input",
-                        },
-                        "default_sort": pagination.default_sort,
-                        "tie_breaker": pagination.tie_breaker,
-                    })),
-                    "limit": operation.limit.as_ref().map(|limit| json!({
-                        "default": limit.default,
-                        "minimum": limit.minimum,
-                        "maximum": limit.maximum,
-                        "invalid": "invalid_input",
-                    })),
-                    "validation_order": ["cursor", "limit", "sql"],
-                    "invalid_cursor": "invalid_input",
-                    "invalid_limit": "invalid_input",
-                }),
-            ),
-        ),
-        CrudAction::Create => {
-            let generated = crate::key::database_generated(table);
-            let mut create = json!({
-                CREATE_KEY_FIELD: {"type": "text", "required": true},
-                "request": {
-                    "over": if generated { "writable_fields" } else { "id_and_writable_fields" },
-                    "payload": "canonical_compact_json",
-                    "changed": "idempotency_conflict",
-                },
+        CrudAction::Get => {}
+        CrudAction::Query => {
+            let filters = operation
+                .filters
+                .iter()
+                .map(|filter| {
+                    let column = validated.column(&filter.field)?;
+                    Ok(FilterInput {
+                        field: filter.field.clone(),
+                        ty: column.column_type(),
+                        binding: filter.match_mode.into(),
+                        match_mode: filter.match_mode,
+                        required: filter.required,
+                        default: filter.default,
+                        text: model_text(model, &filter.field),
+                        values: model.enum_fields.get(&filter.field).cloned(),
+                    })
+                })
+                .collect::<Result<Vec<_>, GenerateError>>()?;
+            input.filters = Some(filters);
+            input.search = operation.search.as_ref().map(|search| SearchInput {
+                fields: search.fields.clone(),
+                binding: "text".to_owned(),
             });
-            if !generated {
-                create
-                    .as_object_mut()
-                    .expect("create input is an object")
-                    .insert("id".to_owned(), key);
-            }
-            merge_json(common, &create)
+            input.sort = Some(operation.sort.as_ref().map_or(
+                QuerySort::DefaultOrder(()),
+                |sort| {
+                    QuerySort::Declared(SortInput {
+                        fields: sort.fields.clone(),
+                        directions: sort.directions.clone(),
+                        max_fields: 1,
+                    })
+                },
+            ));
+            let pagination = facts.pagination()?;
+            input.pagination = Some(PaginationInput {
+                type_: "keyset".to_owned(),
+                cursor: PageCursorInput {
+                    version: CURSOR_VERSION,
+                    payload: "canonical_compact_json".to_owned(),
+                    encoding: "base64url_unpadded".to_owned(),
+                    opaque: true,
+                    invalid: "invalid_input".to_owned(),
+                },
+                default_sort: pagination.default_sort.clone(),
+                tie_breaker: pagination.tie_breaker.clone(),
+            });
+            input.limit = operation.limit.as_ref().map(page_limit_contract);
+            input.validation_order = Some(["cursor", "limit", "sql"].map(str::to_owned));
+            input.invalid_cursor = Some("invalid_input".to_owned());
+            input.invalid_limit = Some("invalid_input".to_owned());
+        }
+        CrudAction::Create => {
+            input
+                .scalar_inputs
+                .insert(CREATE_KEY_FIELD.to_owned(), scalar("text"));
+            input.request = Some(IdempotencyInput {
+                over: if generated {
+                    "writable_fields"
+                } else {
+                    "id_and_writable_fields"
+                }
+                .to_owned(),
+                payload: "canonical_compact_json".to_owned(),
+                changed: "idempotency_conflict".to_owned(),
+            });
         }
         CrudAction::Update | CrudAction::Delete => {
-            let revision = operation
-                .revision_field
-                .as_deref()
-                .expect("mutation validation requires a revision field");
-            let mut mutation = json!({ "id": key });
-            mutation
-                .as_object_mut()
-                .expect("mutation input contract is an object")
-                .insert(
-                    format!("expected_{revision}"),
-                    json!({
-                        "field": revision,
-                        // The revision carries the width of its own column.
-                        "type": column(table, revision)
-                            .expect("validated revision column")
-                            .column_type()
-                            .as_str(),
-                        "required": true,
-                        "revision": true,
-                    }),
-                );
-            merge_json(common, &mutation)
+            let column = facts.revision()?;
+            let field = column.name();
+            input.scalar_inputs.insert(
+                format!("expected_{field}"),
+                ScalarInput {
+                    field: Some(field.to_owned()),
+                    revision: wamn_package::manifest::Revision::Flag(true),
+                    ..scalar(column.column_type().as_str())
+                },
+            );
         }
+    }
+    Ok(input)
+}
+
+fn feed_contract(limit: &wamn_package::manifest::LimitDeclaration) -> FeedInput {
+    FeedInput {
+        cursor: FeedCursorInput {
+            encoding: "base64url_unpadded".to_owned(),
+            opaque: true,
+            invalid: "invalid_input".to_owned(),
+            expired: "cursor_expired".to_owned(),
+        },
+        limit: page_limit_contract(limit),
+    }
+}
+
+fn page_limit_contract(limit: &wamn_package::manifest::LimitDeclaration) -> PageLimitInput {
+    PageLimitInput {
+        default: limit.default,
+        minimum: limit.minimum,
+        maximum: limit.maximum,
+        invalid: "invalid_input".to_owned(),
     }
 }
 
@@ -1187,154 +1165,115 @@ fn error_contract(
     action: CrudAction,
     model: &ModelDeclaration,
     facts: &ModelOperation<'_>,
-) -> Value {
+) -> ErrorContract {
     use wamn_package::manifest::AccessOperationErrorLiteral as Code;
-    let operation = facts.request;
-    let refusals = &facts.refusals;
-    let revision = facts.revision;
 
-    let mut cases = vec![
-        (Code::InvalidInput, json!({"literal": "invalid_input"})),
-        (
-            Code::PermissionDenied,
-            json!({"literal": "permission_denied", "from": "permission_denied"}),
-        ),
-        (
-            Code::Retry,
-            json!({
-                "literal": "retry",
-                "from": ["serialization_failure", "connection_unavailable"],
-                "automatic": false,
-            }),
-        ),
-        (
-            Code::Timeout,
-            json!({"literal": "timeout", "from": "statement_timeout"}),
-        ),
-        (
-            Code::InternalError,
-            json!({
-                "literal": "internal_error",
-                "from": "query_error",
-            }),
-        ),
-    ];
+    let revision = facts.validated.revision.map(super::Column::column_type);
+    let mut cases = Vec::new();
+    let mut add = |code, from, constraint: Option<&str>, automatic| {
+        let detail = &facts.refusals[&code];
+        let mut required = detail.required.clone();
+        let mut optional = detail.optional.clone();
+        if constraint.is_some_and(|name| facts.guarded_fields.contains_key(name)) {
+            optional.retain(|key| *key != OperationErrorDetailKey::Field);
+            if !required.contains(&OperationErrorDetailKey::Field) {
+                required.insert(0, OperationErrorDetailKey::Field);
+            }
+        }
+        cases.push(ErrorCase {
+            literal: access_error_literal(code).to_owned(),
+            from,
+            constraint: constraint.map(str::to_owned),
+            automatic,
+            text: None,
+            detail: error_detail_contract(required, optional, revision),
+        });
+    };
+    add(Code::InvalidInput, None, None, None);
+    add(
+        Code::PermissionDenied,
+        Some(one_origin("permission_denied")),
+        None,
+        None,
+    );
+    add(
+        Code::Retry,
+        Some(many_origins([
+            "serialization_failure",
+            "connection_unavailable",
+        ])),
+        None,
+        Some(false),
+    );
+    add(
+        Code::Timeout,
+        Some(one_origin("statement_timeout")),
+        None,
+        None,
+    );
+    add(
+        Code::InternalError,
+        Some(one_origin("query_error")),
+        None,
+        None,
+    );
     if matches!(
         action,
         CrudAction::Get | CrudAction::Update | CrudAction::Delete
     ) {
-        cases.push((Code::NotFound, json!({"literal": "not_found"})));
+        add(Code::NotFound, None, None, None);
     }
     if matches!(action, CrudAction::Update | CrudAction::Delete) {
-        cases.push((
-            Code::ConcurrencyConflict,
-            json!({"literal": "concurrency_conflict"}),
-        ));
+        add(Code::ConcurrencyConflict, None, None, None);
     }
     if action == CrudAction::Query && model.feed_enabled() {
-        cases.push((Code::CursorExpired, json!({"literal": "cursor_expired"})));
+        add(Code::CursorExpired, None, None, None);
     }
     if action == CrudAction::Create {
-        cases.push((
+        add(
             Code::IdempotencyConflict,
-            json!({
-                "literal": "idempotency_conflict",
-                "from": "changed_request",
-            }),
-        ));
+            Some(one_origin("changed_request")),
+            None,
+            None,
+        );
     }
-    for constraint in operation_constraints(catalog, table, action, operation, model) {
+    for constraint in
+        operation_constraints(catalog, table, action, facts.validated.declaration, model)
+    {
         let code = constraint_error_code(constraint.constraint_type());
-        cases.push((
+        add(
             code,
-            json!({
-                "literal": constraint_error_code(constraint.constraint_type()),
-                "from": constraint_error_code(constraint.constraint_type()),
-                "constraint": constraint.name(),
-            }),
-        ));
+            Some(one_origin(access_error_literal(code))),
+            Some(constraint.name()),
+            None,
+        );
     }
-    for exclusion in operation_exclusions(table, action, operation) {
-        cases.push((
+    for exclusion in operation_exclusions(table, action, facts.validated.declaration) {
+        add(
             Code::ExclusionViolation,
-            json!({
-                "literal": Code::ExclusionViolation,
-                "from": Code::ExclusionViolation,
-                "constraint": exclusion.name(),
-            }),
-        ));
+            Some(one_origin("exclusion_violation")),
+            Some(exclusion.name()),
+            None,
+        );
     }
-    let cases = cases
-        .into_iter()
-        .map(|(code, mut case)| {
-            let mut detail = refusals[&code].clone();
-            if case["constraint"]
-                .as_str()
-                .is_some_and(|name| facts.guarded_fields.contains_key(name))
-            {
-                detail
-                    .optional
-                    .retain(|key| *key != OperationErrorDetailKey::Field);
-                if !detail.required.contains(&OperationErrorDetailKey::Field) {
-                    detail.required.insert(0, OperationErrorDetailKey::Field);
-                }
-            }
-            case.as_object_mut()
-                .expect("error contract case is an object")
-                .insert(
-                    "detail".to_owned(),
-                    error_detail_contract(&detail, revision),
-                );
-            case
-        })
-        .collect::<Vec<_>>();
-    json!({"closed": true, "cases": cases})
+    ErrorContract {
+        closed: true,
+        cases,
+    }
 }
 
-/// A query's contract with its search, when the query declares one. A query
-/// without one keeps its bytes.
-fn query_search(operation: &OperationDeclaration, mut contract: Value) -> Value {
-    if let Some(search) = &operation.search {
-        contract["search"] = json!({"fields": search.fields, "binding": "text"});
+fn count_contract(limit: &wamn_package::manifest::CountLimitDeclaration) -> CountInput {
+    CountInput {
+        limit: limit.clone(),
+        invalid: Some("invalid_input".to_owned()),
     }
-    contract
 }
 
-fn merge_json(mut left: Value, right: &Value) -> Value {
-    let left = left
-        .as_object_mut()
-        .expect("input contracts are JSON objects");
-    left.extend(
-        right
-            .as_object()
-            .expect("input contract additions are JSON objects")
-            .clone(),
-    );
-    Value::Object(left.clone())
-}
-
-fn count_contract(limit: &wamn_package::manifest::CountLimitDeclaration) -> Value {
-    let mut contract = json!({
-        "minimum": limit.minimum,
-        "maximum": limit.maximum,
-        "invalid": "invalid_input",
-    });
-    let members = contract
-        .as_object_mut()
-        .expect("a count bound is an object");
-    if let Some(label) = &limit.label {
-        members.insert("label".to_owned(), json!(label));
-    }
-    if let Some(description) = &limit.description {
-        members.insert("description".to_owned(), json!(description));
-    }
-    contract
-}
-
-pub(crate) fn generated_relation_access(
+/// Relations and privileges required by one generated action.
+fn generated_relation_access(
     model: &ModelDeclaration,
     action: CrudAction,
-    operation: &OperationDeclaration,
+    facts: &ValidatedAction<'_>,
     fields: &[String],
 ) -> Result<StaticSqlRelationDeclaration<wamn_package::canonical_name::CanonicalName>, GenerateError>
 {
@@ -1354,7 +1293,8 @@ pub(crate) fn generated_relation_access(
     match action {
         CrudAction::Get | CrudAction::Query => {}
         CrudAction::Create => {
-            access.insert_fields = operation
+            access.insert_fields = facts
+                .declaration
                 .writable_fields
                 .iter()
                 .map(|field| field.parse())
@@ -1374,18 +1314,13 @@ pub(crate) fn generated_relation_access(
             );
         }
         CrudAction::Update => {
-            access.update_fields = operation
+            access.update_fields = facts
+                .declaration
                 .writable_fields
                 .iter()
                 .map(|field| field.parse())
                 .collect::<Result<_, _>>()?;
-            access.update_fields.extend(
-                operation
-                    .revision_field
-                    .iter()
-                    .map(|field| field.parse())
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            access.update_fields.push(facts.revision()?.name().parse()?);
             // The generated update also fills the updated_by actor field.
             access
                 .update_fields
@@ -1396,36 +1331,24 @@ pub(crate) fn generated_relation_access(
         // table-level DELETE. A tombstone delete is an UPDATE that sets
         // the two reserved marker columns, which no caller writes, so
         // the shape is column UPDATE on that pair and no DELETE.
-        CrudAction::Delete => match model.delete_mode {
+        CrudAction::Delete => match facts.delete_mode()? {
             // Both delete statements open with the same locking read of
             // the id and the revision, so both need the read and the
             // lock that an update needs. `FOR UPDATE` is validated as the
             // UPDATE privilege, which the revision column supplies for a
             // hard delete and the marker pair supplies for a tombstone.
-            Some(DeleteMode::Hard) => {
-                access.update_fields.extend(
-                    operation
-                        .revision_field
-                        .iter()
-                        .map(|field| field.parse())
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
+            DeleteMode::Hard => {
+                access.update_fields.push(facts.revision()?.name().parse()?);
                 access.lock = true;
                 access.delete = true;
             }
-            Some(DeleteMode::Tombstone) => {
+            DeleteMode::Tombstone => {
                 access.update_fields.extend(
                     TombstoneColumn::ALL
                         .into_iter()
                         .map(|column| column.as_str().parse().expect("fixed deletion column")),
                 );
                 access.lock = true;
-            }
-            None => {
-                return Err(GenerateError::new(
-                    GenerateErrorType::InvalidOperation,
-                    "generated data-access overlay has a delete without a delete mode",
-                ));
             }
         },
     }

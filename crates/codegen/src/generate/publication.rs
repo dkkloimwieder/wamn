@@ -1,16 +1,64 @@
 //! Inline publication schemas and OpenAPI from compiled operations.
 use super::{OperationDescription, insert_json_line};
 use crate::openapi::{add_route, document, scalar};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_component_policy::PackageManifest;
+use wamn_package::canonical_name::CanonicalName;
 use wamn_package::client_fields::FieldIr;
 use wamn_package::client_fields::{fields_of, input_fields_of};
 use wamn_package::manifest::ManifestError as GenerateError;
+use wamn_package::manifest::deploy::CompiledComponentDeclaration;
+use wamn_package::manifest::source_name::SourceName;
+use wamn_package::manifest::{
+    ContractFieldDeclaration, ENVELOPE, ManifestErrorType, PAGE_LIMIT, RAW_BODY_MAXIMUM,
+    ResultClass,
+};
+use wamn_package::registered_operation::RegisteredOperation;
+use wamn_package::{ComponentOperationDeclaration, ComponentPortDeclaration, PackageName};
+use wamn_scalar::SqlValueType;
 
 pub const ATTACHMENTS: &str = "generated/publication/attachments.json";
 pub const COMPONENTS: &str = "generated/publication/components.json";
-const RAW_BODY_MAXIMUM: u64 = 1_048_576;
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct HttpAttachment<'a> {
+    package_id: &'a PackageName,
+    component: &'a SourceName,
+    operation: &'a RegisteredOperation,
+    registered_operation: &'a RegisteredOperation,
+    definition_hash: wamn_digest::Digest,
+    definition: HttpDefinition,
+    auth_policy: AuthPolicy<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct HttpDefinition {
+    id: CanonicalName,
+    #[serde(rename = "type")]
+    type_: &'static str,
+    route: HttpPath,
+    input_schema: Value,
+    raw_body_bytes: RawBodyBytes,
+}
+
+#[derive(Serialize)]
+struct HttpPath {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct RawBodyBytes {
+    maximum: u32,
+}
+
+#[derive(Serialize)]
+struct AuthPolicy<'a> {
+    modes: &'a [String],
+}
 
 pub(super) fn emit_package_publication(
     files: &mut BTreeMap<String, Vec<u8>>,
@@ -18,7 +66,8 @@ pub(super) fn emit_package_publication(
     operations: &BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription>,
 ) -> Result<(), GenerateError> {
     let mut attachments = BTreeMap::new();
-    let mut components = BTreeMap::<String, Value>::new();
+    let mut components = BTreeMap::new();
+    let interface_version: CanonicalName = "0.1.0".parse().expect("fixed interface version");
     for (component, declaration) in &manifest.components {
         for (export, operation) in &declaration.exports {
             if operation.registered_operation.is_some() {
@@ -29,20 +78,21 @@ pub(super) fn emit_package_publication(
             }
         }
         components.insert(
-            component.to_string(),
-            json!({
-                "interface-version": "0.1.0", "operations": declaration.exports,
-                "connections": manifest.component_connections(component)?,
-            }),
+            component,
+            CompiledComponentDeclaration {
+                interface_version: interface_version.clone(),
+                operations: declaration.exports.clone(),
+                connections: manifest.component_connections(component)?,
+            },
         );
     }
     let routes = &manifest.routes;
-    let modes = routes.auth_modes.as_deref().unwrap_or(&[]);
-    let modes = if modes.is_empty() {
-        json!(["pat", "session"])
-    } else {
-        json!(modes)
-    };
+    let default_modes = ["pat".to_owned(), "session".to_owned()];
+    let modes = routes
+        .auth_modes
+        .as_deref()
+        .filter(|modes| !modes.is_empty())
+        .unwrap_or(&default_modes);
     let single = (manifest.components.len() == 1)
         .then(|| manifest.components.keys().next())
         .flatten();
@@ -68,31 +118,40 @@ pub(super) fn emit_package_publication(
             })
             .or(single)
             .expect("validated component owner");
-        let identity = description.operation.operation.as_str();
+        let identity = &description.operation.operation;
         let input = input_schema(description);
         let result = result_schema(description);
         let declaration = components
-            .get_mut(component.as_str())
+            .get_mut(component)
             .expect("validated component owner");
-        if declaration["operations"].get(identity).is_some() {
-            return Err(wamn_package::manifest::ManifestError::new(
-                wamn_package::manifest::ManifestErrorType::InvalidManifest,
+        let registered = description.operation.visibility.as_deref() != Some("private");
+        let published = ComponentOperationDeclaration {
+            registered_operation: registered.then(|| identity.clone()),
+            committed_result_schema: (registered
+                && !description.operation.type_.is_read()
+                && description.result.is_some())
+            .then(|| json!({"type": "array", "items": result["items"]["oneOf"][0]})),
+            input_ports: vec![ComponentPortDeclaration {
+                name: "input".parse().expect("fixed input port"),
+                schema: input.clone(),
+            }],
+            output_ports: vec![ComponentPortDeclaration {
+                name: "main".parse().expect("fixed output port"),
+                schema: result,
+            }],
+            parameters: manifest.components[component]
+                .parameters
+                .get(local.as_str())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let export = CanonicalName::from(identity.clone());
+        if declaration.operations.insert(export, published).is_some() {
+            return Err(GenerateError::new(
+                ManifestErrorType::InvalidManifest,
                 format!("component export {identity} is already generated"),
             ));
         }
-        let mut published = json!({
-            "input-ports": [{"name": "input", "schema": input}],
-            "output-ports": [{"name": "main", "schema": result}],
-            "parameters": manifest.components[component].parameters.get(local.as_str()).map_or(&[][..], Vec::as_slice),
-        });
-        if description.operation.visibility.as_deref() != Some("private") {
-            published["registered-operation"] = json!(identity);
-            if !description.operation.type_.is_read() && !description.result.is_null() {
-                published["committed-result-schema"] =
-                    json!({"type": "array", "items": result["items"]["oneOf"][0]});
-            }
-        }
-        declaration["operations"][identity] = published;
         let exposure = manifest.routes.operations.get(local);
         if model_operation.is_none() && exposure.is_none() {
             continue;
@@ -121,70 +180,102 @@ pub(super) fn emit_package_publication(
             )
         })?
         .path;
-        let definition = json!({
-            "id": id, "type": "http",
-            "route": {"path": path},
-            "input-schema": input,
-            "raw-body-bytes": {"maximum": RAW_BODY_MAXIMUM},
-        });
-        if attachments.contains_key(&id) {
-            return Err(wamn_package::manifest::ManifestError::new(
-                wamn_package::manifest::ManifestErrorType::InvalidManifest,
+        let definition = HttpDefinition {
+            id: id.clone(),
+            type_: "http",
+            route: HttpPath { path },
+            input_schema: input,
+            raw_body_bytes: RawBodyBytes {
+                maximum: description
+                    .input
+                    .raw_body_bytes
+                    .as_ref()
+                    .map_or(RAW_BODY_MAXIMUM, |bound| bound.maximum),
+            },
+        };
+        let definition_hash = wamn_digest::canonical_json_sha256(
+            &serde_json::to_value(&definition).expect("route definition serializes"),
+        );
+        let attachment = HttpAttachment {
+            package_id: &manifest.package.id,
+            component,
+            operation: identity,
+            registered_operation: identity,
+            definition_hash,
+            definition,
+            auth_policy: AuthPolicy { modes },
+        };
+        if attachments.insert(id.clone(), attachment).is_some() {
+            return Err(GenerateError::new(
+                ManifestErrorType::InvalidManifest,
                 format!("duplicate HTTP attachment id {id}"),
             ));
         }
-        attachments.insert(
-            id,
-            json!({
-                "package-id": manifest.package.id, "component": component,
-                "operation": identity, "registered-operation": identity,
-                "definition-hash": wamn_digest::canonical_json_sha256(&definition),
-                "definition": definition, "auth-policy": {"modes": modes},
-            }),
-        );
     }
     insert_json_line(files, ATTACHMENTS, &attachments)?;
     insert_json_line(files, COMPONENTS, &components)?;
-    let attachments = serde_json::to_value(attachments).expect("publication serializes");
     insert_json_line(
         files,
         "generated/openapi.json",
-        &openapi(
-            manifest,
-            operations,
-            &attachments,
-            &serde_json::to_value(components).expect("components serialize"),
-        ),
+        &openapi(manifest, operations, &attachments, &components),
     )
 }
 
 pub(crate) fn input_schema(description: &OperationDescription) -> Value {
-    if description.input.get("writable_fields").is_some() {
+    if description.input.writable_fields.is_some() {
         return super::routes::route_input_schema(&description.input);
     }
-    let mut object = object_schema(&input_fields_of(&description.input));
-    if description.operation.lists.is_some()
-        && let Some(limit) = object.pointer_mut("/properties/limit")
-    {
-        limit["minimum"] = json!(1);
-        limit["maximum"] = json!(super::QUERY_LIMIT);
-        if limit["type"] == "string" {
-            limit["pattern"] = json!("^(?:[1-9]|[1-9][0-9]|100)$");
+    let fields = input_fields_of(&description.input);
+    let mut object = object_schema(&fields);
+    if description.operation.lists.is_some() && description.result.is_some() {
+        let wrapped = crate::authored_wit::request_is_wrapped(
+            description.operation.type_,
+            description.operation.idempotent_by.as_ref(),
+        );
+        let (path, pointer) = if wrapped {
+            ("value.limit", "/properties/value/properties/limit")
+        } else {
+            ("limit", "/properties/limit")
+        };
+        if let Some(field) = description
+            .input
+            .fields
+            .iter()
+            .flatten()
+            .find(|field| field.path == path)
+            && let Some(schema) = page_limit_schema(field)
+            && let Some(limit) = object.pointer_mut(pointer)
+        {
+            *limit = schema;
         }
     }
-    if let Some(feed) = description.input.get("feed") {
+    if let Some(feed) = &description.input.feed {
         object["properties"]["feed"] = json!({"type": "object", "additionalProperties": false, "properties": {
             "cursor": {"type": "string", "minLength": 1},
-            "limit": {"type": "integer", "minimum": feed["limit"]["minimum"], "maximum": feed["limit"]["maximum"]}
+            "limit": {"type": "integer", "minimum": feed.limit.minimum, "maximum": feed.limit.maximum}
         }});
     }
-    if description.result.is_null() {
+    if description.result.is_none() {
         return object;
     }
-    let envelope = description.input.get("envelope");
+    let envelope = description.input.envelope.as_ref();
     json!({"type": "array", "items": object,
-        "minItems": envelope.map_or(json!(1), |envelope| envelope["minimum"].clone()),
-        "maxItems": envelope.map_or(json!(100), |envelope| envelope["maximum"].clone())})
+        "minItems": envelope.map_or(ENVELOPE.minimum, |envelope| envelope.limit.minimum),
+        "maxItems": envelope.map_or(ENVELOPE.maximum, |envelope| envelope.limit.maximum)})
+}
+
+fn page_limit_schema(field: &ContractFieldDeclaration) -> Option<Value> {
+    let mut schema = match field.ty {
+        SqlValueType::Int32 => json!({"type": "integer"}),
+        SqlValueType::Int64 => json!({
+            "type": "string",
+            "enum": (PAGE_LIMIT.minimum..=PAGE_LIMIT.maximum).map(|value| value.to_string()).collect::<Vec<_>>(),
+        }),
+        _ => return None,
+    };
+    schema["minimum"] = json!(PAGE_LIMIT.minimum);
+    schema["maximum"] = json!(PAGE_LIMIT.maximum);
+    Some(nullable_schema(schema, field.nullable))
 }
 
 fn field_schema(field: &FieldIr) -> Value {
@@ -283,41 +374,36 @@ fn document_fields(schema: &mut Value, fields: &[FieldIr]) {
 }
 
 pub(crate) fn result_schema(description: &OperationDescription) -> Value {
-    if description.result.is_null() {
+    let Some(result) = &description.result else {
         return input_schema(description);
-    }
-    let row = object_schema(&fields_of(&description.result));
-    let class = description.operation.result.as_deref().unwrap_or("none");
-    let mut value = match class {
-        "one" => json!(row),
-        "bounded_list" => {
-            json!({"type": "object", "properties": {"rows": {"type": "array", "items": row, "maxItems": super::QUERY_LIMIT}}, "required": ["rows"], "additionalProperties": false})
+    };
+    let row = object_schema(&fields_of(&result.fields));
+    let mut value = match result.class {
+        ResultClass::One => row.clone(),
+        ResultClass::BoundedList => {
+            json!({"type": "object", "properties": {"rows": {"type": "array", "items": row, "maxItems": PAGE_LIMIT.maximum}}, "required": ["rows"], "additionalProperties": false})
         }
-        "optional_one" => json!({"anyOf": [row, {"type": "null"}]}),
-        "page" => json!({"type": "object", "properties": {
-            "item": {"type": "array", "items": row, "maxItems": super::QUERY_LIMIT},
+        ResultClass::OptionalOne => json!({"anyOf": [row, {"type": "null"}]}),
+        ResultClass::Page => json!({"type": "object", "properties": {
+            "item": {"type": "array", "items": row, "maxItems": PAGE_LIMIT.maximum},
             "next_cursor": {"type": ["string", "null"]},
             "cursor": {"type": "string"}
         }, "required": ["item", "next_cursor"], "additionalProperties": false}),
-        _ => json!({"type": "null"}),
     };
-    if description.input.get("feed").is_some() {
-        value["required"]
-            .as_array_mut()
-            .expect("page members")
-            .push(json!("cursor"));
+    if description.input.feed.is_some() {
+        value["required"] = json!(["item", "next_cursor", "cursor"]);
         let key = description
             .operation
             .lists
             .as_ref()
-            .and_then(|lists| lists["key_field"].as_str())
+            .and_then(|lists| lists.key_field.first().map(String::as_str))
             .unwrap_or("id");
         let id = row["properties"]
             .get(key)
             .cloned()
             .unwrap_or_else(|| json!({"type": "string"}));
         let changes = json!({"type": "object", "required": ["rows", "next_cursor", "complete"], "additionalProperties": false, "properties": {
-            "rows": {"type": "array", "maxItems": super::QUERY_LIMIT, "items": {"type": "object", "required": ["id", "row_version", "deleted"], "additionalProperties": false, "properties": {
+            "rows": {"type": "array", "maxItems": PAGE_LIMIT.maximum, "items": {"type": "object", "required": ["id", "row_version", "deleted"], "additionalProperties": false, "properties": {
                 "id": id, "row_version": {"type": "string"}, "deleted": {"type": "boolean"}, "data": row
             }}},
             "next_cursor": {"type": "string"}, "complete": {"type": "boolean"}
@@ -327,32 +413,21 @@ pub(crate) fn result_schema(description: &OperationDescription) -> Value {
     // Several constraints can report one refusal. Its operation has one variant,
     // so publish one alternative with the shared required detail members.
     let mut refusals = BTreeMap::<&str, (BTreeSet<&str>, serde_json::Map<String, Value>)>::new();
-    for case in description.errors["cases"].as_array().into_iter().flatten() {
-        let literal = case["literal"].as_str().expect("compiled refusal literal");
+    for case in &description.errors.cases {
+        let literal = case.literal.as_str();
         let required = case
-            .pointer("/detail/required")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<BTreeSet<_>>();
-        let properties = required
+            .detail
+            .required
             .iter()
             .copied()
-            .chain(
-                case.pointer("/detail/optional")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str),
-            )
-            .map(|name| {
-                let ty = case["detail"]["types"][name]
-                    .as_str()
-                    .expect("compiled detail type");
-                (name.to_owned(), scalar(ty))
-            })
-            .collect::<serde_json::Map<_, _>>();
+            .map(wamn_package::manifest::OperationErrorDetailKey::as_str)
+            .collect();
+        let properties = case
+            .detail
+            .types
+            .iter()
+            .map(|(&name, ty)| (name.as_str().to_owned(), scalar(ty.as_str())))
+            .collect();
         match refusals.entry(literal) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert((required, properties));
@@ -371,97 +446,85 @@ pub(crate) fn result_schema(description: &OperationDescription) -> Value {
         }, "required": ["code", "detail"], "additionalProperties": false})
     }).collect::<Vec<_>>();
     let error = json!({"oneOf": cases});
-    let keyed = description.input.get("request_id").is_some()
-        || input_fields_of(&description.input)
+    let keyed = description.input.scalar_inputs.contains_key("request_id")
+        || description
+            .input
+            .fields
             .iter()
+            .flatten()
             .any(|field| field.path == "request_id");
-    let mut item = json!({"oneOf": [
-        {"type": "object", "properties": {"value": value}, "required": ["value"], "additionalProperties": false},
-        {"type": "object", "properties": {"error": error}, "required": ["error"], "additionalProperties": false}
-    ]});
-    if keyed {
-        for outcome in item["oneOf"].as_array_mut().expect("outcome alternatives") {
-            outcome["properties"]["request_id"] = json!({"type": "string"});
-            outcome["required"]
-                .as_array_mut()
-                .expect("outcome members")
-                .push(json!("request_id"));
+    let outcome = |member: &str, schema: Value| {
+        let mut properties = serde_json::Map::from_iter([(member.to_owned(), schema)]);
+        let mut required = vec![member];
+        if keyed {
+            properties.insert("request_id".to_owned(), json!({"type": "string"}));
+            required.push("request_id");
         }
-    }
+        json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+    };
+    let item = json!({"oneOf": [outcome("value", value), outcome("error", error)]});
     json!({"type": "array", "items": item})
 }
 
-pub(crate) fn openapi(
+fn openapi(
     manifest: &PackageManifest,
     operations: &BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription>,
-    attachments: &Value,
-    components: &Value,
+    attachments: &BTreeMap<CanonicalName, HttpAttachment<'_>>,
+    components: &BTreeMap<&SourceName, CompiledComponentDeclaration>,
 ) -> oas3::Spec {
     let mut paths = oas3::Map::new();
-    for attachment in attachments
-        .as_object()
-        .into_iter()
-        .flat_map(|map| map.values())
-    {
-        let Some(identity) = attachment["registered-operation"].as_str() else {
-            continue;
-        };
+    for attachment in attachments.values() {
+        let identity = attachment.registered_operation;
         let Some(operation) = operations
             .values()
-            .find(|operation| operation.operation.operation.as_str() == identity)
+            .find(|operation| &operation.operation.operation == identity)
         else {
             continue;
         };
-        let Some(path) = attachment
-            .pointer("/definition/route/path")
-            .or_else(|| attachment.pointer("/definition/route/template"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
+        let path = &attachment.definition.route.path;
         let method = operation.operation.type_.http_method();
-        let mut input = attachment
-            .pointer("/definition/input-schema")
-            .cloned()
-            .unwrap_or_else(|| input_schema(operation));
+        let mut input = attachment.definition.input_schema.clone();
         let mut output = components
-            .get(attachment["component"].as_str().unwrap_or_default())
-            .and_then(|component| component["operations"].get(identity))
-            .and_then(|operation| operation["output-ports"].as_array())
-            .and_then(|ports| ports.iter().find(|port| port["name"] == "main"))
-            .and_then(|port| port.get("schema"))
-            .cloned()
-            .unwrap_or_else(|| result_schema(operation));
+            .get(attachment.component)
+            .and_then(|component| component.operations.get(identity.as_str()))
+            .and_then(|operation| {
+                operation
+                    .output_ports
+                    .iter()
+                    .find(|port| port.name == "main")
+            })
+            .map_or_else(|| result_schema(operation), |port| port.schema.clone());
         // The attachment and port schemas participate in release identity.
         // Add documentation only to the OpenAPI copies.
         let input_fields = input_fields_of(&operation.input);
         document_fields(&mut input, &input_fields);
-        if operation.result.is_null() {
-            document_fields(&mut output, &input_fields);
-        } else if let Some(value) = output.pointer_mut("/items/oneOf/0/properties/value") {
-            let fields = fields_of(&operation.result);
-            let paths: &[&str] = match operation.operation.result.as_deref() {
-                Some("one") => &[""],
-                Some("optional_one") => &["/anyOf/0"],
-                Some("bounded_list") => &["/properties/rows/items"],
-                Some("page") if operation.input.get("feed").is_some() => &[
-                    "/oneOf/0/properties/item/items",
-                    "/oneOf/1/properties/rows/items/properties/data",
-                ],
-                Some("page") => &["/properties/item/items"],
-                _ => &[],
-            };
-            for path in paths {
-                if let Some(row) = value.pointer_mut(path) {
-                    document_fields(row, &fields);
+        if let Some(result) = &operation.result {
+            if let Some(value) = output.pointer_mut("/items/oneOf/0/properties/value") {
+                let fields = fields_of(&result.fields);
+                let paths: &[&str] = match result.class {
+                    ResultClass::One => &[""],
+                    ResultClass::OptionalOne => &["/anyOf/0"],
+                    ResultClass::BoundedList => &["/properties/rows/items"],
+                    ResultClass::Page if operation.input.feed.is_some() => &[
+                        "/oneOf/0/properties/item/items",
+                        "/oneOf/1/properties/rows/items/properties/data",
+                    ],
+                    ResultClass::Page => &["/properties/item/items"],
+                };
+                for path in paths {
+                    if let Some(row) = value.pointer_mut(path) {
+                        document_fields(row, &fields);
+                    }
                 }
             }
+        } else {
+            document_fields(&mut output, &input_fields);
         }
         add_route(
             &mut paths,
             path,
             method,
-            identity.to_owned(),
+            identity.to_string(),
             serde_json::from_value(input).expect("published input schema"),
             serde_json::from_value(output).expect("published result schema"),
         );
@@ -479,7 +542,6 @@ mod tests {
     use crate::generate::{
         GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
     };
-    use wamn_scalar::SqlValueType;
     use wamn_schema::ir::{CatalogIr, Column, Constraint, Table};
 
     #[test]
@@ -643,24 +705,28 @@ mod tests {
                 }
             }
         }
-        let mut routed = serde_json::to_value(&attachments).unwrap();
-        for attachment in routed.as_object_mut().unwrap().values_mut() {
-            let request = &attachment["definition"]["input-schema"]["items"];
-            let name = request["properties"]
+        let mut routed = manifest.clone();
+        for local in package.operations.keys() {
+            let (module, action) = local.as_str().split_once('.').unwrap();
+            let id = wamn_routes::route_attachment_id("", module, action);
+            let attachment = &attachments[id.as_str()];
+            let name = attachment.definition["input-schema"]["items"]["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
                 .next()
                 .unwrap();
-            attachment["definition"]["route"]["path"] = json!(format!("/record/{{{name}}}"));
+            routed.routes.operations.insert(
+                local.clone(),
+                wamn_package::manifest::HttpExposure {
+                    id,
+                    path: format!("/record/{{{name}}}"),
+                },
+            );
         }
-        let api = openapi(
-            &manifest,
-            &package.operations,
-            &routed,
-            &serde_json::to_value(declarations).unwrap(),
-        );
-        let api = serde_json::to_value(api).unwrap();
+        let mut files = BTreeMap::new();
+        emit_package_publication(&mut files, &routed, &package.operations).unwrap();
+        let api: Value = serde_json::from_slice(&files["generated/openapi.json"]).unwrap();
         for (path, methods) in api["paths"].as_object().unwrap() {
             for method in methods.as_object().unwrap().values() {
                 let parameters = method["parameters"].as_array().unwrap();

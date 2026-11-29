@@ -8,17 +8,7 @@
 import * as z from "zod/mini";
 
 import { encodeReadQuery } from "./readQuery.js";
-import type { InvokeOptions, JsonValue, OperationRoute, Outcome, ResponseContract, WireRequest } from "./wire.js";
-
-/** Run an SDK write through the caller's authenticated transport. */
-export function transportFetch(transport: Transport, route: OperationRoute): typeof fetch {
-  return async (input, init) => {
-    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    const items: readonly JsonValue[] = await request.json();
-    const outcome = await transport.invoke({ ...route, items }, { signal: request.signal });
-    return Response.json(outcome);
-  };
-}
+import type { InvokeOptions, JsonValue, Outcome, ResponseContract, WireRequest } from "./wire.js";
 
 /** One HTTP reply, as the transport reads it. */
 interface HttpReply {
@@ -101,7 +91,7 @@ function reported(reason: string, document: unknown): Outcome<JsonValue> {
 /**
  * Turn one reply into one outcome of the submitted intent.
  *
- * `requestId` is the identity the caller wrote into the item it sent. The
+ * `requestId` is the identity the client wrote into the item it sent. The
  * release echoes it, and a reply that does not carry it back establishes
  * nothing about this submission. It is `null` for a read, which carries no
  * request identity: its one outcome matches its one item by position, and an

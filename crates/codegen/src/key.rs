@@ -40,7 +40,13 @@ pub(crate) fn key_type(table: &Table) -> Result<KeyType, GenerateError> {
         .columns()
         .iter()
         .find(|column| column.name() == "id")
-        .expect("the primary key references an introspected column");
+        .ok_or_else(|| {
+            GenerateError::for_object(
+                GenerateErrorType::UnknownColumn,
+                format!("{relation} has no id column"),
+                format!("{relation}.id"),
+            )
+        })?;
     if matches!(
         column.column_type(),
         SqlValueType::Int32 | SqlValueType::Int64

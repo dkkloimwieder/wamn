@@ -15,7 +15,9 @@ const SUPPLIED_PATHS: [(&str, SuppliedType); 5] = [
 /// Publish writes it into the operation's route, so the route host and a
 /// session driver read the same reserved path.
 #[must_use]
-pub fn idempotency_field(input_contract: &serde_json::Value) -> Option<String> {
+pub fn idempotency_field(
+    input_contract: &crate::operation_contract::InputDeclaration,
+) -> Option<String> {
     let fields = crate::client_fields::input_fields_of(input_contract);
     leaf_fields(&fields)
         .into_iter()

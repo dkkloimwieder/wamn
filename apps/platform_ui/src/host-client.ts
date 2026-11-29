@@ -1,6 +1,5 @@
 import {
   callOperation,
-  transportFetch,
   type InvokeOptions,
   type JsonValue,
   type OperationBinding,
@@ -8,16 +7,42 @@ import {
   type ResponseContract,
   type Transport,
 } from "@wamn/web-runtime";
-import { createClient } from "./generated/wamn_control_org/client/index.js";
-import { createClientConfig } from "./client-config";
 
 interface HostOperation {
   operationId: string;
-  "x-wamn-contract": ResponseContract;
+  "x-wamn-contract": ResponseContract & { authority: HostAuthority };
 }
 
-type HostDocument = { paths: Record<string, { get?: HostOperation; post?: HostOperation; put?: HostOperation }> };
-type SdkOperation = (...args: never[]) => Promise<unknown>;
+type HostAuthority = "member" | "org-admin" | "org-or-project-admin" | "project-admin" | "admin" | "granted";
+
+interface ControlPermissions {
+  readonly org_admin: boolean;
+  readonly projects: readonly { project: string; project_admin: boolean }[];
+}
+
+export function canAdministerControl(mine: ControlPermissions): boolean {
+  return mine.org_admin || mine.projects.some((entry) => entry.project_admin);
+}
+
+type HostDocument = { paths: Record<string, Record<string, HostOperation>> };
+
+type JsonMedia<Schema> = { content: { "application/json": { schema: Schema } } };
+
+export function requestFields<Fields>(path: {
+  post: { requestBody: JsonMedia<{ items: { properties: { value: { properties: Fields } } } }> };
+}): Fields {
+  return path.post.requestBody.content["application/json"].schema.items.properties.value.properties;
+}
+
+export function resultFields<Fields>(path: {
+  get: {
+    responses: {
+      "200": JsonMedia<{ items: { oneOf: readonly { properties: { value?: { properties: Fields } } }[] } }>;
+    };
+  };
+}): Fields {
+  return path.get.responses["200"].content["application/json"].schema.items.oneOf[0]!.properties.value!.properties;
+}
 
 type Members<T> = unknown extends T
   ? JsonValue
@@ -27,18 +52,15 @@ type Members<T> = unknown extends T
       ? { [Key in keyof T]: Members<T[Key]> }
       : T;
 
-type RequestItem<F extends SdkOperation> =
-  NonNullable<Parameters<F>[0]> extends { body: readonly (infer Item)[] }
-    ? Members<Item>
-    : NonNullable<Parameters<F>[0]> extends { query?: infer Query }
-      ? [NonNullable<Query>] extends [never]
-        ? Record<string, never>
-        : Members<NonNullable<Query>>
-      : Record<string, never>;
+type RequestItem<Data> = Data extends { body: readonly (infer Item)[] }
+  ? Members<ValueIn<Item>>
+  : Data extends { query?: infer Query }
+    ? [NonNullable<Query>] extends [never]
+      ? Record<string, never>
+      : Members<NonNullable<Query>>
+    : Record<string, never>;
 
 type ValueIn<Row> = Row extends { value: infer Value } ? Value : never;
-type ResponseData<F extends SdkOperation> = Extract<Awaited<ReturnType<F>>, { data: readonly unknown[] }>["data"];
-type Result<F extends SdkOperation> = Members<ValueIn<ResponseData<F>[number]>>;
 
 export type OperationResult<F extends (transport: Transport, items: never) => Promise<Outcome<unknown>>> = Extract<
   Awaited<ReturnType<F>>,
@@ -53,49 +75,60 @@ function binding(template: string, operation: HostOperation, method: string): Op
 
 export function hostOperations(document: unknown) {
   const bindings = new Map<string, OperationBinding>();
-  for (const [path, { get, post, put }] of Object.entries((document as HostDocument).paths)) {
+  const authorities = new Map<string, HostAuthority>();
+  for (const [path, methods] of Object.entries((document as HostDocument).paths)) {
     const name = path.split("/").slice(-2).join(".");
-    if (get) bindings.set(name, binding(path, get, "GET"));
-    if (post) bindings.set(name, binding(path, post, "POST"));
-    if (put) bindings.set(name, binding(path, put, "PUT"));
+    for (const [method, operation] of Object.entries(methods)) {
+      bindings.set(name, binding(path, operation, method.toUpperCase()));
+      authorities.set(operation.operationId, operation["x-wamn-contract"].authority);
+    }
   }
 
-  return function bind<F extends SdkOperation>(name: string, operation: F) {
+  function bind<Data, Response extends readonly unknown[]>(name: string) {
     const operationBinding = bindings.get(name);
     if (!operationBinding) throw new Error(`Missing host operation ${name}`);
     const { route } = operationBinding;
 
-    const invoke = async (
+    const invoke = (
       transport: Transport,
-      items: readonly RequestItem<F>[],
+      items: readonly [RequestItem<Data>],
       options?: InvokeOptions,
-    ): Promise<Outcome<Result<F>>> => {
-      if (route.method === "GET") return callOperation(transport, operationBinding, items, options);
-
-      const client = createClient(
-        createClientConfig({
-          // The transport supplies the authenticated origin.
-          baseUrl: "https://wamn.invalid",
-          fetch: transportFetch(transport, route),
-        }),
+    ): Promise<Outcome<Members<ValueIn<Response[number]>>>> =>
+      callOperation(
+        transport,
+        operationBinding,
+        route.method === "GET" ? items : [{ request_id: crypto.randomUUID(), value: items[0] }],
+        options,
       );
-      const send = operation as unknown as (options: {
-        client: typeof client;
-        body: readonly RequestItem<F>[];
-        signal?: AbortSignal;
-        responseStyle: "data";
-        throwOnError: true;
-      }) => Promise<unknown>;
-      // The transport supplies the operation outcome as the response body.
-      return (await send({
-        client,
-        body: items,
-        signal: options?.signal,
-        responseStyle: "data",
-        throwOnError: true,
-      })) as Outcome<Result<F>>;
-    };
 
     return Object.assign(invoke, { route });
-  };
+  }
+
+  function controlHolds(mine: ControlPermissions): (operation: string, project?: string) => boolean {
+    return (operation, project) => {
+      switch (authorities.get(operation)) {
+        case "member":
+          return true;
+        case "org-admin":
+          return mine.org_admin;
+        case "org-or-project-admin":
+          return canAdministerControl(mine);
+        case "project-admin":
+          return (
+            mine.org_admin ||
+            mine.projects.some((entry) => entry.project_admin && (project === undefined || entry.project === project))
+          );
+        default:
+          return false;
+      }
+    };
+  }
+
+  return { bind, controlHolds };
+}
+
+export function outcomeMessage(outcome: Exclude<Outcome<unknown>, { status: "completed" }>): string {
+  if (outcome.status === "refused") return outcome.text ?? outcome.code ?? "The operation was refused.";
+  if (outcome.status === "uncertain") return `The result is unknown: ${outcome.reason}`;
+  return `The operation completed in part: ${JSON.stringify(outcome.failedOutcome)}`;
 }
