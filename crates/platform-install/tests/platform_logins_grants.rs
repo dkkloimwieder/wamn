@@ -3,21 +3,20 @@
 pub mod common;
 use common::grants;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::migration_scope::MigrationDatabase;
 
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn platform_security_definers_have_restricted_authority() {
-    security_definer_rules(MigrationDatabase::System).await;
+    security_definer_rules(false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn project_platform_security_definers_have_restricted_authority() {
-    security_definer_rules(MigrationDatabase::Project).await;
+    security_definer_rules(true).await;
 }
 
-async fn security_definer_rules(scope: MigrationDatabase) {
+async fn security_definer_rules(project: bool) {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
@@ -28,15 +27,11 @@ async fn security_definer_rules(scope: MigrationDatabase) {
             .fetch_all(&mut admin)
             .await
             .unwrap();
-    let _fixture = match scope {
-        MigrationDatabase::System => {
-            common::database::system(url.as_str()).await;
-            None
-        }
-        MigrationDatabase::Project => {
-            Some(grants::prepare(url, WorkloadRoleFamily::Migration).await)
-        }
-    };
+    if project {
+        grants::prepare(url, WorkloadRoleFamily::Migration).await;
+    } else {
+        common::database::system(url.as_str()).await;
+    }
 
     // The product bootstrap defines the schema set, including schemas added later.
     let violations: Vec<String> = sqlx::query_scalar(
@@ -56,6 +51,6 @@ async fn security_definer_rules(scope: MigrationDatabase) {
     .unwrap();
     assert!(
         violations.is_empty(),
-        "{scope:?} platform functions expose definer authority: {violations:?}"
+        "platform functions expose definer authority: {violations:?}"
     );
 }

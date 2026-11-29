@@ -82,7 +82,7 @@ async fn app_mutations_require_row_security_in_each_database() {
     .unwrap();
     assert_author_sql_boundaries(&mut client).await;
     let mut migrator = wamn_postgres::connect(migration.as_str()).await.unwrap();
-    wamn_env::platform_migrations::install_project(&mut migrator)
+    wamn_env::project_setup::install_project(&mut migrator)
         .await
         .expect("install canonical project schemas through reconciler");
     let mut project = url::Url::parse(postgres.admin_url()).unwrap();

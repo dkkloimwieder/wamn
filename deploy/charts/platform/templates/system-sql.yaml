@@ -2,7 +2,6 @@
 {{- $namespace := $system.namespace -}}
 {{- $ca := $system.serverTls -}}
 {{- $admin := $system.adminTlsSecret -}}
-{{- $migration := $system.migrationTlsSecret -}}
 {{- $name := printf "%s-system-sql" .Release.Name -}}
 apiVersion: v1
 kind: ConfigMap
@@ -66,14 +65,12 @@ spec:
           projected:
             defaultMode: 0400
             sources:
-              {{- range list $admin $migration }}
               - secret:
-                  name: {{ . | quote }}
+                  name: {{ $admin | quote }}
                   items:
-                    - {key: tls.crt, path: {{ printf "%s/tls.crt" . | quote }}}
-                    - {key: tls.key, path: {{ printf "%s/tls.key" . | quote }}}
+                    - {key: tls.crt, path: {{ printf "%s/tls.crt" $admin | quote }}}
+                    - {key: tls.key, path: {{ printf "%s/tls.key" $admin | quote }}}
               - secret:
                   name: {{ $ca | quote }}
                   items:
-                    - {key: ca.crt, path: {{ printf "%s/ca.crt" . | quote }}}
-              {{- end }}
+                    - {key: ca.crt, path: {{ printf "%s/ca.crt" $admin | quote }}}

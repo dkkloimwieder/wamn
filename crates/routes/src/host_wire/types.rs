@@ -744,17 +744,6 @@ pub struct PatRevokeRequest {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PlatformSchemaRequest {
-    pub projects: Value,
-    #[schemars(schema_with = "nullable::<String>")]
-    pub org: Option<String>,
-    #[schemars(schema_with = "nullable::<String>")]
-    pub env: Option<String>,
-    pub apply: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectAdminGrantRequest {
     #[schemars(with = "String")]
     pub project: wamn_registry::ProjectId,

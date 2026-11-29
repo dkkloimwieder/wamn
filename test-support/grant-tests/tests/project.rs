@@ -32,9 +32,7 @@ async fn migration_login_refusals() -> anyhow::Result<()> {
     let project = database::project().await?;
     let login = WorkloadRoleFamily::Migration.login_name();
     let mut actor = common::log_in(&project.login_url(login)?).await?;
-    wamn_postgres::migration_scope::MigrationDatabase::Project
-        .require_login(&mut actor)
-        .await?;
+    wamn_postgres::migration_scope::require_project_login(&mut actor).await?;
     let checked = login_refusals(&project, login, false, &[]).await?;
     common::assert_mapped_logins_are_platform_components(&mut project.admin().await?).await?;
     println!("{login}: {checked} refused actions");

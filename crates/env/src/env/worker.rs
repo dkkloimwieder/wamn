@@ -201,13 +201,6 @@ pub enum Task {
         #[serde(default)]
         data: bool,
     },
-    Schema {
-        #[serde(default)]
-        projects: Vec<wamn_registry::ProjectId>,
-        org: Option<wamn_registry::OrgId>,
-        env: Option<wamn_registry::EnvName>,
-        apply: bool,
-    },
 }
 
 /// Execute an authorized task inside an operation Job and record its resolved release.
@@ -223,7 +216,6 @@ pub async fn execute_task(
     let env = match &request {
         Task::ProjectOperation { request, .. } => &request.env,
         Task::Env { env, .. } | Task::ProjectEnvPhase { env, .. } => env,
-        Task::Schema { env, .. } => env.as_ref().context("environment is absent")?,
     };
     let mut system = wamn_postgres::connect(&platform.system_transaction_url).await?;
     let (login_env, namespace): (bool, String) = sqlx::query_as(
@@ -240,7 +232,6 @@ pub async fn execute_task(
         "worker pod, system login and task must share the registry environment"
     );
     drop(system);
-    let mut output = Vec::new();
     match request {
         Task::ProjectOperation {
             operation,
@@ -330,53 +321,5 @@ pub async fn execute_task(
             super::lifecycle::configure(&mut platform, document, app.as_ref(), disposable).await?;
             Ok(json!({"configured":true}))
         }
-        Task::Schema {
-            projects,
-            org: request_org,
-            env,
-            apply,
-        } => {
-            let env = env.context("environment is absent")?;
-            ensure!(
-                request_org.as_ref() == Some(org),
-                "environment belongs to another org"
-            );
-            let first = projects.first().context("environment has no projects")?;
-            let coordinate = wamn_registry::Triple::new(org.clone(), env.clone(), first.clone());
-            super::database::LifecycleLock::hold(
-                super::database::DatabaseConnection::WaitForEnv {
-                    input: &platform.system_database_url,
-                    triple: &coordinate,
-                },
-                &coordinate,
-                async |lock| {
-                    for project in projects {
-                        let triple = Triple::new(org.clone(), env.clone(), project);
-                        project_schema(&platform, lock, &triple, apply, &mut output)
-                            .await
-                            .with_context(|| format!("platform SQL for {}", triple.project))?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-            Ok(json!({"log":String::from_utf8(output)?}))
-        }
     }
-}
-
-async fn project_schema(
-    platform: &Platform,
-    lock: &crate::env_sql_effects::PostgresSession,
-    triple: &Triple,
-    apply: bool,
-    output: &mut Vec<u8>,
-) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
-    let migration = lock.connection(triple).await?;
-    platform.prepare_database(&migration).await?;
-    let migration = migration.to_json()?;
-    writeln!(output, "Project {}", triple.project)?;
-    lock.project_schema(triple, &migration, apply, output).await
 }

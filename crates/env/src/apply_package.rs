@@ -145,13 +145,7 @@ async fn apply(
     .execute(&mut *tx)
     .await?;
     let table = crate::project_migration::history_table(project_env_key, package_id);
-    wamn_postgres::migrations::prepare_history(
-        &mut tx,
-        wamn_postgres::migration_scope::MigrationDatabase::Project,
-        &table,
-        &login,
-    )
-    .await?;
+    wamn_postgres::migrations::prepare_history(&mut tx, &table, &login).await?;
     ensure_model_schemas(&mut tx, &plan, &login).await?;
     tx.commit().await?;
     wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;

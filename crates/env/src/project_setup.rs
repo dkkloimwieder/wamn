@@ -1,4 +1,4 @@
-//! Workload credential preparation, retirement, and observed role state.
+//! Project schema initialization and workload grants.
 
 use std::fmt::Write as _;
 
@@ -169,4 +169,36 @@ pub async fn grant(
         .await?;
     }
     Ok(())
+}
+
+/// Bootstrap the project schemas in one transaction as the database owner.
+pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<bool> {
+    use sqlx::Connection as _;
+
+    let login = wamn_postgres::migration_scope::require_project_login(client).await?;
+    let mut tx = client.begin().await?;
+    let present: bool = sqlx::query_scalar(r#"SELECT to_regclass('platform."user"') IS NOT NULL"#)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !present {
+        for sql in [
+            CATALOG_SCHEMA_SQL,
+            APP_SCHEMA_SQL,
+            include_str!("../../../deploy/sql/run-state.sql"),
+            include_str!("../../../deploy/sql/run-queue.sql"),
+            ensure_project_roles_sql(),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        }
+        for surface in [
+            crate::project_migration::grants_sql(&login),
+            grant_platform_surface_sql(),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(surface))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(!present)
 }

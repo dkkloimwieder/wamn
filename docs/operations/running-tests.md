@@ -224,7 +224,7 @@ Then it installs the product SQL through the product functions.
 
 Each test logs in as the real login.
 The project logins are `wamn_migration`, `wamn_app_login`, `wamn_query_login`, `wamn_platform_login` and `wamn_cdc`.
-The system logins are `wamn_platform_sql_<digest>`, `wamn_identity_issuer_<digest>` and `wamn_pooler_auth`.
+The system logins are `wamn_identity_issuer_<digest>` and `wamn_pooler_auth`.
 The org login is `wamn_control_<digest>`. The environment worker login is `wamn_apply_env_<digest>`.
 Isolated SQL fixtures also use the org-wide `wamn_apply_<digest>` login.
 CloudNativePG gives these logins a client certificate. The test gives each one a password, because a grant depends on the role and not on the login method.

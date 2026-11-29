@@ -235,7 +235,7 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 
 ### Accepted risks
 
-- The environment account reads and writes every Secret in its environment namespace. It runs environment apply, `project_env.deactivate`, `platform.schema`, and the environment phase of project operations.
+- The environment account reads and writes every Secret in its environment namespace. It runs environment apply, `project_env.deactivate`, and the environment phase of project operations.
 - A project account can change another project's release records in the same env's Helm namespace (owner ruling 2026-11-26).
 - A project can claim another project's application mount in the same env through its Service's route annotation. It cannot claim another env's host, another org's host or prod (owner ruling 2026-11-27). Future option: a project key in the admission policy.
 - Applications on one origin share a browser session. A script fault in one application can act in another application on that origin.
@@ -251,7 +251,6 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 - Host and CDC reader NATS creds do not expire. Identity revokes them.
 - Host pods hold a Kubernetes service account token, against upstream guidance. It can only `get` the credential Secrets of its environment, and the pod already holds every project's database keys and its NATS creds. Mounting the Secrets as files would leave a new credential unreadable for up to about a minute. If the API server is unreachable, an uncached credential cannot be read (I).
 - The environment chart includes the stock chart's private template files by path. The chart update review catches a file move.
-- The migration appliers stay while the migration directories are empty. System migrations need them.
 - Inside one project database, a forged transaction identity and an early guest commit are detected, not prevented (T14).
 - During a rollout the old code cannot open new connections on an egress port that the new release dropped. Future option: render the ports of both releases.
 

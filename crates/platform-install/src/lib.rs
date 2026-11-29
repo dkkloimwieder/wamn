@@ -7,7 +7,6 @@ pub mod env;
 pub mod env_install;
 pub mod identity_role;
 pub mod install;
-mod migration_history;
 pub mod org;
 pub mod org_install;
 mod platform_database;
