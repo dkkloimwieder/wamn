@@ -579,12 +579,15 @@ mod tests {
             "package": {"id": "example", "version": "1.0.0"},
             "models": {"record": {
                 "schema": "app", "table": "record", "owner": "example",
+                "default_sort": {"field": "created_at", "direction": "ascending"},
                 "audit_log": {"columns": ["created_at"], "retention": "unlimited"},
                 "field_text": {"code": {"label": "Record code", "description": "External record code."}},
                 "server_owned_fields": ["revision"],
                 "operations": {"query": {
                     "permission": "record.query", "result": "page", "filters": [{"field": "code"}],
-                    "pagination": {"default_sort": {"field": "created_at", "direction": "ascending"}, "tie_breaker": {"field": "id"}},
+                    "pagination": {
+                        "tie_breaker": {"field": "id"}
+                    },
                     "limit": {"default": 100, "minimum": 1, "maximum": 100}
                 }, "update": {"permission": "record.update", "writable_fields": ["code", "other"], "revision_field": "revision", "result": "one"}}
             }},

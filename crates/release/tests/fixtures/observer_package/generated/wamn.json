@@ -8,6 +8,7 @@
       "schema": "inventory",
       "table": "observed_item",
       "owner": "observer_fixture",
+      "default_sort": {"field": "id", "direction": "ascending"},
       "server_owned_fields": [],
       "audit_log": {
         "columns": [],

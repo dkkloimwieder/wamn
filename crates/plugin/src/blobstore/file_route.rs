@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
-use wamn_routes::HOST_ROUTE_BODY_LIMIT;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wasmtime_wasi_http::WasiBody;
@@ -39,7 +38,6 @@ use wamn_postgres::WamnPostgres;
 use wamn_registry::AppName;
 
 use crate::file_catalog::{self, FileExposure, FileInsert, FileRecord};
-use crate::file_connections::{FileConnection, RegistryFileConnections};
 
 /// Exposure stored in the platform file catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +71,7 @@ pub enum FileRefusal {
 }
 
 impl FileRefusal {
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::InvalidInput => "invalid_input",
             Self::PermissionDenied => "permission_denied",
@@ -189,20 +187,24 @@ pub(crate) fn valid_media_type(value: &str) -> bool {
         && value.contains('/')
 }
 
+/// Active generation selected by the registry reader.
+struct FileConnection {
+    id: Uuid,
+    generation: i64,
+    read_only: bool,
+}
+
 /// File handlers of one released application environment.
 pub struct FileRoutes {
-    pub(crate) release: Arc<AppConfig>,
     pub(crate) context: Arc<wamn_connection::invocation::ReleaseContext>,
     pub(crate) database: Arc<WamnPostgres>,
     pub(crate) storage: Arc<ObjectStorage>,
-    pub(crate) connections: Arc<RegistryFileConnections>,
-    pub(crate) project: wamn_registry::ProjectId,
 }
 impl fmt::Debug for FileRoutes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileRoutes")
-            .field("app", &self.release.app)
-            .field("project", &self.project)
+            .field("app", &self.context.release.app)
+            .field("project", &self.context.release.project)
             .finish_non_exhaustive()
     }
 }
@@ -213,46 +215,99 @@ impl FileRoutes {
         context: Arc<wamn_connection::invocation::ReleaseContext>,
         database: Arc<WamnPostgres>,
         storage: Arc<ObjectStorage>,
-        connections: Arc<RegistryFileConnections>,
-        project: wamn_registry::ProjectId,
     ) -> Self {
         Self {
-            release: Arc::clone(&context.release),
             context,
             database,
             storage,
-            connections,
-            project,
         }
+    }
+
+    /// Resolve an application's binding or an existing file's active generation.
+    async fn lookup(
+        &self,
+        binding: Option<&wamn_package::canonical_name::CanonicalName>,
+        pinned: Option<Uuid>,
+    ) -> Result<FileConnection, FileError> {
+        let release = &self.context.release;
+        let (id, read_only) = match binding {
+            None => (
+                pinned.ok_or_else(|| refused(FileRefusal::BindingRefused, "connection"))?,
+                false,
+            ),
+            Some(name) => {
+                let mut encoded = Uuid::encode_buffer();
+                let pinned_text = pinned.map(|id| id.hyphenated().encode_lower(&mut encoded));
+                let (binding, package) = release
+                    .components
+                    .iter()
+                    .find_map(|component| {
+                        wamn_app::app_config::binding(release, &component.name, name.as_str())
+                            .filter(|binding| {
+                                binding.interface == "wasmcloud:blobstore"
+                                    && pinned_text
+                                        .as_deref()
+                                        .is_none_or(|id| id == binding.connection_id)
+                            })
+                            .map(|binding| (binding, &component.package))
+                    })
+                    .ok_or_else(|| refused(FileRefusal::BindingRefused, "binding"))?;
+                (
+                    match pinned {
+                        Some(id) => id,
+                        None => binding
+                            .connection_id
+                            .parse()
+                            .map_err(|error| failed("binding", error))?,
+                    },
+                    binding
+                        .mode
+                        .read_only(package, &binding.name)
+                        .ok_or_else(|| refused(FileRefusal::BindingRefused, "connection mode"))?,
+                )
+            }
+        };
+        let answer = self
+            .context
+            .connections
+            .answer(&id)
+            .await
+            .map_err(|error| failed("binding", error))?
+            .filter(|answer| {
+                answer.fact.status == wamn_connection::connection_memory::ConnectionStatus::Active
+            })
+            .ok_or_else(|| refused(FileRefusal::BindingRefused, "connection"))?;
+        let generation = &answer.generation;
+        // A stored file can use its active connection without a current app declaration.
+        if !matches!(generation.integration_type.as_str(), "gcs" | "s3") {
+            return Err(refused(FileRefusal::BindingRefused, "connection"));
+        }
+        Ok(FileConnection {
+            id,
+            generation: answer.fact.active_generation,
+            read_only,
+        })
     }
 
     async fn store(
         &self,
         app: &wamn_registry::AppName,
         binding: Option<&wamn_package::canonical_name::CanonicalName>,
-        pinned: Option<&str>,
+        pinned: Option<Uuid>,
         write: bool,
         deadline: tokio::time::Instant,
     ) -> Result<(FileConnection, StoredFiles), FileError> {
-        if app != &self.release.app {
+        if app != &self.context.release.app {
             return Err(refused(FileRefusal::BindingRefused, "app"));
         }
-        if binding.is_some_and(|alias| !declares_store(&self.release, alias)) {
+        if binding.is_some_and(|alias| !declares_store(&self.context.release, alias)) {
             return Err(refused(FileRefusal::BindingRefused, "binding"));
         }
-        let connection = self.connections.lookup(app, binding, pinned).await?;
-        require_binding(&self.release, app, binding, pinned, &connection, write)?;
+        let connection = self.lookup(binding, pinned).await?;
+        require_binding(&connection, write)?;
         let store = self
             .storage
-            .open_files(
-                &self.context,
-                connection
-                    .id
-                    .parse()
-                    .map_err(|error| failed("connection", error))?,
-                connection.read_only,
-                deadline,
-            )
+            .open_files(&self.context, connection.id, connection.read_only, deadline)
             .await?;
         Ok((connection, store))
     }
@@ -264,12 +319,12 @@ impl FileRoutes {
         id: Uuid,
         action: &str,
     ) -> Result<FileRecord, FileError> {
-        if app != &self.release.app {
+        if app != &self.context.release.app {
             return Err(refused(FileRefusal::NotFound, "file_id"));
         }
         file_catalog::record(
             &self.database,
-            &self.project,
+            &self.context.release.project,
             principal,
             &file_operation(action),
             app,
@@ -299,13 +354,13 @@ impl FileRoutes {
         let size = i64::try_from(staged.size).map_err(|error| failed("size", error))?;
         file_catalog::insert(
             &self.database,
-            &self.project,
+            &self.context.release.project,
             &principal,
             &file_operation("put"),
             FileInsert {
                 id,
                 app,
-                connection_id: &connection.id,
+                connection_id: connection.id,
                 name,
                 media_type,
                 size,
@@ -336,7 +391,7 @@ impl FileRoutes {
         let row = self.record(&principal, app, id, "get").await?;
         require_exposure(row.exposure)?;
         let (_, store) = self
-            .store(app, None, Some(row.connection_id.as_str()), false, deadline)
+            .store(app, None, Some(row.connection_id), false, deadline)
             .await?;
         let body = store
             .get(&row.blob_key)
@@ -363,22 +418,27 @@ impl FileRoutes {
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let principal = principal(caller, "delete")?;
-        let _lock = file_catalog::lock(&self.database, &self.project, request.file_id).await?;
+        let _lock = file_catalog::lock(
+            &self.database,
+            &self.context.release.project,
+            request.file_id,
+        )
+        .await?;
         let row = self
             .record(&principal, &request.app, request.file_id, "delete")
             .await?;
-        let (connection, store) = self
+        let (_, store) = self
             .store(
                 &request.app,
                 Some(&request.binding),
-                Some(row.connection_id.as_str()),
+                Some(row.connection_id),
                 true,
                 deadline,
             )
             .await?;
         file_catalog::delete(
             &self.database,
-            &self.project,
+            &self.context.release.project,
             &principal,
             &file_operation("delete"),
             &request.app,
@@ -389,9 +449,8 @@ impl FileRoutes {
             // Metadata deletion is committed. The collector (wamn-2wdsf.4)
             // owns orphan cleanup, so this path does not retry object deletion.
             tracing::warn!(%error, file_id = %request.file_id, connection_id = %row.connection_id,
-                generation = connection.generation, object_key = %row.blob_key,
-                bucket = connection.definition.get("container").and_then(|value| value.as_str()).unwrap_or_default(),
-                prefix = connection.definition.get("prefix").and_then(|value| value.as_str()).unwrap_or_default(),
+                generation = store.generation(), object_key = %row.blob_key,
+                bucket = store.bucket(), prefix = store.prefix(),
                 "file metadata deletion committed but object cleanup failed");
         }
         Ok(json!({"file_id": request.file_id}))
@@ -404,26 +463,25 @@ impl FileRoutes {
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let principal = principal(caller, "expose")?;
-        let _lock = file_catalog::lock(&self.database, &self.project, request.file_id).await?;
+        let _lock = file_catalog::lock(
+            &self.database,
+            &self.context.release.project,
+            request.file_id,
+        )
+        .await?;
         let row = self
             .record(&principal, &request.app, request.file_id, "expose")
             .await?;
-        let (connection, store) = self
+        let (_, store) = self
             .store(
                 &request.app,
                 Some(&request.binding),
-                Some(row.connection_id.as_str()),
+                Some(row.connection_id),
                 true,
                 deadline,
             )
             .await?;
-        if request.exposure == Exposure::Public
-            && connection
-                .definition
-                .get("cdn_host")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
+        if request.exposure == Exposure::Public && store.cdn_host().is_none() {
             return Err(refused(FileRefusal::CdnHostRequired, "exposure"));
         }
         let published = request.exposure == Exposure::Public && row.exposure != Exposure::Public;
@@ -437,7 +495,7 @@ impl FileRoutes {
         .await?;
         let written = file_catalog::set_exposure(
             &self.database,
-            &self.project,
+            &self.context.release.project,
             &principal,
             &file_operation("expose"),
             FileExposure {
@@ -468,10 +526,10 @@ impl FileRoutes {
         deadline: tokio::time::Instant,
     ) -> Result<String, FileError> {
         let lifetime = signed_lifetime(lifetime)?;
-        let app = &self.release.app;
+        let app = &self.context.release.app;
         let row = self.record(principal, app, id, "get").await?;
         let (_, store) = self
-            .store(app, None, Some(&row.connection_id), false, deadline)
+            .store(app, None, Some(row.connection_id), false, deadline)
             .await?;
         store
             .signed_url(&row.blob_key, lifetime)
@@ -506,158 +564,13 @@ impl FileRoutes {
         request: hyper::Request<WasiBody>,
     ) -> std::ops::ControlFlow<hyper::Response<WasiBody>, hyper::Request<WasiBody>> {
         let Some(route) = native_route(request.uri().path()) else {
-            return self.host_http(routing, request).await;
+            return std::ops::ControlFlow::Continue(request);
         };
         let result = self.http_request(routing, request, route).await;
         std::ops::ControlFlow::Break(match result {
             Ok(response) => response,
             Err(error) => error_response(&error),
         })
-    }
-
-    async fn host_http(
-        &self,
-        routing: &IngressRouting,
-        request: hyper::Request<WasiBody>,
-    ) -> std::ops::ControlFlow<hyper::Response<WasiBody>, hyper::Request<WasiBody>> {
-        let Some((id, attachment)) = wamn_routes::HostRouteSet::App
-            .attachments()
-            .filter(|(_, attachment)| {
-                matches!(
-                    attachment.route.handler,
-                    HostHandler::FileGet | HostHandler::FileDelete | HostHandler::FileExpose
-                )
-            })
-            .find(|(_, attachment)| {
-                attachment.definition["route"]["path"].as_str() == Some(request.uri().path())
-            })
-        else {
-            return std::ops::ControlFlow::Continue(request);
-        };
-        let read = attachment.route.type_.is_read();
-        if request.method().as_str() != attachment.route.type_.http_method() {
-            return std::ops::ControlFlow::Break(response(
-                405,
-                &json!({"error":{"code":"method-not-allowed"}}),
-            ));
-        }
-        let headers = request
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                value.to_str().ok().map(|value| Header {
-                    name: name.to_string(),
-                    value: value.to_owned(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let query = request.uri().query().unwrap_or_default().to_owned();
-        let mut body = request.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let Ok(frame) = frame else {
-                return std::ops::ControlFlow::Break(response(
-                    400,
-                    &json!({"error":{"code":"invalid-body"}}),
-                ));
-            };
-            if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) > HOST_ROUTE_BODY_LIMIT {
-                    return std::ops::ControlFlow::Break(response(
-                        413,
-                        &json!({"error":{"code":"body-too-large"}}),
-                    ));
-                }
-                bytes.extend_from_slice(&data);
-            }
-        }
-        let target = wamn_registry::name::project_env_key(
-            &self.release.org,
-            &self.release.project,
-            &self.release.env,
-        );
-        let caller = match routing
-            .authenticate_policy(
-                &target,
-                id,
-                RoutePolicy {
-                    policy: &attachment.auth_policy,
-                },
-                &headers,
-                &bytes,
-            )
-            .await
-        {
-            Ok(Some(caller)) => caller,
-            Ok(None) => {
-                return std::ops::ControlFlow::Break(response(
-                    401,
-                    &json!({"error":{"code":"unauthorized"}}),
-                ));
-            }
-            Err(error) => {
-                return std::ops::ControlFlow::Break(response(
-                    error.status,
-                    &json!({"error":{"code":error.code}}),
-                ));
-            }
-        };
-        let authorized = wamn_app::native_routes::resolve_authorized_host_route(
-            wamn_routes::HostRouteSet::App,
-            id,
-            Some(&caller),
-        );
-        if !matches!(authorized, Some(Ok(_))) {
-            return std::ops::ControlFlow::Break(response(
-                403,
-                &json!({"error":{"code":"permission-denied"}}),
-            ));
-        }
-        let payload = if read {
-            match wamn_routes::read_query::decode_read_query(&query) {
-                Ok(input) => json!([input]),
-                Err(_) => {
-                    return std::ops::ControlFlow::Break(response(
-                        400,
-                        &json!({"error":{"code":"invalid-query"}}),
-                    ));
-                }
-            }
-        } else {
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(input) => input,
-                Err(_) => {
-                    return std::ops::ControlFlow::Break(response(
-                        400,
-                        &json!({"error":{"code":"malformed-json"}}),
-                    ));
-                }
-            }
-        };
-        let Some(elements) = payload.as_array().filter(|elements| elements.len() == 1) else {
-            return std::ops::ControlFlow::Break(response(
-                400,
-                &json!({"error":{"code":"invalid-input"}}),
-            ));
-        };
-        let element = &elements[0];
-        let input = if read { element } else { &element["value"] };
-        let mut outcome = serde_json::Map::new();
-        if !read {
-            outcome.insert("request_id".into(), element["request_id"].clone());
-        }
-        match self.handle(attachment, &caller, &input.to_string()).await {
-            Ok(value) => {
-                outcome.insert("value".into(), value);
-            }
-            Err(error) if error.refusal.is_some() => {
-                outcome.insert("error".into(), json!({"code":error.refusal.expect("declared refusal").code(),"detail":
-                    if error.refusal == Some(FileRefusal::PermissionDenied) { json!({"operation":attachment.reference}) }
-                    else { json!({"field":error.field}) }}));
-            }
-            Err(error) => return std::ops::ControlFlow::Break(error_response(&error)),
-        }
-        std::ops::ControlFlow::Break(response(200, &Value::Array(vec![Value::Object(outcome)])))
     }
 
     async fn http_request(
@@ -690,11 +603,7 @@ impl FileRoutes {
         let headers = headers.map_err(|_| refused(FileRefusal::InvalidInput, "headers"))?;
         let caller = match routing
             .authenticate_policy(
-                &wamn_registry::name::project_env_key(
-                    &self.release.org,
-                    &self.release.project,
-                    &self.release.env,
-                ),
+                self.context.connections.project_env_key(),
                 &id,
                 RoutePolicy {
                     policy: &wamn_routes::HostRouteSet::App
@@ -805,23 +714,8 @@ fn declares_store(app: &AppConfig, alias: &wamn_package::canonical_name::Canonic
     })
 }
 
-fn require_binding(
-    release: &AppConfig,
-    app: &wamn_registry::AppName,
-    binding: Option<&wamn_package::canonical_name::CanonicalName>,
-    pinned: Option<&str>,
-    connection: &FileConnection,
-    write: bool,
-) -> Result<(), FileError> {
-    if app != &release.app {
-        return Err(refused(FileRefusal::BindingRefused, "app"));
-    }
-    if binding.is_some_and(|alias| !declares_store(release, alias))
-        || connection.generation <= 0
-        || connection.id.parse::<Uuid>().is_err()
-        || write && connection.read_only
-        || pinned.is_some_and(|id| id != connection.id)
-    {
+fn require_binding(connection: &FileConnection, write: bool) -> Result<(), FileError> {
+    if connection.generation <= 0 || write && connection.read_only {
         return Err(refused(FileRefusal::BindingRefused, "binding"));
     }
     Ok(())
@@ -934,10 +828,23 @@ impl AsyncRead for BodyReader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
     use wamn_routes::HostRouteSet;
+
+    pub(crate) async fn open_file_binding(
+        files: &FileRoutes,
+        app: &AppName,
+        binding: &CanonicalName,
+    ) -> Result<(), FileError> {
+        let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
+        files
+            .store(app, Some(binding), None, true, deadline)
+            .await?;
+        Ok(())
+    }
+
     fn caller(
         action: Option<&str>,
         admin: bool,

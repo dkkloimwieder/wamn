@@ -764,7 +764,8 @@ mod tests {
             Vec::new(),
         );
         let model = serde_json::from_value(json!({
-            "schema": "public", "table": "key_row", "owner": "fixture", "operations": {}
+            "schema": "public", "table": "key_row", "owner": "fixture", "operations": {},
+            "default_sort": {"field": "id", "direction": "ascending"}
         }))
         .unwrap();
         let operation = serde_json::from_value(json!({

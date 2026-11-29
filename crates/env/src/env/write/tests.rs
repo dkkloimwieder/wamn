@@ -42,7 +42,8 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let manifest: PackageManifest = serde_json::from_value(json!({
         "package": {"id": "inventory", "version": "1.0.0"},
         "models": {"item": {
-            "schema": "inventory", "table": "item", "owner": "inventory", "operations": {}
+            "schema": "inventory", "table": "item", "owner": "inventory", "operations": {},
+            "default_sort": {"field": "id", "direction": "ascending"}
         }},
         "connections": {},
         "components": {"guest": {}},

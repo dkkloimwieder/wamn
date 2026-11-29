@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use wamn_codegen::build::prepare_source;
 use wamn_component_policy::PackageManifest;
+use wamn_package::manifest::CrudAction;
 
 struct Package(PathBuf);
 
@@ -86,6 +87,7 @@ manifest.Package {{
         widget = manifest.Model("widget", "fixture") {{
             table = "widget"
             owner = "fixture"
+            default_sort = {{field = "id", direction = "descending"}}
             audit_log = {{columns = ["created_at"]}}
             operations: {{
                 get: {{result = "one", revision_field = "row_version"}}
@@ -116,12 +118,18 @@ fn feed_declarations_round_trip() {
     assert!(defaults.models["widget"].feed_enabled());
 
     let explicit = Package::new(&source(
-        "            operations: {query: {feed = False}}",
+        r#"            operations: {query: {feed = False, pagination = {tie_breaker = {field = "id"}}}}"#,
         "",
     ))
     .compile()
     .unwrap();
-    assert!(!explicit.models["widget"].feed_enabled());
+    let model = &explicit.models["widget"];
+    assert!(!model.feed_enabled());
+    let pagination = model.operations[&CrudAction::Query]
+        .pagination
+        .as_ref()
+        .unwrap();
+    assert_eq!(pagination.tie_breaker.field, "id");
 }
 
 #[test]

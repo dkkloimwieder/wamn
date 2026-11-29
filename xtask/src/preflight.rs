@@ -625,7 +625,7 @@ async fn app_manifest(root: &Path) -> anyhow::Result<PackageManifest> {
 /// Build a published manifest with placeholder registry digests.
 fn published_manifest(output: &Path) -> anyhow::Result<PackageManifest> {
     let mut verified = wamn_release::release_package::verify_package(
-        &wamn_component_admission::ReleaseComponentAdmission,
+        &wamn_component_admission::EngineComponentAdmission,
         output,
     )?;
     let base_packages = verified

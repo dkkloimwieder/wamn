@@ -151,6 +151,26 @@ impl StoredFiles {
         }
     }
 
+    /// The public origin for files in this store.
+    pub fn cdn_host(&self) -> Option<&url::Url> {
+        self.cdn_host.as_ref()
+    }
+
+    /// The connection generation that opened this store.
+    pub fn generation(&self) -> i64 {
+        self.bound.generation()
+    }
+
+    /// The storage bucket for these files.
+    pub fn bucket(&self) -> &str {
+        self.bound.container()
+    }
+
+    /// The storage prefix for these files.
+    pub fn prefix(&self) -> &str {
+        self.bound.prefix()
+    }
+
     async fn run<T>(
         &self,
         operation: &'static str,
