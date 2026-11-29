@@ -1,10 +1,13 @@
 //! Project login configuration and its mounted credentials.
 use crate::{
     WamnPostgres,
+    connection_options::read_password,
     database::{DATABASE_DIR, credential_directory},
     pool::{
-        ClassCredentials, CredentialProvider, ProjectConfig, ResolvedCredential,
-        StaticCredentialProvider,
+        ClassCredentials, CredentialProvider, HOST_GUEST_POOL_MAX_SIZE,
+        HOST_PLATFORM_POOL_MAX_SIZE, HOST_STATEMENT_TIMEOUT_MS, HOST_WAIT_TIMEOUT_MS,
+        ProjectConfig, ResolvedCredential, StaticCredentialProvider, bounded_statement_timeout_ms,
+        bounded_wait_timeout_ms,
     },
 };
 use anyhow::Context as _;
@@ -109,7 +112,7 @@ impl WamnPostgres {
             let has_cert = credential_exists(&cert).await?;
             let has_key = credential_exists(&key).await?;
             if !has_cert && !has_key {
-                let password = crate::read_password(&directory, &username).await?;
+                let password = read_password(&directory, &username).await?;
                 url.set_password(Some(&password))
                     .map_err(|()| anyhow::anyhow!("invalid database password"))?;
             } else {
@@ -126,10 +129,10 @@ impl WamnPostgres {
         }
         let next = ProjectConfig {
             credentials: urls,
-            guest_pool_max_size: 16,
-            platform_pool_max_size: 8,
-            wait_timeout_ms: super::pool::bounded_wait_timeout_ms(2_000),
-            statement_timeout_ms: super::pool::bounded_statement_timeout_ms(5_000),
+            guest_pool_max_size: HOST_GUEST_POOL_MAX_SIZE,
+            platform_pool_max_size: HOST_PLATFORM_POOL_MAX_SIZE,
+            wait_timeout_ms: bounded_wait_timeout_ms(HOST_WAIT_TIMEOUT_MS),
+            statement_timeout_ms: bounded_statement_timeout_ms(HOST_STATEMENT_TIMEOUT_MS),
         };
         let changed = credentials
             .0

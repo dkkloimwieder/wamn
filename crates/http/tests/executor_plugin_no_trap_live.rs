@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 
 use wamn_engine::engine::build_engine;
 use wamn_plugin::{self, OperationHost, PROJECT_ENV_KEY_CONFIG_KEY, WAMN_POSTGRES_ID};
-use wamn_postgres::{WamnPostgres, WamnPostgresConfig};
+use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 use wash_runtime::engine::ctx::{Ctx, SharedCtx};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::Store;
@@ -194,18 +194,11 @@ fn libc_module(data: &str) -> String {
 // 2. wamn_postgres — wamn:postgres/client@0.4.0
 // ---------------------------------------------------------------------------
 
-/// The plugin's own contract: a `WamnPostgresConfig` with no `database_url`
-/// registers, and every call reports `connection-unavailable`.
+/// A query that reaches credential lookup returns `connection-unavailable`.
 fn offline_postgres() -> OperationHost {
-    let pools = WamnPostgres::new(WamnPostgresConfig {
-        credentials: None,
-        guest_pool_max_size: 1,
-        platform_pool_max_size: 1,
-        wait_timeout_ms: 100,
-        statement_timeout_ms: 100,
-    })
-    .expect("offline postgres pools build");
-    let pools = Arc::new(pools);
+    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
+        StaticCredentialProvider::default(),
+    )));
     let authorization = wamn_authentication::authorization::Authorization::new(Arc::clone(&pools));
     OperationHost::new(pools, Arc::new(authorization), None)
 }

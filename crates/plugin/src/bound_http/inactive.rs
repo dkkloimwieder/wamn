@@ -107,23 +107,18 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
     let login = database.login_url(
         wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform.login_name(),
     )?;
-    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
-        StaticCredentialProvider::new(
-            [(
-                target.project.clone(),
-                ProjectConfig {
-                    credentials: ClassCredentials::default()
-                        .with_class(AuthorityClass::Platform, login),
-                    guest_pool_max_size: 1,
-                    platform_pool_max_size: 2,
-                    wait_timeout_ms: 2000,
-                    statement_timeout_ms: 5000,
-                },
-            )]
-            .into(),
-            None,
-        ),
-    )));
+    let mut provider = StaticCredentialProvider::default();
+    provider.insert(
+        target.project.clone(),
+        ProjectConfig {
+            credentials: ClassCredentials::default().with_class(AuthorityClass::Platform, login),
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 2,
+            wait_timeout_ms: 2000,
+            statement_timeout_ms: 5000,
+        },
+    );
+    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(provider)));
     let operation: wamn_package::canonical_name::CanonicalName = "probe".parse()?;
     let app = Arc::new(AppConfig {
         org: target.org.clone(),

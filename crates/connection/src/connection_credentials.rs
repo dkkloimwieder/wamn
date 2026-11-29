@@ -237,26 +237,6 @@ impl ConnectionCredentials {
         self.org.as_ref().context("connection reader has no org")
     }
 
-    /// Keep the explicit unavailable state for hosts without a credential reader.
-    pub fn empty() -> Self {
-        Self {
-            org: None,
-            secrets: None,
-            project: None,
-        }
-    }
-
-    /// Build a pinned handle from this reader's organization.
-    pub fn connection_handle(&self, name: &str, generation: i64) -> anyhow::Result<String> {
-        let org = self
-            .org
-            .as_ref()
-            .context("connection credentials unavailable")?;
-        let handle = format!("org:{org}:{name}@{generation}");
-        self.connection_name(&handle)?;
-        Ok(handle)
-    }
-
     pub fn connection_name<'a>(&self, handle: &'a str) -> anyhow::Result<&'a str> {
         let (org, name) = wamn_connection_type::parse_org_credential_handle(handle)
             .map_err(anyhow::Error::msg)?;
@@ -357,22 +337,3 @@ impl ConnectionCredentials {
 }
 
 pub use wamn_registry::connections::ConnectionGeneration;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_absent_reader_is_unavailable() {
-        assert!(
-            ConnectionCredentials::empty()
-                .connection_fact(
-                    &"project-a".parse().unwrap(),
-                    &"dev".parse().unwrap(),
-                    &uuid::Uuid::new_v4()
-                )
-                .await
-                .is_err()
-        );
-    }
-}

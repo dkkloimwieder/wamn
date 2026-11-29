@@ -7,10 +7,7 @@ use crate::{OperationHost, PgError};
 
 #[tokio::test]
 async fn workflow_caller_retains_typed_connection_unavailable() -> anyhow::Result<()> {
-    let pools = WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::new(
-        std::collections::HashMap::new(),
-        None,
-    )));
+    let pools = WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::default()));
     let pools = Arc::new(pools);
     let authorization = Authorization::new(Arc::clone(&pools));
     let postgres = OperationHost::new(pools, Arc::new(authorization), None);

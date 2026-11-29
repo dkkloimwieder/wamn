@@ -17,9 +17,8 @@ pub use platform_identity::{bind_platform_principal, bind_platform_principal_sql
 
 pub use connection_guard::ConnectionGuard;
 pub use connection_options::{
-    ConnectionInput, IdentityMismatch, configuration, connect, connect_options,
-    database_configuration, identity, mounted_options, pool, read_connection_config, read_password,
-    require_identity,
+    ConnectionInput, connect, connect_options, database_configuration, identity, pool,
+    read_connection_config,
 };
 pub use executor::{
     ExecutorOpenError, open_executor_read, open_executor_transaction, run_executor_transaction,
@@ -42,7 +41,7 @@ pub use checkout::CheckoutError;
 pub use host_project::HostProject;
 pub use pool::{
     ClassCredentials, CredentialProvider, Object, ProjectConfig, ProjectPool, ResolvedCredential,
-    StaticCredentialProvider, WamnPostgres, WamnPostgresConfig, destroy_connection,
+    StaticCredentialProvider, WamnPostgres, destroy_connection,
 };
 
 mod registry;
