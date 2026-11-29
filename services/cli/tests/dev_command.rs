@@ -1,6 +1,5 @@
 use std::process::Command;
 
-/// Adding `up` must not have made the loop's own required input optional.
 #[test]
 fn the_bare_development_command_still_requires_its_configuration() {
     let output = Command::new(env!("CARGO_BIN_EXE_wamn"))

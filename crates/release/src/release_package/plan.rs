@@ -125,24 +125,3 @@ fn migration_version(path: &str) -> anyhow::Result<Option<i64>> {
         format!("read migration version from {path}")
     })?))
 }
-
-/// Refuse package declarations before the reader drops retired fields.
-pub(super) fn refuse_workflow_declarations(bytes: &[u8]) -> anyhow::Result<()> {
-    let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
-    ensure!(
-        manifest.get("workflows").is_none(),
-        "a package cannot declare workflows; author workflows in the environment"
-    );
-    if let Some(operations) = manifest
-        .get("custom_operations")
-        .and_then(serde_json::Value::as_object)
-    {
-        for (name, operation) in operations {
-            ensure!(
-                operation.get("registration").is_none(),
-                "operation {name:?} cannot declare a registration; author an event workflow in the environment"
-            );
-        }
-    }
-    Ok(())
-}

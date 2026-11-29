@@ -1,13 +1,9 @@
-//! R10(1): Git holds nothing that the build regenerates byte-for-byte from
-//! sources (docs/architecture/overview.md#application-ownership).
+//! Reject tracked files in `generated` and `.sqlx` directories under `apps/`.
 //!
-//! The lint refuses a tracked file that is:
-//! - in a `generated` or `.sqlx` directory under `apps/`: a package's build
-//!   output, which `wamn build` writes to `apps/target/wamn/<package>`.
+//! `wamn build` writes package output to `apps/target/wamn/<package>`.
 //!
 //! Committed PostgreSQL describe evidence under `.wamn/describe/` is a build input.
-//! Hand-written fixtures and golden expectation files under `tests/` stay
-//! tracked: they are inputs and expectations, not build output.
+//! Git also tracks fixtures and expected results under `tests/`.
 
 use std::path::Path;
 use std::process::Command;
