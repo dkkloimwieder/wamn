@@ -211,14 +211,8 @@ pub trait CredentialProvider: Send + Sync {
     ) -> anyhow::Result<Option<ResolvedCredential>>;
 }
 
-/// An in-memory project→config map built by the composition root or at host bind.
-///
-/// `wamn-0h0g.22.8.2`: THERE IS NO CATCH-ALL DEFAULT. A config supplied as the
-/// "default" is registered under [`DEFAULT_PROJECT`] like any other project, so
-/// a single-DB deployment and the S2 bench still resolve, while an UNLISTED
-/// project now FAILS instead of silently borrowing another project's
-/// credential. Silent fallback is the behaviour the parent acceptance forbids:
-/// it made an unprovisioned project indistinguishable from a provisioned one.
+/// Stores database credentials by project, with the default configuration under [`DEFAULT_PROJECT`].
+/// Credential lookup returns no match for an unlisted project.
 #[derive(Debug, Default)]
 pub struct StaticCredentialProvider {
     projects: HashMap<wamn_registry::ProjectId, ProjectConfig>,
@@ -665,8 +659,7 @@ mod tests {
         );
     }
 
-    /// The single-DB deployment and the S2 bench must keep working: the default
-    /// config is registered UNDER the default project rather than deleted.
+    /// A deployment with one database resolves its credentials under the default project.
     #[test]
     fn the_default_config_is_registered_under_the_default_project() {
         let provider =

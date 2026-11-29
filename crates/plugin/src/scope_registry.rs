@@ -61,9 +61,8 @@ pub(super) fn project_env_key_for(
         .flatten()
 }
 
-/// Register which project's database a component uses. The benchmark calls this directly.
-/// The host reads `wamn.project` from the workload configuration. If the field is absent,
-/// the host uses the default project.
+/// Register the component's project from the workload's `wamn.project` setting.
+/// If the setting is absent, the plugin uses the default project.
 pub fn set_project(
     scopes: &InvocationScopes,
     component_id: &str,
@@ -85,11 +84,8 @@ pub(super) fn project_for(
         .unwrap_or_else(|| (*DEFAULT_PROJECT).clone())
 }
 
-/// Register the `search_path` schema for a component id. When set, every
-/// transaction the plugin opens for that component also runs
-/// `SET LOCAL search_path`, so the guest's unqualified table names resolve
-/// to a host-chosen schema. The benchmark calls this directly.
-/// The host reads `wamn.schema` from the workload configuration.
+/// Register the component's schema from the workload's `wamn.schema` setting.
+/// The function validates the schema name before it records it in the component's scope.
 pub fn set_schema(
     scopes: &InvocationScopes,
     component_id: &str,

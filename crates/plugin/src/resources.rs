@@ -24,17 +24,8 @@ pub(super) fn plugin_of(ctx: &ActiveCtx<'_>) -> wash_runtime::wasmtime::Result<A
     ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)
 }
 
-/// [9.8] Guest DB-call latency histogram (ms), labelled by `db.operation`
-/// (dynamic and operation SQL) and `wamn.project`. On the global
-/// meter beside the 9.1 `wamn.postgres` span — a no-op until a provider is
-/// installed (`OTEL_*`). Recorded around the awaited call at each `db_span` site.
-///
-/// PUBLISHED, AND FROZEN. `tests/integration/src/metricbench.rs` polls
-/// `wamn_postgres_query_duration_ms_count` against the running collector and
-/// blocks the in-cluster acceptance test on it, and asserts it again over pinned fixture
-/// text; `docs/archive/observability/dashboards.md` slices a deployed Grafana
-/// panel by `db_operation`. Renaming either the instrument or the label breaks
-/// the condition loudly and the dashboards silently.
+/// This histogram records guest database call durations in milliseconds.
+/// The published histogram uses the `db.operation` and `wamn.project` labels.
 static QUERY_DURATION_MS: std::sync::LazyLock<opentelemetry::metrics::Histogram<f64>> =
     std::sync::LazyLock::new(|| {
         opentelemetry::global::meter("wamn-postgres")
