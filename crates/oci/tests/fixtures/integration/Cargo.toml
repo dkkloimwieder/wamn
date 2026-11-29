@@ -6,10 +6,4 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 
-[dependencies]
-wit-bindgen = { version = "=0.62.0", default-features = false, features = ["macros", "realloc"] }
-
-[features]
-std = []
-
 [workspace]

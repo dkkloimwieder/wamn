@@ -12,14 +12,9 @@ use wamn_postgres::map_pg_error;
 
 const STREAM_BATCH_ROWS: usize = 500;
 
-pub(super) enum QueryTransaction {
-    Operation(SharedTxnState),
-    Dynamic(String),
-}
-
 pub(super) async fn open_stream(
     mut connection: ConnectionGuard,
-    transaction: QueryTransaction,
+    state: SharedTxnState,
     sql: String,
     params: Vec<SqlValue>,
 ) -> Result<SqlRows, SqlError> {
@@ -60,29 +55,11 @@ pub(super) async fn open_stream(
         // WAL read or host commit can use it as soon as completion succeeds.
         let result = match result {
             Ok(()) => {
-                if let QueryTransaction::Operation(state) = &transaction {
-                    restore_connection(connection, state);
-                    Ok(())
-                } else {
-                    let QueryTransaction::Dynamic(xid) = &transaction else { unreachable!() };
-                    let committed = async {
-                        super::write_log::commit_transaction(connection.connection(), xid, None, None)
-                            .await.map_err(|error| error.source)
-                    }.await;
-                    match committed {
-                        Ok(()) => { connection.repool(); Ok(()) }
-                        Err(error) => {
-                            let _ = outcome.send(Err(anyhow::anyhow!(
-                                "finish dynamic SQL host transaction: {error}"
-                            )));
-                            return;
-                        }
-                    }
-                }
+                restore_connection(connection, &state);
+                Ok(())
             }
             Err(error) => {
-                if let QueryTransaction::Operation(state) = &transaction
-                    && let Ok(mut state) = state.lock() {
+                if let Ok(mut state) = state.lock() {
                     state.finished = true;
                 }
                 Err(error)

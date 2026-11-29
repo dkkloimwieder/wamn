@@ -2,13 +2,23 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 
-use super::{CONNECTION_HOST_POLICY, WasmHostPolicy};
+use super::CONNECTION_HOST_POLICY;
+use http::Uri;
 use wamn_authority::connection_authority::{
-    AuthorityError, AuthorityErrorType, DnsResolver, HttpScheme, TlsIdentity, TlsPolicy,
-    parse_http_connection_authority, resolve_http_request,
+    AuthorityError, AuthorityErrorType, CanonicalAuthority, DnsResolver, HostPolicy, HttpScheme,
+    TlsIdentity, TlsPolicy, parse_http_connection_authority, resolve_http_request,
 };
 use wamn_authority::{CanonicalHttpTarget, normalize_portable_http_target};
 use wash_runtime::host::allowed_hosts::AllowedHost;
+
+#[derive(Debug)]
+struct Allowlist<'a>(&'a [AllowedHost]);
+
+impl HostPolicy for Allowlist<'_> {
+    fn allows(&self, _authority: &CanonicalAuthority, target: &Uri) -> bool {
+        self.0.iter().any(|entry| entry.matches(target))
+    }
+}
 
 #[derive(Debug, Default)]
 struct FixedDns {
@@ -94,7 +104,7 @@ async fn canonical_request_pins_dns_and_preserves_host_and_tls_identity() {
     let decision = resolve_http_request(
         &connection,
         &target("/orders?id=7"),
-        Some(&WasmHostPolicy(Some(&[allowed("https://erp.example")]))),
+        Some(&Allowlist(&[allowed("https://erp.example")])),
         &|address| network.allows(address),
         &dns,
     )
@@ -133,7 +143,7 @@ async fn exact_http_service_authority_with_non_default_port_reaches_the_resolver
     let decision = resolve_http_request(
         &connection,
         &target("/hook"),
-        Some(&WasmHostPolicy(Some(&[allowed("serve-echo:8091")]))),
+        Some(&Allowlist(&[allowed("serve-echo:8091")])),
         &|address| ExactNetwork(vec![selected]).allows(address),
         &dns,
     )
@@ -194,7 +204,7 @@ async fn request_authority_and_base_path_injection_fail_before_dns() {
         let error = resolve_http_request(
             &connection,
             &normalized,
-            Some(&WasmHostPolicy(Some(&policy))),
+            Some(&Allowlist(&policy)),
             &|address| network.allows(address),
             &dns,
         )
@@ -228,7 +238,7 @@ async fn dns_rebinding_cannot_change_an_already_pinned_transport_address() {
     let first = resolve_http_request(
         &connection,
         &request,
-        Some(&WasmHostPolicy(Some(&policy))),
+        Some(&Allowlist(&policy)),
         &|address| network.allows(address),
         &dns,
     )
@@ -240,7 +250,7 @@ async fn dns_rebinding_cannot_change_an_already_pinned_transport_address() {
     let error = resolve_http_request(
         &connection,
         &request,
-        Some(&WasmHostPolicy(Some(&policy))),
+        Some(&Allowlist(&policy)),
         &|address| network.allows(address),
         &dns,
     )
@@ -264,7 +274,7 @@ async fn both_outer_policy_ceiling_denials_are_final() {
     let host_error = resolve_http_request(
         &connection,
         &target("/orders"),
-        Some(&WasmHostPolicy(Some(&[allowed("https://other.example")]))),
+        Some(&Allowlist(&[allowed("https://other.example")])),
         &|address| ExactNetwork(vec![address]).allows(address),
         &dns,
     )
@@ -278,7 +288,7 @@ async fn both_outer_policy_ceiling_denials_are_final() {
     let network_error = resolve_http_request(
         &connection,
         &target("/orders"),
-        Some(&WasmHostPolicy(Some(&[allowed("https://erp.example")]))),
+        Some(&Allowlist(&[allowed("https://erp.example")])),
         &|address| ExactNetwork(Vec::new()).allows(address),
         &dns,
     )

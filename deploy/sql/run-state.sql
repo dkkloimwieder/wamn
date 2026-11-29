@@ -108,9 +108,7 @@ CREATE TABLE wamn_run.run (
     terminal_reason text,
     fail_type       text CHECK (fail_type IN ('terminal', 'retry-exhausted', 'invalid-input',
                                               'runaway-budget',
-                                              'unresolvable-name',
-                                              'hash-invalid-bytes', 'foreign-revision',
-                                              'incompatible-contract')),
+                                              'unresolvable-name', 'foreign-revision')),
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     CHECK (package_id <> ''

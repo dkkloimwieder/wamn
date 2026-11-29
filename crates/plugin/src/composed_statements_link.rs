@@ -4,17 +4,16 @@
 //! `(implements "wamn:postgres/statements@0.4.0")`. The release declares one
 //! unnamed `wamn:postgres` host interface entry, so the bind sees no name.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
 
 use wamn_engine::engine::build_engine;
-use wamn_plugin::OperationHost;
-use wamn_postgres::WamnPostgres;
 use wash_runtime::engine::WasmProposal;
 use wash_runtime::engine::ctx::SharedCtx;
 use wash_runtime::plugin::WitInterfaces;
 use wash_runtime::wasmtime::component::{Component, Linker};
 use wash_runtime::wit::WitInterface;
+
+use super::OperationHost;
 
 /// The imports the composer emits for a base and an overlay:
 ///
@@ -43,14 +42,11 @@ fn an_unnamed_statements_entry_links_every_member_import() {
         .expect("the production component engine");
     let component =
         Component::new(engine.inner(), COMPOSED_IMPORTS).expect("compile the composed imports");
-    let pools = Arc::new(WamnPostgres::from_host_config(BTreeMap::new()).expect("empty pools"));
-    let authorization = wamn_authentication::authorization::Authorization::new(Arc::clone(&pools));
-    let host = OperationHost::new(pools, Arc::new(authorization), None);
     // The environment application chart writes this interface without a name.
     let entry = HashSet::from([WitInterface::from("wamn:postgres/statements,types@0.4.0")]);
     let mut linker = Linker::<SharedCtx>::new(engine.inner());
 
-    host.add_linker_entries(&mut linker, &component, &WitInterfaces::new(&entry))
+    OperationHost::add_linker_entries(&mut linker, &component, &WitInterfaces::new(&entry))
         .expect("add the wamn:postgres linker entries");
 
     linker

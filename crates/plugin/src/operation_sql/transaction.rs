@@ -10,7 +10,7 @@ use wamn_registry::AppName;
 
 use wamn_postgres::{Object, destroy_connection};
 
-use super::query::{QueryTransaction, open_stream};
+use super::query::open_stream;
 use wamn_postgres::ConnectionGuard;
 use wamn_postgres::{connection_lost, map_pg_error};
 
@@ -81,24 +81,7 @@ impl Transaction {
         params: Vec<SqlValue>,
     ) -> Result<SqlRows, SqlError> {
         let connection = ConnectionGuard::new(take_conn(&self.state)?, Arc::clone(&self.destroyed));
-        open_stream(
-            connection,
-            QueryTransaction::Operation(Arc::clone(&self.state)),
-            sql,
-            params,
-        )
-        .await
-    }
-
-    pub(crate) async fn query_batch(&self, sql: String) -> Result<(), SqlError> {
-        with_txn_conn(&self.state, &self.destroyed, |mut connection| async move {
-            let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(connection.connection())
-                .await
-                .map(drop);
-            (connection, result)
-        })
-        .await
+        open_stream(connection, Arc::clone(&self.state), sql, params).await
     }
 
     pub(crate) async fn claim(

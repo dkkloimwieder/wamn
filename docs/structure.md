@@ -95,7 +95,7 @@ The org controls its environments. The environment shares execution trust. The p
 | --- | --- |
 | Org | The `<org>` namespace holds control and its system database login Secrets. Control alone spans the environments of its org. |
 | Environment | The `<org>--<env>` namespace holds the host group, project databases, CDC readers, certificates, workloads, and credentials. Each environment has its own NATS account, quota, LimitRange, and default-deny NetworkPolicy. |
-| Project | Each project database has its own CloudNativePG Cluster, migration owner, backup, and restore. Its limited certificate logins separate migrations, application SQL, dynamic queries, platform work, and CDC replication. |
+| Project | Each project database has its own CloudNativePG Cluster, migration owner, backup, and restore. Its limited certificate logins separate migrations, application SQL, platform work, and CDC replication. |
 | Platform | The `platform` namespace holds the system Cluster for `registry` and `identity`. Shared operators, NATS, identity, edge, and web are trusted across namespaces. |
 
 Store orgs in `registry.org`. Adding an org changes no shared configuration or pod. Use a separate system login for each org control and each environment worker. Limit each worker to its environment through the login and row policies.
@@ -180,7 +180,7 @@ Deploy supplies the route table in `wamn.http.routes` and the application facts 
 `Delete` is a distinct application operation type. When the host claims a transactional `Delete`, it sets the known deletion result.
 Register native file and workflow routes and `/wamn_control` on the workload's router. Remove those routes on unbind. File routes use no second listener. Control builds its own route set. Sign only the declared signed fields in file results.
 Keep operation transactions in the host. `begin-operation` reuses the authenticated caller. Batch fixed statements at begin and commit. Components in a composed operation share the transaction. The guest cannot begin its own operation transaction through the capability.
-`wamn:postgres` follows the upstream query and result shapes. `client` is query-only and binds identity before setting the host read transaction to read-only. `statements` uses the operation transaction and provides `query` and `query-batch`.
+`wamn:postgres/statements` runs queries in the operation transaction.
 
 Connections belong to one project environment. Store connections and their service principals in the project database. Store integration types and authentication types in the system database. The connection row names its principal. Enforce unique `(target_id, resource_key)` within the project database.
 Connection type, authentication type, and authority are fixed. Changing the authority requires a new connection. Refuse exclusive connections in cloud environments. Refuse IPv6 literal authorities for Wasm connections.

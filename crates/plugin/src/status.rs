@@ -55,24 +55,18 @@ pub enum FailType {
     RunawayBudget,
     /// A referenced flow name could not be resolved in the pinned release.
     UnresolvableName,
-    /// A resolved artifact's bytes did not match its content hash.
-    HashInvalidBytes,
     /// A resolved artifact belongs to a different revision.
     ForeignRevision,
-    /// A resolved flow's contract is incompatible with its call site.
-    IncompatibleContract,
 }
 
 impl FailType {
-    pub const ALL: [FailType; 8] = [
+    pub const ALL: [FailType; 6] = [
         FailType::Terminal,
         FailType::RetryExhausted,
         FailType::InvalidInput,
         FailType::RunawayBudget,
         FailType::UnresolvableName,
-        FailType::HashInvalidBytes,
         FailType::ForeignRevision,
-        FailType::IncompatibleContract,
     ];
 
     pub fn as_sql(self) -> &'static str {
@@ -82,9 +76,7 @@ impl FailType {
             FailType::InvalidInput => "invalid-input",
             FailType::RunawayBudget => "runaway-budget",
             FailType::UnresolvableName => "unresolvable-name",
-            FailType::HashInvalidBytes => "hash-invalid-bytes",
             FailType::ForeignRevision => "foreign-revision",
-            FailType::IncompatibleContract => "incompatible-contract",
         }
     }
 

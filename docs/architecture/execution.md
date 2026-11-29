@@ -443,7 +443,7 @@ Workflow runs have no event ordering guarantee.
 
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
-Its statements read one snapshot. Dynamic SQL follows the same steps on `wamn_query`.
+Its statements read one snapshot.
 For a new logged update, the host runs `BEGIN`, the identity insert, and the write-log claim before the guest.
 A duplicate reads the stored claim and never runs the guest.
 The guest waits for its SQL result before it returns the value that the write log stores.

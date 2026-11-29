@@ -833,22 +833,4 @@ mod tests {
             .expect_err("a label without an interface identifies no platform import");
         assert_eq!(error.imports(), ["sql-0"]);
     }
-
-    /// Applications may import dynamic queries with the Postgres grant.
-    #[test]
-    fn an_app_component_may_import_client_with_a_postgres_grant() {
-        let granted = BTreeSet::from(["wamn:postgres".to_string()]);
-        for client in [
-            instance_type("wamn:postgres/client@0.1.0", None),
-            instance_type("wamn:postgres/client@0.4.0", None),
-            instance_type("sql-0", Some("wamn:postgres/client@0.4.0")),
-        ] {
-            let imports =
-                ComponentImports::new([STATEMENTS_INTERFACE.to_string(), client.to_string()]);
-            assert!(analyze_project(&imports, &granted, "application").is_ok());
-            assert!(analyze_project(&imports, &BTreeSet::new(), "application").is_err());
-        }
-        let statements = ComponentImports::new([STATEMENTS_INTERFACE.to_string()]);
-        assert!(analyze_project(&statements, &granted, "application").is_ok());
-    }
 }
