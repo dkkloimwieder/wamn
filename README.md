@@ -10,8 +10,7 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 
 | Path | Owner |
 | --- | --- |
-| [apps/edge_device](apps/edge_device/README.md) | The application with no SQL that an edge box runs on each device frame |
-| [apps/edge_samples](apps/edge_samples/README.md) | The platform application that receives edge samples |
+| [apps/edge_device](apps/edge_device/README.md) | The application that processes each device frame on the edge without SQL |
 | [apps/netsuite](apps/netsuite/README.md) | NetSuite integration that composes `wamn_integration` with JSONata workflow graphs and platform HTTP nodes |
 | [apps/platform_ui](apps/platform_ui/README.md) | The shared Solid 2 operator shell |
 | [apps/platform_fixture](apps/platform_fixture/) | The application that platform tests use in place of a real one |
