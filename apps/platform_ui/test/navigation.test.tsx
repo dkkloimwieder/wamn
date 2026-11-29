@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { createSignal, flush } from "solid-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTransport } from "@wamn/web-runtime";
 import { createAddress, matchPath } from "../src/address";
 import { ControlNavigation } from "../src/control-navigation";
@@ -41,9 +41,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
   const environmentMembers = (encoded: string | null) => {
     if (encoded === null) return members;
     const env: string = JSON.parse(encoded);
-    return members
-      .filter((entry) => entry.envs.includes(env))
-      .map((entry) => ({ ...entry, envs: [env] }));
+    return members.filter((entry) => entry.envs.includes(env)).map((entry) => ({ ...entry, envs: [env] }));
   };
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const route = new URL(String(url), "http://localhost").pathname;
@@ -81,15 +79,8 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
     return value ? new Response(JSON.stringify([{ value }])) : session.fetch(url, init);
   };
   window.history.pushState({}, "", `/${CONTROL}${path ? `/${path}` : ""}`);
-  render(() => (
-    <Shell
-      title="WAMN"
-      org="acme"
-      sections={[]}
-      controlSections={[...controlSections, ...userSections]}
-      fetch={fetch}
-    />
-  ));
+  vi.stubGlobal("fetch", fetch);
+  render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={[...controlSections, ...userSections]} />);
   return { calls, writes };
 }
 

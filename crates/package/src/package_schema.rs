@@ -1,8 +1,8 @@
 //! Package inputs and the physical relation declarations used by CDC.
 
 use crate::manifest::PackageManifest;
+use crate::record_history::history_table_name;
 use crate::{PackageCoordinate, canonical_name::CanonicalName};
-use wamn_record_history::history_table_name;
 
 /// An immutable authored or compiler-generated migration.
 #[derive(Debug, Clone, PartialEq, Eq)]

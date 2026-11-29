@@ -40,7 +40,7 @@ impl fmt::Debug for IssuedSessionToken {
 }
 
 /// Bound signing to the original validation start, never the resume time.
-pub fn signing_times(
+pub(crate) fn signing_times(
     validation_started_at: i64,
     signing_at: i64,
 ) -> Result<(i64, i64), IdentityError> {
@@ -110,4 +110,25 @@ pub fn corrupt_key() -> IdentityError {
         IdentityErrorType::CorruptData,
         "stored session signing key is invalid",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signing_times;
+
+    #[test]
+    fn delayed_signing_keeps_original_deadline_and_refuses_late_results() {
+        assert_eq!(signing_times(1000, 1000).unwrap(), (1000, 1900));
+        assert_eq!(signing_times(1000, 1800).unwrap(), (1800, 1900));
+        assert_eq!(signing_times(1000, 1899).unwrap(), (1899, 1900));
+        for (started, now) in [
+            (1000, 1900),
+            (1000, 1901),
+            (1000, 999),
+            (i64::MAX, i64::MAX),
+            (-1, 0),
+        ] {
+            assert!(signing_times(started, now).is_err());
+        }
+    }
 }

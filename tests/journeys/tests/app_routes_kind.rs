@@ -91,7 +91,7 @@ common::journey! {
             .send()
             .await?;
         assert_eq!(response.status(), hyper::StatusCode::OK);
-        let answer: Value = response.json().await?;
+        let answer: Value = serde_json::from_slice(&common::response_body(response).await?)?;
         assert_eq!(answer.as_array().unwrap().len(), 3);
         for (index, request_id) in [(0, "sibling-before"), (2, "sibling-after")] {
             assert_eq!(answer[index]["request_id"], request_id);
@@ -140,12 +140,15 @@ async fn get(paths: &Routes, path: &str, body: &Value) -> anyhow::Result<(u16, V
         .extend_pairs(input.iter().map(|(name, value)| (name, value.to_string())));
     let response = paths
         .client
-        .get(url.as_str())
+        .request(hyper::Method::GET, url.as_str())
         .header("Host", &paths.host)
         .bearer_auth(&paths.bearer)
         .send()
         .await?;
-    Ok((response.status().as_u16(), response.json().await?))
+    Ok((
+        response.status().as_u16(),
+        serde_json::from_slice(&common::response_body(response).await?)?,
+    ))
 }
 
 async fn fixture(package: &str, app: &str) -> anyhow::Result<App> {
@@ -216,7 +219,7 @@ async fn post(paths: &Routes, path: &str, body: &Value) -> anyhow::Result<Value>
         .send()
         .await?;
     let status = response.status();
-    let answer = response.json().await?;
+    let answer = serde_json::from_slice(&common::response_body(response).await?)?;
     anyhow::ensure!(
         status == hyper::StatusCode::OK,
         "{path} answered {status}: {answer}"

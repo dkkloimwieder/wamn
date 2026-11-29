@@ -65,9 +65,13 @@ impl Routes {
             .send()
             .await?;
         let status = response.status().as_u16();
-        let text = response.text().await?;
-        anyhow::ensure!(status == 200, "{path} answered {status}: {text}");
-        let answer: Value = serde_json::from_str(&text)?;
+        let body = super::response_body(response).await?;
+        anyhow::ensure!(
+            status == 200,
+            "{path} answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let answer: Value = serde_json::from_slice(&body)?;
         let mut request_element = answer[0].clone();
         anyhow::ensure!(
             request_element["request_id"] == request_id,

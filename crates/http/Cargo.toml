@@ -24,7 +24,7 @@ object_store = { workspace = true, features = ["gcp"] }
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ring = { workspace = true }
-rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -37,7 +37,7 @@ url = { workspace = true }
 wamn-authority = { workspace = true }
 wamn-connection = { workspace = true }
 wamn-identity-protocol.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 wash-runtime = { workspace = true }
 zeroize = { workspace = true }
 

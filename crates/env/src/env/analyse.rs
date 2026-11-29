@@ -1,4 +1,4 @@
-//! Application selection, installed project state, and workload lookups.
+//! Application selection and workload lookups.
 
 use crate::env_sql_effects::PostgresSession;
 pub(super) mod plan;
@@ -11,20 +11,6 @@ use serde_json::Value;
 
 use super::Platform;
 use super::document::EnvDocument;
-
-/// One installed package in the project database.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Installed {
-    /// The published artifact that supplied the installed schema.
-    pub artifact_digest: Option<wamn_digest::Digest>,
-}
-
-/// What the project database holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectState {
-    pub installed: BTreeMap<wamn_package::PackageName, Installed>,
-    pub schema_report: Option<crate::migrations::SchemaReport>,
-}
 
 /// Select one application's inputs while preserving shared configuration.
 pub fn select_app(

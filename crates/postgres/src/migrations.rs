@@ -5,6 +5,7 @@ use anyhow::{Context as _, ensure};
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 use sqlx::migrate::{Migration, Migrator};
+use wamn_package::record_history::STAMP_TRIGGER;
 use wamn_principal::PlatformComponent;
 
 /// Apply one SQLx sequence to its own history table.
@@ -158,7 +159,7 @@ pub async fn prepare_history(
             updated_at TIMESTAMPTZ NOT NULL,
             updated_by UUID NOT NULL REFERENCES {principal_table} (id) ON DELETE RESTRICT
         );
-        CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON {table}
+        CREATE TRIGGER {STAMP_TRIGGER} BEFORE INSERT OR UPDATE ON {table}
             FOR EACH ROW EXECUTE FUNCTION wamn_history.stamp_row('created_at','created_by','updated_at','updated_by');
         CREATE TRIGGER migration_immutable BEFORE UPDATE OR DELETE ON {table}
             FOR EACH ROW EXECUTE FUNCTION wamn_history.guard_sqlx_migration();")))

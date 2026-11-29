@@ -3,13 +3,15 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
-use wamn_http_client::HttpClient;
+use wamn_kubernetes::helm;
 use wamn_test_infrastructure::{containers::start_postgres, scratch::ScratchRoot};
 
 use common::host::{FIXTURE as APP, FIXTURE_PACKAGE as PACKAGE};
@@ -93,17 +95,13 @@ common::journey! {
         let (package_base, _) = wamn_registry::org_artifact_bases(&outputs.registry);
         let (registry, repository) = package_base.split_once('/').context("package repository")?;
         let tag = format!("{PACKAGE}-{version}");
-        let tagged = HttpClient::shared()?
-            .request(
-                hyper::Method::HEAD,
-                format!("http://{registry}/v2/{repository}/manifests/{tag}"),
-            )
+        let request = hyper::Request::head(format!("http://{registry}/v2/{repository}/manifests/{tag}"))
             .header(
                 hyper::header::ACCEPT,
                 "application/vnd.oci.image.manifest.v1+json",
             )
-            .send()
-            .await?;
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
+        let tagged = wamn_http_client::http_client().request(request).await?;
         ensure!(
             !tagged.status().is_client_error() && !tagged.status().is_server_error(),
             "package tag request failed with status {}",
@@ -126,18 +124,45 @@ common::journey! {
         apply.args(["env", "apply"]).arg(&env.file);
         run(apply).await?;
 
+        let triple = &env.triple;
+        let release =
+            wamn_registry::name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
+        let namespace = env.namespace();
+        let helm_namespace = helm::org_release_namespace(&namespace);
+        let values = tokio::time::timeout(
+            Duration::from_secs(60),
+            helm::output(&[
+                "get".as_ref(),
+                "values".as_ref(),
+                release.as_ref(),
+                "--kubeconfig".as_ref(),
+                outputs.kubeconfig.as_os_str(),
+                "--kube-context".as_ref(),
+                outputs.context.as_ref(),
+                "--namespace".as_ref(),
+                OsStr::new(helm_namespace.as_ref()),
+                "--output".as_ref(),
+                "json".as_ref(),
+            ]),
+        )
+        .await
+        .with_context(|| format!("timed out reading Helm values for {helm_namespace}/{release}"))??;
+        ensure!(values.status.success(), "read Helm values for {release}: {}", values.status);
+        let mut values: Value = serde_json::from_slice(&values.stdout)?;
+        let applied_schemas: BTreeSet<String> =
+            serde_json::from_value(values["publication"]["schemas"].take())
+                .context("read publication.schemas from the applied Helm values")?;
+        assert_eq!(applied_schemas, schemas_a);
+
         let mut project = env.observe().await?;
         assert_eq!(installed_digest(&mut project.connection).await?, a);
         let mut system = env.org.cluster.observe_system().await?;
-        let triple = &env.triple;
-        let (publication, stored): (String, Vec<String>) = sqlx::query_as(
-            "SELECT publication, schema FROM registry.event_reader WHERE org = $1 AND project = $2 AND env = $3",
-        )
-        .bind(triple.org.as_str())
-        .bind(triple.project.as_str())
-        .bind(triple.env.as_str())
-        .fetch_one(&mut system.connection)
-        .await?;
+        let instance =
+            wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
+                .await?
+                .context("the project has no active deployment")?;
+        let publication =
+            wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
         let published: Vec<String> = sqlx::query_scalar(
             "SELECT n.nspname::text FROM pg_publication p
              JOIN pg_publication_namespace pn ON pn.pnpubid = p.oid
@@ -148,7 +173,6 @@ common::journey! {
         .fetch_all(&mut project.connection)
         .await?;
         assert_eq!(published.into_iter().collect::<BTreeSet<_>>(), schemas_a);
-        assert_eq!(stored.into_iter().collect::<BTreeSet<_>>(), schemas_a);
         Ok(())
     }
 }

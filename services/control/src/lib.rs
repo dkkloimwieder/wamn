@@ -30,6 +30,7 @@ use serde_json::json;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::env::Platform;
 use wamn_identity_client::users::UserClient;
+use wamn_platform_install::database_files::DatabaseFiles;
 pub use writer::Writer;
 
 const HTTP_PORT: u16 = 8080;
@@ -113,6 +114,7 @@ impl Configuration {
         &self,
         database: &wamn_postgres::database::ConnectionConfig,
         namespace: &str,
+        database_files: DatabaseFiles,
     ) -> anyhow::Result<Platform> {
         let insecure_registry = wamn_registry::registry_is_loopback(&self.registry)
             || self.registry.split('/').next()
@@ -121,7 +123,7 @@ impl Configuration {
         Ok(Platform {
             system_database_url: database.to_json()?,
             system_transaction_url: self.apply_transaction_database(database)?,
-            database_files: None,
+            database_files: Arc::new(database_files),
             cluster: Arc::new(wamn_kubernetes::Target::in_cluster(
                 WORKER_KUBECONFIG.into(),
                 "operation",
@@ -140,11 +142,7 @@ impl Configuration {
                     wamn_platform_install::release_chart::bundle::select(path)?,
                 ))
             },
-            registry_token_metadata: self.registry_token_metadata,
-            oci_ca_paths: self.oci_ca_paths.clone(),
-            insecure_registry,
             package_artifact_base: Some(package_base),
-            host_group: None,
             identity_issuer: self.identity_issuer.clone(),
             nats_url: self.nats_url.clone(),
             oauth_encryption: self.oauth_encryption.clone(),
@@ -230,8 +228,8 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
         .map(|configuration| {
             let envelope = match configuration {
                 wamn_envelope::encryption::Configuration::Local => None,
-                wamn_envelope::encryption::Configuration::Gcp { .. } => {
-                    Some(wamn_key::open(configuration)?)
+                wamn_envelope::encryption::Configuration::Gcp { project, region } => {
+                    Some(wamn_key::from_kms(project, region)?)
                 }
             };
             control_route::oauth_authorization::Authorization::new(&config.public_origin, envelope)

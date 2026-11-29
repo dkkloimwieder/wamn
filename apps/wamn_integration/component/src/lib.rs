@@ -1,4 +1,4 @@
-//! Standard integration settings and retained delivery outcomes.
+//! Integration settings and a log of delivered items.
 #![expect(
     clippy::same_length_and_capacity,
     reason = "wit-bindgen emits equal length and capacity"

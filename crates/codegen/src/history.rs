@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{ModelDeclaration, RecordHistoryColumn};
-use wamn_record_history::{LOG_TRIGGER, STAMP_TRIGGER, history_table_name};
+use wamn_package::record_history::{LOG_TRIGGER, STAMP_TRIGGER, history_table_name};
 
 const NAME_BYTE_LIMIT: usize = 64;
 

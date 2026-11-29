@@ -3,9 +3,8 @@ import { createTable, type TablePaginationProps, type NativeColumnDef } from "@w
 import { ValueDisplay } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { TableView, type ColumnPresentation, type CustomCellProps } from "@wfe/generator";
-import type { JSX } from "@solidjs/web";
 
-export interface ServerPage<Row> {
+interface ServerPage<Row> {
   readonly rows: readonly Row[];
   readonly next_cursor: string | null;
   readonly total: number | null;
@@ -91,7 +90,6 @@ export function Records<Row>(props: {
   cells?: Readonly<Record<string, Component<{ row: Row }>>>;
   details?: Component<{ row: Row }>;
   create?: { label: string; run: () => void };
-  toolbarActions?: JSX.Element;
   refresh: () => unknown | Promise<unknown>;
   paging?: { pagination: () => TablePaginationProps; error: () => string | undefined };
 }) {
@@ -137,10 +135,7 @@ export function Records<Row>(props: {
     props.paging ? props.rows : props.rows.slice(page() * pageSize, (page() + 1) * pageSize),
   );
   const ToolbarActions = () => (
-    <>
-      <Show when={props.create}>{(action) => <Button onClick={() => action().run()}>{action().label}</Button>}</Show>
-      {props.toolbarActions}
-    </>
+    <Show when={props.create}>{(action) => <Button onClick={() => action().run()}>{action().label}</Button>}</Show>
   );
   const columns = untrack(() => props.columns);
   const cells = untrack(() =>

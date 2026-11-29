@@ -9,7 +9,7 @@ use sqlx::postgres::PgRow as Row;
 use sqlx::{
     AssertSqlSafe, Executor as _, PgPool as Client, Row as _, SqlSafeStr as _, Statement as _,
 };
-use wamn_record_history::is_history_table_name;
+use wamn_package::record_history::is_history_table_name;
 use wamn_schema::ir::authored_object_name;
 
 use wamn_package::schema::ForeignKeyColumn;

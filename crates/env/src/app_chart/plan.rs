@@ -411,7 +411,7 @@ pub fn host_interfaces<'a>(
     Ok(interfaces)
 }
 
-/// Iterate the published components in a package closure.
+/// Iterate the published components in the selected packages and their dependencies.
 pub fn published_components(
     packages: &BTreeMap<PackageName, PackageManifest>,
 ) -> impl Iterator<
@@ -608,11 +608,8 @@ mod tests {
             connection_id: connection_id.to_owned(),
             authority: None,
             integration_type: "http".parse().unwrap(),
-            generation: 1,
             mode: wamn_package::manifest::ConnectionMode::Write,
             digest: None,
-            exports: Vec::new(),
-            write_interfaces: Vec::new(),
             resolved: None,
         }
     }
@@ -768,8 +765,6 @@ mod tests {
                 resolved: Some(ResolvedConnection {
                     requirement_type: wamn_connection_type::RequirementType::Http,
                     definition,
-                    credential_handle: None,
-                    org_connection_name: None,
                 }),
                 ..binding(&format!("api{index}"), &format!("c{index}"), &a)
             })

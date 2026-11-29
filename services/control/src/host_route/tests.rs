@@ -370,7 +370,7 @@ async fn activity_test_org(
     postgres: &wamn_test_infrastructure::containers::Postgres,
     org: &wamn_registry::OrgId,
 ) -> anyhow::Result<(url::Url, String, PrincipalId)> {
-    use wamn_identity::identity::{create_user, org::invite_member};
+    use wamn_identity::identity::{create_or_reuse_user, org::invite_member};
     use wamn_identity_protocol::records::MemberGrants;
     use wamn_platform_install::provision_org::create_org_control_login;
     use wamn_platform_install::provision_system::SYSTEM_DATABASE;
@@ -387,8 +387,9 @@ async fn activity_test_org(
     let mut seed =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
     let email = "owner@example.invalid";
-    let owner = create_user(&mut seed, email, email, "Owner").await?;
-    let principal = *owner.id();
+    let principal = create_or_reuse_user(&mut seed, email, "Owner")
+        .await?
+        .principal_id;
     invite_member(
         &mut seed,
         &principal,

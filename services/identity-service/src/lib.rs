@@ -326,10 +326,6 @@ impl IdentityService {
             response(StatusCode::NOT_FOUND, "text/plain", b"not found\n".to_vec())
         } else {
             match request.uri().path() {
-                "/healthz" => match self.inner.database().await {
-                    Ok(_) => response(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
-                    Err(_) => unavailable(),
-                },
                 "/readyz" => match tokio::time::timeout(IO_TIMEOUT, async {
                     let mut database = self.inner.database().await.map_err(|_| ())?;
                     active_session_key_exists(&mut database.client, &self.inner.issuer)

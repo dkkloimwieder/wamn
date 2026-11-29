@@ -5,7 +5,6 @@ use super::plan::pg_lsn;
 use crate::env::database::{MISSING_CAPTURE_REASON, PendingCaptureGap};
 use crate::env_sql_effects::{self, PostgresSession};
 
-use anyhow::ensure;
 use chrono::{DateTime, Utc};
 
 use wamn_platform_install::env::validate_project_env_cdc;
@@ -73,12 +72,8 @@ pub(super) async fn recover_capture_gap(
     let replication_name = cdc_object_name(&args.org, &args.project, &args.env, instance);
     let database = project_env_database_name(&args.org, &args.project, &args.env, instance);
 
-    let registration = system.capture_registration(&triple).await?;
-    ensure!(
-        registration.name == replication_name,
-        "the registration of {triple} names slot {}, not {replication_name}",
-        registration.name
-    );
+    let registered_at = system.capture_registration(&triple).await?;
+    let stream = wamn_event::stream_name(&triple.org, &triple.project, &triple.env);
     let (status, mut admin) =
         env_sql_effects::inspect_capture(admin_database_url, &database, &replication_name, &triple)
             .await?;
@@ -94,19 +89,14 @@ pub(super) async fn recover_capture_gap(
     .await?;
     let last = platform
         .broker
-        .last_capture_event(
-            &platform.nats_url,
-            &credentials,
-            &registration.stream,
-            &triple,
-        )
+        .last_capture_event(&platform.nats_url, &credentials, &stream, &triple)
         .await?;
     let start_lsn = if reason == MISSING_CAPTURE_REASON {
         last.map(|(lsn, _)| pg_lsn(lsn))
     } else {
         status.confirmed
     };
-    let start_at = last.map_or(registration.created_at, |(_, at)| at);
+    let start_at = last.map_or(registered_at, |(_, at)| at);
 
     // Refusals leave a healthy Deployment running. Stop it before the repaired
     // capture position can become visible to a restarting reader.

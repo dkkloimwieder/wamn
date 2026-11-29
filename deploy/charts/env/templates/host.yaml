@@ -52,9 +52,9 @@
 {{- $volumes = append $volumes (dict "name" "nats-ca" "configMap" (dict "name" "nats-ca")) }}
 {{- $mounts = append $mounts (dict "name" "nats-ca" "mountPath" (dir $ca) "readOnly" true) }}
 {{- $brokerNames := dict "data" $broker.data "workflow-native" $broker.native "workflow" $broker.workflow.secret "ingress" $broker.ingress.secret }}
-{{- range $kind, $secret := $brokerNames }}
-{{- $volumes = append $volumes (dict "name" (printf "nats-%s" $kind) "secret" (dict "secretName" $secret "defaultMode" 256 "items" (list (dict "key" "user.creds" "path" "user.creds")))) }}
-{{- $mounts = append $mounts (dict "name" (printf "nats-%s" $kind) "mountPath" (printf "/etc/wamn/nats/%s" $kind) "readOnly" true) }}
+{{- range $name, $secret := $brokerNames }}
+{{- $volumes = append $volumes (dict "name" (printf "nats-%s" $name) "secret" (dict "secretName" $secret "defaultMode" 256 "items" (list (dict "key" "user.creds" "path" "user.creds")))) }}
+{{- $mounts = append $mounts (dict "name" (printf "nats-%s" $name) "mountPath" (printf "/etc/wamn/nats/%s" $name) "readOnly" true) }}
 {{- end }}
 {{- $natsConfig := dict "stream-allow" (join "," $streams) "subject-allow" $broker.subjects }}
 {{- $bindings := dict }}
@@ -67,7 +67,7 @@
     (dict "id" "wasmcloud-nats" "workloadConfig" "deny" "config" $natsConfig "bindings" $bindings)
 }}
 
-{{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "nats_url" $nats "drain_bound_seconds" $drain "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "projects" $projects | toJson }}
+{{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "drain_bound_seconds" $drain "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "projects" $projects | toJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

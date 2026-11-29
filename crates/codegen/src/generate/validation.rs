@@ -17,7 +17,7 @@ use wamn_package::manifest::{
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
-use wamn_record_history::HISTORY_COLUMNS;
+use wamn_package::record_history::HISTORY_COLUMNS;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::ViewColumn;
 

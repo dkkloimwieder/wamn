@@ -1,7 +1,7 @@
 //! Explicit environment provisioning, shared credentials, and CDC resources.
 //! Application activation reads these resources without creating or reconciling them.
 
-use crate::env_sql_effects::PostgresSession;
+use crate::env_sql_effects::{self, PostgresSession};
 use anyhow::Context as _;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -113,12 +113,6 @@ pub(super) async fn read_host_values(
         return Ok(json!({"org":org, "env":env}));
     }
 
-    let group = super::write::host_group(platform.host_group.as_deref())?;
-    let placement: Map<String, Value> = ["replicas", "nodeSelector", "tolerations", "resources"]
-        .into_iter()
-        .filter_map(|key| group.get(key).map(|value| (key, value)))
-        .map(|(key, value)| Ok((key.into(), serde_json::to_value(value)?)))
-        .collect::<serde_json::Result<_>>()?;
     let image = wamn_platform_install::deployment::host_image(&platform.chart).await?;
 
     let mut eligible = Map::new();
@@ -139,14 +133,13 @@ pub(super) async fn read_host_values(
         env,
         &platform.cluster.namespace,
         &image,
-        &placement,
         drain_bound_seconds,
         &eligible,
         &platform.nats_url,
         &platform.identity_issuer,
-        platform.registry_token_metadata,
-        platform.insecure_registry,
-        &platform.oci_ca_paths,
+        platform.packages.registry_token_metadata,
+        platform.packages.insecure_registry,
+        &platform.packages.oci_ca_paths,
         &serde_json::to_value(&platform.oauth_encryption)?,
         &workflow,
         &ingress,
@@ -192,7 +185,6 @@ pub fn host_values(
     env: &EnvName,
     namespace: &str,
     image: &str,
-    placement: &Map<String, Value>,
     drain_bound_seconds: i32,
     projects: &Map<String, Value>,
     nats_url: &str,
@@ -211,7 +203,6 @@ pub fn host_values(
         "hostName":name::env_host_name(org, env),
         "serviceAccount":name::env_service_account(org, env),
         "image":image,
-        "placement":placement,
         "drainBoundSeconds":drain_bound_seconds,
         "projects":projects,
         "natsUrl":nats_url,
@@ -236,10 +227,10 @@ async fn installed_manifests(
     system: &PostgresSession,
     document: &EnvDocument,
 ) -> anyhow::Result<Vec<wamn_component_policy::PackageManifest>> {
-    let installed = super::stage::installed(system, document)
-        .await?
-        .into_iter()
-        .map(|(id, baseline)| (id, baseline.artifact_digest));
+    let owner = system.connection(&document.triple()).await?.to_json()?;
+    let installed = env_sql_effects::installed_packages(&owner)
+        .await
+        .context("read the installed packages")?;
     Ok(super::stage::open(platform, installed)
         .await?
         .into_iter()

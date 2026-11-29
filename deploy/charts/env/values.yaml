@@ -34,7 +34,8 @@ runtime-operator:
     hostGroups: []
     automountServiceAccountToken: false
     drainDelaySeconds: 5
-    natsIgnoreDiscoveredServers: true
+    natsConnectTimeoutSeconds: 0
+    natsIgnoreDiscoveredServers: false
     probes:
       endpoint:
         enabled: true
