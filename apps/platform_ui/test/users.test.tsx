@@ -123,7 +123,7 @@ describe("Users decisions", () => {
     expect(window.location.pathname).toBe(`/${CONTROL}/invite-user`);
   });
 
-  it.each(["Inactivate user", "Activate user", "Grant org admin", "Revoke org admin"])(
+  it.each(["Deactivate user", "Activate user", "Grant org admin", "Revoke org admin"])(
     "refreshes after %s",
     async (action) => {
       let current = {
@@ -133,8 +133,8 @@ describe("Users decisions", () => {
       };
       const writes: string[] = [];
       const next: Record<string, string> = {
-        "Inactivate user": "Activate user",
-        "Activate user": "Inactivate user",
+        "Deactivate user": "Activate user",
+        "Activate user": "Deactivate user",
         "Grant org admin": "Revoke org admin",
         "Revoke org admin": "Grant org admin",
       };
@@ -149,7 +149,7 @@ describe("Users decisions", () => {
         writes.push(path);
         current = {
           ...current,
-          status: action === "Inactivate user" ? "inactive" : "active",
+          status: action === "Deactivate user" ? "inactive" : "active",
           org_admin: action === "Grant org admin",
         };
         return completed(
@@ -166,7 +166,7 @@ describe("Users decisions", () => {
         expect(observed).toHaveProperty(["length"], 1);
         expect(observed).toHaveProperty(
           ["0"],
-          `/api/wamn_control/${action.includes("org admin") ? "org_admin" : "user"}/${action === "Inactivate user" ? "deactivate" : action.split(" ")[0]!.toLowerCase()}`,
+          `/api/wamn_control/${action.includes("org admin") ? "org_admin" : "user"}/${action.split(" ")[0]!.toLowerCase()}`,
         );
       }
     },
@@ -185,7 +185,7 @@ describe("Users decisions", () => {
       );
     };
     renderControl(`users/${principalId}`, userSections, fetch);
-    fireEvent.click(await screen.findByRole("button", { name: "Inactivate user" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Deactivate user" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(
       screen

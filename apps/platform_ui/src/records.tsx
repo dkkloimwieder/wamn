@@ -3,6 +3,9 @@ import { createTable, type TablePaginationProps, type NativeColumnDef } from "@w
 import { ValueDisplay } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { TableView, type ColumnPresentation, type CustomCellProps } from "@wfe/generator";
+import type { Outcome } from "@wamn/web-runtime";
+import type { UserListResult } from "./control-client";
+import { value } from "./outcome";
 
 export function createLoad() {
   const [trouble, setTrouble] = createSignal<string>();
@@ -11,7 +14,7 @@ export function createLoad() {
     mounted = false;
   });
   const active = () => mounted;
-  const run = (load: (current: () => boolean) => Promise<void>) => {
+  const run = (load: (current: () => boolean) => Promise<unknown>) => {
     let cancelled = false;
     const current = () => active() && !cancelled;
     void untrack(() => load(current)).catch((error: unknown) => {
@@ -24,21 +27,40 @@ export function createLoad() {
   return { active, trouble, setTrouble, run };
 }
 
-interface ServerPage<Row, Cursor> {
+export function createWrite({ active, setTrouble }: ReturnType<typeof createLoad>, refresh: () => Promise<unknown>) {
+  const [pending, setPending] = createSignal(false);
+  const write = async (invoke: () => Promise<Outcome<unknown>>) => {
+    if (pending()) return;
+    setPending(true);
+    setTrouble(undefined);
+    try {
+      value(await invoke());
+      await refresh();
+    } catch (error) {
+      if (active()) setTrouble(String(error));
+    } finally {
+      if (active()) setPending(false);
+    }
+  };
+  return { pending, write };
+}
+
+type ListPage = Pick<UserListResult, "next_cursor" | "total">;
+
+interface ServerPage<Row, Cursor> extends Omit<ListPage, "next_cursor"> {
   readonly rows: readonly Row[];
-  readonly next_cursor: Cursor | null;
-  readonly total: number | null;
+  readonly next_cursor: Cursor | Extract<ListPage["next_cursor"], null>;
   readonly restarted?: boolean;
 }
 
 /** Keep accepted pages and cursor history in the application. */
-export function createServerPage<Row, Cursor = string>(
+export function createServerPage<Row, Cursor = NonNullable<ListPage["next_cursor"]>>(
   load: (input: { limit: number; cursor?: Cursor }) => Promise<ServerPage<Row, Cursor>>,
 ) {
   const [rows, setRows] = createSignal<readonly Row[]>([]);
   const [cursors, setCursors] = createSignal<readonly (Cursor | undefined)[]>([undefined]);
-  const [next, setNext] = createSignal<Cursor | null>(null);
-  const [total, setTotal] = createSignal<number | null>(null);
+  const [next, setNext] = createSignal<ServerPage<Row, Cursor>["next_cursor"]>(null);
+  const [total, setTotal] = createSignal<ListPage["total"]>(null);
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal<string>();
   let generation = 0;

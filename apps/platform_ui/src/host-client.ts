@@ -93,11 +93,12 @@ export function hostOperations(document: unknown) {
       transport: Transport,
       items: readonly [RequestItem<Data>],
       options?: InvokeOptions,
+      requestId?: string,
     ): Promise<Outcome<Members<ValueIn<Response[number]>>>> =>
       callOperation(
         transport,
         operationBinding,
-        route.method === "GET" ? items : [{ request_id: crypto.randomUUID(), value: items[0] }],
+        route.method === "GET" ? items : [{ request_id: requestId ?? crypto.randomUUID(), value: items[0] }],
         options,
       );
 
