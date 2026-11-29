@@ -8,7 +8,6 @@ use super::{
     RouteContracts, ServingAttachment, canonical_http_route_template, normalize_http_route,
 };
 
-use wamn_package::AttachmentTarget;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthoredRoute {

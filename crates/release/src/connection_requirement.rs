@@ -43,7 +43,6 @@ mod palette_tests {
             .map(|id| {
                 serde_json::from_value(serde_json::json!({
                     "package": {"id": id, "version": "1.0.0"},
-                    "required_platform_policy_contract": {"id": "fixture_data_access", "state": "satisfied"},
                     "connections": {"labels": {"interface": "wasmcloud:blobstore/blobstore@0.1.0", "mode": "write"}},
                     "models": {}, "components": {}
                 }))

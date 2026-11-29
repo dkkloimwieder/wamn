@@ -189,7 +189,6 @@ mod tests {
         fs::create_dir_all(output.join("component")).unwrap();
         fs::write(output.join("wamn.json"), serde_json::to_vec(&serde_json::json!({
             "package": {"id": "package", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "access", "state": "satisfied"},
             "models": {"thing": {"schema": "data", "table": "thing", "owner": "package", "audit_log": {"columns": [], "retention": "none"}, "operations": {"get": {"permission": "thing.get", "result": "one"}}}},
             "connections": {}, "components": {"component": {}}
         })).unwrap()).unwrap();

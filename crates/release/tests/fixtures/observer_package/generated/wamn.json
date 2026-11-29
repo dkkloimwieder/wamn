@@ -3,10 +3,6 @@
     "id": "observer_fixture",
     "version": "3.0.0"
   },
-  "required_platform_policy_contract": {
-    "id": "fixture_data_access",
-    "state": "satisfied"
-  },
   "models": {
     "item": {
       "schema": "inventory",

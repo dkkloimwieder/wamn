@@ -48,7 +48,6 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let app = document.apps.first_key_value().unwrap().0;
     let manifest: PackageManifest = serde_json::from_value(json!({
         "package": {"id": "inventory", "version": "1.0.0"},
-        "required_platform_policy_contract": {"id": "inventory", "state": "satisfied"},
         "models": {"item": {
             "schema": "inventory", "table": "item", "owner": "inventory", "operations": {}
         }},

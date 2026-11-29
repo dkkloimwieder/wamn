@@ -80,7 +80,6 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
     )]);
     let manifest = serde_json::to_vec(&serde_json::json!({
         "package": {"id": "sql_layout", "version": "1.0.0"},
-        "required_platform_policy_contract": {"id": "sql_access", "state": "satisfied"},
         "custom_operations": {"location.lookup": {
             "type": "projection", "visibility": "public", "permission": "location.lookup",
             "connection": "postgres", "input": {"fields": []},

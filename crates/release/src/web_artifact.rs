@@ -536,7 +536,6 @@ mod tests {
     fn build_fixture(client: Option<&str>) -> (Fingerprint, Vec<u8>) {
         let mut manifest = serde_json::json!({
             "package": {"id": "web_fixture", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "web_fixture_data_access", "state": "satisfied"},
             "models": {}, "components": {}, "connections": {},
         });
         if let Some(client) = client {
