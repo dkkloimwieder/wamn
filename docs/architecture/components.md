@@ -2,7 +2,7 @@
 
 A component is compiled behavior with one digest, import set, and export set.
 A package owns schema contributions, operations, SQL, and contracts.
-A palette component supplies behavior for workflow graphs. The platform seals its ports, parameters, connections and digest in `palette.json`. Release and dev resolution share that reader. Palette calls use the host invocation entry and receive no public HTTP routes.
+A palette component supplies behavior for workflow graphs. The platform publishes its descriptor in the OCI manifest annotation `wamn.palette.descriptor`. The descriptor records the component's ports, parameters, connections, and byte digest. Palette calls use the host invocation entry and receive no public HTTP routes.
 The sealed connection declaration names the node parameter that selects an application binding.
 Blob nodes use `store_alias`. HTTP nodes use `requirement`.
 The host reads that parameter from the pinned node configuration and checks the application's declaration and binding.

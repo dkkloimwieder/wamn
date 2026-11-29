@@ -33,8 +33,7 @@ pub use package::{
     PackageCoordinate, PackageName, ParsePackageNameError, validate_canonical_operation_for_package,
 };
 pub use palette::{
-    PALETTE_DESCRIPTOR_ANNOTATION, PALETTE_FILE, PALETTE_PACKAGE_ID, PALETTE_PACKAGE_VERSION,
-    palette_package,
+    PALETTE_DESCRIPTOR_ANNOTATION, PALETTE_PACKAGE_ID, PALETTE_PACKAGE_VERSION, palette_package,
 };
 pub use route_identity::{
     OperationContract, OperationDescription, StatementDescription, StatementValue, operation_token,

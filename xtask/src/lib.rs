@@ -10,7 +10,6 @@ mod platform;
 mod preflight;
 mod prepare_tests;
 mod process;
-mod submodule_pins;
 mod tasks;
 mod test_changes;
 
@@ -33,32 +32,10 @@ enum Task {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// Refuse undeclared or backward submodule pins.
-    SubmodulePins {
-        #[arg(default_value = "main")]
-        main_ref: String,
-    },
     /// Run the two NetSuite operator workflows with private credentials.
     NetsuiteLive(netsuite::Args),
-    /// Build complete package artifacts.
-    BuildPackage {
-        #[arg(required = true)]
-        packages: Vec<PathBuf>,
-        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-        database_url: Option<String>,
-        /// Recreate the committed SQL describe evidence from PostgreSQL.
-        #[arg(long, requires = "database_url", conflicts_with = "check_describe")]
-        refresh_describe: bool,
-        /// Compare committed SQL describe evidence with PostgreSQL.
-        #[arg(long, requires = "database_url")]
-        check_describe: bool,
-    },
-    /// Build one component through the shared guest compiler.
-    BuildComponent { manifest: PathBuf },
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,
-    /// Print guest compiler flags.
-    GuestRustflags,
     /// Build, push, and stamp one platform chart.
     BuildPlatform(platform::Args),
     /// Write the two platform UI OpenAPI documents.
@@ -79,30 +56,17 @@ enum Task {
     },
     /// Check both workspaces for unused dependencies.
     Machete,
-    /// Compile each package without other members' features.
-    CompilePackagesAlone { manifest: Option<PathBuf> },
-    /// Run the HTTP component contract tests.
-    ContractDiff(tasks::RunArgs),
-    /// Run the upstream release acceptance tests.
-    WasmcloudReleaseTests(tasks::UpstreamArgs),
     /// Create or reuse the local kind cluster and its OCI registry.
     KindClusterCreate,
     /// Render the charts, then check their images, arguments, and a server dry run on kind.
     Preflight(preflight::Args),
     /// Install the local kind platform for journey tests and write their outputs file.
     JourneyCluster(journey_cluster::Args),
-    /// Delete a disposable kind cluster and inspect its resources.
-    KindClusterDelete { cluster: String },
     /// Print the environment for an isolated checkout.
     LaneStart {
         #[arg(long)]
         print_env: bool,
         worktree: PathBuf,
-    },
-    /// Build native debug programs with Cranelift.
-    Cranelift {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        arguments: Vec<String>,
     },
 }
 
@@ -111,46 +75,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let root = root();
     match args.command {
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
-        Task::SubmodulePins { main_ref } => submodule_pins::run(&root, &main_ref),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
-        Task::BuildPackage {
-            packages,
-            database_url,
-            refresh_describe,
-            check_describe,
-        } => {
-            let describe = wamn_build::DescribeMode::from_options(
-                database_url.as_deref(),
-                refresh_describe,
-                check_describe,
-            )?;
-            for package in packages {
-                let output = wamn_build::default_output_root(&package);
-                let built = wamn_build::build_package(&wamn_build::BuildRequest::new(
-                    &package, &output, describe,
-                ))
-                .await?;
-                println!(
-                    "{} {} {}",
-                    built.package.id, built.package.version, built.manifest_digest
-                );
-            }
-            Ok(())
-        }
-        Task::BuildComponent { manifest } => {
-            println!(
-                "{}",
-                wamn_build::build_component(&root, &manifest)
-                    .await?
-                    .display()
-            );
-            Ok(())
-        }
         Task::PrepareTests => prepare_tests::run(&root).await,
-        Task::GuestRustflags => {
-            println!("{}", guest_rustflags(&root).await?);
-            Ok(())
-        }
         Task::BuildPlatform(args) => platform::run(args).await,
         Task::PlatformUiOpenapi => platform::write_ui_openapi(&root),
         Task::RequireTestResult(args) => process::require(&std::env::current_dir()?, &args).await,
@@ -158,20 +84,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Task::RepoLint(args) => tasks::lint(&root, args.mode).await,
         Task::EnvSchema { check } => env_schema(&root, check),
         Task::Machete => machete::run(&root).await,
-        Task::CompilePackagesAlone { manifest } => {
-            tasks::packages(&root, manifest.as_deref()).await
-        }
-        Task::ContractDiff(args) => tasks::contract(&root, args.mode).await,
-        Task::WasmcloudReleaseTests(args) => tasks::upstream(&root, &args).await,
         Task::KindClusterCreate => kind::create_cluster(&root).await.map(drop),
         Task::Preflight(args) => preflight::run(&root, args).await,
         Task::JourneyCluster(args) => journey_cluster::run(&root, args).await,
-        Task::KindClusterDelete { cluster } => tasks::delete_cluster(&root, &cluster).await,
         Task::LaneStart {
             print_env,
             worktree,
         } => tasks::lane(&worktree, print_env).await,
-        Task::Cranelift { arguments } => tasks::cranelift(&root, &arguments).await,
     }
 }
 
@@ -199,8 +118,4 @@ fn root() -> PathBuf {
         .parent()
         .expect("xtask lives in the repository")
         .to_owned()
-}
-
-async fn guest_rustflags(root: &Path) -> anyhow::Result<String> {
-    wamn_build::guest_rustflags(root).await
 }

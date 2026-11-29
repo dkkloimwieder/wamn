@@ -33,7 +33,7 @@ wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 cargo_metadata = "0.23"
 base64.workspace = true
-clap = { workspace = true, features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true

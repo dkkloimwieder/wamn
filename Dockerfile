@@ -98,19 +98,12 @@ FROM root-source AS control-deploy
 # ---- Base image for the control service -------------------------------------
 FROM debian:trixie-slim AS control-base
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=components /ingress.wasm /usr/local/share/wamn/ingress.wasm
-COPY --from=components /palette/ /usr/local/share/wamn/
 ARG HELM_URL
 ARG HELM_CHECKSUM
 ADD --checksum=${HELM_CHECKSUM} ${HELM_URL} /tmp/helm.tgz
-ARG KCL_URL
-ARG KCL_CHECKSUM
-ADD --checksum=${KCL_CHECKSUM} ${KCL_URL} /tmp/kcl.tgz
 RUN tar -xzf /tmp/helm.tgz -C /usr/local/bin --strip-components=1 linux-amd64/helm \
- && tar -xzf /tmp/kcl.tgz -C /usr/local/bin kcl \
- && rm /tmp/helm.tgz /tmp/kcl.tgz
+ && rm /tmp/helm.tgz
 COPY --from=build-native /native-output/docker-credential-wamn /usr/local/bin/docker-credential-wamn
-ENV WAMN_KCL=/usr/local/bin/kcl
 COPY --from=control-deploy /build/deploy /usr/local/share/wamn/deploy
 ENV HOME=/tmp
 

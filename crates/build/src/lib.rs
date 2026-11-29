@@ -13,7 +13,7 @@ pub mod source_deploy;
 #[cfg(target_os = "linux")]
 pub mod watch;
 use anyhow::{Context as _, Result};
-pub use components::{GuestTarget, build_guest, guest_rustflags};
+pub use components::{GuestTarget, build_guest};
 pub use inputs::paths as build_inputs;
 use std::path::Path;
 pub use wamn_codegen::build::{

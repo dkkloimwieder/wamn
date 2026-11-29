@@ -1,10 +1,9 @@
-//! Platform palette descriptors shared by publication and development.
+//! Package identity and OCI annotation for platform palette components.
 use crate::PackageCoordinate;
 
 /// The platform owns these components independently of application packages.
 pub const PALETTE_PACKAGE_ID: &str = "wamn_palette";
 pub const PALETTE_PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PALETTE_FILE: &str = "palette.json";
 pub const PALETTE_DESCRIPTOR_ANNOTATION: &str = "wamn.palette.descriptor";
 
 /// The package identity used to admit platform palette components.

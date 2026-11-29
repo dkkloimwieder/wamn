@@ -108,7 +108,7 @@ pub(crate) async fn compile_components(
 }
 
 /// Derive guest path remapping from rustc and the current checkout.
-pub async fn guest_rustflags(repository: &Path) -> Result<String> {
+async fn guest_rustflags(repository: &Path) -> Result<String> {
     Ok(guest_compiler(repository).await?.0)
 }
 
@@ -259,7 +259,7 @@ fn require_guest(repository: &Path, name: &str, file: &Path, crate_manifest: &Pa
         let local = local.as_os_str().as_encoded_bytes();
         ensure!(
             local.is_empty() || !bytes.windows(local.len()).any(|window| window == local),
-            "built guest {name} embeds a local path: {} (see xtask guest-rustflags)",
+            "built guest {name} embeds a local path: {}",
             file.display()
         );
     }
