@@ -1,7 +1,11 @@
 //! Projects declared field presence, null values and nested shapes.
 
+use crate::manifest::{
+    ContractFieldDeclaration, CountLimitDeclaration, CustomOperationInputDeclaration,
+    FieldReference,
+};
+use crate::operation_contract::{ExplicitNull, FilterBinding, InputDeclaration, Omitted};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 fn field(path: String, type_name: String, required: bool, nullable: bool) -> FieldIr {
     FieldIr {
@@ -21,37 +25,15 @@ fn field(path: String, type_name: String, required: bool, nullable: bool) -> Fie
     }
 }
 
-/// Read the record one declared field names, when it names one.
-fn reference(declared: &Value) -> Option<ReferenceIr> {
-    let model = declared
-        .get("references")?
-        .get("model")?
-        .as_str()?
-        .to_owned();
-    Some(ReferenceIr {
-        model,
-        narrowed_by: declared
-            .get("references")
-            .and_then(|reference| reference.get("narrowed_by"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    })
+fn reference(reference: &FieldReference) -> ReferenceIr {
+    ReferenceIr {
+        model: reference.model.to_string(),
+        narrowed_by: reference.narrowed_by.clone(),
+    }
 }
 
-/// Read the two authored text members of one declared field.
-fn text(declared: &Value) -> (Option<String>, Option<String>) {
-    let member = |key: &str| declared.get(key).and_then(Value::as_str).map(str::to_owned);
-    (member("label"), member("description"))
-}
-
-fn values(value: Option<&Value>) -> Vec<String> {
-    let mut values: Vec<_> = value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+fn values(values: &[String]) -> Vec<String> {
+    let mut values = values.to_vec();
     values.sort();
     values.dedup();
     values
@@ -102,165 +84,103 @@ fn insert(tree: &mut Vec<FieldIr>, leaf: FieldIr, segments: &[&str], prefix: &st
     tree.sort_by(|a, b| a.path.cmp(&b.path));
 }
 
-pub fn fields_of(contract: &Value) -> Vec<FieldIr> {
+pub fn fields_of(fields: &[ContractFieldDeclaration]) -> Vec<FieldIr> {
     let mut tree = Vec::new();
-    for declared in contract
-        .get("fields")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(path) = declared.get("path").and_then(Value::as_str) else {
-            continue;
-        };
+    for declared in fields {
+        let path = &declared.path;
         let mut leaf = field(
-            path.to_owned(),
-            declared
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("opaque")
-                .to_owned(),
-            declared
-                .get("required")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            declared
-                .get("nullable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            path.clone(),
+            declared.ty.as_str().to_owned(),
+            true,
+            declared.nullable,
         );
-        leaf.values = values(declared.get("values"));
-        leaf.revision = declared
-            .get("revision")
-            .and_then(|revision| serde_json::from_value(revision.clone()).ok())
-            .unwrap_or_default();
-        (leaf.label, leaf.description) = text(declared);
-        leaf.references = reference(declared);
+        leaf.values = values(&declared.values);
+        leaf.revision.clone_from(&declared.revision);
+        leaf.label.clone_from(&declared.label);
+        leaf.description.clone_from(&declared.description);
+        leaf.references = declared.references.as_ref().map(reference);
         insert(&mut tree, leaf, &path.split('.').collect::<Vec<_>>(), "");
     }
     tree
 }
 
-pub fn input_fields_of(contract: &Value) -> Vec<FieldIr> {
-    let mut tree = fields_of(contract);
-    if !tree.is_empty() {
-        // The custom input contract's line bound owns value.line[].
-        if let Some(value) = tree.iter_mut().find(|field| field.path == "value")
-            && let Some(line) = value
-                .children
-                .iter_mut()
-                .find(|field| field.path == "value.line[]")
-            && let Some(bounds) = contract.get("line")
-        {
-            line.minimum = bounds.get("minimum").and_then(Value::as_u64);
-            line.maximum = bounds.get("maximum").and_then(Value::as_u64);
-            // The line bound is the only declaration of the repeated group,
-            // so it carries that group's text as well as its bounds.
-            (line.label, line.description) = text(bounds);
-        }
-        return tree;
-    }
-    if let Some(members) = contract.as_object() {
-        for (name, member) in members {
-            // `pagination` states the cursor protocol, and its `type` names
-            // that protocol (`keyset`), not an input.
-            if name == "pagination" {
-                continue;
-            }
-            let Some(type_name) = member.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            let mut declared = field(
-                name.clone(),
-                type_name.to_owned(),
-                member
-                    .get("required")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                member
-                    .get("nullable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            );
-            declared.values = values(member.get("values"));
-            declared.revision = member
-                .get("revision")
-                .and_then(|revision| serde_json::from_value(revision.clone()).ok())
-                .unwrap_or_default();
-            (declared.label, declared.description) = text(member);
-            declared.references = reference(member);
-            tree.push(declared);
-        }
-    }
-    for writable in contract
-        .get("writable_fields")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+pub fn authored_input_fields(declaration: &CustomOperationInputDeclaration) -> Vec<FieldIr> {
+    custom_fields(&declaration.fields, declaration.line.as_ref())
+}
+
+fn custom_fields(
+    fields: &[ContractFieldDeclaration],
+    bounds: Option<&CountLimitDeclaration>,
+) -> Vec<FieldIr> {
+    let mut tree = fields_of(fields);
+    // The line bound owns the repeated group and its text.
+    if let Some(bounds) = bounds
+        && let Some(value) = tree.iter_mut().find(|field| field.path == "value")
+        && let Some(line) = value
+            .children
+            .iter_mut()
+            .find(|field| field.path == "value.line[]")
     {
-        let Some(name) = writable
-            .get("path")
-            .or_else(|| writable.get("field"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
+        line.minimum = Some(u64::from(bounds.minimum));
+        line.maximum = Some(u64::from(bounds.maximum));
+        line.label.clone_from(&bounds.label);
+        line.description.clone_from(&bounds.description);
+    }
+    tree
+}
+
+pub fn input_fields_of(contract: &InputDeclaration) -> Vec<FieldIr> {
+    if let Some(fields) = &contract.fields {
+        return custom_fields(fields, contract.line.as_ref().map(|line| &line.limit));
+    }
+    let mut tree = Vec::new();
+    for (name, member) in &contract.scalar_inputs {
+        let mut declared = field(name.clone(), member.ty.clone(), member.required, false);
+        declared.revision.clone_from(&member.revision);
+        declared.label.clone_from(&member.text.label);
+        declared.description.clone_from(&member.text.description);
+        tree.push(declared);
+    }
+    for writable in contract.writable_fields.iter().flatten() {
         let mut declared = field(
-            name.to_owned(),
-            writable
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("opaque")
-                .to_owned(),
-            // An input that the operation refuses when omitted is required.
-            writable.get("omitted").and_then(Value::as_str) == Some("invalid_input"),
-            writable.get("explicit_null").and_then(Value::as_str) == Some("accepted"),
+            writable.path.clone(),
+            writable.ty.as_str().to_owned(),
+            writable.omitted == Omitted::InvalidInput,
+            writable.explicit_null == ExplicitNull::Accepted,
         );
-        declared.values = values(writable.get("values"));
-        (declared.label, declared.description) = text(writable);
-        declared.references = reference(writable);
-        declared.column = writable
-            .get("field")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        declared.values = values(writable.values.as_deref().unwrap_or_default());
+        declared.label.clone_from(&writable.text.label);
+        declared.description.clone_from(&writable.text.description);
+        declared.references = writable.references.as_ref().map(reference);
+        declared.column = Some(writable.field.clone());
         insert(
             &mut tree,
             declared,
-            &name.split('.').collect::<Vec<_>>(),
+            &writable.path.split('.').collect::<Vec<_>>(),
             "",
         );
     }
     let mut sent_any = false;
-    for filter in contract
-        .get("filters")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let (Some(name), Some(type_name)) = (
-            filter.get("field").and_then(Value::as_str),
-            filter.get("type").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        // A list is a repeated value, a range an object of two optional
-        // bounds, and an is-null filter one boolean. A band that has no
-        // default is always sent, with its minimum.
-        let required = filter.get("required").and_then(Value::as_bool) == Some(true);
-        let sent = required && filter.get("default").is_none();
-        let (path, declared) = match filter.get("binding").and_then(Value::as_str) {
-            Some("json_array") => {
+    for filter in contract.filters.iter().flatten() {
+        let name = &filter.field;
+        let type_name = filter.ty.as_str();
+        let required = filter.required;
+        let sent = required && filter.default.is_none();
+        let (path, declared) = match filter.binding {
+            FilterBinding::List => {
                 let path = format!("filter.{name}[]");
                 let mut repeated = field(path.clone(), "array".into(), false, false);
                 let mut item = field(path.clone(), type_name.into(), true, false);
-                (item.label, item.description) = text(filter);
+                item.label.clone_from(&filter.text.label);
+                item.description.clone_from(&filter.text.description);
                 repeated.children.push(item);
                 (path, repeated)
             }
-            Some("json_range") => {
+            FilterBinding::Range => {
                 let path = format!("filter.{name}");
                 let mut range = field(path.clone(), "object".into(), sent, false);
-                (range.label, range.description) = text(filter);
+                range.label.clone_from(&filter.text.label);
+                range.description.clone_from(&filter.text.description);
                 for bound in ["max", "min"] {
                     range.children.push(field(
                         format!("{path}.{bound}"),
@@ -271,13 +191,13 @@ pub fn input_fields_of(contract: &Value) -> Vec<FieldIr> {
                 }
                 (path, range)
             }
-            Some("json_boolean") => {
+            FilterBinding::Boolean => {
                 let path = format!("filter.{name}");
                 let mut empty = field(path.clone(), "boolean".into(), false, false);
-                (empty.label, empty.description) = text(filter);
+                empty.label.clone_from(&filter.text.label);
+                empty.description.clone_from(&filter.text.description);
                 (path, empty)
             }
-            _ => continue,
         };
         insert(
             &mut tree,
@@ -286,13 +206,11 @@ pub fn input_fields_of(contract: &Value) -> Vec<FieldIr> {
             "",
         );
         if let Some(group) = tree.iter_mut().find(|item| item.path == "filter") {
-            // The filter group is sent when one of its filters is.
             sent_any |= sent;
             group.required = sent_any;
         }
     }
-    // A server search is one optional string.
-    if contract.get("search").is_some_and(Value::is_object) {
+    if contract.search.is_some() {
         tree.push(field("search".into(), "string".into(), false, false));
     }
     tree.sort();
@@ -378,9 +296,13 @@ mod tests {
 
     #[test]
     fn omission_does_not_permit_a_null_writable_value() {
-        let fields = input_fields_of(&json!({"writable_fields":[{
-            "field":"maker_id","type":"uuid","omitted":"unchanged","explicit_null":"invalid_input"
-        }]}));
+        let input = serde_json::from_value(json!({"writable_fields":[{
+            "field":"maker_id","path":"change.maker_id","type":"uuid",
+            "omitted":"unchanged","explicit_null":"invalid_input"
+        }]}))
+        .unwrap();
+        let fields = input_fields_of(&input);
+        let fields = &fields[0].children;
         assert!(!fields[0].required);
         assert!(!fields[0].nullable);
     }

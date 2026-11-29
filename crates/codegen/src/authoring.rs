@@ -16,7 +16,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
+use wamn_package::manifest::AuthoredManifest;
+use wamn_package::manifest::{
+    CommandIdempotence, CrudAction, ENVELOPE, PAGE_LIMIT, RAW_BODY_MAXIMUM,
+};
 
 use crate::output_root;
 
@@ -50,14 +54,13 @@ pub fn package_manifest_path(package_root: &Path) -> PathBuf {
 /// (docs/architecture/data-access.md#application-declarations).
 ///
 /// The authored form may leave out the type of a statement parameter or row
-/// value, which `wamn build` derives from the statement. It therefore is not
-/// yet a [`wamn_component_policy::PackageManifest`], and this function does not parse it as one.
+/// value. The build derives those types from PostgreSQL.
 ///
 /// # Errors
 ///
 /// When the package also holds a hand-written `wamn.json`, when no `kcl` runs,
 /// when KCL refuses the file, or when the file states a derived member.
-pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<Vec<u8>> {
+pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<AuthoredManifest> {
     ensure!(
         !package_root.join(HAND_WRITTEN_MANIFEST).exists(),
         "{}: the manifest is authored in wamn.k; wamn.json is generated",
@@ -65,7 +68,23 @@ pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<Vec<u8>> 
     );
     let bytes =
         crate::kcl::compile_package(package_root, SCHEMA_MODULE_DECLARATION, SCHEMA_MODULE)?;
-    Ok(bytes)
+    let mut manifest: AuthoredManifest =
+        serde_json::from_slice(&bytes).context("parse the authored manifest")?;
+    for model in manifest.models.values_mut() {
+        if let Some(query) = model.operations.get_mut(&CrudAction::Query) {
+            query.limit.get_or_insert(PAGE_LIMIT);
+        }
+    }
+    for operation in manifest.custom_operations.values_mut() {
+        if operation.idempotent_by == Some(CommandIdempotence::Claim) {
+            operation
+                .input
+                .raw_body_maximum
+                .get_or_insert(RAW_BODY_MAXIMUM);
+            operation.input.envelope.get_or_insert(ENVELOPE);
+        }
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -76,7 +95,6 @@ mod tests {
         GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
     };
     use wamn_component_policy::PackageManifest;
-    use wamn_package::manifest::CustomOperationResultDeclaration;
     use wamn_schema::ir::CatalogIr;
 
     #[test]
@@ -123,23 +141,26 @@ interface read {
         let source = prepare_source(&root);
         fs::remove_dir_all(&root).unwrap();
         let source = source.unwrap();
-        let document = source.document();
-        let bytes = serde_json::to_vec(document).unwrap();
+        let mut manifest = source
+            .describe_manifest(&std::collections::BTreeMap::new())
+            .unwrap();
+        let mut document = serde_json::to_value(&manifest).unwrap();
+        document["custom_operations"]["file.read"]
+            .as_object_mut()
+            .unwrap()
+            .remove("relations");
         let catalog = CatalogIr::new(Vec::new());
-        let mut manifest = PackageManifest::parse_authored(&bytes).unwrap();
         derive_model(&catalog, &mut manifest, &[], &[]).unwrap();
         let transactions = StatementTransactionality::default();
         let input = GenerationInput::new(&catalog, &[], &transactions);
         let corpus = sql_corpus(&input, &manifest).unwrap();
         let mut package = generate_described(&input, &manifest, &corpus).unwrap();
-        let result: CustomOperationResultDeclaration = serde_json::from_value(
-            package
-                .take_operations()
-                .remove("file.read")
-                .unwrap()
-                .result,
-        )
-        .unwrap();
+        let result = package
+            .take_operations()
+            .remove("file.read")
+            .unwrap()
+            .result
+            .unwrap();
         assert_eq!(
             result.signed_reads["document"].lifetime_seconds().unwrap(),
             300

@@ -65,3 +65,4 @@ impl std::error::Error for PackageIdentityError {}
 pub mod client_fields;
 
 pub mod client_plan;
+pub mod operation_contract;

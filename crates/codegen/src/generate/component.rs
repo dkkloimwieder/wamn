@@ -26,9 +26,7 @@ use super::rust_source::{insert_rust, rust_ident};
 use super::wit::wit_ident;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestError as GenerateError;
-use wamn_package::manifest::{
-    CrudAction, ModelDeclaration, OperationDeclaration, rust_type_identifier,
-};
+use wamn_package::manifest::{CrudAction, ModelDeclaration, rust_type_identifier};
 use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from the package manifest; do not edit.\n\n";
@@ -61,10 +59,10 @@ pub(super) fn emit_model_component(
         let body = handler(
             *action,
             &stem,
-            facts.request,
+            facts.validated,
             compiled.feed,
             &compiled.shape,
-        );
+        )?;
         let (state_argument, state_type, export_state) = if action.changes_records() {
             (quote!(transaction), quote!(Transaction), None)
         } else {
@@ -116,10 +114,11 @@ pub(super) fn emit_model_component(
 fn handler(
     action: CrudAction,
     contract: &str,
-    operation: &OperationDeclaration,
+    facts: &super::validation::ValidatedAction<'_>,
     feed: bool,
     shape: &super::operations::ModelShape<'_>,
-) -> TokenStream {
+) -> Result<TokenStream, GenerateError> {
+    let operation = facts.declaration;
     let row = rust_ident(&[contract, "Row"].concat());
     let result = rust_ident(&[contract, "Result"].concat());
     let wrap = quote!(|row| contract::#result { value: operation::row!(row, contract::#row) });
@@ -131,58 +130,61 @@ fn handler(
         quote!(request.id)
     };
     let revision = || {
-        let revision = operation
-            .revision_field
-            .as_deref()
-            .expect("update and delete validation require a revision field");
+        let revision = facts.revision()?.name();
         let field = rust_ident(&["expected_", revision].concat());
-        quote!(request.#field)
+        Ok::<_, GenerateError>(quote!(request.#field))
     };
     let is_json = |field: &str| {
-        shape
-            .column(field)
-            .is_some_and(|column| column.column_type() == wamn_scalar::SqlValueType::Json)
+        Ok::<_, GenerateError>(
+            shape.column(field)?.column_type() == wamn_scalar::SqlValueType::Json,
+        )
     };
-    match action {
+    Ok(match action {
         CrudAction::Get => quote!(model::get(connection, #id).await.map(#wrap) #refuse),
         CrudAction::Create => {
-            let arguments = std::iter::once(quote!(&request.id))
-                .filter(|_| shape.key == crate::key::KeyType::Uuid)
-                .chain(operation.writable_fields.iter().map(|field| {
-                    let member = rust_ident(field);
-                    let value = quote!(request.#member.flatten());
-                    if is_json(field) {
-                        quote!(#value.map(|value| value.encoded_json))
-                    } else {
-                        value
-                    }
-                }));
+            let mut arguments = Vec::new();
+            if shape.key == crate::key::KeyType::Uuid {
+                arguments.push(quote!(&request.id));
+            }
+            for field in &operation.writable_fields {
+                let member = rust_ident(field);
+                let value = quote!(request.#member.flatten());
+                arguments.push(if is_json(field)? {
+                    quote!(#value.map(|value| value.encoded_json))
+                } else {
+                    value
+                });
+            }
             quote!(model::create(transaction, #(#arguments),*).await.map(#wrap) #refuse)
         }
         CrudAction::Update => {
-            let revision = revision();
-            let arguments = operation.writable_fields.iter().map(|field| {
-                let member = rust_ident(field);
-                let value = quote!(request.change.#member);
-                if is_json(field) {
-                    quote!(, #value.map(|value| value.map(|value| value.encoded_json)))
-                } else {
-                    quote!(, #value)
-                }
-            });
+            let revision = revision()?;
+            let arguments = operation
+                .writable_fields
+                .iter()
+                .map(|field| {
+                    let member = rust_ident(field);
+                    let value = quote!(request.change.#member);
+                    Ok(if is_json(field)? {
+                        quote!(, #value.map(|value| value.map(|value| value.encoded_json)))
+                    } else {
+                        quote!(, #value)
+                    })
+                })
+                .collect::<Result<Vec<_>, GenerateError>>()?;
             quote! {
                 model::update(transaction, #id, #revision #(#arguments)*).await
                     .map(|row| operation::row!(row, contract::#result)) #refuse
             }
         }
         CrudAction::Delete => {
-            let revision = revision();
+            let revision = revision()?;
             quote!(model::delete(transaction, #id, #revision).await.map(#wrap) #refuse)
         }
         CrudAction::Query => {
             let members = operation.filters.iter().map(|filter| {
                 let member = rust_ident(&filter.field);
-                let json = is_json(&filter.field);
+                let json = is_json(&filter.field)?;
                 let value = match (filter.match_mode, json) {
                     (FilterMatch::Range, true) => quote! {
                         request.#member.map(|range| model::Range {
@@ -198,8 +200,8 @@ fn handler(
                         request.#member.map(|values| values.into_iter().map(|value| value.encoded_json).collect())
                     },
                 };
-                quote!(#member: #value,)
-            });
+                Ok(quote!(#member: #value,))
+            }).collect::<Result<Vec<_>, GenerateError>>()?;
             let search = operation
                 .search
                 .as_ref()
@@ -265,7 +267,7 @@ fn handler(
                 }
             }
         }
-    }
+    })
 }
 
 /// Emit the model and feed modules and the component's WIT world.
@@ -278,33 +280,10 @@ pub(super) fn emit_package_component(
         .iter()
         .filter(|(_, model)| !model.operations.is_empty())
         .collect::<Vec<_>>();
-    let feeds = manifest
-        .custom_operations
-        .iter()
-        .filter(|(_, operation)| operation.feed == Some(true))
-        .collect::<Vec<_>>();
-    if models.is_empty() && feeds.is_empty() {
-        return emit_package_world(files, manifest, &models);
+    let modules = super::data::package_modules(manifest, "handlers", "handler");
+    if !modules.is_empty() {
+        insert_rust(files, "generated/component/mod.rs", HEADER, modules)?;
     }
-    let modules = models.iter().map(|(name, _)| {
-        let doc = format!(" The generated `{name}` handlers.");
-        let path = format!("{name}.rs");
-        let name = rust_ident(name.as_str());
-        quote!(#[doc = #doc] pub mod #name { include!(#path); })
-    });
-    let feeds = feeds.into_iter().map(|(name, _)| {
-        let stem = wamn_package::manifest::custom_artifact_stem(name);
-        let doc = format!(" The authored `{name}` handler.");
-        let path = format!("{stem}.rs");
-        let module = rust_ident(&stem);
-        quote!(#[doc = #doc] pub mod #module { include!(#path); })
-    });
-    insert_rust(
-        files,
-        "generated/component/mod.rs",
-        HEADER,
-        quote!(#(#modules)* #(#feeds)*),
-    )?;
     emit_package_world(files, manifest, &models)
 }
 

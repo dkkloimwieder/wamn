@@ -35,8 +35,24 @@ pub struct BandStart {
     pub required: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadLimits {
-    pub page_minimum: Option<u32>,
-    pub page_maximum: Option<u32>,
+    pub page_limit: Option<PageLimit>,
     pub band_starts: Vec<BandStart>,
+}
+
+/// The bounds and JSON representation of one page limit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageLimit {
+    pub minimum: Option<u32>,
+    pub maximum: Option<u32>,
+    pub wire_type: PageLimitType,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageLimitType {
+    Integer,
+    DecimalString,
 }

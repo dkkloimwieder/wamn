@@ -8,6 +8,7 @@ use crate::record_history::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod authored;
 pub mod deploy;
 mod manifest_error;
 pub mod source_name;
@@ -18,46 +19,95 @@ use crate::local_operation::LocalOperation;
 use crate::schema::FilterMatch;
 pub use manifest_error::{ManifestError, ManifestErrorType};
 
+/// Default page size and accepted page range.
+pub const PAGE_LIMIT: LimitDeclaration = LimitDeclaration {
+    default: 100,
+    minimum: 1,
+    maximum: 100,
+};
+
+/// Accepted request element count for the public envelope.
+pub const ENVELOPE: CountLimitDeclaration = CountLimitDeclaration {
+    minimum: 1,
+    maximum: 100,
+    label: None,
+    description: None,
+};
+
+/// Default raw request body limit in bytes.
+pub const RAW_BODY_MAXIMUM: u32 = 1_048_576;
+
 pub const CONTROL_OWNED_RELATION_TABLES: [&str; 2] = ["wamn_entity", "wamn_cdc_exclusion"];
 
-/// Strict package-owned behavior declaration parsed from `wamn.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "D: Deserialize<'de>"))]
-pub struct PackageManifest<D> {
-    pub package: PackageIdentity,
+macro_rules! package_manifests {
+    ($($(#[$attribute:meta])* $field:ident: $type:ty,)*) => {
+        /// Package declarations and build facts from compiled `wamn.json`.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields, bound(deserialize = "D: Deserialize<'de>"))]
+        pub struct PackageManifest<D> {
+            $($(#[$attribute])* pub $field: $type,)*
+            #[serde(default)]
+            pub custom_operations: BTreeMap<LocalOperation, CustomOperationDeclaration>,
+            /// Build facts. Authored documents cannot state this member.
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            pub compiled_operations: BTreeMap<LocalOperation, crate::OperationDescription>,
+            /// Deployment facts written by the build and completed at publication.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub deploy: Option<deploy::CompiledDeploy<D>>,
+        }
+
+        /// Package declarations before the build adds WIT and PostgreSQL facts.
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct AuthoredManifest {
+            $($(#[$attribute])* pub $field: $type,)*
+            #[serde(default)]
+            pub custom_operations: BTreeMap<LocalOperation, authored::AuthoredOperation>,
+        }
+
+        impl AuthoredManifest {
+            fn with_described_operations<D>(
+                self,
+                custom_operations: BTreeMap<LocalOperation, CustomOperationDeclaration>,
+            ) -> PackageManifest<D> {
+                PackageManifest {
+                    $($field: self.$field,)*
+                    custom_operations,
+                    compiled_operations: BTreeMap::new(),
+                    deploy: None,
+                }
+            }
+        }
+    };
+}
+
+package_manifests! {
+    package: PackageIdentity,
     /// The package name the generated TypeScript client carries.
     ///
     /// A package that omits it generates no TypeScript at all. Nothing is
     /// published to a registry: the name is what a workspace imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_package: Option<ClientPackage>,
+    client_package: Option<ClientPackage>,
     #[serde(default)]
-    pub base_dependencies: BTreeMap<SourceName, BaseDependencyRequirement>,
+    base_dependencies: BTreeMap<SourceName, BaseDependencyRequirement>,
     /// The target types the package may run on. Empty reads as `cloud` only,
     /// and a package with models runs on `cloud` only
     /// (docs/architecture/data-access.md#declaration).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<Target>,
+    targets: Vec<Target>,
     /// The number sequences the package fills or calls, by name, each with
     /// its default pattern.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub sequences: BTreeMap<SourceName, SequenceDeclaration>,
-    pub models: BTreeMap<SourceName, ModelDeclaration>,
+    sequences: BTreeMap<SourceName, SequenceDeclaration>,
+    models: BTreeMap<SourceName, ModelDeclaration>,
     #[serde(default)]
-    pub internal_relations: BTreeMap<SourceName, InternalRelationDeclaration>,
-    #[serde(default)]
-    pub custom_operations: BTreeMap<LocalOperation, CustomOperationDeclaration>,
-    pub connections: BTreeMap<crate::canonical_name::CanonicalName, ConnectionDeclaration>,
-    pub components: BTreeMap<SourceName, ComponentDeclaration>,
+    internal_relations: BTreeMap<SourceName, InternalRelationDeclaration>,
+    connections: BTreeMap<crate::canonical_name::CanonicalName, ConnectionDeclaration>,
+    components: BTreeMap<SourceName, ComponentDeclaration>,
     /// The route entries generation writes for the generated operations.
     #[serde(default, skip_serializing_if = "RoutesDeclaration::is_default")]
-    pub routes: RoutesDeclaration,
-    /// Build facts. Authored documents cannot state this member.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub compiled_operations: BTreeMap<LocalOperation, crate::OperationDescription>,
-    /// Deployment facts written by the build and completed at publication.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deploy: Option<deploy::CompiledDeploy<D>>,
+    routes: RoutesDeclaration,
 }
 
 /// An external connection required by a package, without deployment values.
@@ -241,7 +291,7 @@ pub enum CommandTransaction {
 /// no idempotence at all.
 ///
 /// `Claim` claims the idempotency key in the write log, so a repeat answers the stored
-/// result (docs/architecture/data-access.md#the-write-log). `State` mints no identity
+/// result (docs/architecture/data-access.md#the-write-log). `State` creates no identity
 /// and names the row versions that guard it, so a repeat after success sees a version
 /// moved and gets a typed conflict. `Stateless` declares no connection, relation or
 /// statement, so it writes no state that a repeat could change. The engine's per
@@ -483,6 +533,23 @@ pub enum OperationErrorDetailKey {
     Observed,
     Constraint,
     Operation,
+}
+
+impl OperationErrorDetailKey {
+    /// Name of this member in a JSON operation result.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Field => "field",
+            Self::Id => "id",
+            Self::ExpectedRowVersion => "expected_row_version",
+            Self::ObservedRowVersion => "observed_row_version",
+            Self::Minimum => "minimum",
+            Self::Maximum => "maximum",
+            Self::Observed => "observed",
+            Self::Constraint => "constraint",
+            Self::Operation => "operation",
+        }
+    }
 }
 
 /// Required and optional keys for one exact error code, and the text a screen
@@ -1444,7 +1511,7 @@ fn validate_command_idempotence(
                 "command {operation_name} must declare idempotent_by as exactly one of three. \
                  \"claim\": the generated export claims the key of a non-null text \
                  value.idempotency_key input in the write log, and a repeat answers the stored \
-                 result. {{\"state\": {{\"guards\"}}}}: for a command that mints no \
+                 result. {{\"state\": {{\"guards\"}}}}: for a command that creates no \
                  identity, so insert no row, and map each guarded relation to \
                  the input field carrying its expected version, such as \
                  {EXPECTED_REVISION_FIELD}. \"stateless\": for a command that declares \

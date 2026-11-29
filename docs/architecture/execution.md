@@ -273,7 +273,8 @@ The guest receives the type and fields as data, without application-specific nam
 The route projection caps the declared page maximum of a base read at the platform ceiling of 50,000 rows.
 The entry refuses a read whose limit is above that maximum before it authorizes the operation.
 Host routes and graph attachments carry no entry ceiling.
-`route-definition.read-limits` carries page bounds and required band starts from the released input schema.
+`route-definition.read-limits` carries page bounds, their JSON type, and whether the limit accepts `null`.
+It also carries required band starts from the released input schema.
 The entry enforces those bounds and keeps the existing HTTP 400 pointer response.
 
 `route-definition.operation-deadline-ms` carries the host operation limit.

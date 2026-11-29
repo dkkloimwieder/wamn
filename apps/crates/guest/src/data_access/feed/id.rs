@@ -87,7 +87,6 @@ pub struct Change<Row, I> {
 #[derive(Debug)]
 pub struct Changed<Row, I> {
     pub transaction: i64,
-    pub id: I,
     pub change: Change<Row, I>,
 }
 
@@ -130,7 +129,7 @@ impl<Row, I: Id + Clone> Changes<Row, I> {
                 model,
                 &Cursor {
                     transaction: last.transaction,
-                    after: Some(last.id.clone()),
+                    after: Some(last.change.id.clone()),
                 },
             )?
         } else if let (true, Some(cursor)) = (rows.is_empty(), cursor) {
@@ -166,7 +165,6 @@ mod tests {
         let rows = (0..2)
             .map(|_| Changed {
                 transaction: 812,
-                id: id.clone(),
                 change: Change {
                     id: id.clone(),
                     row_version: 1,
@@ -199,7 +197,6 @@ mod tests {
             }];
             Changed {
                 transaction,
-                id: id.clone(),
                 change: Change {
                     id: id.clone(),
                     row_version: 1,
@@ -293,7 +290,6 @@ mod uuid_tests {
     fn changed(transaction: i64, id: &str) -> Changed<(), Uuid> {
         Changed {
             transaction,
-            id: Uuid(id.to_owned()),
             change: Change {
                 id: Uuid(id.to_owned()),
                 row_version: 1,

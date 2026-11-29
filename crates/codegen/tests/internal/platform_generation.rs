@@ -414,10 +414,17 @@ fn a_minimum_length_without_its_check_refuses() {
 fn authored() -> Value {
     let root = wamn_fixture_package::package_root();
     let source = crate::build::prepare_source(&root).expect("compile the fixture's wamn.k");
-    let mut document = source.document().clone();
     let evidence: crate::describe_cache::Evidence =
         serde_json::from_slice(&crate::describe_cache::read(&root).unwrap()).unwrap();
-    crate::build::apply_statement_types(&mut document, &evidence.statements).unwrap();
+    let manifest = source.describe_manifest(&evidence.statements).unwrap();
+    let mut document = serde_json::to_value(manifest).unwrap();
+    for operation in document["custom_operations"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        operation.as_object_mut().unwrap().remove("relations");
+    }
     document
 }
 

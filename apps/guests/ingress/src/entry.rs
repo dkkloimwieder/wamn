@@ -9,7 +9,7 @@ use crate::entry_response::{boundary, with_request_id};
 use super::bindings::wamn::ingress::routing::AuthenticatedCaller;
 use super::bindings::wamn::node::types::{NodeContext, NodeError};
 use super::bindings::wamn::operation::operation;
-use crate::route_data::{EtagType, RouteDefinition};
+use crate::route_data::{EtagType, PageLimit, PageLimitType, RouteDefinition};
 use crate::{HttpResponse, OperationRequest, ReadCache, detailed_error_response, error_response};
 
 pub(super) fn validate_read_limits(
@@ -22,15 +22,9 @@ pub(super) fn validate_read_limits(
     let input: Value = serde_json::from_str(payload)
         .map_err(|_| crate::SchemaInvalid::from_refusal(String::new()))?;
     for (index, request_element) in input.as_array().into_iter().flatten().enumerate() {
-        if let Some(limit) = request_element.get("limit")
-            && !limit.as_u64().is_some_and(|limit| {
-                limits
-                    .page_minimum
-                    .is_none_or(|minimum| limit >= u64::from(minimum))
-                    && limits
-                        .page_maximum
-                        .is_none_or(|maximum| limit <= u64::from(maximum))
-            })
+        if let Some(page) = &limits.page_limit
+            && let Some(limit) = request_element.get("limit")
+            && !accepts_page_limit(page, limit)
         {
             return Err(crate::SchemaInvalid::from_refusal(format!(
                 "/{index}/limit"
@@ -51,6 +45,30 @@ pub(super) fn validate_read_limits(
         }
     }
     Ok(())
+}
+
+fn accepts_page_limit(page: &PageLimit, value: &Value) -> bool {
+    if value.is_null() {
+        return page.nullable;
+    }
+    let value = match page.wire_type {
+        PageLimitType::Integer => value.as_u64(),
+        PageLimitType::DecimalString => value.as_str().and_then(|text| {
+            if !text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                || (text.len() > 1 && text.starts_with('0'))
+            {
+                return None;
+            }
+            text.parse().ok()
+        }),
+    };
+    value.is_some_and(|limit| {
+        page.minimum
+            .is_none_or(|minimum| limit >= u64::from(minimum))
+            && page
+                .maximum
+                .is_none_or(|maximum| limit <= u64::from(maximum))
+    })
 }
 
 pub(super) async fn invoke(
