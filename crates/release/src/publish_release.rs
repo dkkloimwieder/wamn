@@ -19,7 +19,7 @@ pub use attachments::merge_package_attachment_documents;
 use attachments::plan::resolve_owned_route_methods;
 pub use package_sources::route_contracts;
 
-pub const RELEASE_MANIFEST_REFUSAL: &str = "release-manifest-mint-refused";
+pub const ROUTE_CONTRACT_REFUSAL: &str = "route-contract-refused";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishManifestErrorType {
@@ -83,7 +83,7 @@ impl std::fmt::Display for PublishManifestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "{RELEASE_MANIFEST_REFUSAL} ({}): {}",
+            "{ROUTE_CONTRACT_REFUSAL} ({}): {}",
             self.type_.as_str(),
             self.detail
         )

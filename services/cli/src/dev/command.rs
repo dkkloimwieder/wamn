@@ -1,8 +1,9 @@
 //! Command-line inputs and signals for watched product deployment.
 
-use std::path::{Path, PathBuf};
-use wamn_build::dev::{Deploy, development::Development};
+use std::path::PathBuf;
+use wamn_build::dev::{self, development};
 use wamn_build::source_build::SourceBuilder;
+use wamn_build::source_deploy::publish_development;
 use wamn_build::watch::{FilesystemInvalidationSource, GitSource};
 
 use anyhow::Context as _;
@@ -34,10 +35,10 @@ pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
     let build = SourceBuilder {
         describe: args.describe.mode(false),
     };
-    let development = Development::prepare(&build, &args.config, &args.overlay_root).await?;
+    let first = development::prepare(&args.config, &args.overlay_root).await?;
     let source = if args.watch {
         let git = GitSource::discover(&args.overlay_root).await?;
-        let inputs = development.watch_inputs()?;
+        let inputs = development::watch_inputs(&first.1, &args.config)?;
         let mut source =
             FilesystemInvalidationSource::new(inputs.roots, inputs.shared, git).await?;
         source.replace_configuration_files(inputs.files)?;
@@ -45,6 +46,7 @@ pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
     } else {
         None
     };
+    let (registry, component_base) = crate::package_verbs::package_registry()?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -57,51 +59,61 @@ pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
         }
         shutdown.send_replace(true);
     });
-    let result = development
-        .run(
-            source,
-            receiver,
-            &crate::package_verbs::package_publisher(),
-            &ControlDeployment,
-            |error| eprintln!("{error:#}"),
-        )
-        .await
-        .context("run development deployment");
+    let publisher = crate::package_verbs::package_publisher();
+    let mut first = Some(first);
+    let result = dev::run(source, receiver, async |source| {
+        let result = async {
+            let (app, sources) = if let Some(pass) = first.take() {
+                pass
+            } else {
+                let pass = development::prepare(&args.config, &args.overlay_root).await?;
+                if let Some(source) = source {
+                    source
+                        .replace_inputs(development::watch_inputs(&pass.1, &args.config)?)
+                        .await?;
+                }
+                pass
+            };
+            let (app, release) =
+                publish_development(&build, &publisher, &registry, &component_base, app, sources)
+                    .await?;
+            crate::app_verbs::deploy(crate::app_verbs::DeployArgs {
+                package: None,
+                release: Some(release),
+                app,
+                env: args.config.clone(),
+                describe: RefreshDescribeArgs::default(),
+            })
+            .await
+        }
+        .await;
+        if args.watch
+            && let Err(error) = &result
+        {
+            eprintln!("{error:#}");
+        }
+        result
+    })
+    .await
+    .context("run development deployment");
     signals.abort();
     result
-}
-
-struct ControlDeployment;
-
-impl Deploy for ControlDeployment {
-    async fn deploy(
-        &self,
-        configuration: &Path,
-        app: wamn_registry::AppName,
-        release: wamn_digest::Digest,
-    ) -> anyhow::Result<()> {
-        crate::app_verbs::deploy(crate::app_verbs::DeployArgs {
-            package: None,
-            release: Some(release),
-            app,
-            env: configuration.to_owned(),
-            describe: RefreshDescribeArgs::default(),
-        })
-        .await
-    }
 }
 
 /// Inputs for publication of existing source build output.
 #[derive(Debug, Args)]
 pub struct PublishArgs {
-    /// Build directory whose package dependency closure has been built.
+    /// Build directory of a package with built dependencies.
     package: PathBuf,
 }
 
 /// Publish existing build output and print the top package OCI digest.
 pub async fn publish(args: PublishArgs) -> anyhow::Result<()> {
+    let (registry, component_base) = crate::package_verbs::package_registry()?;
     let digest = wamn_build::source_deploy::publish_built_from_env(
         &crate::package_verbs::package_publisher(),
+        &registry,
+        &component_base,
         &args.package,
     )
     .await?;

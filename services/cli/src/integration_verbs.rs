@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use anyhow::Context as _;
-use wamn_oci::package_artifact::PackageRegistry;
-use wamn_registry::{integration_artifact_base, registry_is_loopback};
+use wamn_registry::integration_artifact_base;
+
+use crate::package_verbs::{RegistryArgs, registry_origin};
 
 /// Build and publish a WebAssembly integration.
 #[derive(Debug, clap::Args)]
@@ -27,21 +27,8 @@ enum IntegrationCommand {
 /// Build and push the integration, then print its manifest digest.
 pub async fn run(args: IntegrationArgs) -> anyhow::Result<()> {
     let IntegrationCommand::Build { code, repository } = args.command;
-    let origin =
-        std::env::var("WAMN_REGISTRY").context("set WAMN_REGISTRY to the platform registry")?;
-    let registry = PackageRegistry {
-        artifact_base: integration_artifact_base(&origin),
-        credentials: None,
-        registry_auth_file: std::env::var_os("WAMN_REGISTRY_AUTH_FILE")
-            .context("set WAMN_REGISTRY_AUTH_FILE to the platform registry credential file")?
-            .into(),
-        insecure_registry: registry_is_loopback(&origin),
-        oci_ca_paths: std::env::var_os("WAMN_OCI_CA_PATHS")
-            .iter()
-            .flat_map(std::env::split_paths)
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect(),
-    };
+    let registry =
+        RegistryArgs::from_env(integration_artifact_base(&registry_origin()?))?.registry();
     let digest = wamn_build::integration::build(&repository, &code, &registry).await?;
     println!("{digest}");
     Ok(())

@@ -19,7 +19,7 @@ Pass `--refresh-describe` to a dev invocation to refresh with the dev base pins.
 Set `DATABASE_URL` or pass `--database-url` for that invocation.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 Set `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
-If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS`.
+If the registry needs extra trust roots, set `WASH_OCI_CA_PATHS` to the comma-separated PEM file paths.
 The platform and local publication inputs must use the same stamped artifacts.
 
 ## Build and deploy

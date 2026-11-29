@@ -7279,7 +7279,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "url",
  "wamn-build",
  "wamn-codegen",
  "wamn-component-policy",

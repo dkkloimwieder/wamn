@@ -61,11 +61,14 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             let document =
                 env::analyse::select_app(&file.into_project(&triple.project)?, Some(&args.app))?;
             let describe = args.describe.mode(false)?;
+            let (registry, component_base) = crate::package_verbs::package_registry()?;
             let published = wamn_build::source_deploy::publish_from_env(
                 &SourceBuilder {
                     describe: Ok(describe),
                 },
                 &crate::package_verbs::package_publisher(),
+                &registry,
+                &component_base,
                 &document,
                 &package,
             )
