@@ -1,5 +1,7 @@
 //! Generated CRUD returns its declared outcomes.
 
+use std::sync::Arc;
+
 use sqlx::Row as _;
 
 #[tokio::test]
@@ -7,47 +9,18 @@ use sqlx::Row as _;
 async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()> {
     type Timestamp = sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>;
 
-    use wamn_codegen::{
-        AuthoredSql, GenerationInput, StatementTransactionality, compile_manifest, derive_manifest,
-        generate,
-    };
+    let statements = wamn_fixture_package::manifest_path()
+        .with_file_name("sql")
+        .join("counter");
+    let get = Arc::new(std::fs::read_to_string(statements.join("get.sql"))?);
+    let update = Arc::new(std::fs::read_to_string(statements.join("update.sql"))?);
+    let delete = Arc::new(std::fs::read_to_string(statements.join("delete.sql"))?);
 
     let server = wamn_test_infrastructure::containers::start_postgres().await?;
     let database = wamn_test_infrastructure::identity::project(&server, "tests").await;
-
     let mut client = wamn_postgres::connect(database.as_str()).await?;
     wamn_fixture_package::apply_migrations(&mut client).await?;
-    let catalog = wamn_codegen::catalog::read_catalog(
-        &wamn_postgres::pool(database.as_str(), 1).await?,
-        &[wamn_fixture_package::SCHEMA],
-    )
-    .await?;
-    let manifest = compile_manifest(&wamn_fixture_package::package_root())?;
-    let sources = wamn_fixture_package::authored_sql();
-    let sources = sources
-        .iter()
-        .map(|(path, bytes)| AuthoredSql::new(path, bytes))
-        .collect::<Vec<_>>();
-    let manifest = derive_manifest(&catalog, &manifest, &sources, &[])?;
-    let package = generate(&GenerationInput::new(
-        &catalog,
-        &manifest,
-        &sources,
-        &StatementTransactionality::default(),
-    ))?;
-    let sql = |action| -> anyhow::Result<&str> {
-        Ok(std::str::from_utf8(
-            package
-                .file(&format!("generated/sql/counter/{action}.sql"))
-                .expect("the fixture declares the counter operation")
-                .bytes(),
-        )?)
-    };
-    let get = sql("get")?;
-    let update = sql("update")?;
-    let delete = sql("delete")?;
-
-    // Generate before adding the private column to retain the predecessor's grants.
+    // The generated statements predate the private column.
     sqlx::raw_sql(
         "ALTER TABLE inventory.counter ADD COLUMN private_note text DEFAULT 'untouched'; \
              GRANT USAGE ON SCHEMA inventory TO wamn_app; \
@@ -75,7 +48,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
     assert!(!privileges.get::<bool, _>(0));
     assert!(!privileges.get::<bool, _>(1));
 
-    let initial = sqlx::query(sqlx::AssertSqlSafe((get).to_string()))
+    let initial = sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&get)))
         .bind(id)
         .fetch_one(&mut client)
         .await?;
@@ -83,7 +56,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
     assert_eq!(initial.get::<String, _>("label"), "initial");
     assert_eq!(initial.get::<i32, _>("edit_version"), 1);
     let created_at: Timestamp = initial.get("created_at");
-    let changed = sqlx::query(sqlx::AssertSqlSafe((update).to_string()))
+    let changed = sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&update)))
         .bind(id)
         .bind(1_i32)
         .bind(true)
@@ -109,7 +82,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
         (2, false, "ignored", "updated", Some(2)),
         (1, true, "changed", "concurrency_conflict", Some(2)),
     ] {
-        let row = sqlx::query(sqlx::AssertSqlSafe((update).to_string()))
+        let row = sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&update)))
             .bind(id)
             .bind(expected)
             .bind(present)
@@ -135,7 +108,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
             assert_eq!(row.get::<Option<i32>, _>("edit_version"), None);
             assert_eq!(row.get::<Option<Timestamp>, _>("created_at"), None);
         }
-        let stored = sqlx::query(sqlx::AssertSqlSafe((get).to_string()))
+        let stored = sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&get)))
             .bind(id)
             .fetch_one(&mut client)
             .await?;
@@ -144,7 +117,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
         assert_eq!(stored.get::<Timestamp, _>("created_at"), created_at);
     }
 
-    let stale = sqlx::query(sqlx::AssertSqlSafe((delete).to_string()))
+    let stale = sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&delete)))
         .bind(id)
         .bind(1_i32)
         .fetch_one(&mut client)
@@ -155,7 +128,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
         Some(2)
     );
     assert!(
-        sqlx::query(sqlx::AssertSqlSafe((get).to_string()))
+        sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&get)))
             .bind(id)
             .fetch_optional(&mut client)
             .await?
@@ -178,7 +151,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
         .await
         .map(drop)?;
 
-    let deleted = sqlx::query(sqlx::AssertSqlSafe((delete).to_string()))
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(Arc::clone(&delete)))
         .bind(id)
         .bind(2_i32)
         .fetch_one(&mut client)
@@ -189,13 +162,13 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
         Some(2)
     );
     assert!(
-        sqlx::query(sqlx::AssertSqlSafe((get).to_string()))
+        sqlx::query(sqlx::AssertSqlSafe(get))
             .bind(id)
             .fetch_optional(&mut client)
             .await?
             .is_none()
     );
-    let missing = sqlx::query(sqlx::AssertSqlSafe((update).to_string()))
+    let missing = sqlx::query(sqlx::AssertSqlSafe(update))
         .bind(id)
         .bind(2_i32)
         .bind(true)
@@ -208,7 +181,7 @@ async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()
     assert_eq!(missing.get::<Option<String>, _>("label"), None);
     assert_eq!(missing.get::<Option<i32>, _>("edit_version"), None);
     assert_eq!(missing.get::<Option<Timestamp>, _>("created_at"), None);
-    let missing = sqlx::query(sqlx::AssertSqlSafe((delete).to_string()))
+    let missing = sqlx::query(sqlx::AssertSqlSafe(delete))
         .bind(id)
         .bind(2_i32)
         .fetch_one(&mut client)

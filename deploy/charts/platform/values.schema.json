@@ -144,15 +144,11 @@
             },
             "otel": {
               "$ref": "#/definitions/bucket"
-            },
-            "state": {
-              "$ref": "#/definitions/bucket"
             }
           },
           "required": [
             "web",
-            "otel",
-            "state"
+            "otel"
           ]
         }
       },
@@ -265,30 +261,6 @@
         },
         "neg": {
           "type": "boolean"
-        },
-        "service": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "type": {
-              "type": "string",
-              "enum": [
-                "ClusterIP",
-                "NodePort",
-                "LoadBalancer"
-              ]
-            },
-            "nodePort": {
-              "oneOf": [
-                {
-                  "type": "null"
-                },
-                {
-                  "$ref": "#/definitions/port"
-                }
-              ]
-            }
-          }
         },
         "resources": {
           "$ref": "#/definitions/resources"

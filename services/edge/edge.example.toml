@@ -1,11 +1,7 @@
-# The wamn-edge configuration. Run `wamn-edge --config <path>`, or set
-# WAMN_EDGE_CONFIG to the path. Each key has one variable that replaces it,
-# named in services/edge/src/config.rs.
+# Run `wamn-edge --config <path>` or set WAMN_EDGE_CONFIG to the file path.
 
 [target]
-# The environment coordinate of the box. The project_env_key is <org>--<project>--<env>.
-# The variables of org and project are WAMN_ORG and WAMN_PROJECT. The
-# environment has no variable.
+# The edge derives project_env_key as <org>--<env>--<project>.
 org = "org-a"
 project = "plant"
 env = "edge"
@@ -45,7 +41,7 @@ baud = 9600
 max_frame = 256
 
 # The forward of each sample to a platform route. Leave out this section to
-# keep the samples on the box.
+# keep the samples on the device.
 [forward]
 # The platform command route that receives the samples. Only https is allowed.
 url = "https://routes.example.test/scale/samples"

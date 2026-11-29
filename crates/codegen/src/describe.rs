@@ -1,6 +1,7 @@
 //! Plain statement descriptions used to check generated accessors.
 
 use anyhow::{Result, ensure};
+use wamn_scalar::postgres_type;
 
 /// What describe says about one statement.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -53,9 +54,6 @@ pub(crate) fn column_name(alias: &str) -> &str {
     alias.strip_suffix(['!', '?']).unwrap_or(alias)
 }
 
-pub(crate) use wamn_scalar::postgres_type as column_type;
-pub(crate) use wamn_scalar::postgres_type as result_type;
-
 /// Compare the accessor's value shape with PostgreSQL's description.
 pub(crate) fn validate_contract(
     path: &str,
@@ -69,7 +67,7 @@ pub(crate) fn validate_contract(
             .parameters
             .iter()
             .zip(binds)
-            .all(|(name, bind)| column_type(name) == Some(bind.ty))
+            .all(|(name, bind)| postgres_type(name) == Some(bind.ty))
         && description
             .columns
             .iter()
@@ -77,7 +75,7 @@ pub(crate) fn validate_contract(
             .all(|(actual, expected)| {
                 actual.contract().is_ok_and(|(name, nullable)| {
                     name == expected.name
-                        && result_type(&actual.type_name) == Some(expected.ty)
+                        && postgres_type(&actual.type_name) == Some(expected.ty)
                         && (expected.nullable || nullable != Some(true) || actual.view_column)
                 })
             });

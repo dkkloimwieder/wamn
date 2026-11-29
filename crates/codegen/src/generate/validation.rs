@@ -1471,7 +1471,7 @@ fn safe_sql_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{derive_relations, validate_custom_operation_sql};
-    use crate::AuthoredSql;
+    use crate::generate::AuthoredSql;
     use serde_json::json;
     use wamn_component_policy::PackageManifest;
     use wamn_scalar::SqlValueType;

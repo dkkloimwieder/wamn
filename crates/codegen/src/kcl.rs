@@ -50,7 +50,7 @@ fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u
 ///
 /// # Errors
 /// Returns an error if the selected command is unavailable.
-pub fn binary() -> Result<PathBuf> {
+fn binary() -> Result<PathBuf> {
     let command = std::env::var_os("WAMN_KCL").map_or_else(|| PathBuf::from("kcl"), PathBuf::from);
     let executable = |path: &Path| {
         fs::metadata(path)

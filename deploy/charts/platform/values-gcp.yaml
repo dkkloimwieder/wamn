@@ -8,7 +8,6 @@ gcp:
   buckets:
     web: wamn-dev-web
     otel: wamn-dev-otel
-    state: wamn-dev-tofu-state
 identity:
   oauthEncryption:
     provider: gcp

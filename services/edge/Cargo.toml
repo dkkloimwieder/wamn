@@ -60,10 +60,11 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 [dev-dependencies]
 wamn-component-admission.workspace = true
 wamn-release.workspace = true
+tempfile.workspace = true
 wat = "=1.254.2"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
-# The device test writes frames into a pseudo-terminal pair.
-rustix = { workspace = true, features = ["pty"] }
+# The device tests use a pseudo-terminal. The device test stops the child with SIGINT.
+rustix = { workspace = true, features = ["process", "pty"] }
 # The forward test serves an HTTPS platform with its own certificate authority.
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }

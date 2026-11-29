@@ -37,18 +37,6 @@ pub enum NativeInput {
     Encoded(String),
 }
 
-impl From<String> for NativeInput {
-    fn from(value: String) -> Self {
-        Self::Encoded(value)
-    }
-}
-
-impl From<&str> for NativeInput {
-    fn from(value: &str) -> Self {
-        Self::Encoded(value.to_owned())
-    }
-}
-
 pub use wamn_engine::operation::native_call::NativeOutcome;
 
 impl fmt::Debug for NativeInvocation {
@@ -237,14 +225,6 @@ impl GuestCall for NativeCall {
             .await
         }))
     }
-}
-
-/// Dispatch and receive a typed node result under the same enclosing deadline.
-pub async fn invoke_owned(
-    target: &DispatchTarget,
-    request: NativeInvocation,
-) -> anyhow::Result<NativeOutcome> {
-    invoke_raw(target, request).await
 }
 
 /// The operation owner persists the raw result before it signs the response.

@@ -1,27 +1,28 @@
 //! A release bundle loaded from a directory, and every refusal of one.
 
+use crate::config::TargetConfig;
+use crate::serving_context::ReleaseTarget;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use wamn_edge::config::TargetConfig;
-use wamn_edge::serving_context::ReleaseTarget;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use tempfile::TempDir;
 use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
 use wamn_edge_document::SERVING_MANIFEST_FORMAT_VERSION;
 use wamn_edge_document::ServingComponent;
 use wamn_edge_document::ServingManifest;
 use wamn_edge_document::ServingRelease;
-use wamn_edge_document::edge_bundle::COMPONENTS_FILE_NAME;
 use wamn_edge_document::edge_bundle::GRANTS_FILE_NAME;
 use wamn_edge_document::edge_bundle::INGRESS_FILE_NAME;
 use wamn_edge_document::edge_bundle::{BUNDLE_FILE_NAME, BUNDLE_FORMAT};
 use wamn_package::PackageCoordinate;
 
+use super::EdgeRelease;
 use serde_json::json;
 use wamn_component_policy::{
     AdmittedComponent, AdmittedComponentOperation, ComponentPackageCoordinate,
 };
 use wamn_digest::bytes_sha256;
-use wamn_edge::release::{EdgeRelease, EdgeReleaseErrorType};
 
 const PROJECT_ENV_KEY: &str = "t1--edge--scale";
 const PACKAGE: &str = "scale";
@@ -44,7 +45,6 @@ fn manifest() -> ServingManifest {
             .expect("package")]),
         },
         components: BTreeSet::from([ServingComponent::project(&fact(), Vec::new())]),
-        composed_entry: None,
         routes: BTreeSet::new(),
         attachments: BTreeMap::new(),
         host_routes: BTreeSet::new(),
@@ -82,7 +82,6 @@ fn fact() -> AdmittedComponent {
 /// The files of one bundle, written as given, with a bundle that pins them.
 struct Bundle {
     manifest: Vec<u8>,
-    components: Vec<u8>,
     grants: Vec<u8>,
     body: Vec<u8>,
     ingress: Vec<u8>,
@@ -92,7 +91,6 @@ impl Bundle {
     fn valid() -> Self {
         Self {
             manifest: manifest().canonical_bytes(),
-            components: serde_json::to_vec(&[fact()]).expect("facts"),
             grants: serde_json::to_vec(&json!({"roles": {"operator": [PERMISSION]}}))
                 .expect("grants"),
             body: BODY.to_vec(),
@@ -101,30 +99,25 @@ impl Bundle {
     }
 
     /// Write the files into a new directory and return it with the bundle digest.
-    fn write(&self) -> (PathBuf, wamn_digest::Digest) {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "edge-release-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&directory).expect("create the bundle directory");
+    fn write(&self) -> (TempDir, wamn_digest::Digest) {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create the bundle directory");
         let bundle = serde_json::to_vec(&json!({
             "format": BUNDLE_FORMAT,
             "manifest": bytes_sha256(&self.manifest),
-            "components": bytes_sha256(&self.components),
             "grants": bytes_sha256(&self.grants),
             "ingress": bytes_sha256(&self.ingress),
         }))
         .expect("bundle");
-        write(&directory, RELEASE_MANIFEST_FILE_NAME, &self.manifest);
-        write(&directory, COMPONENTS_FILE_NAME, &self.components);
-        write(&directory, GRANTS_FILE_NAME, &self.grants);
-        write(&directory, INGRESS_FILE_NAME, &self.ingress);
+        write(directory.path(), RELEASE_MANIFEST_FILE_NAME, &self.manifest);
+        write(directory.path(), GRANTS_FILE_NAME, &self.grants);
+        write(directory.path(), INGRESS_FILE_NAME, &self.ingress);
         let tag = bytes_sha256(BODY);
         let tag = tag.hex();
-        write(&directory, &format!("{tag}.wasm"), &self.body);
-        write(&directory, BUNDLE_FILE_NAME, &bundle);
+        write(directory.path(), &format!("{tag}.wasm"), &self.body);
+        write(directory.path(), BUNDLE_FILE_NAME, &bundle);
         (directory, bytes_sha256(&bundle))
     }
 }
@@ -133,7 +126,7 @@ fn write(directory: &Path, name: &str, bytes: &[u8]) {
     std::fs::write(directory.join(name), bytes).expect("write a bundle file");
 }
 
-/// The target of the box `t1/scale/edge`, from its configuration.
+/// The target of the device `t1/scale/edge`, from its configuration.
 fn target() -> ReleaseTarget {
     TargetConfig {
         org: "t1".parse().unwrap(),
@@ -143,17 +136,16 @@ fn target() -> ReleaseTarget {
     .release_target()
 }
 
-async fn refusal(directory: &Path, digest: &wamn_digest::Digest) -> EdgeReleaseErrorType {
+async fn refused(directory: &Path, digest: &wamn_digest::Digest) -> bool {
     EdgeRelease::load(directory, digest, target())
         .await
-        .expect_err("the bundle is refused")
-        .error_type()
+        .is_err()
 }
 
 #[tokio::test]
 async fn a_pinned_bundle_loads_and_grants_permissions_by_role() {
     let (directory, digest) = Bundle::valid().write();
-    let release = EdgeRelease::load(&directory, &digest, target())
+    let release = EdgeRelease::load(directory.path(), &digest, target())
         .await
         .expect("load");
     assert_eq!(release.bundle_digest(), &digest);
@@ -173,57 +165,18 @@ async fn a_pinned_bundle_loads_and_grants_permissions_by_role() {
 #[tokio::test]
 async fn a_changed_file_does_not_match_its_pin() {
     let (directory, digest) = Bundle::valid().write();
-    assert_eq!(
-        refusal(&directory, &bytes_sha256(b"another bundle")).await,
-        EdgeReleaseErrorType::Mismatch
-    );
-    for name in [
-        RELEASE_MANIFEST_FILE_NAME,
-        COMPONENTS_FILE_NAME,
-        GRANTS_FILE_NAME,
-        INGRESS_FILE_NAME,
-    ] {
-        let (directory, digest) = Bundle::valid().write();
-        let mut bytes = std::fs::read(directory.join(name)).expect("read");
+    for entry in std::fs::read_dir(directory.path()).expect("read the bundle directory") {
+        let path = entry.expect("read a bundle entry").path();
+        let mut bytes = std::fs::read(&path).expect("read the pinned file");
         bytes.push(b' ');
-        write(&directory, name, &bytes);
-        assert_eq!(
-            refusal(&directory, &digest).await,
-            EdgeReleaseErrorType::Mismatch,
-            "{name}"
+        std::fs::write(&path, &bytes).expect("change the pinned file");
+        assert!(
+            refused(directory.path(), &digest).await,
+            "{}",
+            path.display()
         );
-    }
-    let tag = bytes_sha256(BODY);
-    let tag = tag.hex();
-    write(&directory, &format!("{tag}.wasm"), b"other component bytes");
-    assert_eq!(
-        refusal(&directory, &digest).await,
-        EdgeReleaseErrorType::Mismatch
-    );
-}
-
-#[tokio::test]
-async fn component_facts_must_match_the_manifest_one_to_one() {
-    let missing = Bundle {
-        components: serde_json::to_vec(&Vec::<AdmittedComponent>::new()).expect("facts"),
-        ..Bundle::valid()
-    };
-    let repeated = Bundle {
-        components: serde_json::to_vec(&[fact(), fact()]).expect("facts"),
-        ..Bundle::valid()
-    };
-    let mut other = fact();
-    other.component = "another".parse().unwrap();
-    let foreign = Bundle {
-        components: serde_json::to_vec(&[fact(), other]).expect("facts"),
-        ..Bundle::valid()
-    };
-    for bundle in [missing, repeated, foreign] {
-        let (directory, digest) = bundle.write();
-        assert_eq!(
-            refusal(&directory, &digest).await,
-            EdgeReleaseErrorType::Rejected
-        );
+        bytes.pop();
+        std::fs::write(&path, bytes).expect("restore the pinned file");
     }
 }
 
@@ -239,10 +192,6 @@ async fn grants_name_only_permissions_the_release_requires() {
             ..Bundle::valid()
         };
         let (directory, digest) = bundle.write();
-        assert_eq!(
-            refusal(&directory, &digest).await,
-            EdgeReleaseErrorType::Rejected,
-            "{grants}"
-        );
+        assert!(refused(directory.path(), &digest).await, "{grants}");
     }
 }

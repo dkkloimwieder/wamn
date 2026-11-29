@@ -6,7 +6,6 @@ platform:
   roles:
     ingress:
       image: ""
-      maxConcurrency: 1
   workflow:
     image: ""
 

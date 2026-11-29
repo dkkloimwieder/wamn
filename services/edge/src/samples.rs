@@ -30,13 +30,8 @@ CREATE TABLE IF NOT EXISTS sample (
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub sample_key: String,
-    pub claim: i64,
-    /// When the host read the frame, in RFC 3339.
-    pub captured_at: String,
     /// The `value` of the device operation's request element result.
     pub body: Value,
-    /// The forward attempts so far.
-    pub attempts: u32,
 }
 
 /// A sample that the platform refused and no operator resolved.
@@ -82,10 +77,10 @@ impl SampleStore {
     }
 
     pub async fn pending(&self, limit: u32) -> anyhow::Result<Vec<Sample>> {
-        sqlx::query("SELECT sample_key, claim_id, captured_at, body, attempts FROM sample WHERE forwarded_at IS NULL AND refused_at IS NULL ORDER BY id LIMIT ?")
+        sqlx::query("SELECT sample_key, body FROM sample WHERE forwarded_at IS NULL AND refused_at IS NULL ORDER BY id LIMIT ?")
             .bind(limit).fetch_all(self.store.pool()).await?.into_iter().map(|row| Ok(Sample {
-                sample_key: row.try_get(0)?, claim: row.try_get(1)?, captured_at: row.try_get(2)?,
-                body: serde_json::from_str(row.try_get(3)?)?, attempts: row.try_get(4)?,
+                sample_key: row.try_get(0)?,
+                body: serde_json::from_str(row.try_get(1)?)?,
             })).collect()
     }
 

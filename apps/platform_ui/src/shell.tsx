@@ -18,7 +18,6 @@ import {
 import {
   createTransport,
   keepSession,
-  offlineSettings,
   opensOffline,
   savedUser,
   savedView,
@@ -206,8 +205,6 @@ function saved(mount: string) {
   return {
     user: savedUser(mount),
     view: savedView(mount),
-    /** Delete the user's saved rows and outbox. */
-    clear: (_userId: string) => Promise.all([]),
   };
 }
 
@@ -230,9 +227,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   let active = true;
   let generation = 0;
   let signedIn = false;
-  // Under the session profile an offline reopen ends when the saved login expires.
   let loginEnds: ReturnType<typeof setTimeout> | undefined;
-  const settings = () => offlineSettings(store?.user.load());
   function show(shown: View): void {
     setView(shown);
     const first = shown.sections[0]?.screens[0];
@@ -276,29 +271,25 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
         if (user !== undefined && shown !== undefined && opensOffline(user, Date.now())) {
           setOfflineUser(user.userId);
           show(shown);
-          if (offlineSettings(user).profile === "session") {
-            // After the saved login expires, the shell shows the sign-in form.
-            loginEnds = setTimeout(
-              () => {
-                if (state()?.status !== "signedIn") setOfflineUser(undefined);
-              },
-              Math.min(user.loginExpiresAt * 1000 - Date.now(), 2_147_483_647),
-            );
-          }
+          // After the saved login expires, the shell shows the sign-in form.
+          loginEnds = setTimeout(
+            () => {
+              if (state()?.status !== "signedIn") setOfflineUser(undefined);
+            },
+            Math.min(user.loginExpiresAt * 1000 - Date.now(), 2_147_483_647),
+          );
         }
       } else if (next.status !== "signedIn") {
+        if (next.status === "signedOut") store?.user.clear();
         signedIn = false;
         generation += 1;
         setOfflineUser(undefined);
         setView(undefined);
       } else {
-        // The settings saved with the same user stay until a settings read replaces them (wamn-yaiqo).
-        const before = store?.user.load();
         store?.user.save({
           userId: next.userId,
           expiresAt: next.expiresAt,
           loginExpiresAt: next.loginExpiresAt,
-          ...(before?.userId === next.userId && before.settings !== undefined ? { settings: before.settings } : {}),
         });
         if (signedIn) return;
         signedIn = true;
@@ -316,18 +307,11 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
       }
     },
   });
-  /**
-   * Sign out. Under the session profile the saved user goes too. With
-   * `clear_on_sign_out`, the user's saved rows and outbox go as well.
-   */
   async function signOut(): Promise<void> {
-    const id = userId();
-    const current = settings();
     try {
       await keeper.signOut();
     } finally {
-      if (current.profile === "session") store?.user.clear();
-      if (id !== undefined && current.clearOnSignOut) await store?.clear(id);
+      store?.user.clear();
     }
   }
   void Layout.preload();

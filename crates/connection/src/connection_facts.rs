@@ -113,10 +113,6 @@ impl ConnectionFacts {
     pub fn reader(&self) -> &ConnectionCredentials {
         &self.reader
     }
-    pub fn credential_handle(&self, name: &str, generation: i64) -> anyhow::Result<String> {
-        self.reader.connection_handle(name, generation)
-    }
-
     /// Read the live connection fact before reusing cached generation metadata.
     pub async fn answer(&self, id: &uuid::Uuid) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
         let Some(fact) = self

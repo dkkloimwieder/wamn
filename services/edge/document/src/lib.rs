@@ -7,11 +7,10 @@ pub mod http_routes;
 mod serving_manifest;
 
 pub use serving_manifest::{
-    AttachmentRef, MAX_SERVING_MANIFEST_BYTES, RELEASE_MANIFEST_CONFIGMAP_PREFIX,
-    RELEASE_MANIFEST_FILE_NAME, RouteAttachment, SERVING_MANIFEST_FORMAT_VERSION, ServedAttachment,
-    ServingComponent, ServingComposedEntry, ServingEntryMember, ServingManifest, ServingRelation,
-    ServingRelease, ServingRoute, UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL,
-    release_manifest_configmap_name, route_attachments,
+    AttachmentRef, MAX_SERVING_MANIFEST_BYTES, RELEASE_MANIFEST_FILE_NAME, RouteAttachment,
+    SERVING_MANIFEST_FORMAT_VERSION, ServedAttachment, ServingComponent, ServingManifest,
+    ServingRelation, ServingRelease, ServingRoute, UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL,
+    route_attachments,
 };
 use wamn_package::{INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL, PackageIdentityError, canonical_name};
 

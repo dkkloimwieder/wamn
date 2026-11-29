@@ -3,19 +3,21 @@ use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_package::manifest::validate_operation_vocabulary;
 
-#[path = "support/platform_fixture.rs"]
+use super::{AuthoredSql, GeneratedPackage, derive_model};
+
+#[path = "../support/platform_fixture.rs"]
 mod fixture;
-#[path = "support/platform_claim.rs"]
+#[path = "../support/platform_claim.rs"]
 mod platform_claim;
 
-#[path = "support/platform_protocol.rs"]
+#[path = "../support/platform_protocol.rs"]
 mod platform_protocol;
 
-#[path = "support/platform_errors.rs"]
+#[path = "../support/platform_errors.rs"]
 mod platform_errors;
 
-fn description_json(package: &wamn_codegen::GeneratedPackage, local: &str, part: &str) -> Value {
-    serde_json::to_value(&package.operations()[local]).unwrap()[part].clone()
+fn description_json(package: &GeneratedPackage, local: &str, part: &str) -> Value {
+    serde_json::to_value(&package.operations[local]).unwrap()[part].clone()
 }
 
 fn parsed(value: &Value) -> PackageManifest {
@@ -160,7 +162,7 @@ fn a_delete_mode_needs_no_delete_route() {
         .unwrap()
         .remove("delete");
     let package = fixture::generate_with(&fixture::catalog(), &manifest);
-    assert!(!package.operations().contains_key("widget.delete"));
+    assert!(!package.operations.contains_key("widget.delete"));
 
     let mut action_without_mode = fixture::manifest();
     action_without_mode["models"]["widget"]
@@ -410,24 +412,29 @@ fn a_minimum_length_without_its_check_refuses() {
 /// The fixture's authored declarations, as the compiler reads them from
 /// `wamn.k` before it derives any member.
 fn authored() -> Value {
-    let bytes = wamn_codegen::compile_manifest(&wamn_fixture_package::package_root())
-        .expect("compile the fixture's wamn.k");
-    serde_json::from_slice(&bytes).expect("authored JSON")
+    let root = wamn_fixture_package::package_root();
+    let source = crate::build::prepare_source(&root).expect("compile the fixture's wamn.k");
+    let mut document = source.document().clone();
+    let evidence: crate::describe_cache::Evidence =
+        serde_json::from_slice(&crate::describe_cache::read(&root).unwrap()).unwrap();
+    crate::build::apply_statement_types(&mut document, &evidence.statements).unwrap();
+    document
 }
 
-fn derive(manifest: &Value) -> Result<Value, wamn_package::manifest::ManifestError> {
+fn derive(document: &Value) -> Result<Value, wamn_package::manifest::ManifestError> {
     let sql = fixture::authored_sql();
     let sources = sql
         .iter()
-        .map(|(path, bytes)| wamn_codegen::AuthoredSql::new(path, bytes))
+        .map(|(path, bytes)| AuthoredSql::new(path, bytes))
         .collect::<Vec<_>>();
-    let compiled = wamn_codegen::derive_manifest(
+    let mut manifest = PackageManifest::parse_authored(&serde_json::to_vec(document).unwrap())?;
+    derive_model(
         &fixture::catalog(),
-        &serde_json::to_vec(manifest).expect("serialize manifest"),
+        &mut manifest,
         &sources,
         &[parsed(&fixture::manifest())],
     )?;
-    Ok(serde_json::from_slice(&compiled).expect("compiled JSON"))
+    Ok(serde_json::to_value(manifest).expect("compiled JSON"))
 }
 
 /// The compiler accepts authored declarations and refuses computed members in input.
@@ -499,7 +506,9 @@ fn authored_sql_for_a_query_generation_writes_refuses() {
     let package = fixture::generate_fixture();
     let one_table = std::str::from_utf8(
         package
-            .file("generated/sql/widget/query_created_at_ascending.sql")
+            .files()
+            .iter()
+            .find(|file| file.path() == "generated/sql/widget/query_created_at_ascending.sql")
             .expect("generated widget query")
             .bytes(),
     )
@@ -531,9 +540,9 @@ fn a_sync_screen_needs_a_feed_on_its_read() {
     let mut manifest = fixture::manifest();
     manifest["custom_operations"]["feed_line.screen"]["sync"] = json!(true);
     let package = fixture::generate_with(&fixture::catalog(), &manifest);
-    assert!(package.operations()["feed_line.screen"].operation.sync);
+    assert!(package.operations["feed_line.screen"].operation.sync);
     let silent = fixture::generate_fixture();
-    assert!(!silent.operations()["feed_line.screen"].operation.sync);
+    assert!(!silent.operations["feed_line.screen"].operation.sync);
 
     manifest["custom_operations"]["widget.list"]["sync"] = json!(true);
     let error = fixture::try_generate_with(&fixture::catalog(), &manifest)
@@ -565,13 +574,9 @@ fn internal_relations_are_not_models_and_their_vocabulary_is_closed() {
     let mut overlap = with_internal_relation();
     overlap["internal_relations"][fixture::UNREAD_TABLE]["table"] = json!("widget");
     let bytes = serde_json::to_vec(&overlap).unwrap();
-    let error = wamn_codegen::generate(&wamn_codegen::GenerationInput::new(
-        &fixture::catalog_with_unread_table(),
-        &bytes,
-        &[],
-        &wamn_codegen::StatementTransactionality::default(),
-    ))
-    .expect_err("model/internal relation overlap was accepted");
+    let error = PackageManifest::from_slice(&bytes)
+        .and_then(|manifest| manifest.validate())
+        .expect_err("model/internal relation overlap was accepted");
     assert_eq!(error.error_type(), GenerateErrorType::InvalidManifest);
 
     let mut open = with_internal_relation();

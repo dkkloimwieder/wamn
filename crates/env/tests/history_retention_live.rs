@@ -103,7 +103,7 @@ fn write_package(root: &Path) {
                 "CREATE TABLE {SCHEMA}.{table} (\n    \
                      id uuid CONSTRAINT {table}_id_pkey PRIMARY KEY,\n    \
                      note text NOT NULL\n); \
-                 SELECT wamn_history.create_history_table('{SCHEMA}', '{table}', false); \
+                 SELECT wamn_history.create_history_table('{SCHEMA}', '{table}'); \
                  CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE \
                      ON {SCHEMA}.{table} FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change('{retention}');"
             )

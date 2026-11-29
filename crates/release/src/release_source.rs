@@ -11,7 +11,7 @@ use wamn_registry::ProjectEnvKey;
 
 use crate::component_declaration::{authored_base_digests, render_package_declaration};
 use crate::publish_release::{
-    AssembledRelease, PublishManifestError, PublishManifestErrorType, PublishReleaseRequest,
+    PublishManifestError, PublishManifestErrorType, PublishReleaseRequest, PublishedRelease,
     RouteContracts, merge_package_attachment_documents, route_contracts,
 };
 use crate::release_component::{AdmitComponentRequest, admit_component};
@@ -103,7 +103,7 @@ pub fn assemble_release(
     roots: &[PathBuf],
     admissions: &[crate::component_admission::ComponentAdmission],
     palette: &[crate::palette::PaletteComponent],
-) -> anyhow::Result<AssembledRelease> {
+) -> anyhow::Result<PublishedRelease> {
     let authored = read_package_attachments(roots)?;
     let (manifests, contracts) = read_package_manifests(roots)?;
     crate::publish_release::assemble_release(
@@ -155,7 +155,7 @@ impl LocalReleaseFiles<'_> {
         request: &PublishReleaseRequest,
         package: &Path,
         admission: &ComponentAdmission,
-    ) -> anyhow::Result<AssembledRelease> {
+    ) -> anyhow::Result<PublishedRelease> {
         assemble_release(
             request,
             &[package.to_owned()],

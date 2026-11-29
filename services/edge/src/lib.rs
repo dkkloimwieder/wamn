@@ -1,25 +1,4 @@
-//! One application and one device loop on a small box (docs/history/edge.md).
-//!
-//! This crate exports:
-//!
-//! - [`release`]: [`EdgeRelease`](release::EdgeRelease), a platform-published
-//!   release loaded from a local directory and pinned by one bundle digest.
-//! - [`config`]: [`EdgeConfig`](config::EdgeConfig), the configuration file
-//!   and its environment overrides.
-//! - [`grants`]: [`Grants`](grants::Grants), the permissions of each role on
-//!   the box.
-//! - [`serve`]: [`serve`](serve::serve), which loads the release, serves its
-//!   routes behind a local ingress, and runs the device loop.
-//! - [`device`], [`serial`] and [`samples`]: the device loop, its serial
-//!   source, and the samples it stores.
-//! - [`forward`]: the forward of each sample to a platform route over HTTPS.
-//! - [`refusals`]: the `wamn-edge samples` commands, which list and resolve
-//!   refused samples while the edge is stopped.
-//! - [`status`]: the status socket of a running edge, and its reader.
-//! - [`authenticator`], [`operation`], [`policy`] and
-//!   [`app`]: the edge side of the engine's route and operation
-//!   traits.
-//! - [`store`]: the SQLx SQLite owner of claims and samples.
+//! The local application host, device loop, and edge commands.
 //!
 //! This crate refuses to depend on:
 //!
@@ -37,26 +16,28 @@
 //! wash-runtime and pins that list. If its size costs the Pi too much, the
 //! answer is a wash-runtime fork with those features off.
 
-pub mod app;
-pub mod authenticator;
-pub mod config;
-pub mod device;
-pub mod forward;
-pub mod grants;
-pub mod native_operation;
-pub mod operation;
-pub mod policy;
-pub mod refusals;
-pub mod release;
-pub mod samples;
-pub mod serial;
-pub mod serve;
-pub mod status;
-
-pub mod store;
-
-pub mod artifact_source;
-pub mod release_manifest;
-pub mod serving_context;
-
+mod app;
+mod artifact_source;
+mod authenticator;
+mod config;
+mod device;
+mod forward;
+mod grants;
+mod native_operation;
+mod operation;
+mod policy;
+mod refusals;
+mod release;
+mod release_manifest;
 mod routing;
+mod samples;
+mod serial;
+mod serve;
+mod serving_context;
+mod status;
+mod store;
+
+pub use config::{CONFIG_VARIABLE, EdgeConfig};
+pub use refusals::run as run_refusals;
+pub use serve::serve;
+pub use status::{read as read_status, text_of as format_status};

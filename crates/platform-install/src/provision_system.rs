@@ -291,7 +291,7 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
             )
             .await?;
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "SELECT wamn_history.create_history_table('registry', '_sqlx_migrations', false);
+                "SELECT wamn_history.create_history_table('registry', '_sqlx_migrations');
                  CREATE TRIGGER {LOG_TRIGGER} AFTER INSERT OR UPDATE OR DELETE
                      ON registry._sqlx_migrations FOR EACH ROW
                      EXECUTE FUNCTION wamn_history.log_row_change('unlimited');

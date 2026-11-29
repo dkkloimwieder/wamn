@@ -11,7 +11,7 @@ use super::rust_source::{insert_rust, rust_ident};
 use super::{
     AccessorBind, AccessorFetch, BTreeMap, CHANGES_STATEMENT, CREATE_STATEMENT, CatalogIr,
     ConstraintNameSlice, ConstraintType, MutationConstraintNames, RustMember, RustRow,
-    RustVisibility, StaticSqlAccessor, Table, WamnAccessor, WamnApi, column, operation_constraints,
+    StaticSqlAccessor, Table, WamnAccessor, WamnApi, column, operation_constraints,
     operation_exclusions, query_variants, sql,
 };
 use wamn_package::manifest::ManifestError as GenerateError;
@@ -63,7 +63,6 @@ pub(super) fn static_sql_rows(operation: &CustomOperationDeclaration) -> Vec<Rus
         .iter()
         .map(|(name, statement)| RustRow {
             name: format!("{}Row", rust_type_identifier(name.as_str())),
-            visibility: RustVisibility::Public,
             fields: statement
                 .row
                 .iter()
@@ -142,12 +141,7 @@ pub(super) fn emit_static_sql_projection(
             StaticSqlFetch::BoundedList => (AccessorFetch::All, "decode_all"),
             StaticSqlFetch::One => (AccessorFetch::One, "decode_one"),
         };
-        let header = accessor_header(
-            &accessor.name,
-            RustVisibility::Crate,
-            &accessor.binds,
-            &state,
-        );
+        let header = accessor_header(&accessor.name, &accessor.binds, &state);
         source.extend(emit_accessor(
             &header,
             &accessor.binds,
@@ -193,7 +187,6 @@ pub(super) fn wamn_api(
         match action {
             CrudAction::Get => accessors.push(WamnAccessor {
                 name: "get".to_owned(),
-                visibility: RustVisibility::Crate,
                 operation: *action,
                 statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
                 sql_path: paths[0].clone(),
@@ -220,7 +213,6 @@ pub(super) fn wamn_api(
                     binds.push(accessor_bind("limit", SqlValueType::Int64, false));
                     accessors.push(WamnAccessor {
                         name: format!("query_{field}_{}", sql::direction_name(direction)),
-                        visibility: RustVisibility::Crate,
                         operation: *action,
                         statement_constant: statement_constant_name(
                             action.as_str(),
@@ -251,7 +243,6 @@ pub(super) fn wamn_api(
                     let index = paths.len() - 1;
                     accessors.push(WamnAccessor {
                         name: CHANGES_STATEMENT.to_owned(),
-                        visibility: RustVisibility::Crate,
                         operation: *action,
                         statement_constant: statement_constant_name(
                             action.as_str(),
@@ -268,7 +259,6 @@ pub(super) fn wamn_api(
             }
             CrudAction::Create => accessors.push(WamnAccessor {
                 name: CREATE_STATEMENT.to_owned(),
-                visibility: RustVisibility::Crate,
                 operation: *action,
                 statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
                 sql_path: paths[0].clone(),
@@ -314,7 +304,6 @@ pub(super) fn wamn_api(
                 }
                 accessors.push(WamnAccessor {
                     name: "update".to_owned(),
-                    visibility: RustVisibility::Crate,
                     operation: *action,
                     statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
                     sql_path: paths[0].clone(),
@@ -332,7 +321,6 @@ pub(super) fn wamn_api(
                     .expect("delete validation requires a revision field");
                 accessors.push(WamnAccessor {
                     name: "delete".to_owned(),
-                    visibility: RustVisibility::Crate,
                     operation: *action,
                     statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
                     sql_path: paths[0].clone(),
@@ -349,7 +337,6 @@ pub(super) fn wamn_api(
     }
 
     WamnApi {
-        statement_visibility: RustVisibility::Crate,
         mutation_constraints,
         operation_rows,
         accessors,
@@ -402,7 +389,6 @@ fn constraint_name_slice(
             action.as_str().to_ascii_uppercase(),
             category.to_ascii_uppercase()
         ),
-        visibility: RustVisibility::Crate,
         names,
     }
 }
@@ -474,14 +460,12 @@ fn feed_rows(
     vec![
         RustRow {
             name: format!("{model_type}QueryFeedRow"),
-            visibility: RustVisibility::Public,
             fields: std::iter::once(member("feed_cursor", SqlValueType::Int64))
                 .chain(model_members.clone())
                 .collect(),
         },
         RustRow {
             name: format!("{model_type}ChangesRow"),
-            visibility: RustVisibility::Public,
             fields: [
                 member("feed_end", SqlValueType::Int64),
                 member("expired", SqlValueType::Boolean),
@@ -500,7 +484,6 @@ fn feed_rows(
         },
         RustRow {
             name: format!("{model_type}FeedRow"),
-            visibility: RustVisibility::Public,
             fields,
         },
     ]
@@ -550,7 +533,6 @@ fn operation_result_row(
             rust_type_identifier(model_name.as_str()),
             rust_type_identifier(action.as_str())
         ),
-        visibility: RustVisibility::Public,
         fields,
     }
 }
@@ -599,7 +581,6 @@ pub(super) fn emit_projection(
     }
     let model_row = RustRow {
         name: format!("{}Row", rust_type_identifier(model_name.as_str())),
-        visibility: RustVisibility::Public,
         fields: table
             .columns
             .iter()
@@ -617,10 +598,9 @@ pub(super) fn emit_projection(
     }
     for (action, sql_paths) in operation_sql {
         for (index, path) in sql_paths.iter().enumerate() {
-            let visibility = visibility(api.statement_visibility);
             let name = rust_ident(&statement_constant_name(action, index, sql_paths.len()));
             let path = sql_include_path(paths, model_name.as_str(), path);
-            source.extend(quote!(#visibility const #name: &str = include_str!(#path);));
+            source.extend(quote!(pub(crate) const #name: &str = include_str!(#path);));
         }
     }
     for constraints in &api.mutation_constraints {
@@ -648,29 +628,20 @@ pub(super) fn emit_projection(
     )
 }
 
-fn visibility(visibility: RustVisibility) -> TokenStream {
-    match visibility {
-        RustVisibility::Public => quote!(pub),
-        RustVisibility::Crate => quote!(pub(crate)),
-    }
-}
-
 fn emit_constraint_name_slice(constraints: &ConstraintNameSlice) -> TokenStream {
     let names = &constraints.names;
-    let visibility = visibility(constraints.visibility);
     let name = rust_ident(&constraints.constant);
-    quote!(#visibility const #name: &[&str] = &[#(#names),*];)
+    quote!(pub(crate) const #name: &[&str] = &[#(#names),*];)
 }
 
 fn emit_rust_row(row: &RustRow) -> TokenStream {
     let name = rust_ident(&row.name);
-    let visibility = visibility(row.visibility);
     let fields = row.fields.iter().map(|field| {
         let name = rust_ident(&field.name);
         let ty = projected_rust_type(field.statement_type, field.nullable);
         quote!(pub #name: #ty,)
     });
-    quote!(#[derive(Debug)] #visibility struct #name { #(#fields)* })
+    quote!(#[derive(Debug)] pub struct #name { #(#fields)* })
 }
 
 fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
@@ -685,7 +656,7 @@ fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
         AccessorFetch::One => "decode_one",
         AccessorFetch::All => "decode_all",
     };
-    let header = accessor_header(&accessor.name, accessor.visibility, &accessor.binds, &state);
+    let header = accessor_header(&accessor.name, &accessor.binds, &state);
     emit_accessor(
         &header,
         &accessor.binds,
@@ -697,24 +668,18 @@ fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
     )
 }
 
-fn accessor_header(
-    name: &str,
-    visibility_value: RustVisibility,
-    binds: &[AccessorBind],
-    state: &TokenStream,
-) -> TokenStream {
+fn accessor_header(name: &str, binds: &[AccessorBind], state: &TokenStream) -> TokenStream {
     // The bind list fixes the number of parameters.
     let arity = (accessor_argument_count(binds.len()) > CLIPPY_ARGUMENT_THRESHOLD).then(|| {
         quote!(#[expect(clippy::too_many_arguments, reason = "the parameters are the statement's bind list")])
     });
-    let visibility = visibility(visibility_value);
     let name = rust_ident(name);
     let parameters = binds.iter().map(|bind| {
         let parameter = rust_ident(&bind.parameter);
         let ty = projected_rust_type(bind.statement_type, bind.nullable);
         quote!(#parameter: #ty,)
     });
-    quote!(#arity #visibility async fn #name(#state, #(#parameters)*))
+    quote!(#arity pub(crate) async fn #name(#state, #(#parameters)*))
 }
 
 fn emit_accessor(

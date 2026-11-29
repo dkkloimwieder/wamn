@@ -71,7 +71,6 @@ impl WriteCredentials for KubernetesStore<'_> {
     ) -> anyhow::Result<StoreVersion> {
         let version = self.credentials()?.put(&target, id, value).await?;
         Ok(StoreVersion {
-            store: "k8s",
             reference: target.name,
             version,
         })
@@ -102,7 +101,6 @@ pub(crate) async fn destroy_credentials(
 /// The immutable database reference returned by a credential write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoreVersion {
-    pub(crate) store: &'static str,
     pub(crate) reference: String,
     pub(crate) version: String,
 }

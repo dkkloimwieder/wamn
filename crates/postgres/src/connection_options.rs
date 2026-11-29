@@ -42,7 +42,7 @@ async fn credential_options(
 }
 
 /// Read a mounted component configuration or borrow an explicit command input.
-pub fn configuration(input: &str) -> anyhow::Result<Cow<'_, str>> {
+pub(crate) fn configuration(input: &str) -> anyhow::Result<Cow<'_, str>> {
     if input.starts_with('/') {
         Ok(Cow::Owned(std::fs::read_to_string(input)?))
     } else {
@@ -66,7 +66,7 @@ pub fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, String)> {
 }
 
 /// Read a mounted password after checking the login name.
-pub async fn read_password(
+pub(crate) async fn read_password(
     directory: &Path,
     expected: &wamn_role::LoginName,
 ) -> anyhow::Result<String> {
@@ -229,15 +229,6 @@ pub async fn read_connection_config(path: &Path) -> anyhow::Result<ConnectionCon
         .with_context(|| format!("decode database configuration {}", path.display()))
 }
 
-/// Read a public connection file and the login directory next to it.
-pub async fn mounted_options(path: &Path) -> anyhow::Result<PgConnectOptions> {
-    let root = path
-        .parent()
-        .context("database configuration has no parent directory")?;
-    let config = read_connection_config(path).await?;
-    credential_options(&config, root).await
-}
-
 impl std::fmt::Debug for ConnectionInput<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionInput").finish_non_exhaustive()
@@ -281,34 +272,4 @@ mod tests {
                 .is_err()
         );
     }
-}
-
-/// An explicit connection names another role or database than its consumer.
-#[derive(Debug)]
-pub struct IdentityMismatch {
-    pub username: wamn_role::LoginName,
-    pub database: String,
-}
-impl std::fmt::Display for IdentityMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("database connection identity refused")
-    }
-}
-impl std::error::Error for IdentityMismatch {}
-
-/// Check component authority before opening a socket or reading credential material.
-pub fn require_identity(
-    input: &str,
-    username: &wamn_role::LoginName,
-    database: &str,
-) -> anyhow::Result<()> {
-    let (actual_user, actual_database) = identity(input)?;
-    if &actual_user != username || actual_database != database {
-        return Err(IdentityMismatch {
-            username: actual_user,
-            database: actual_database,
-        }
-        .into());
-    }
-    Ok(())
 }

@@ -9,7 +9,7 @@ use pg_query::protobuf::{JoinType, Node, RangeVar, SelectStmt, SetOperation};
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_schema::ir::{CatalogIr, ConstraintType, Table, View, ViewColumnOrigin};
 
-use crate::AuthoredSql;
+use crate::generate::AuthoredSql;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::CustomOperationDeclaration;
 use wamn_package::manifest::{
@@ -672,6 +672,9 @@ pub(crate) fn missing_indexes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generate::{
+        GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
+    };
     use serde_json::json;
     use wamn_schema::ir::{
         Column, Constraint, ForeignKeyAction, Index, IndexColumn, IndexDirection, ViewBaseTable,
@@ -750,7 +753,7 @@ mod tests {
         })).unwrap()
     }
 
-    const RECEIPT: &str = "SELECT line.id, line.order_id, line.item_id
+    const ORDER_LINE_VIEW: &str = "SELECT line.id, line.order_id, line.item_id
         FROM ((app.line JOIN app.orders ON ((orders.id = line.order_id)))
         JOIN app.item ON ((item.id = line.item_id)))";
 
@@ -771,7 +774,7 @@ mod tests {
 
     #[test]
     fn printed_build_record_records_aliases_and_index_warnings() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let source = derive_sql(
             &catalog,
             &manifest(),
@@ -843,15 +846,25 @@ mod tests {
                 ty: wamn_scalar::SqlValueType::Int64,
                 nullable: false,
             });
-        let _error = derive_sql(&catalog(RECEIPT), &manifest, "SELECT id FROM screen").unwrap_err();
+        let _error = derive_sql(
+            &catalog(ORDER_LINE_VIEW),
+            &manifest,
+            "SELECT id FROM screen",
+        )
+        .unwrap_err();
         let mut manifest = self::manifest();
         manifest.custom_operations.get_mut("feed.load").unwrap().result = Some(serde_json::from_value(json!({"class": "bounded_list", "fields": [{"path": "row_version", "type": "int64", "nullable": false}]})).unwrap());
-        let _error = derive_sql(&catalog(RECEIPT), &manifest, "SELECT id FROM screen").unwrap_err();
+        let _error = derive_sql(
+            &catalog(ORDER_LINE_VIEW),
+            &manifest,
+            "SELECT id FROM screen",
+        )
+        .unwrap_err();
     }
 
     #[test]
     fn authored_feed_emits_snapshot_statements_and_typed_variants() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let mut document = serde_json::to_value(manifest()).unwrap();
         let mut operation = document["custom_operations"]["feed.load"].take();
         operation["permission"] = json!("line.load");
@@ -878,14 +891,12 @@ mod tests {
             "query/load.sql",
             b"SELECT id FROM screen WHERE ($1::uuid IS NULL OR order_id = $1::uuid) ORDER BY id;",
         )];
-        let derived = crate::derive_manifest(&catalog, &bytes, &sql, &[]).unwrap();
-        let output = crate::generate(&crate::GenerationInput::new(
-            &catalog,
-            &derived,
-            &sql,
-            &crate::StatementTransactionality::default(),
-        ))
-        .unwrap();
+        let mut manifest = PackageManifest::parse_authored(&bytes).unwrap();
+        derive_model(&catalog, &mut manifest, &sql, &[]).unwrap();
+        let transactions = StatementTransactionality::default();
+        let input = GenerationInput::new(&catalog, &sql, &transactions);
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let mut output = generate_described(&input, &manifest, &corpus).unwrap();
         for file in output.files() {
             if std::path::Path::new(file.path())
                 .extension()
@@ -900,10 +911,15 @@ mod tests {
                 pg_query::parse(std::str::from_utf8(file.bytes()).unwrap()).unwrap();
             }
         }
-        let description = &output.operations()["line.load"];
+        let operations = output.take_operations();
+        let description = &operations["line.load"];
         for statement in &description.operation.statements {
             let path = &statement.path;
-            let sql = output.file(path).expect("declared statement is emitted");
+            let sql = output
+                .files()
+                .iter()
+                .find(|file| file.path() == path)
+                .expect("declared statement is emitted");
             pg_query::parse(std::str::from_utf8(sql.bytes()).unwrap()).unwrap();
         }
     }
@@ -931,7 +947,7 @@ mod tests {
 
     #[test]
     fn repeated_referenced_tables_keep_each_link() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let mut columns = catalog.views()[0].columns().to_vec();
         columns.push(
             ViewColumn::new("other_item_id", SqlValueType::Uuid).with_origin(ViewColumnOrigin {
@@ -981,7 +997,7 @@ mod tests {
 
     #[test]
     fn refuses_unsafe_printed_view_shapes() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let root = catalog
             .tables()
             .iter()
@@ -1009,13 +1025,13 @@ mod tests {
         }
         let view = catalog.views()[0]
             .clone()
-            .with_definition(RECEIPT.into(), true);
+            .with_definition(ORDER_LINE_VIEW.into(), true);
         let _error = validate_view(&catalog, &view, root).unwrap_err();
     }
 
     #[test]
     fn authored_statement_refusals_name_the_operation_and_reason() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let mut manifest = manifest();
         for sql in [
             "SELECT id FROM line",

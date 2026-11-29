@@ -62,7 +62,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
             updated_by uuid NOT NULL REFERENCES platform."user" (id) ON DELETE RESTRICT
         );
         CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON public.migration_effect FOR EACH ROW EXECUTE FUNCTION wamn_history.stamp_row('created_at','created_by','updated_at','updated_by');
-        SELECT wamn_history.create_history_table('public','migration_effect',false);
+        SELECT wamn_history.create_history_table('public','migration_effect');
         CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE ON public.migration_effect FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change('unlimited');"#,
     );
     let failing = source(
