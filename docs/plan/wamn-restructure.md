@@ -356,7 +356,6 @@ Next: the restructure ends. The review work in the Claude Doc "wamn review" foll
 - `registry.connection_principal` is not built. Project connection rows carry the principal ID.
 - Deferred: the edge device after the restructure; the four workflow behaviours.
 - Journey tests on kind, deferred from the first kind run. Epic 15: the Data change check (K24) and the 10.13 per-pod scheduler users beyond host start. `client_acme_receiving` had the only Data change handler and is deleted. The inventory app restores a Data change journey.
-- X4 remains open. Write-log expiry (`crates/env/src/audit_retention.rs::WRITE_LOG_RETENTION_SQL`) runs in `prune_record_history::prune`. The library wrapper `prune_expired_record_history` has no callers. Only `crates/env/tests/history_retention_live.rs` runs the prune in the repository.
 - Kind has no object store, so result signing (`signed_reads`) cannot run on kind.
 - Health probes for wasm integration types: `connection_test` cannot run integration code outside an application workload. To be designed.
 - Edge device design: plant-network devices such as Modbus run at the edge, and the edge runtime gets its own address rule. A cloud integration that needs a private address (a customer network linked by VPN) is decided when a real case appears.

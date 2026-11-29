@@ -292,8 +292,9 @@ async fn history_table_creation_waits_for_a_running_prune() {
         .await
         .map(drop)
         .unwrap();
-    let prune =
-        tokio::spawn(async move { wamn_env::prune_record_history::prune(&mut pruning).await });
+    let prune = tokio::spawn(async move {
+        wamn_env::prune_record_history::prune(&mut pruning, &mut None).await
+    });
     wait_for_blocker(&mut admin, prune_session, holder_pid).await;
 
     let mut applying_url = database;

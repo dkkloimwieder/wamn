@@ -1085,6 +1085,7 @@ It calls `platform.prune_tx_identity()` with a five-second statement timeout and
 Each org's control service removes expired project transaction identities every minute in a separate task.
 Maintenance runs do not overlap. For each project database, connection and cleanup share a five-second limit.
 The same task then has five seconds to copy current authority from the system database.
+After that, it gives [record history and write log pruning](../architecture/data-access.md#retention-task) five seconds on the same project connection.
 It logs a failed target and proceeds to the next project database.
 Shutdown cancels the task before the service drains HTTP connections.
 It connects to each configured project as `wamn_platform_login`.
