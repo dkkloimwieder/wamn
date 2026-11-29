@@ -20,7 +20,7 @@ export default tseslint.config(
     ],
   },
   {
-    files: ["web/**/*.{ts,tsx}", "apps/*/web/**/*.{ts,tsx}", "apps/platform_ui/**/*.{ts,tsx}"],
+    files: ["web/**/*.{ts,tsx}", "apps/platform_ui/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended, solid],
     languageOptions: {
       globals: { ...globals.browser, ...globals.node },

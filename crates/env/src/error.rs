@@ -1,5 +1,4 @@
-//! Provisioning errors — enum variants mirroring each failure mode (SR6 house
-//! rule 2: never `Error(String)`).
+//! Project provisioning errors.
 
 use std::fmt;
 
@@ -15,13 +14,6 @@ pub enum ProvisionError {
         /// The maximum length (bytes).
         max: usize,
     },
-    /// A copy where `src == dst` and no cutover was requested — a self-clone is
-    /// a no-op; the same identity is only meaningfully copied as a *move* onto
-    /// a different cluster (`cutover`).
-    SelfCopyWithoutCutover {
-        /// The triple named on both sides.
-        triple: String,
-    },
 }
 
 impl fmt::Display for ProvisionError {
@@ -32,11 +24,6 @@ impl fmt::Display for ProvisionError {
                 "provisioned name {name:?} is {} bytes, over the {max}-byte limit: \
                  shorten the org or project id",
                 name.len()
-            ),
-            ProvisionError::SelfCopyWithoutCutover { triple } => write!(
-                f,
-                "src and dst are both {triple}: a self-copy is only meaningful as a move \
-                 (re-run with --cutover to re-home the identity onto a different cluster)"
             ),
         }
     }

@@ -5,7 +5,6 @@
   "scripts": {
     "lint": "prettier --check . && eslint .",
     "format": "prettier --write .",
-    "format:lint": "prettier --check .",
     "wfe:build": "pnpm --recursive --filter \"./web/wfe/packages/*\" run prepare"
   },
   "devDependencies": {

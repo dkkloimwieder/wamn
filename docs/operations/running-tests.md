@@ -102,7 +102,6 @@ The command prints one line for each selected package. The fields are separated 
 4. the test command, `cargo test --manifest-path <manifest> -p <package>`
 5. the same command with `-- --ignored`
 
-A package whose test targets are all `_kind.rs` files gets no fifth field.
 Use the separate [kind procedure](#development-on-kind) for `wamn-journey-tests`.
 Run `prepare-tests` before the printed commands.
 

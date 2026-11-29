@@ -55,7 +55,7 @@ pub(super) async fn analyse(
         .apps
         .iter()
         .filter(|(_, definition)| {
-            definition.current != super::document::DeclaredRelease::None
+            definition.current.is_some()
                 && packages
                     .iter()
                     .any(|package| definition.packages.contains(&package.package.id))
@@ -219,7 +219,6 @@ pub(super) async fn analyse(
                 connection_id: connection.id.clone(),
                 authority: connection.authority.clone(),
                 integration_type,
-                exclusive: row.exclusive,
                 mode: declaration.mode,
                 digest: *digest,
                 resolved,

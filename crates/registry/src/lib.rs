@@ -15,7 +15,7 @@ pub mod platform_domain;
 mod types;
 
 pub use name::{credential_secret_name, project_env_key};
-pub use types::{Env, EnvRow, EnvStatus, Triple};
+pub use types::{Env, EnvStatus, Triple};
 mod org_id;
 mod project_id;
 pub use org_id::{OrgId, ParseOrgIdError};

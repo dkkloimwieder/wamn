@@ -471,7 +471,7 @@ async fn render(
         .get_mut(&app)
         .context("the application is declared")?;
     let digest = crate::helm_size::package_digest(&package);
-    selection.current = wamn_env::env::document::DeclaredRelease::Digest(digest);
+    selection.current = Some(digest);
     selection.packages = BTreeSet::from([package.clone()]);
     let schemas: Vec<wamn_package::canonical_name::CanonicalName> = manifest
         .models

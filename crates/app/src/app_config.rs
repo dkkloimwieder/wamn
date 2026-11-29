@@ -104,10 +104,7 @@ pub struct AppConnection {
     pub interface: String,
     pub integration_type: wamn_registry::integration_code::IntegrationCode,
     pub runtime_type: wamn_connection_type::RuntimeType,
-    pub exclusive: bool,
     pub target_type: String,
-    /// Full repository@digest of a wasm integration.
-    pub integration: Option<String>,
 }
 
 /// Look up one declared name on the exact workload sibling component.

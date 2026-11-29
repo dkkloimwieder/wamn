@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::authorize_released_operation;
+use wamn_app::native_routes::authorize_registered_operation;
 use wamn_component_policy::AdmittedComponent;
 
 /// Admitted components indexed by their current runtime identifier.
@@ -56,7 +56,7 @@ impl EdgeAuthority {
             .operations
             .get(operation)
             .context("native invocation operation is not admitted")?;
-        authorize_released_operation(caller, released)?;
+        authorize_registered_operation(caller, released.registered_operation.as_ref())?;
         Ok(())
     }
 }

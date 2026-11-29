@@ -385,13 +385,7 @@ Superseded generation records remain immutable. Retaining a record does not exte
 
 
 The host bounds each requested node deadline to 1–30,000 milliseconds and continues execution.
-When the host changes a deadline, the delivery report carries the node, `requested-ms`, and `effective-ms`.
-HTTP responses carry this JSON array in the `wamn-deadline-adjustments` header, including execution failures.
-Application response bodies remain unchanged.
-Queued runs store the array in `runs.deadline_adjustments_json` before settlement or retry, under the current lease.
-The column retains the latest attempt that reports a change.
-An absent header or null column means that no change was reported.
-Nested calls still inherit the enclosing deadline. Their remaining time is not a separate node deadline adjustment.
+Nested calls inherit the enclosing deadline.
 
 Caller authority ends immediately. Physical teardown follows native cancellation rules. The engine sets wash-runtime's abandoned-call grace to zero, so a cancelled call's store traps at its next epoch yield and returns its memory.
 Credential tests retain the exact pinned generation rules above.
@@ -1298,7 +1292,6 @@ One shutdown signal stops HTTP admission. Every resident release then drains its
 Ingress failure, probe failure, or command-task failure follows the failure cleanup path.
 The process bounds plugin coordination, auxiliary task cleanup, telemetry flush, and final runtime shutdown.
 Cleanup timeout remains an error and can leave plugin cleanup incomplete.
-The HTTP-stop allowance bounds coordination and does not guarantee native completion.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
 The platform edge closes each upstream connection after its response, so the next request selects a current Service endpoint.
@@ -1306,7 +1299,8 @@ Connection drain can therefore consume the shutdown budget even after admitted r
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
-SIGTERM and SIGINT share the host cleanup budget. The budget retains the native drain and plugin shutdown allowances.
+On SIGTERM or SIGINT, the host sets one deadline for ingress shutdown and native cleanup.
+The budget is `drain_bound_seconds` minus two seconds, with a minimum of zero seconds.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
 The run store refuses a transition of the old generation with `lease-lost`.
