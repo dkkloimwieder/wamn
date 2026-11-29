@@ -3,7 +3,7 @@
 **Status:** DRAFT v0.11 · 2026-11-27 (revision of v0.10)  
 **Basis:** *WAMN Operational Base Schema Catalog* v0.95, inventory subset and amendments in §2 and §9.2; selective seed alignment with *Operational Base Seed Data Catalog* proposed v0.5. No full schema rebase.  
 **Platform baseline:** wamn `main` at `03996f014`, read 2026-11-27. No builds or tests were run for this revision.  
-**Schedule:** starts as soon as Epic 6 (public addresses) is done.  
+**Schedule:** after Cleanup.\
 **Intent:** The smallest usable inventory application that proves multiline inventory posting, identity creation and redistribution, reconcilable transaction history, bidirectional inventory tracing, and permission-scoped reads. It becomes the repository's example application. Follow-ups extend it with an overlay, a declared connection, and a separately built UI.
 
 ## 1. Scope
