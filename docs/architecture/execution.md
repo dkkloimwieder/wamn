@@ -294,7 +294,7 @@ The entry writes the page as one JSON body.
 The entry bounds a page by the declared contract maximum, usually 100, and by the platform ceiling.
 The generated typed export validates the remaining input.
 The memory of a read is bounded by the statement's declared limit and the platform ceiling.
-The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_routes`](../../services/edge/document/src/http_routes.rs) shows the ceiling.
+The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_routes`](../../crates/edge-document/src/http_routes.rs) shows the ceiling.
 The test `a_read_above_its_declared_maximum_is_refused` in [`app_routes_kind`](../../tests/journeys/tests/app_routes_kind.rs) shows the refusal.
 The route component invokes the application through the host converter.
 The typed query returns its page. The host retains the read's WAL position for a list ETag.

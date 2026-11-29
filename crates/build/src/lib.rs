@@ -208,7 +208,7 @@ pub async fn build_web_client(package_root: &Path, dist: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Local source directories in the selected Cargo packages' dependency closure.
+/// Local source directories in the selected Cargo packages' dependency set.
 /// Cargo supplies package and feature resolution; registry sources stay pinned by its lock file.
 pub fn source_dependencies(
     manifest: &Path,

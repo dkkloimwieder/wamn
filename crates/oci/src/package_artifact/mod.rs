@@ -20,6 +20,7 @@ pub mod registry_credentials;
 mod registry_pull;
 mod registry_source;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -129,6 +130,19 @@ pub struct PackageRegistry {
     pub insecure_registry: bool,
     /// PEM CA bundles trusted for the registry.
     pub oci_ca_paths: Vec<PathBuf>,
+}
+
+impl PackageRegistry {
+    /// Use the supplied credential or read the credential file for this registry.
+    pub fn resolve_credentials(&self) -> anyhow::Result<Option<Cow<'_, RegistryCredentials>>> {
+        let base = parse_component_artifact_base(&self.artifact_base)?;
+        if let Some(credentials) = &self.credentials {
+            return Ok(Some(Cow::Borrowed(credentials)));
+        }
+        read_registry_credentials(&self.registry_auth_file, base.registry())
+            .map(|credentials| credentials.map(Cow::Owned))
+            .with_context(|| format!("load the credential for registry {}", base.registry()))
+    }
 }
 
 /// One layer of a package artifact.
@@ -311,13 +325,7 @@ impl Repository {
         registry: &PackageRegistry,
         reference: impl Into<ArtifactReference<'a>>,
     ) -> anyhow::Result<Self> {
-        let base = parse_component_artifact_base(&registry.artifact_base)?;
-        let credentials = if let Some(credentials) = &registry.credentials {
-            Some(credentials.clone())
-        } else {
-            read_registry_credentials(&registry.registry_auth_file, base.registry())
-                .with_context(|| format!("load the credential for registry {}", base.registry()))?
-        };
+        let credentials = registry.resolve_credentials()?.map(Cow::into_owned);
         Self::with_credentials(registry, reference, credentials)
     }
 

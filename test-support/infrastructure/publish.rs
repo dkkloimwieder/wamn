@@ -4,8 +4,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -82,7 +81,7 @@ pub fn fixture_registry<R: serde::de::DeserializeOwned>(root: &Path, server: &Se
 #[derive(Debug)]
 pub struct Server {
     pub reference: oci_client::Reference,
-    requests: Arc<AtomicUsize>,
+    methods: Arc<Mutex<Vec<Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -90,8 +89,8 @@ impl Server {
     pub async fn start(responses: Vec<(u16, Vec<u8>)>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&methods);
         let task = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -106,7 +105,10 @@ impl Server {
                 let (status, body) = if request.starts_with(b"GET /v2/ HTTP/") {
                     (200, &b""[..])
                 } else {
-                    let index = count.fetch_add(1, Ordering::SeqCst);
+                    let method = request.split(|&byte| byte == b' ').next().unwrap();
+                    let mut methods = received.lock().unwrap();
+                    let index = methods.len();
+                    methods.push(method.to_vec());
                     let (status, body) = &responses[index.min(responses.len() - 1)];
                     (*status, body.as_slice())
                 };
@@ -121,14 +123,19 @@ impl Server {
         });
         Self {
             reference: format!("{address}/components:fixture").parse().unwrap(),
-            requests,
+            methods,
             task,
         }
     }
 
     /// The scripted requests answered so far, not counting `GET /v2/`.
     pub fn requests(&self) -> usize {
-        self.requests.load(Ordering::SeqCst)
+        self.methods.lock().unwrap().len()
+    }
+
+    /// The methods of the scripted requests, excluding the registry probe.
+    pub fn request_methods(&self) -> Vec<Vec<u8>> {
+        self.methods.lock().unwrap().clone()
     }
 }
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use wamn_codegen::fingerprint;
 use wamn_component_policy::PackageManifest;
 use wamn_env::env::document::EnvDocument;
+use wamn_oci::package_artifact::PackageRegistry;
 use wamn_package::PackageName;
 use wamn_package::manifest::BaseDependencyRequirement;
 use wamn_package::manifest::PackageIdentity;
@@ -20,27 +21,51 @@ use crate::{BuildMode, PreparedSource, default_output_root, package_output, prep
 pub async fn publish_from_env(
     build: &SourceBuilder<'_>,
     publisher: &RegistryPackagePublisher<'_>,
+    registry: &PackageRegistry,
+    component_artifact_base: &str,
     document: &EnvDocument,
     root: &Path,
 ) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
     let (app, sources) = sources(document, root).await?;
-    build_and_publish(build, publisher, app, sources, BuildMode::Published).await
+    build_and_publish(
+        build,
+        publisher,
+        registry,
+        component_artifact_base,
+        app,
+        sources,
+        BuildMode::Published,
+    )
+    .await
 }
 
 /// Build and publish the source documents already compiled for this dev pass.
 #[cfg(target_os = "linux")]
-pub(crate) async fn publish_development(
+pub async fn publish_development(
     build: &SourceBuilder<'_>,
     publisher: &RegistryPackagePublisher<'_>,
+    registry: &PackageRegistry,
+    component_artifact_base: &str,
     app: wamn_registry::AppName,
     sources: Vec<PreparedSource>,
 ) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
-    build_and_publish(build, publisher, app, sources, BuildMode::Development).await
+    build_and_publish(
+        build,
+        publisher,
+        registry,
+        component_artifact_base,
+        app,
+        sources,
+        BuildMode::Development,
+    )
+    .await
 }
 
 async fn build_and_publish(
     build: &SourceBuilder<'_>,
     publisher: &RegistryPackagePublisher<'_>,
+    registry: &PackageRegistry,
+    component_artifact_base: &str,
     app: wamn_registry::AppName,
     sources: Vec<PreparedSource>,
     mode: BuildMode,
@@ -49,13 +74,17 @@ async fn build_and_publish(
     for source in sources {
         roots.push(build.build(&source, mode).await?);
     }
-    let digest = publisher.publish(roots).await?;
+    let digest = publisher
+        .publish(registry, component_artifact_base, roots)
+        .await?;
     Ok((app, digest))
 }
 
 /// Publish the selected package's existing build output without rebuilding.
 pub async fn publish_built_from_env(
     publisher: &RegistryPackagePublisher<'_>,
+    registry: &PackageRegistry,
+    component_artifact_base: &str,
     root: &Path,
 ) -> anyhow::Result<wamn_digest::Digest> {
     let root = wamn_codegen::output_root(&root.canonicalize()?);
@@ -76,10 +105,12 @@ pub async fn publish_built_from_env(
     .into_iter()
     .map(|source| source.root)
     .collect();
-    publisher.publish(roots).await
+    publisher
+        .publish(registry, component_artifact_base, roots)
+        .await
 }
 
-/// Resolve and compile the source closure in dependency order.
+/// Resolve and compile the source dependency set in dependency order.
 pub(crate) async fn sources(
     document: &EnvDocument,
     root: &Path,
@@ -105,8 +136,8 @@ fn selected_app(document: &EnvDocument) -> anyhow::Result<&wamn_registry::AppNam
     Ok(document.apps.keys().next().expect("one application"))
 }
 
-/// The coordinate and authored base dependencies used to order a source closure.
-pub trait PackageSource {
+/// The coordinate and authored base dependencies used to order the source dependency set.
+trait PackageSource {
     fn package(&self) -> &PackageIdentity;
     fn bases(&self) -> &BTreeMap<SourceName, BaseDependencyRequirement>;
 }

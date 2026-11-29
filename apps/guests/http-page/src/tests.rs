@@ -87,15 +87,15 @@ fn page_two_rate_limit_discards_partial_result() {
     assert_eq!(paths.len(), 2);
 }
 #[test]
-fn client_errors_are_terminal_and_server_errors_retryable() {
+fn classifies_http_error_statuses() {
     for status in [400, 401, 408, 499, 500, 503, 599] {
         let mut page = response(&json!({}));
         page.status = status;
         let result = run(&config(&json!({"style":"link-header"})), vec![page]).0;
-        if status < 500 {
-            assert!(matches!(result, Err(NodeError::Terminal(_))));
-        } else {
+        if status == 408 || status >= 500 {
             assert!(matches!(result, Err(NodeError::Retryable(_))));
+        } else {
+            assert!(matches!(result, Err(NodeError::Terminal(_))));
         }
     }
 }

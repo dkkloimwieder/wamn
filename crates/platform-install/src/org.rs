@@ -1,6 +1,6 @@
 //! Install an org and invite its first owner.
 
-use std::net::IpAddr;
+use std::{net::IpAddr, path::Path};
 
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
@@ -27,7 +27,12 @@ pub struct OrgInputs {
 }
 
 /// Install the org release, provision its logins, wait for kind TLS, then invite its owner.
-pub async fn create(org: &OrgId, owner: &str, installation: &OrgInstaller) -> anyhow::Result<()> {
+pub async fn create(
+    org: &OrgId,
+    owner: &str,
+    installation: &OrgInstaller,
+    registry_auth_file: Option<&Path>,
+) -> anyhow::Result<()> {
     let OrgInputs {
         values: inputs,
         database,
@@ -39,6 +44,7 @@ pub async fn create(org: &OrgId, owner: &str, installation: &OrgInstaller) -> an
     let on_kind = values["provider"] == LOCAL_PROVIDER;
     let credentials = if on_kind {
         Some(docker_configuration(
+            registry_auth_file,
             field(inputs, "registry")?,
             field(&values, "registry")?,
         )?)

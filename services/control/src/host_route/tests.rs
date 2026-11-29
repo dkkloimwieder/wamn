@@ -413,7 +413,7 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_app::native_routes::DeliveryError;
     use wamn_platform_install::provision_org::{OrgActivity, set_activity};
-    use wamn_platform_install::provision_system::SYSTEM_DATABASE;
+    use wamn_registry::name::SYSTEM_DATABASE;
     use wamn_routes::{HostHandler, HostRouteSet};
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;

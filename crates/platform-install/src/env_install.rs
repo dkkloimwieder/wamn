@@ -37,7 +37,12 @@ pub const ENV_DEFAULT_CPU_MILLICORES_FILE: &str = "env-default-cpu-millicores";
 /// # Errors
 /// Returns an error if the platform is not kind, SQL refuses the request, or Kubernetes apply fails.
 /// Retry with the same prod choice to finish a partial apply.
-pub async fn create(org: &OrgId, env: &EnvName, prod: bool) -> anyhow::Result<()> {
+pub async fn create(
+    org: &OrgId,
+    env: &EnvName,
+    prod: bool,
+    registry_auth_file: Option<&Path>,
+) -> anyhow::Result<()> {
     validate_names(org, env)?;
     let target = Target::developer(PLATFORM).await?;
     let OrgInputs {
@@ -53,7 +58,8 @@ pub async fn create(org: &OrgId, env: &EnvName, prod: bool) -> anyhow::Result<()
     let encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
     let registry = field(inputs, "registry")?;
-    let credentials = docker_configuration(registry, &internal_registry(registry))?;
+    let credentials =
+        docker_configuration(registry_auth_file, registry, &internal_registry(registry))?;
     let registry = registry_destinations(inputs)?;
     let apply_poolers = [
         field(inputs, "applyDatabaseHost")?,

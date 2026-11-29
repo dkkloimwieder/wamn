@@ -407,10 +407,10 @@ const UNMAPPED_MANAGED_RELATION_REFUSAL: &str = "cdc-unmapped-managed-relation";
 const UNMAPPED_MANAGED_RELATION_REMEDY: &str =
     "reconcile the installed package relation classifications before resuming CDC publication";
 
-/// Resolve one relation OID to its package-owned CDC classification over a
-/// short-lived SQL connection (the CDC role's
-/// grants cover both maps). An absent row or map is a non-retryable typed refusal;
-/// connection/query failure remains transient and reopens the session.
+/// Resolve one relation OID to its package-owned CDC classification.
+/// The CDC role can read both maps through a short-lived SQL connection.
+/// A missing row or map returns a typed refusal. A connection or query failure
+/// ends the session so Kubernetes can restart the reader.
 async fn resolve_relation_classification(
     connection: &str,
     schema: &str,
@@ -568,7 +568,14 @@ async fn open_session(
         FEEDBACK_INTERVAL,
         Duration::from_secs(30),
         Duration::from_secs(30),
-        RetryConfig::default(),
+        RetryConfig {
+            max_attempts: 5,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+            multiplier: 2.0,
+            max_duration: Duration::from_secs(300),
+            jitter: true,
+        },
     )
     // Deliver logical-decoding Message frames (the `wamn.causation` stamp the
     // wamn:postgres plugin emits per run-owned txn — wamn-l5i9.12): off by

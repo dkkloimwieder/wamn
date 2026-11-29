@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/role", "crates/jsonata", "crates/event", "crates/postgres", "crates/digest", "crates/scalar", "services/host", "services/control", "services/edge", "services/web", "services/identity-service", "services/cli", "services/cdc-reader", "xtask", "crates/build", "tests/journeys", "test-support/fixtures/package", "test-support/infrastructure", "crates/connection-type", "crates/oci/reference", "crates/codegen", "crates/schema", "crates/number-pattern", "crates/component-policy", "crates/component-admission", "crates/app", "crates/engine", "crates/authority", "crates/connection", "crates/envelope", "crates/plugin", "crates/http", "crates/http-client", "crates/blobstore", "crates/storage", "crates/authentication", "crates/release", "crates/env", "crates/platform-install", "crates/registry", "crates/identity", "crates/identity-client", "crates/identity-protocol", "crates/principal", "crates/kubernetes", "crates/kubernetes-client", "crates/broker", "crates/oci", "crates/gcp-metadata", "crates/key", "crates/package", "crates/routes", "crates/workflow-graph", "services/edge/document", "test-support/grant-tests"]
+members = ["crates/role", "crates/jsonata", "crates/event", "crates/postgres", "crates/digest", "crates/scalar", "services/host", "services/control", "services/edge", "services/web", "services/identity-service", "services/cli", "services/cdc-reader", "xtask", "crates/build", "tests/journeys", "test-support/fixture-package", "test-support/infrastructure", "crates/connection-type", "crates/oci-reference", "crates/codegen", "crates/schema", "crates/number-pattern", "crates/component-policy", "crates/component-admission", "crates/app", "crates/engine", "crates/authority", "crates/connection", "crates/envelope", "crates/plugin", "crates/http", "crates/http-client", "crates/blobstore", "crates/storage", "crates/authentication", "crates/release", "crates/env", "crates/platform-install", "crates/registry", "crates/identity", "crates/identity-client", "crates/identity-protocol", "crates/principal", "crates/kubernetes", "crates/kubernetes-client", "crates/broker", "crates/oci", "crates/gcp-metadata", "crates/key", "crates/package", "crates/routes", "crates/workflow-graph", "crates/edge-document", "test-support/grant-tests"]
 default-members = [
   "crates/connection-type",
-  "crates/oci/reference",
+  "crates/oci-reference",
   "crates/component-policy",
   "crates/engine",
   "crates/authority",
@@ -173,11 +173,11 @@ wasmparser = "0.261.0"
 wamn-package = { path = "crates/package", version = "0.1.0" }
 wamn-routes = { path = "crates/routes", version = "0.1.0" }
 wamn-workflow-graph = { path = "crates/workflow-graph", version = "0.1.0" }
-wamn-edge-document = { path = "services/edge/document", version = "0.1.0" }
+wamn-edge-document = { path = "crates/edge-document", version = "0.1.0" }
 wamn-connection-type = { path = "crates/connection-type", version = "0.1.0" }
-wamn-oci-reference = { path = "crates/oci/reference", version = "0.1.0" }
+wamn-oci-reference = { path = "crates/oci-reference", version = "0.1.0" }
 wamn-oci = { path = "crates/oci", version = "0.1.0" }
-wamn-fixture-package = { path = "test-support/fixtures/package", version = "0.1.0" }
+wamn-fixture-package = { path = "test-support/fixture-package", version = "0.1.0" }
 wamn-component-policy = { path = "crates/component-policy", version = "0.1.0" }
 wamn-component-admission = { path = "crates/component-admission", version = "0.1.0" }
 wamn-release = { path = "crates/release", version = "0.1.0" }
