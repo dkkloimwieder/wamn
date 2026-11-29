@@ -827,10 +827,6 @@ fn inventory_item_fixture() -> (CatalogIr, Value) {
     );
     let manifest = json!({
         "package": {"id": "wamn_inventory", "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "inventory_data_access",
-            "state": "unsatisfied"
-        },
         "models": {
             "inventory_item": {
                 "schema": "inventory",
@@ -1925,37 +1921,6 @@ fn a_feed_refuses_missing_history() {
         .unwrap()
         .remove("audit_log");
     let _refusal = run(&catalog(false), &value, &[]).unwrap_err();
-}
-
-#[test]
-fn an_append_only_operation_refuses_a_revision_guard() {
-    let mut value = manifest();
-    value["models"]["gadget"]["operations"]["update"]["append_only"] = json!(true);
-    let refusal = run(&catalog(false), &value, &QUERY_SOURCES).unwrap_err();
-    assert_eq!(refusal.error_type(), GenerateErrorType::InvalidOperation);
-
-    for revision in [json!(true), json!("gadget_id"), json!(false)] {
-        let mut value = manifest();
-        let mut operation = projection_operation();
-        operation["type"] = json!("command");
-        operation["transaction"] = json!("explicit_per_input");
-        operation["automatic_retry"] = json!(false);
-        operation["append_only"] = json!(true);
-        operation["input"]["fields"][0]["references"] = json!({"model": "gadget"});
-        operation["idempotent_by"] =
-            json!({"state": {"guards": {"gadget": "expected_row_version"}}});
-        operation["input"]["fields"].as_array_mut().unwrap().push(json!({
-            "path": "expected_row_version", "type": "int64", "nullable": false, "revision": revision
-        }));
-        value["custom_operations"]["quality.load_gadget_part"] = operation;
-        let mut sources = QUERY_SOURCES.to_vec();
-        sources.push(AuthoredSql::new(
-            "query/quality_gadget_part.sql",
-            b"SELECT id FROM gadget WHERE id = $1;",
-        ));
-        let refusal = run(&catalog(false), &value, &sources).unwrap_err();
-        assert_eq!(refusal.error_type(), GenerateErrorType::InvalidOperation);
-    }
 }
 
 #[test]

@@ -5,7 +5,6 @@ use wamn_package::manifest::ConnectionMode;
 
 fn manifest() -> serde_json::Value {
     json!({"package":{"id":"fixture","version":"1.0.0"},
-        "required_platform_policy_contract":{"id":"fixture_data_access","state":"satisfied"},
         "models":{},"components":{"fixture":{}},
         "custom_operations":{"fixture.call":{
             "type":"command","visibility":"public","permission":"fixture.call",
@@ -108,7 +107,6 @@ interface call {
                 r#"import manifest
 manifest.Package {{
  package = {{id = "fixture", version = "1.0.0"}}
- required_platform_policy_contract = {{id = "fixture_data_access", state = "satisfied"}}
  models = {{}}
  components = {{fixture = {{}}}}
  custom_operations = {{"fixture.call" = manifest.Command("fixture.call") {{

@@ -47,10 +47,6 @@ schema BaseDependency:
     digest: str
     operations: [str]
 
-schema PolicyContract:
-    id: str
-    state: "unsatisfied" | "satisfied"
-
 schema Ref:
     model: str
     narrowed_by?: str
@@ -101,7 +97,6 @@ schema CustomOperation[name: str]:
     """A custom operation. Its permission defaults to its own name."""
     type: "projection" | "command" | "event_handler"
     visibility: Visibility = "public"
-    append_only?: bool
     permission?: str = name
     component?: str
     connection?: str = "postgres"
@@ -191,7 +186,6 @@ schema Operation:
     """A get, query, create, update or delete operation of a model. The model fills
     its permission with <model>.<operation>."""
     permission?: str
-    append_only?: bool
     component?: str
     authored_sql?: AuthoredSql
     writable_fields?: [str]
@@ -256,7 +250,6 @@ schema Model[name: str, schema_name: str]:
     $schema: str = schema_name
     table: str
     owner: str
-    client_field_extensible?: bool
     field_owners?: {str:str}
     constraint_owners?: {str:str}
     # Server-owned fields other than the stamps, which come from the table.
@@ -322,7 +315,6 @@ schema Package:
     package: PackageIdentity
     client_package?: ClientPackage
     base_dependencies?: {str:BaseDependency}
-    required_platform_policy_contract: PolicyContract
     # The target types the package runs on; cloud when unset.
     targets?: [Target]
     sequences?: {str:Sequence}

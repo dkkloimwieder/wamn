@@ -15,6 +15,7 @@ pub mod source_name;
 use self::source_name::SourceName;
 use crate::OperationType;
 use crate::local_operation::LocalOperation;
+use crate::schema::FilterMatch;
 pub use manifest_error::{ManifestError, ManifestErrorType};
 
 pub const CONTROL_OWNED_RELATION_TABLES: [&str; 2] = ["wamn_entity", "wamn_cdc_exclusion"];
@@ -32,7 +33,6 @@ pub struct PackageManifest<D> {
     pub client_package: Option<ClientPackage>,
     #[serde(default)]
     pub base_dependencies: BTreeMap<SourceName, BaseDependencyRequirement>,
-    pub required_platform_policy_contract: PolicyContractRequirement,
     /// The target types the package may run on. Empty reads as `cloud` only,
     /// and a package with models runs on `cloud` only
     /// (docs/architecture/data-access.md#declaration).
@@ -111,9 +111,6 @@ pub struct CustomOperationDeclaration {
     /// Omitted means disabled. Only a read with a feed may declare it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<bool>,
-    /// Whether a refusal leaves later entries for the row free to proceed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub append_only: bool,
     #[serde(
         rename = "type",
         deserialize_with = "deserialize_custom_operation_type"
@@ -174,11 +171,6 @@ fn deserialize_custom_operation_type<'de, D: serde::Deserializer<'de>>(
 }
 
 impl CustomOperationDeclaration {
-    /// Closed authored operation type.
-    pub const fn operation_type(&self) -> &'static str {
-        self.type_.as_str()
-    }
-
     /// Route visibility declared for this operation.
     pub const fn visibility(&self) -> OperationVisibility {
         self.visibility
@@ -744,30 +736,6 @@ impl<D> PackageManifest<D> {
         for (name, operation) in &manifest.custom_operations {
             validate_count_text(name, operation)?;
             validate_lists(manifest, name, operation)?;
-            if operation.append_only {
-                let revision = operation
-                    .input
-                    .fields
-                    .iter()
-                    .find(|field| field.revision.is_revision())
-                    .map(|field| field.path.as_str())
-                    .or_else(|| match &operation.idempotent_by {
-                        Some(crate::manifest::CommandIdempotence::State(state)) => state
-                            .guards
-                            .values()
-                            .next()
-                            .map(std::string::String::as_str),
-                        _ => None,
-                    });
-                if let Some(revision) = revision {
-                    return Err(ManifestError::new(
-                        ManifestErrorType::InvalidOperation,
-                        format!(
-                            "{name} declares append_only = true with revision guard {revision}"
-                        ),
-                    ));
-                }
-            }
         }
         Ok(())
     }
@@ -1292,7 +1260,7 @@ fn validate_custom_operation(
                 ManifestErrorType::InvalidOperation,
                 format!(
                     "{} {operation_name} must not declare result class page; page belongs to the generated query",
-                    operation.operation_type()
+                    operation.type_.as_str()
                 ),
             ));
         }
@@ -2173,8 +2141,6 @@ pub fn canonical_operation_identity(
         .map_err(|error| ManifestError::new(ManifestErrorType::InvalidIdentity, error.to_string()))
 }
 
-pub use crate::sealed_operation_reference;
-
 fn validate_base_dependencies(manifest: &PackageManifest<impl Sized>) -> Result<(), ManifestError> {
     let mut packages = BTreeSet::new();
     for (alias, requirement) in &manifest.base_dependencies {
@@ -2246,13 +2212,6 @@ pub fn rust_identifier(value: &str) -> Option<String> {
     }
 }
 
-/// Spell one singular snake_case name as wit-bindgen spells a WIT record
-/// member in Rust. It is the spelling of [`rust_identifier`], so generated and
-/// bindgen names agree.
-pub fn binding_identifier(value: &str) -> Option<String> {
-    rust_identifier(value)
-}
-
 /// The authored name that a Rust spelling of [`rust_identifier`] stands for.
 pub fn authored_name(rust: &str) -> &str {
     rust.strip_suffix('_').unwrap_or(rust)
@@ -2260,13 +2219,12 @@ pub fn authored_name(rust: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{binding_identifier, rust_identifier};
+    use super::rust_identifier;
 
     #[test]
     fn authored_private_operations_refuse_permission_tokens() {
         let mut document = serde_json::json!({
             "package": {"id": "files", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "files_access", "state": "satisfied"},
             "models": {}, "connections": {}, "components": {"files": {}},
             "custom_operations": {"file.read": {
                 "type": "command", "visibility": "public", "permission": "file.read",
@@ -2292,7 +2250,6 @@ mod tests {
     fn component_connections_validate_declared_aliases() {
         let mut document = serde_json::json!({
             "package": {"id": "notify", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "notify_access", "state": "satisfied"},
             "models": {},
             "connections": {"api": {"interface": "wamn:connection/http@0.1.0", "mode": "write"}},
             "components": {"notify": {"connections": ["api"]}},
@@ -2332,9 +2289,7 @@ mod tests {
     fn rust_2024_names_have_one_lossless_spelling_authority() {
         for keyword in ["type", "async", "await", "move"] {
             assert!(rust_identifier(keyword).is_some());
-            assert!(binding_identifier(keyword).is_some());
         }
-        assert!(binding_identifier("status").is_some());
         for raw_ineligible in ["crate", "self", "super"] {
             assert_eq!(rust_identifier(raw_ineligible), None);
         }
@@ -2396,22 +2351,6 @@ pub struct BaseDependencyRequirement {
     pub operations: Vec<LocalOperation>,
 }
 
-/// Platform policy contract required before package promotion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyContractRequirement {
-    pub id: SourceName,
-    pub state: PolicyContractState,
-}
-
-/// Slice-ii policy requirements remain explicitly unsatisfied until wiring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyContractState {
-    Unsatisfied,
-    Satisfied,
-}
-
 /// Behavior attached to one introspected relation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2419,8 +2358,6 @@ pub struct ModelDeclaration {
     pub schema: SourceName,
     pub table: SourceName,
     pub owner: crate::PackageName,
-    #[serde(default)]
-    pub client_field_extensible: bool,
     #[serde(default)]
     pub field_owners: BTreeMap<String, crate::PackageName>,
     #[serde(default)]
@@ -2679,9 +2616,6 @@ pub struct OperationDeclaration {
     /// Whether this generated list read carries a feed. Omitted means enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<bool>,
-    /// Whether a refusal leaves later entries for the row free to proceed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub append_only: bool,
     pub permission: LocalOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<SourceName>,
@@ -2785,8 +2719,6 @@ pub struct FilterDefault {
     /// The band starts this many days before the statement, and has no end.
     pub last_days: u32,
 }
-
-pub use crate::schema::FilterMatch;
 
 /// The server search of one query: one string that any of the fields
 /// contains, in any case.

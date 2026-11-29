@@ -582,9 +582,6 @@ mod tests {
             .collect();
         let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
             "package": {"id": "source_fixture", "version": "1.0.0"},
-            "required_platform_policy_contract": {
-                "id": "fixture_data_access", "state": "satisfied"
-            },
             "models": {"item": {
                 "schema": "inventory", "table": "item", "owner": "source_fixture", "operations": {}
             }},

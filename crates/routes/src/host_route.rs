@@ -44,9 +44,7 @@ use wamn_package::canonical_name::CanonicalName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use wamn_package::{
-    AttachmentType, OperationType, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE,
-};
+use wamn_package::{OperationType, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE};
 use wamn_package::{operation_token, sealed_operation_reference};
 
 const PACKAGE: &str = "wamn_control";
@@ -1736,10 +1734,6 @@ pub struct HostAttachment {
 }
 
 impl HostAttachment {
-    pub fn attachment_type(&self) -> AttachmentType {
-        AttachmentType::Http
-    }
-
     /// The operation an `admin`-only or a granted route requires. A member
     /// route requires none.
     pub fn registered_operation(

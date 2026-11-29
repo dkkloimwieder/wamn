@@ -736,7 +736,6 @@ mod tests {
     fn manifest() -> PackageManifest {
         serde_json::from_value(json!({
             "package": {"id": "fixture", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "fixture", "state": "satisfied"},
             "models": (["line", "orders", "item"].into_iter().map(|name| (name, json!({
                 "schema": "app", "table": name, "owner": "fixture", "operations": {},
                 "audit_log": {"columns": [], "retention": "P30D"}

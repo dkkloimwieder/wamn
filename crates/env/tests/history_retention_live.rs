@@ -92,10 +92,6 @@ fn write_package(root: &Path) {
     });
     let manifest = serde_json::json!({
         "package": {"id": PACKAGE_ID, "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "record_retention_access",
-            "state": "unsatisfied"
-        },
         "models": models,
         "connections": {},
         "components": {"data": {}}

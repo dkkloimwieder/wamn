@@ -177,10 +177,6 @@ pub(super) fn replacing_table(catalog: &CatalogIr, replacement: Table) -> Catalo
 pub(super) fn manifest() -> Value {
     json!({
         "package": {"id": "platform_gadget", "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "gadget_data_access",
-            "state": "unsatisfied"
-        },
         "models": {
             "gadget": {
                 "schema": "inventory",
