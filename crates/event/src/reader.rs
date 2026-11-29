@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -313,87 +314,24 @@ async fn drain_frames<I: ReplicationInput>(
                 commit_lsn,
                 end_lsn,
             } => {
-                let Some(frame) = txn.take() else {
+                let Some(transaction) = txn.take() else {
                     return Err(SessionFailure::reopen(anyhow::anyhow!(
                         "Protocol parsing error: Commit outside a Begin frame"
                     )));
                 };
-                // Buffer-per-txn: build the whole transaction's wire messages
-                // NOW, the causation stamp (if the plugin emitted one) attached
-                // to every row — robust to whether the message arrived before or
-                // after these rows.
-                let mut msgs = Vec::with_capacity(frame.rows.len());
-                let (system_id, timeline) = input.origin(commit_lsn);
-                for row in frame.rows {
-                    let envelope = Envelope {
-                        op: row.op,
-                        old: row.old,
-                        new: row.new,
-                        unavailable: row.unavailable,
-                        package_id: row.package_id,
-                        entity: row.entity_id,
-                        table: row.table,
-                        identity: CdcIdentity {
-                            system_id,
-                            timeline,
-                            commit_lsn,
-                            row_ordinal: row.ordinal,
-                        },
-                        txid: frame.txid,
-                        commit_ts: frame.commit_ts,
-                        causation: frame.causation.clone(),
-                    };
-                    let subject = subject(
-                        &args.target.org,
-                        &args.target.project,
-                        &args.target.env,
-                        &envelope.entity,
-                        row.op,
-                    );
-                    let id = msg_id(&args.target.project, &args.target.env, &envelope.identity);
-                    let limit = publisher.payload_limit(&id);
-                    msgs.push(
-                        prepare_message(
-                            input,
-                            row.relation_oid,
-                            envelope,
-                            subject,
-                            id,
-                            limit,
-                            &row.replica_key,
-                        )
-                        .await?,
-                    );
-                }
-                // E1: pipeline the txn's publishes — sent without awaiting, the
-                // ack futures held in publish order, ALL settled here before the
-                // LSN advances (the v3 §4 per-txn invariant, unchanged).
-                let has_exclusions = !frame.excluded_by_relation.is_empty();
-                let Some(tally) = publish_txn(
+                if commit_transaction(
+                    input,
+                    args,
                     publisher,
-                    is_stopping,
-                    wait_to_retry,
-                    &msgs,
-                    args.stall_threshold,
+                    transaction,
+                    (commit_lsn, end_lsn),
+                    (is_stopping, wait_to_retry),
+                    summary,
                 )
                 .await?
-                else {
+                .is_break()
+                {
                     return Ok(());
-                };
-                summary.published += tally.published;
-                summary.deduped += tally.deduped;
-                merge_relation_counts(
-                    &mut summary.excluded_by_relation,
-                    frame.excluded_by_relation,
-                );
-                input.confirm(end_lsn);
-                summary.commits += 1;
-                if has_exclusions {
-                    tracing::info!(
-                        target: "wamn::event_reader",
-                        excluded_by_relation = ?summary.excluded_by_relation,
-                        "CDC exclusions committed"
-                    );
                 }
                 continue;
             }
@@ -471,37 +409,14 @@ async fn drain_frames<I: ReplicationInput>(
         if CONTROL_OWNED_RELATION_TABLES.contains(&table.as_ref()) {
             continue;
         }
-        let classification = match relation_classifications.entry(relation_oid) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let resolved = input.relation_classification(&schema, relation_oid).await?;
-                match &resolved {
-                    RelationClassification::Entity {
-                        package_id,
-                        entity_id,
-                    } => tracing::info!(
-                        target: "wamn_cdc_reader",
-                        %table,
-                        relation_oid,
-                        package_id = package_id.as_str(),
-                        entity = entity_id.as_str(),
-                        "entity resolved"
-                    ),
-                    RelationClassification::Excluded {
-                        package_id,
-                        relation_id,
-                    } => tracing::info!(
-                        target: "wamn_cdc_reader",
-                        %table,
-                        relation_oid,
-                        package_id = package_id.as_str(),
-                        relation = relation_id.as_str(),
-                        "CDC exclusion resolved"
-                    ),
-                }
-                entry.insert(resolved)
-            }
-        };
+        let classification = classify_relation(
+            input,
+            &mut relation_classifications,
+            &schema,
+            relation_oid,
+            &table,
+        )
+        .await?;
         match classification {
             RelationClassification::Entity {
                 package_id,
@@ -530,6 +445,128 @@ async fn drain_frames<I: ReplicationInput>(
         }
     }
     Ok(())
+}
+
+async fn commit_transaction(
+    input: &mut impl ReplicationInput,
+    args: &ReaderConfig,
+    publisher: &impl EventPublisher,
+    txn: Txn,
+    (commit_lsn, end_lsn): (u64, u64),
+    (is_stopping, wait_to_retry): (&impl Fn() -> bool, &impl AsyncFn(Duration) -> bool),
+    summary: &mut DrainSummary,
+) -> Result<ControlFlow<()>, SessionFailure> {
+    // The full transaction is available. Attach its causation stamp to every row.
+    let mut msgs = Vec::with_capacity(txn.rows.len());
+    let (system_id, timeline) = input.origin(commit_lsn);
+    for row in txn.rows {
+        let envelope = Envelope {
+            op: row.op,
+            old: row.old,
+            new: row.new,
+            unavailable: row.unavailable,
+            package_id: row.package_id,
+            entity: row.entity_id,
+            table: row.table,
+            identity: CdcIdentity {
+                system_id,
+                timeline,
+                commit_lsn,
+                row_ordinal: row.ordinal,
+            },
+            txid: txn.txid,
+            commit_ts: txn.commit_ts,
+            causation: txn.causation.clone(),
+        };
+        let subject = subject(
+            &args.target.org,
+            &args.target.project,
+            &args.target.env,
+            &envelope.entity,
+            row.op,
+        );
+        let id = msg_id(&args.target.project, &args.target.env, &envelope.identity);
+        let limit = publisher.payload_limit(&id);
+        msgs.push(
+            prepare_message(
+                input,
+                row.relation_oid,
+                envelope,
+                subject,
+                id,
+                limit,
+                &row.replica_key,
+            )
+            .await?,
+        );
+    }
+    // Settle every publish before advancing the confirmed position.
+    let has_exclusions = !txn.excluded_by_relation.is_empty();
+    let Some(tally) = publish_txn(
+        publisher,
+        is_stopping,
+        wait_to_retry,
+        &msgs,
+        args.stall_threshold,
+    )
+    .await?
+    else {
+        return Ok(ControlFlow::Break(()));
+    };
+    summary.published += tally.published;
+    summary.deduped += tally.deduped;
+    merge_relation_counts(&mut summary.excluded_by_relation, txn.excluded_by_relation);
+    input.confirm(end_lsn);
+    summary.commits += 1;
+    if has_exclusions {
+        tracing::info!(
+            target: "wamn::event_reader",
+            excluded_by_relation = ?summary.excluded_by_relation,
+            "CDC exclusions committed"
+        );
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+async fn classify_relation<'a>(
+    input: &mut impl ReplicationInput,
+    cache: &'a mut HashMap<u32, RelationClassification>,
+    schema: &str,
+    relation_oid: u32,
+    table: &str,
+) -> Result<&'a RelationClassification, SessionFailure> {
+    let classification = match cache.entry(relation_oid) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let resolved = input.relation_classification(schema, relation_oid).await?;
+            match &resolved {
+                RelationClassification::Entity {
+                    package_id,
+                    entity_id,
+                } => tracing::info!(
+                    target: "wamn_cdc_reader",
+                    %table,
+                    relation_oid,
+                    package_id = package_id.as_str(),
+                    entity = entity_id.as_str(),
+                    "entity resolved"
+                ),
+                RelationClassification::Excluded {
+                    package_id,
+                    relation_id,
+                } => tracing::info!(
+                    target: "wamn_cdc_reader",
+                    %table,
+                    relation_oid,
+                    package_id = package_id.as_str(),
+                    relation = relation_id.as_str(),
+                    "CDC exclusion resolved"
+                ),
+            }
+            entry.insert(resolved)
+        }
+    };
+    Ok(classification)
 }
 
 /// The E1 in-flight publish bound: at most this many un-acked publishes are held

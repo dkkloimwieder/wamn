@@ -44,7 +44,6 @@ wamn-digest.workspace = true
 wamn-codegen.workspace = true
 wamn-platform-install.workspace = true
 wamn-oci.workspace = true
-wamn-http.workspace = true
 wash-runtime = { workspace = true, features = ["oci"] }
 docker_credential = "=1.4.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "process", "io-util", "signal", "net"] }

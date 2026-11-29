@@ -186,7 +186,7 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
         .map(drop)
         .context("begin system initialization")?;
     let result = async {
-        sqlx::raw_sql("SELECT pg_advisory_xact_lock(hashtext('wamn_role_bootstrap'))")
+        sqlx::raw_sql(sqlx::AssertSqlSafe(wamn_postgres::role_bootstrap_lock_sql()))
             .execute(&mut *admin)
             .await
             .map(drop)

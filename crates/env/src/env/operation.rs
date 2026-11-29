@@ -2,8 +2,9 @@
 
 mod rollback;
 
-use super::database::{DatabaseConnection, LifecycleLock};
-use crate::env_sql_effects::{self, PostgresSession};
+use super::database::DatabaseConnection;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -40,7 +41,6 @@ pub enum App<'a> {
         integration_base: &'a str,
         component_base: &'a str,
         chart: &'a SelectedChart,
-        authority_port: write::AuthorityPort,
     },
     Apply(Digest),
     Diff(Option<Digest>),
@@ -201,7 +201,7 @@ pub(super) async fn app(
                 document.apps.contains_key(name),
                 "application {name} is not declared"
             );
-            let connection = system.connection(&triple).await?;
+            let connection = env_sql_effects::connection(system, &triple).await?;
             platform.prepare_database(&connection).await?;
             let owner = connection.to_json()?;
             let release = wamn_registry::resource_names::app_release_name(
@@ -224,7 +224,6 @@ pub(super) async fn app(
                     integration_base,
                     component_base,
                     chart,
-                    authority_port,
                 } => {
                     let (deadline, readiness) =
                         recover_release(platform, &document, &release).await?;
@@ -235,7 +234,7 @@ pub(super) async fn app(
                         .expect("declared application");
                     selection.current = Some(digest);
                     selection.packages = packages.manifests.keys().cloned().collect();
-                    let platform_domain = system.platform_domain().await?;
+                    let platform_domain = env_sql_effects::platform_domain(system).await?;
                     let bindings =
                         bindings::analyse(system, project, &document, packages.manifests.values())
                             .await?;
@@ -248,7 +247,6 @@ pub(super) async fn app(
                         &bindings,
                         integration_base,
                         component_base,
-                        authority_port,
                     )?;
                     use_pod_registry(chart, &mut values)?;
                     for image in write::workload_images(&values, chart)? {
@@ -267,7 +265,7 @@ pub(super) async fn app(
                         &document.membership(),
                         packages.manifests.values(),
                     )?;
-                    project.check_workflows(&app).await?;
+                    env_sql_effects::check_workflows(project, &app).await?;
                     apply_sql(
                         platform, system, &triple, &connection, &owner, &packages,
                         phase.context("deploy or schema apply needs an environment phase")?,
@@ -279,7 +277,7 @@ pub(super) async fn app(
                         &packages.manifests,
                     )
                     .await?;
-                    project.create_number_sequences(&sequences).await?;
+                    env_sql_effects::create_number_sequences(project, &sequences).await?;
                     wamn_platform_install::deployment::apply_app(
                         &platform.cluster,
                         chart.directory(),
@@ -335,7 +333,7 @@ pub(super) async fn app(
                     *journal_release = Some(WorkloadRelease { package_digest: digest, revision });
                     let packages = Packages::open(platform, digest).await?;
                     rollback::verify_package_components(&app, &packages.manifests)?;
-                    project.check_workflows(&app).await?;
+                    env_sql_effects::check_workflows(project, &app).await?;
                     rollback::run(platform, &release, revision, deadline, readiness).await?;
                     Ok(json!({"release":digest,"revision":revision}))
                 }
@@ -383,7 +381,7 @@ fn app_config(values: &serde_yaml::Value) -> anyhow::Result<AppConfig> {
 
 async fn apply_sql(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     triple: &Triple,
     connection: &wamn_postgres::database::ConnectionConfig,
     owner: &str,
@@ -406,7 +404,7 @@ async fn apply_sql(
     }
     phase.publication(&schemas).await?;
     if !schemas.is_empty() {
-        let instance = system.instance(triple).await?;
+        let instance = env_sql_effects::instance(system, triple).await?;
         let publication = wamn_registry::name::cdc_object_name(
             &triple.org,
             &triple.project,
@@ -429,22 +427,18 @@ async fn apply_sql(
 
 pub(super) async fn update_publication(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     triple: &Triple,
     schemas: &[wamn_package::canonical_name::CanonicalName],
 ) -> anyhow::Result<bool> {
-    let instance = system.instance(triple).await?;
-    let connection = system.connection(triple).await?;
-    let cluster = connection
-        .server_ca
-        .name
-        .strip_suffix("-ca")
-        .context("project cluster CA")?;
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let connection = env_sql_effects::connection(system, triple).await?;
+    let cluster = wamn_registry::name::project_cluster(&connection.database);
     let publication =
         wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
     let mut values =
-        super::chart_values::publication_values(triple, &instance, cluster, &publication, schemas);
-    let paused = system.has_capture_gap(triple).await?;
+        super::chart_values::publication_values(triple, &instance, &cluster, &publication, schemas);
+    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
     values["cdcReader"] = json!({"pause":paused});
     let coord =
         wamn_registry::name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
@@ -472,7 +466,7 @@ async fn publication_schemas(
                 .map(|model| model.schema.clone().into())
         })
         .collect::<BTreeSet<_>>();
-    let installed = env_sql_effects::installed_packages(owner)
+    let installed = env_sql_effects::installed_packages_in_database(owner)
         .await?
         .into_iter()
         .filter(|(id, _)| !selected.contains_key(id));
@@ -500,22 +494,23 @@ pub(super) async fn reset(
         DatabaseConnection::EnvPhase(&platform.system_transaction_url),
         &triple,
         async |system| {
-            let disposable = system.disposable(&triple).await?;
+            let disposable = env_sql_effects::disposable(system, &triple).await?;
             ensure!(disposable, "environment is not recorded as disposable");
-            let conn = system.connection(&triple).await?;
+            let conn = env_sql_effects::connection(system, &triple).await?;
             platform.prepare_database(&conn).await?;
             let owner = conn.to_json()?;
             LifecycleLock::hold(
                 DatabaseConnection::Direct(&owner),
                 &triple,
                 async |project| {
-                    let unfinished = project.unfinished(&triple.env, None).await?;
+                    let unfinished =
+                        env_sql_effects::unfinished_runs(project, &triple.env, None).await?;
                     ensure!(
                         unfinished.is_empty(),
                         "{}",
                         super::drain::describe(&unfinished)
                     );
-                    let installed = project.installed_packages().await?;
+                    let installed = env_sql_effects::installed_packages(project).await?;
                     let mut packages = Packages {
                         manifests: BTreeMap::new(),
                         artifacts: BTreeMap::new(),
@@ -527,7 +522,7 @@ pub(super) async fn reset(
                     packages.order()?;
                     phase.request(Step::SuspendHost).await?;
                     let migration = wamn_postgres::migration_scope::project_configuration(&owner)?;
-                    system.reset(&owner, &migration, &triple).await?;
+                    env_sql_effects::reset_database(system, &owner, &migration, &triple).await?;
                     apply_sql(platform, system, &triple, &conn, &owner, &packages, phase).await?;
                     phase.request(Step::ResumeHost).await?;
                     Ok(json!({"reset":triple.project}))

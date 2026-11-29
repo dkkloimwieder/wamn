@@ -33,7 +33,6 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true
 zeroize.workspace = true
-wamn-broker.workspace = true
 wamn-env = { workspace = true }
 wamn-platform-install.workspace = true
 wamn-http-client.workspace = true

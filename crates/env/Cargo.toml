@@ -13,6 +13,7 @@ sqlx = { workspace = true, features = ["migrate", "macros", "postgres", "runtime
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 wamn-app.workspace = true
+wamn-broker.workspace = true
 wamn-authority.workspace = true
 wamn-routes.workspace = true
 wamn-connection-type.workspace = true
@@ -21,6 +22,7 @@ wamn-package.workspace = true
 wamn-component-policy.workspace = true
 wamn-role.workspace = true
 wamn-connection = { workspace = true }
+wamn-http.workspace = true
 wamn-event.workspace = true
 wamn-envelope.workspace = true
 wamn-platform-install.workspace = true

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use wamn_package::{
     ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, ComponentDeclaration,
-    ComponentParameterDeclaration, ComponentPortDeclaration, PackageIdentityError,
+    ComponentParameterDeclaration, ComponentPortDeclaration,
     validate_canonical_operation_for_package,
 };
 
@@ -47,17 +47,17 @@ pub struct ComponentPackageCoordinate {
 }
 
 impl ComponentPackageCoordinate {
+    /// Create the coordinate from its typed fields.
     pub fn new(
-        project_env_key: &wamn_registry::ProjectEnvKey,
+        project_env_key: wamn_registry::ProjectEnvKey,
         package_id: wamn_package::PackageName,
         package_version: wamn_package::package_version::PackageVersion,
-    ) -> Result<Self, PackageIdentityError> {
-        let project_env_key = project_env_key.clone();
-        Ok(Self {
+    ) -> Self {
+        Self {
             project_env_key,
             package_id,
             package_version,
-        })
+        }
     }
 }
 
@@ -128,12 +128,11 @@ impl<'de> Deserialize<'de> for ComponentPackageCoordinate {
                 &["project_env_key", "package-id", "package-version"],
             ));
         }
-        Self::new(
-            &project_env_key,
+        Ok(Self::new(
+            project_env_key,
             package_id.parse().map_err(serde::de::Error::custom)?,
             package_version,
-        )
-        .map_err(serde::de::Error::custom)
+        ))
     }
 }
 
@@ -161,7 +160,7 @@ pub struct AdmittedComponentParameter {
     pub required: bool,
 }
 
-/// One authority leaving the host, with the provenance that shows it.
+/// One authority that the component can reach through its imports.
 ///
 /// The list records all effects that the component and its composed bases can
 /// reach. An empty list means that the component has no effects.
@@ -173,21 +172,7 @@ pub struct AdmittedComponentParameter {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AdmittedComponentEffect {
     pub package: CanonicalName,
-    pub provenance: ComponentEffectProvenance,
     pub interfaces: Vec<String>,
-}
-
-/// What shows one effect fact.
-///
-/// The platform import registry classifies an import by posture, and it is
-/// package-grain and declared. This classifies an effect by provenance on the
-/// same grain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ComponentEffectProvenance {
-    /// This component's audited imports show the effect, and `interfaces`
-    /// names them.
-    Imported,
 }
 
 /// One normalized operation exported by an admitted component.
@@ -342,11 +327,6 @@ pub struct ComponentFactError {
 }
 
 impl ComponentFactError {
-    /// Stable refusal class for callers that must not match display text.
-    pub fn error_type(&self) -> ComponentFactErrorType {
-        self.type_
-    }
-
     fn new(type_: ComponentFactErrorType, detail: impl Into<Box<str>>) -> Self {
         Self {
             type_,
@@ -583,7 +563,6 @@ fn normalize_effects(
         }
         normalized.push(AdmittedComponentEffect {
             package: effect.package,
-            provenance: effect.provenance,
             interfaces,
         });
     }
@@ -829,7 +808,6 @@ mod tests {
     fn postgres_effect() -> AdmittedComponentEffect {
         AdmittedComponentEffect {
             package: "wamn:postgres".parse().unwrap(),
-            provenance: ComponentEffectProvenance::Imported,
             interfaces: vec!["wamn:postgres/client@0.1.0".to_string()],
         }
     }
@@ -957,7 +935,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::OperationDependencyMismatch
         );
     }
@@ -977,7 +955,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::RegisteredOperationMismatch,
         );
 
@@ -1029,7 +1007,7 @@ mod tests {
                     Vec::new(),
                 )
                 .unwrap_err()
-                .error_type(),
+                .type_,
                 type_
             );
         }
@@ -1071,7 +1049,7 @@ mod tests {
                     Vec::new(),
                 )
                 .unwrap_err()
-                .error_type(),
+                .type_,
                 ComponentFactErrorType::NonCanonicalIdentity
             );
         }
@@ -1089,7 +1067,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::RegisteredOperationMismatch
         );
 
@@ -1100,9 +1078,7 @@ mod tests {
             .expect("map operation")
             .registered_operation = Some("other:widget/get@1.2.0".parse().unwrap());
         assert_eq!(
-            verify_stored_effect_projection(&stored)
-                .unwrap_err()
-                .error_type(),
+            verify_stored_effect_projection(&stored).unwrap_err().type_,
             ComponentFactErrorType::NonCanonicalIdentity
         );
     }
@@ -1148,10 +1124,7 @@ mod tests {
         let error = verify_stored_effect_projection(&stored)
             .expect_err("an underived purity assertion is refused");
 
-        assert_eq!(
-            error.error_type(),
-            ComponentFactErrorType::UnprojectedEffect
-        );
+        assert_eq!(error.type_, ComponentFactErrorType::UnprojectedEffect);
     }
 
     /// The other half of the same guard: a row whose `'[]'` happens to be the
@@ -1178,17 +1151,13 @@ mod tests {
         )
         .expect_err("an under-reported projection is refused at admission");
 
-        assert_eq!(
-            error.error_type(),
-            ComponentFactErrorType::UnprojectedEffect
-        );
+        assert_eq!(error.type_, ComponentFactErrorType::UnprojectedEffect);
     }
 
     #[test]
     fn connections_and_effect_imports_must_account_for_each_other() {
         let http_effect = AdmittedComponentEffect {
             package: "wamn:connection".parse().unwrap(),
-            provenance: ComponentEffectProvenance::Imported,
             interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
         };
         let imports = ["wamn:connection/http@0.1.0".to_string()];
@@ -1227,7 +1196,7 @@ mod tests {
                 vec![http_effect],
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::UndeclaredConnection
         );
 
@@ -1242,7 +1211,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::UnimportedConnection
         );
 
@@ -1257,20 +1226,17 @@ mod tests {
                 imports,
                 vec![AdmittedComponentEffect {
                     package: "wamn:connection".parse().unwrap(),
-                    provenance: ComponentEffectProvenance::Imported,
                     interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
                 }],
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::DuplicateConnection
         );
     }
 
     /// An imported effect is a projection of the audited imports and can never
     /// widen beyond them, whatever the caller that derived them passes in.
-    /// Provenance moved the inherited case out of this rule and left this one
-    /// exactly where it was.
     #[test]
     fn an_imported_effect_interface_absent_from_the_audited_imports_refuses() {
         assert_eq!(
@@ -1283,28 +1249,22 @@ mod tests {
                 vec![postgres_effect()],
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::UnimportedEffect
         );
     }
 
-    /// The stored shape is what the type doc describes: a package, its
-    /// provenance, and the interfaces that show it. This
-    /// freezes the whole persisted value, so an added, removed or renamed
-    /// field fails here.
     #[test]
-    fn the_persisted_effect_fact_spells_its_provenance() {
-        {
-            let observed =
-                &(serde_json::to_value(postgres_effect()).expect("an imported effect serializes"));
-            assert_eq!(observed["package"], serde_json::json!("wamn:postgres"));
-            assert_eq!(observed["provenance"], serde_json::json!("imported"));
-            assert_eq!(observed["interfaces"].as_array().expect("array").len(), 1);
-            assert_eq!(
-                observed["interfaces"][0],
-                serde_json::json!("wamn:postgres/client@0.1.0")
-            );
-        };
+    fn the_persisted_effect_fact_names_its_package_and_interfaces() {
+        let observed =
+            serde_json::to_value(postgres_effect()).expect("an imported effect serializes");
+        assert_eq!(
+            observed,
+            json!({
+                "package": "wamn:postgres",
+                "interfaces": ["wamn:postgres/client@0.1.0"],
+            })
+        );
     }
 
     #[test]
@@ -1357,7 +1317,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::EmptyOperationSet
         );
 
@@ -1376,7 +1336,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::DuplicateInputPort
         );
 
@@ -1393,7 +1353,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap_err()
-            .error_type(),
+            .type_,
             ComponentFactErrorType::RemoteSchemaReference
         );
     }
