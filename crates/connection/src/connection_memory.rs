@@ -3,7 +3,6 @@
 //!
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
@@ -50,18 +49,4 @@ pub struct ConnectionFact {
 #[serde(deny_unknown_fields)]
 pub struct EnvConnections {
     pub connections: BTreeMap<String, uuid::Uuid>,
-}
-
-/// The connection facts one host keeps.
-#[derive(Default)]
-pub struct ConnectionMemory {
-    pub oauth_tokens: Arc<crate::oauth_token::Cache>,
-}
-
-impl std::fmt::Debug for ConnectionMemory {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ConnectionMemory")
-            .finish_non_exhaustive()
-    }
 }

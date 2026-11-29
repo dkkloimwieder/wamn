@@ -4,7 +4,6 @@ import manifest
 
 manifest.Package {
     package = {id = "edge_device", version = "2.1.1"}
-    required_platform_policy_contract = {id = "edge_device_data_access", state = "satisfied"}
     models = {}
     custom_operations = {
         "sample.read" = manifest.Command("sample.read") {

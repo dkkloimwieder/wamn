@@ -6308,6 +6308,7 @@ dependencies = [
  "wamn-component-policy",
  "wamn-digest",
  "wamn-env",
+ "wamn-oci",
  "wamn-package",
  "wamn-registry",
  "wamn-release",

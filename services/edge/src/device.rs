@@ -48,9 +48,8 @@ impl DeviceLoop {
 /// Make sure of the device of `config` against the release, open its port, and run
 /// the loop until `stopped` turns true.
 ///
-/// Refuses an attachment that the role cannot call, a graph target, a route
-/// that changes no records, and a route that names an idempotency key, since
-/// the loop keys each frame by its request id.
+/// Refuses routes outside the role's permissions, read routes, and routes
+/// with an idempotency key. The loop uses each frame's request id as its key.
 pub fn start(
     config: &DeviceConfig,
     release: &EdgeRelease,
@@ -75,17 +74,14 @@ pub fn start(
     let attachment = manifest
         .attachment(&config.attachment)
         .context("device attachment is missing")?;
-    let wamn_package::AttachmentTarget::Route {
-        component,
-        operation,
-    } = attachment.target();
+    let target = attachment.route();
     let route = manifest
-        .route(attachment.package_id(), &component, &operation)
+        .route(&target.package_id, &target.component, &target.operation)
         .context("device route is missing")?;
     let fact = release
         .components()
         .iter()
-        .find_map(|component| component.operations.get(&operation))
+        .find_map(|component| component.operations.get(&target.operation))
         .context("device operation is missing")?;
     wamn_app::native_routes::authorize_registered_operation(
         Some(&caller),

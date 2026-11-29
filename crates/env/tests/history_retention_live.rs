@@ -92,10 +92,6 @@ fn write_package(root: &Path) {
     });
     let manifest = serde_json::json!({
         "package": {"id": PACKAGE_ID, "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "record_retention_access",
-            "state": "unsatisfied"
-        },
         "models": models,
         "connections": {},
         "components": {"data": {}}
@@ -107,7 +103,7 @@ fn write_package(root: &Path) {
                 "CREATE TABLE {SCHEMA}.{table} (\n    \
                      id uuid CONSTRAINT {table}_id_pkey PRIMARY KEY,\n    \
                      note text NOT NULL\n); \
-                 SELECT wamn_history.create_history_table('{SCHEMA}', '{table}', false); \
+                 SELECT wamn_history.create_history_table('{SCHEMA}', '{table}'); \
                  CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE \
                      ON {SCHEMA}.{table} FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change('{retention}');"
             )
@@ -292,8 +288,9 @@ async fn history_table_creation_waits_for_a_running_prune() {
         .await
         .map(drop)
         .unwrap();
-    let prune =
-        tokio::spawn(async move { wamn_env::prune_record_history::prune(&mut pruning).await });
+    let prune = tokio::spawn(async move {
+        wamn_env::prune_record_history::prune(&mut pruning, &mut None).await
+    });
     wait_for_blocker(&mut admin, prune_session, holder_pid).await;
 
     let mut applying_url = database;

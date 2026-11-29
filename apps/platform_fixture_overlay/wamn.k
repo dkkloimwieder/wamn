@@ -14,7 +14,6 @@ manifest.Package {
             operations = ["widget.archive"]
         }
     }
-    required_platform_policy_contract = {id = "platform_fixture_data_access", state = "satisfied"}
     models = {
         numbered_label = manifest.Model("numbered_label", "inventory") {
             table = "numbered_label"

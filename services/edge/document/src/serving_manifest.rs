@@ -1,8 +1,10 @@
 //! The serving manifest for one edge release.
 //!
-//! The manifest names exact packages, component digests, routes, export
-//! permissions, and route attachments. Each component carries its package
-//! and admitted descriptor. A route calls one component export.
+//! The manifest records exact packages, component digests, routes, export
+//! permissions, and HTTP attachments. Each component carries its package
+//! and admitted descriptor. The descriptor owns the component name,
+//! interface version, and digest. A route calls one component export.
+//! Each attachment lists its authentication modes.
 //!
 //! The edge takes its project and environment from its configuration.
 //! The manifest digest stays the same across environments.
@@ -20,8 +22,8 @@ use serde_json::Value;
 use crate::CatalogIdentityError;
 use wamn_component_policy::{AdmittedComponent, ComponentDescriptor};
 use wamn_package::{
-    AttachmentTarget, AttachmentType, ComponentConnection, OperationType, PackageCoordinate,
-    ServingAttachment, parse_attachment_auth_policy, validate_canonical_operation_for_package,
+    ComponentConnection, OperationType, PackageCoordinate, ServingAttachment,
+    parse_attachment_auth_policy, validate_canonical_operation_for_package,
 };
 use wamn_routes::{HostAttachment, HostRouteSet};
 
@@ -146,17 +148,12 @@ pub fn route_attachments(
     authored
         .into_iter()
         .map(|(id, attachment)| {
-            let AttachmentTarget::Route {
-                component,
-                operation,
-            } = attachment.target;
             (
                 id,
                 RouteAttachment {
-                    type_: attachment.type_,
                     package_id: attachment.package_id,
-                    component,
-                    operation,
+                    component: attachment.component,
+                    operation: attachment.operation,
                     definition: attachment.definition,
                     auth_policy: attachment.auth_policy,
                     registered_operation: attachment.registered_operation,
@@ -170,8 +167,6 @@ pub fn route_attachments(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RouteAttachment {
-    #[serde(rename = "type")]
-    pub type_: AttachmentType,
     pub package_id: wamn_package::PackageName,
     pub component: CanonicalName,
     pub operation: CanonicalName,
@@ -189,18 +184,6 @@ pub enum AttachmentRef<'a> {
 }
 
 impl<'a> AttachmentRef<'a> {
-    pub fn attachment_type(self) -> AttachmentType {
-        match self {
-            Self::Route(attachment) => attachment.type_,
-        }
-    }
-
-    pub fn package_id(self) -> &'a wamn_package::PackageName {
-        match self {
-            Self::Route(attachment) => &attachment.package_id,
-        }
-    }
-
     pub fn definition(self) -> &'a Value {
         match self {
             Self::Route(attachment) => &attachment.definition,
@@ -221,13 +204,10 @@ impl<'a> AttachmentRef<'a> {
         }
     }
 
-    /// The route that this attachment calls.
-    pub fn target(self) -> AttachmentTarget {
+    /// The HTTP attachment and its operation coordinates.
+    pub fn route(self) -> &'a RouteAttachment {
         match self {
-            Self::Route(attachment) => AttachmentTarget::Route {
-                component: attachment.component.clone(),
-                operation: attachment.operation.clone(),
-            },
+            Self::Route(attachment) => attachment,
         }
     }
 }
@@ -241,13 +221,6 @@ pub enum ServedAttachment<'a> {
 }
 
 impl<'a> ServedAttachment<'a> {
-    pub fn attachment_type(self) -> AttachmentType {
-        match self {
-            Self::Authored(attachment) => attachment.attachment_type(),
-            Self::Host(attachment) => attachment.attachment_type(),
-        }
-    }
-
     pub fn definition(self) -> &'a Value {
         match self {
             Self::Authored(attachment) => attachment.definition(),
@@ -388,9 +361,9 @@ impl ServingManifest {
         wamn_digest::canonical_json_sha256(&self.as_value())
     }
 
-    /// Admit only canonical bytes in the current format.
+    /// Admit canonical bytes for the current serving manifest format.
     ///
-    /// The reader reports unsupported versions before it decodes the fields.
+    /// The reader returns an unsupported version error before it decodes the manifest.
     pub fn from_canonical_bytes(
         bytes: &[u8],
     ) -> Result<(Self, wamn_digest::Digest), CatalogIdentityError> {
@@ -676,8 +649,7 @@ fn within_delivery_limit(bytes: usize) -> Result<(), CatalogIdentityError> {
 mod tests {
     use super::*;
     use wamn_package::{
-        AttachmentAuthPolicy, NO_AUTHENTICATION_MODE, PAT_AUTHENTICATION_MODE,
-        SESSION_AUTHENTICATION_MODE,
+        AttachmentAuthPolicy, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE,
     };
 
     const COMPONENT_A: &str =
@@ -758,24 +730,11 @@ mod tests {
         }])
     }
 
-    fn route_attachment() -> ServingAttachment {
-        ServingAttachment {
-            target: AttachmentTarget::Route {
-                component: "http-request".parse().unwrap(),
-                operation: "base:widget/get@1.0.0".parse().unwrap(),
-            },
-            ..attachment()
-        }
-    }
-
     fn attachment() -> ServingAttachment {
         ServingAttachment {
-            type_: AttachmentType::Http,
             package_id: "base".parse().unwrap(),
-            target: AttachmentTarget::Route {
-                component: "http-request".parse().unwrap(),
-                operation: "base:widget/get@1.0.0".parse().unwrap(),
-            },
+            component: "http-request".parse().unwrap(),
+            operation: "base:widget/get@1.0.0".parse().unwrap(),
             definition_hash: DEFINITION
                 .parse()
                 .expect("fixture definition hash is canonical"),
@@ -816,7 +775,7 @@ mod tests {
             routes(),
             BTreeMap::from([
                 ("orders".parse().unwrap(), attachment()),
-                ("widget-get".parse().unwrap(), route_attachment()),
+                ("widget-get".parse().unwrap(), attachment()),
             ]),
         )
         .expect("fixture manifest is valid")
@@ -830,7 +789,7 @@ mod tests {
             components().into_iter().rev().collect(),
             routes().into_iter().rev().collect(),
             BTreeMap::from([
-                ("widget-get".parse().unwrap(), route_attachment()),
+                ("widget-get".parse().unwrap(), attachment()),
                 ("orders".parse().unwrap(), attachment()),
             ]),
         )
@@ -858,10 +817,9 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_formats_return_the_requested_version() {
-        for version in
-            (0..SERVING_MANIFEST_FORMAT_VERSION).chain([SERVING_MANIFEST_FORMAT_VERSION + 1])
-        {
+    fn unsupported_formats_return_a_version_refusal() {
+        let current = SERVING_MANIFEST_FORMAT_VERSION;
+        for version in (0..current).chain([current + 1]) {
             let unsupported = serde_json::to_vec(&serde_json::json!({
                 "format-version": version,
                 "release": {}
@@ -1014,7 +972,7 @@ mod tests {
         }
 
         let mut anonymous = attachment();
-        anonymous.auth_policy = serde_json::json!({"modes": [NO_AUTHENTICATION_MODE]});
+        anonymous.auth_policy = serde_json::json!({"modes": ["none"]});
         assert_eq!(
             admit(
                 release(),
@@ -1058,14 +1016,14 @@ mod tests {
     }
 
     #[test]
-    fn an_attachment_target_is_flat_on_the_wire_and_names_exactly_one_target() {
-        let route = serde_json::to_value(route_attachment()).expect("attachment serializes");
+    fn an_attachment_requires_component_and_operation_on_the_wire() {
+        let route = serde_json::to_value(attachment()).expect("attachment serializes");
         assert_eq!(route["component"], "http-request");
         assert_eq!(route["operation"], "base:widget/get@1.0.0");
         assert!(route.get("graph-id").is_none() && route.get("graph-version").is_none());
         assert_eq!(
             serde_json::from_value::<ServingAttachment>(route.clone()).unwrap(),
-            route_attachment()
+            attachment()
         );
 
         let mut both = route.clone();
@@ -1084,11 +1042,8 @@ mod tests {
 
     #[test]
     fn route_attachment_targets_are_exact() {
-        let mut absent = route_attachment();
-        absent.target = AttachmentTarget::Route {
-            component: "http-request".parse().unwrap(),
-            operation: "base:widget/list@1.0.0".parse().unwrap(),
-        };
+        let mut absent = attachment();
+        absent.operation = "base:widget/list@1.0.0".parse().unwrap();
         absent.registered_operation = None;
         assert_eq!(
             admit(
@@ -1104,7 +1059,7 @@ mod tests {
             })
         );
 
-        let mut other_package = route_attachment();
+        let mut other_package = attachment();
         other_package.package_id = "overlay".parse().unwrap();
         other_package.registered_operation = None;
         assert!(matches!(
@@ -1117,7 +1072,7 @@ mod tests {
             Err(CatalogIdentityError::UnresolvableManifestRoute { .. })
         ));
 
-        let mut mismatched = route_attachment();
+        let mut mismatched = attachment();
         mismatched.registered_operation = Some("base:widget/list@1.0.0".parse().unwrap());
         let _error = admit(
             release(),

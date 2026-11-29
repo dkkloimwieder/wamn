@@ -89,8 +89,8 @@ pub(crate) async fn sources(
         .context("resolve selected package root")?;
     let app = selected_app(document)?.clone();
     let sources = ordered_sources(
-        prepare_source(&root).await?,
-        |root| async move { prepare_source(&root).await },
+        prepare_source(&root)?,
+        |root| async move { prepare_source(&root) },
         |id| wamn_codegen::source_root(&package_output(&default_output_root(&root), id)),
     )
     .await?;

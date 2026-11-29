@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use sqlx::Row as _;
+use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::CursorDirection;
+
+use super::{GenerationInput, StatementTransactionality, derive_model, sql_corpus};
 
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{CatalogIr, Column, Constraint, Table};
@@ -11,7 +14,6 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
     let path = format!("generated/sql/{relation}/{statement}.sql");
     let manifest = json!({
         "package": {"id": "fixture", "version": "1.0.0"},
-        "required_platform_policy_contract": {"id": "fixture", "state": "satisfied"},
         "models": {(relation): {
             "schema": table.schema(), "table": relation, "owner": "fixture",
             "audit_log": {"columns": if table.columns().iter().any(|column| column.name() == "created_at") { vec!["created_at"] } else { vec![] }, "retention": "none"},
@@ -19,17 +21,15 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
         }},
         "connections": {}, "components": {"fixture": {}}
     });
-    let compiled =
-        wamn_codegen::derive_manifest(catalog, &serde_json::to_vec(&manifest).unwrap(), &[], &[])
-            .unwrap();
-    let package = wamn_codegen::generate(&wamn_codegen::GenerationInput::new(
-        catalog,
-        &compiled,
-        &[],
-        &wamn_codegen::StatementTransactionality::default(),
-    ))
-    .unwrap();
-    String::from_utf8(package.file(&path).unwrap().bytes().to_vec()).unwrap()
+    let mut manifest =
+        PackageManifest::parse_authored(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    derive_model(catalog, &mut manifest, &[], &[]).unwrap();
+    let transactionality = StatementTransactionality::default();
+    let input = GenerationInput::new(catalog, &[], &transactionality);
+    let corpus = sql_corpus(&input, &manifest).unwrap();
+    std::str::from_utf8(&corpus.statements[&path])
+        .unwrap()
+        .to_owned()
 }
 
 #[tokio::test]
@@ -87,7 +87,7 @@ async fn create_returns_database_generated_integer_ids() {
                         "create",
                     )
                 } else {
-                    include_str!("support/insert_default.sql").to_owned()
+                    include_str!("../support/insert_default.sql").to_owned()
                 };
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PREPARE create_row AS {sql}")))
                     .execute(&mut client)

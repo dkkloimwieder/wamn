@@ -7,7 +7,6 @@ use super::{
     stamp_principal_key_column,
 };
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::FilterMatch;
 use wamn_package::manifest::StaticSqlRelationDeclaration;
 use wamn_package::manifest::{
     AuthoredSqlDeclaration, CrudAction, CursorDirection, CustomOperationDeclaration, DeleteMode,
@@ -18,6 +17,7 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 use wamn_package::record_history::HISTORY_COLUMNS;
+use wamn_package::schema::FilterMatch;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::ViewColumn;
 
@@ -112,14 +112,6 @@ fn validate_model(
         &model.owner,
         &admitted_owners,
     )?;
-    if model.client_field_extensible && model.owner != manifest.package.id {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidModel,
-            format!(
-                "{model_name} may declare client field extensibility only for its own relation"
-            ),
-        ));
-    }
     for (field, owner) in &model.field_owners {
         validate_field(table, model_name, field)?;
         validate_definition_owner(model_name.as_str(), field, owner, &admitted_owners)?;
@@ -244,16 +236,6 @@ fn validate_operation(
     operation: &OperationDeclaration,
 ) -> Result<(), GenerateError> {
     let context = format!("{model_name}.{}", action.as_str());
-    if operation.append_only
-        && let Some(revision) = &operation.revision_field
-    {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!(
-                "{context} declares append_only = true with revision guard revision_field = {revision}"
-            ),
-        ));
-    }
     let id = validate_field(table, model_name, "id")?;
     crate::key::key_type(table)?;
     if id.nullable() {
@@ -1489,7 +1471,7 @@ fn safe_sql_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{derive_relations, validate_custom_operation_sql};
-    use crate::AuthoredSql;
+    use crate::generate::AuthoredSql;
     use serde_json::json;
     use wamn_component_policy::PackageManifest;
     use wamn_scalar::SqlValueType;
@@ -1517,7 +1499,6 @@ mod tests {
         let mut manifest = PackageManifest::from_slice(
             &serde_json::to_vec(&json!({
                 "package": {"id": "view_fixture", "version": "1.0.0"},
-                "required_platform_policy_contract": {"id": "view_access", "state": "satisfied"},
                 "models": {"private_item": {
                     "schema": "inventory", "table": "private_item", "owner": "view_fixture",
                     "operations": {}, "audit_log": {"columns": [], "retention": "none"}

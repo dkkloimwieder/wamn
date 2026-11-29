@@ -1,29 +1,23 @@
 # Repository tasks
 
-Run `cargo xtask --help` from the repository root. The `justfile` calls these commands.
+Run `cargo xtask --help` from the repository root. The `justfile` provides shortcuts for some tasks.
 
-| Former entry point | Command |
+| Purpose | Commands for `cargo xtask` |
 | --- | --- |
-| `wamn-ctl build-platform` | `cargo xtask build-platform` |
-| `test-changes` | `cargo xtask test-changes` |
-| `require-test-result` | `cargo xtask require-test-result` |
-| `repo-lint` | `cargo xtask repo-lint` |
-| `compile-packages-alone` | `cargo xtask compile-packages-alone` |
-| `contract-diff` | `cargo xtask contract-diff` |
-| `wasmcloud-release-tests` | `cargo xtask wasmcloud-release-tests` |
-| `dev-collector` | `cargo xtask dev-collector` |
-| `kind-cluster-delete` | `cargo xtask kind-cluster-delete` |
-| `lane-start` | `cargo xtask lane-start` |
-| `cargo-cranelift` | `cargo xtask cranelift` |
-| Package builds | `cargo xtask build-package`, `cargo xtask install-kcl`, `cargo xtask guest-rustflags` |
-| Installers for Helm, OpenTofu, and cargo-deny | `mise install` |
+| Platform build and deployment | `build-platform`, `platform-ui-openapi`, `helm-size`, `preflight` |
+| Package and component builds | `build-package`, `build-component`, `guest-rustflags`, `cranelift` |
+| Repository policy and schema | `repo-lint`, `submodule-pins`, `env-schema`, `machete`, `compile-packages-alone` |
+| Tests | `prepare-tests`, `test-changes`, `require-test-result`, `contract-diff`, `wasmcloud-release-tests`, `netsuite-live` |
+| Local worktrees and clusters | `lane-start`, `dev-collector`, `kind-cluster-create`, `kind-cluster-delete`, `journey-cluster` |
 
-BuildKit imports and exports the image caches. The build command no longer hashes input files, copies old image tags, scans processes, or submits Cloud Build jobs.
+Run `mise install` to install KCL, Helm, OpenTofu, and cargo-deny.
+
+BuildKit imports and exports the image caches.
 A failed publication stops at that step. Earlier successful pushes remain published.
 The package builder owns both role component builds. The HTTP role then uses the existing control-entry composer.
 Use task commands to check their external behavior. Publication needs external resources.
 
-The `wamn-build` library under `xtask/build` owns guest compilation and package orchestration.
+The `wamn-build` library in [crates/build](../crates/build/) compiles guests and coordinates package builds.
 The CLI and dev loop call that library. The compiler returns generated artifacts and build facts.
 Platform builds publish palette components once and write their artifact pins and declarations to `palette.json` beside the chart.
 

@@ -217,12 +217,10 @@ A package that holds `wamn.k` authors its manifest in KCL.
 Every reader reads that compiled file.
 A package that holds both `wamn.k` and an authored `wamn.json` is refused.
 
-`cargo xtask install-kcl` installs the KCL CLI under `.tools/kcl/`.
-It reads the version, URL and checksum from `mise.toml`.
-Package builds install it when it is absent.
-Set `WAMN_KCL` to use another binary of the pinned version.
-`wamn_codegen::kcl::binary` selects that override first, then the pinned installation, then `kcl` on `PATH`.
-The compiler runs KCL and never installs tools.
+Run `mise install` from the repository root to install the KCL version in `mise.toml`.
+Package builds use `kcl` on `PATH` by default.
+Set `WAMN_KCL` to select a different binary of the pinned version.
+
 The environment JSON Schema lives in `crates/env/env.schema.json`.
 Run `cargo xtask env-schema` after editing the Rust types.
 Run `cargo xtask env-schema --check` to check the committed schema.
@@ -357,7 +355,7 @@ The two layers appear in this order. Each title is an `org.opencontainers.image.
 
 | Layer | Media type | Title | Content |
 |---|---|---|---|
-| 0 | `application/vnd.wamn.package.manifest.v1+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
+| 0 | `application/vnd.wamn.package.manifest.v2+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
 | 1 | `application/vnd.wamn.package.v1.tar` | `migrations` | `migrations/` and `history/` |
 
 The tar uses sorted package-relative paths, GNU headers, mode 0644, owner and group IDs 0, and modification time 0.

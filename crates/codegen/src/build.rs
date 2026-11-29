@@ -11,14 +11,15 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
+use wamn_scalar::postgres_type;
 use wamn_schema::ir::CatalogIr;
 use wamn_schema::ir::authored_object_name;
 
-use crate::AuthoredSql;
 use crate::authoring::{COMPILED_MANIFEST_NAME, compile_authored_manifest};
 use crate::build_database::{self, HistoryTable};
-use crate::describe::{DescribedStatement, column_type};
+use crate::describe::DescribedStatement;
 use crate::describe_cache::{self, Evidence};
+use crate::generate::{AuthoredSql, GenerationInput, StatementTransactionality};
 use crate::materialize::{expected_files, introspect_with_manifest, write_files};
 use crate::publication::{ATTACHMENTS, COMPONENTS};
 
@@ -76,15 +77,6 @@ impl<'a> BuildRequest<'a> {
             output_root: output_root.to_owned(),
             describe,
         }
-    }
-
-    /// Generate artifacts and refresh the committed evidence from PostgreSQL.
-    pub fn refresh(package_root: &Path, output_root: &Path, database_url: &'a str) -> Self {
-        Self::new(
-            package_root,
-            output_root,
-            DescribeMode::Refresh(database_url),
-        )
     }
 }
 
@@ -521,7 +513,6 @@ async fn generate_from_evidence(
     let catalog = &evidence.catalog;
     crate::generate::derive_model(catalog, &mut manifest, &authored_sql, bases)
         .context("derive the statement relations")?;
-    let canonical = canonical_json_bytes(&serde_json::to_value(&manifest)?);
     for warning in missing_paged_query_indexes(catalog, &manifest, &evidence.columns)? {
         eprintln!("warning: {warning}");
     }
@@ -532,8 +523,8 @@ async fn generate_from_evidence(
             }
         }
     }
-    let mut verdicts = crate::StatementTransactionality::default();
-    let input = crate::GenerationInput::new(catalog, &canonical, &authored_sql, &verdicts);
+    let mut verdicts = StatementTransactionality::default();
+    let input = GenerationInput::new(catalog, &authored_sql, &verdicts);
     let corpus = crate::generate::sql_corpus(&input, &manifest)?;
     if let Some(url) = live {
         let remaining = corpus
@@ -565,8 +556,8 @@ async fn generate_from_evidence(
         "describe cache has missing or extra history column facts; run wamn build --refresh-describe"
     );
     verdicts.described = std::mem::take(&mut evidence.statements);
-    let input = crate::GenerationInput::new(catalog, &canonical, &authored_sql, &verdicts)
-        .with_output_paths(output, output);
+    let input =
+        GenerationInput::new(catalog, &authored_sql, &verdicts).with_output_paths(output, output);
     let mut package = crate::generate::generate_described(&input, &manifest, &corpus)?;
     evidence.statements = verdicts.described;
     manifest.compiled_operations = package.take_operations();
@@ -756,7 +747,7 @@ pub(crate) fn apply_statement_types(
             let mut parameters = Vec::with_capacity(binds.len());
             for (bind, type_name) in binds.iter().zip(&described.parameters) {
                 let bind = bind.as_str().context("bind name")?;
-                let ty = column_type(type_name).with_context(|| {
+                let ty = postgres_type(type_name).with_context(|| {
                     format!("{at}: unsupported bind type {type_name} for {bind}")
                 })?;
                 let mut fields = request.iter().filter(|field| {
@@ -786,7 +777,7 @@ pub(crate) fn apply_statement_types(
                 let (column_name, nullable) = column
                     .contract()
                     .with_context(|| format!("{at}: column {}", column.name))?;
-                let ty = crate::describe::result_type(&column.type_name).with_context(|| {
+                let ty = postgres_type(&column.type_name).with_context(|| {
                     format!(
                         "{at}: unsupported result type {} for {column_name}",
                         column.type_name
@@ -805,7 +796,7 @@ pub(crate) fn apply_statement_types(
     Ok(())
 }
 
-/// Migrate the verification database to the package's dependency closure: the
+/// Migrate the verification database for the package and its bases. Apply the
 /// base packages' migrations first, then the package's, then the history
 /// tables of the relations the package keeps a log of.
 async fn migrate(

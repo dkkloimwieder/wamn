@@ -1,7 +1,7 @@
 use super::{
-    AttachmentTarget, BTreeMap, BTreeSet, DependencyDigestRule, PackageCoordinate,
-    PublishManifestError, PublishManifestErrorType, PublishReleaseManifest, ReleaseComponents,
-    RouteContracts, ServingComponent, ServingRoute, ensure, resolve_component_dependency_closure,
+    BTreeMap, BTreeSet, DependencyDigestRule, PackageCoordinate, PublishManifestError,
+    PublishManifestErrorType, PublishReleaseManifest, ReleaseComponents, RouteContracts,
+    ServingComponent, ServingRoute, ensure, resolve_component_dependency_closure,
     resolve_route_component,
 };
 use anyhow::Context as _;
@@ -240,10 +240,8 @@ pub(super) fn project_routes(
     let rule = DependencyDigestRule::for_env(request.env_is_disposable);
     let mut routes = BTreeSet::new();
     for (attachment_id, attachment) in request.attachments {
-        let AttachmentTarget::Route {
-            component,
-            operation,
-        } = &attachment.target;
+        let component = &attachment.component;
+        let operation = &attachment.operation;
         let package = request
             .packages
             .iter()

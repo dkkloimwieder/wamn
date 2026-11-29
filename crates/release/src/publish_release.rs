@@ -16,9 +16,7 @@ use wamn_edge_document::{
     SERVING_MANIFEST_FORMAT_VERSION, ServingComponent, ServingManifest, ServingRelation,
     ServingRelease, ServingRoute,
 };
-use wamn_package::{
-    AttachmentTarget, ComponentConnection, OperationType, PackageCoordinate, ServingAttachment,
-};
+use wamn_package::{ComponentConnection, OperationType, PackageCoordinate, ServingAttachment};
 use wamn_routes::exposure::{
     HttpRoute as AuthoredHttpRoute, canonical_http_route_template, normalize_http_route,
 };
@@ -29,7 +27,7 @@ mod package_sources;
 
 pub use attachments::{merge_package_attachment_documents, resolve_route_methods};
 use components::{resolve_component_dependency_closure, resolve_route_component};
-pub use package_sources::{package_route, route_contracts};
+pub use package_sources::route_contracts;
 
 /// Inputs owned by the release publisher.
 #[derive(Debug)]
@@ -268,12 +266,6 @@ pub fn deployment_routes(
     let workflow_prefix = wamn_routes::workflow_http_prefix(app);
     let mut routes = Vec::with_capacity(attachments.len());
     for (id, attachment) in attachments {
-        if !matches!(
-            attachment.type_,
-            wamn_package::AttachmentType::Http | wamn_package::AttachmentType::Studio
-        ) {
-            continue;
-        }
         ensure!(
             !attachment.definition["route"]["path"]
                 .as_str()
@@ -283,10 +275,8 @@ pub fn deployment_routes(
                 }),
             "attachment {id} uses the application's workflow path {workflow_prefix}"
         );
-        let AttachmentTarget::Route {
-            component,
-            operation,
-        } = &attachment.target;
+        let component = &attachment.component;
+        let operation = &attachment.operation;
         let export = packages
             .get(&attachment.package_id)
             .and_then(|package| package.deploy.as_ref())
@@ -435,7 +425,7 @@ fn seal_release(projected: &ServingManifest) -> Result<PublishedRelease, Publish
         ServingManifest::from_canonical_bytes(&canonical_bytes).map_err(|error| {
             PublishManifestError::with_source(
                 PublishManifestErrorType::Document,
-                "the release does not produce a valid serving manifest",
+                "the release does not project a deliverable serving manifest",
                 error,
             )
         })?;
@@ -629,9 +619,8 @@ mod tests {
         attachments
             .values()
             .map(|attachment| {
-                let AttachmentTarget::Route { operation, .. } = &attachment.target;
                 (
-                    (attachment.package_id.clone(), operation.clone()),
+                    (attachment.package_id.clone(), attachment.operation.clone()),
                     route_contract(OperationType::Command),
                 )
             })
@@ -652,12 +641,9 @@ mod tests {
         });
         let definition_hash = wamn_digest::canonical_json_sha256(&definition);
         ServingAttachment {
-            type_: wamn_package::AttachmentType::Http,
             package_id: package_id.to_owned(),
-            target: wamn_package::AttachmentTarget::Route {
-                component: component.parse().unwrap(),
-                operation: operation.parse().unwrap(),
-            },
+            component: component.parse().unwrap(),
+            operation: operation.parse().unwrap(),
             definition_hash,
             definition,
             auth_policy: serde_json::json!({"modes": ["pat"]}),
@@ -805,12 +791,9 @@ mod tests {
         });
         let authored_hash = wamn_digest::canonical_json_sha256(&definition);
         let attachment = ServingAttachment {
-            type_: wamn_package::AttachmentType::Http,
             package_id: "source_fixture".parse().unwrap(),
-            target: wamn_package::AttachmentTarget::Route {
-                component: "widget".parse().unwrap(),
-                operation: "source-fixture:widget/get@1.0.0".parse().unwrap(),
-            },
+            component: "widget".parse().unwrap(),
+            operation: "source-fixture:widget/get@1.0.0".parse().unwrap(),
             definition_hash: authored_hash,
             definition,
             auth_policy: serde_json::json!({"modes": ["pat"]}),
@@ -850,18 +833,6 @@ mod tests {
             PublishManifestErrorType::Document
         );
 
-        let mut non_routed = package_authored;
-        non_routed
-            .get_mut("fixture-http")
-            .expect("the attachment exists")
-            .type_ = wamn_package::AttachmentType::Internal;
-        let package_host = resolve_route_methods(&non_routed, &fixture_route_contracts(&authored))
-            .expect_err("every attachment type refuses an authored route hostname");
-        assert_eq!(
-            package_host.error_type(),
-            PublishManifestErrorType::Document
-        );
-
         let mut extra_route_field = authored.clone();
         extra_route_field
             .get_mut("fixture-http")
@@ -895,17 +866,13 @@ mod tests {
     #[test]
     fn release_publish_writes_the_method_from_the_operation_type() {
         let route = |id: &str, operation: &str, path: &str| {
-            let mut attachment = package_http_attachment(
+            let attachment = package_http_attachment(
                 id,
                 &"source_fixture".parse().unwrap(),
-                id,
+                "widget",
                 operation,
                 path,
             );
-            attachment.target = wamn_package::AttachmentTarget::Route {
-                component: "widget".parse().unwrap(),
-                operation: operation.parse().unwrap(),
-            };
             (id.parse().unwrap(), attachment)
         };
         let authored = BTreeMap::from([

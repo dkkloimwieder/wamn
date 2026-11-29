@@ -2,13 +2,13 @@
 //! (docs/architecture/data-access.md#application-declarations).
 //!
 //! Each test writes a package with a `wamn.k` to its own directory and runs the
-//! pinned `kcl` CLI that `cargo xtask install-kcl` installs.
+//! pinned `kcl` CLI. Run `mise install` to install it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::Value;
-use wamn_codegen::compile_manifest;
+use wamn_codegen::build::prepare_source;
+use wamn_component_policy::PackageManifest;
 
 struct Package(PathBuf);
 
@@ -53,13 +53,14 @@ interface archive {
         &self.0
     }
 
-    fn compile(&self) -> Value {
-        let bytes = compile_manifest(self.root()).expect("compile wamn.k");
-        serde_json::from_slice(&bytes).expect("compiled JSON")
+    fn compile(&self) -> anyhow::Result<PackageManifest> {
+        let source = prepare_source(self.root())?;
+        let bytes = serde_json::to_vec(source.document())?;
+        Ok(PackageManifest::from_authored_slice(&bytes)?)
     }
 
     fn refusal(&self) {
-        compile_manifest(self.root()).expect_err("wamn.k must not compile");
+        self.compile().expect_err("wamn.k must not compile");
     }
 }
 
@@ -79,7 +80,6 @@ fn source(model: &str, command: &str) -> String {
 
 manifest.Package {{
     package = {{id = "fixture", version = "1.0.0"}}
-    required_platform_policy_contract = {{id = "fixture_data_access", state = "satisfied"}}
     models = {{
         widget = manifest.Model("widget", "fixture") {{
             table = "widget"
@@ -109,30 +109,17 @@ manifest.Package {{
 }
 
 #[test]
-fn feed_and_append_only_declarations_round_trip() {
-    let defaults = Package::new(&source("", "")).compile();
-    let parsed =
-        wamn_component_policy::PackageManifest::from_slice(&serde_json::to_vec(&defaults).unwrap())
-            .unwrap();
-    assert!(parsed.models["widget"].feed_enabled());
-    assert!(
-        !parsed.models["widget"].operations[&wamn_package::manifest::CrudAction::Get].append_only
-    );
-    assert!(!parsed.custom_operations["widget.archive"].append_only);
+fn feed_declarations_round_trip() {
+    let defaults = Package::new(&source("", "")).compile().unwrap();
+    assert!(defaults.models["widget"].feed_enabled());
 
     let explicit = Package::new(&source(
-        "            operations: {query: {feed = False}, get: {append_only = True}}",
-        "            append_only = True",
+        "            operations: {query: {feed = False}}",
+        "",
     ))
-    .compile();
-    let parsed =
-        wamn_component_policy::PackageManifest::from_slice(&serde_json::to_vec(&explicit).unwrap())
-            .unwrap();
-    assert!(!parsed.models["widget"].feed_enabled());
-    assert!(
-        parsed.models["widget"].operations[&wamn_package::manifest::CrudAction::Get].append_only
-    );
-    assert!(parsed.custom_operations["widget.archive"].append_only);
+    .compile()
+    .unwrap();
+    assert!(!explicit.models["widget"].feed_enabled());
 }
 
 #[test]

@@ -11,10 +11,10 @@ use super::wit::{access_error_literal, crud_is_keyed, custom_is_keyed, detail_na
 use wamn_package::client_fields::FieldIr;
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
-    AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, FilterMatch,
-    OperationDeclaration, OperationErrorDetailDeclaration, OperationErrorDetailKey,
-    rust_type_identifier,
+    AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, OperationDeclaration,
+    OperationErrorDetailDeclaration, OperationErrorDetailKey, rust_type_identifier,
 };
+use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from operation declarations; do not edit.\n";
 

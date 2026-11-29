@@ -136,7 +136,7 @@ pub(super) fn emit_package_publication(
         attachments.insert(
             id,
             json!({
-                "type": "http", "package-id": manifest.package.id, "component": component,
+                "package-id": manifest.package.id, "component": component,
                 "operation": identity, "registered-operation": identity,
                 "definition-hash": wamn_digest::canonical_json_sha256(&definition),
                 "definition": definition, "auth-policy": {"modes": modes},
@@ -476,7 +476,9 @@ pub(crate) fn openapi(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GenerationInput, StatementTransactionality, generate};
+    use crate::generate::{
+        GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
+    };
     use wamn_scalar::SqlValueType;
     use wamn_schema::ir::{CatalogIr, Column, Constraint, Table};
 
@@ -513,7 +515,6 @@ mod tests {
         )]);
         let authored = serde_json::to_vec(&json!({
             "package": {"id": "example", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "example_access", "state": "satisfied"},
             "models": {"record": {
                 "schema": "app", "table": "record", "owner": "example",
                 "audit_log": {"columns": ["created_at"], "retention": "unlimited"},
@@ -527,42 +528,54 @@ mod tests {
             }},
             "connections": {}, "components": {"data": {}}
         })).unwrap();
-        let manifest = crate::derive_manifest(&catalog, &authored, &[], &[]).unwrap();
+        let mut manifest = PackageManifest::parse_authored(&authored).unwrap();
+        derive_model(&catalog, &mut manifest, &[], &[]).unwrap();
         let facts = StatementTransactionality::default();
-        let package = generate(&GenerationInput::new(&catalog, &manifest, &[], &facts)).unwrap();
-        let api: Value =
-            serde_json::from_slice(package.file("generated/openapi.json").unwrap().bytes())
-                .unwrap();
+        let input = GenerationInput::new(&catalog, &[], &facts);
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let package = generate_described(&input, &manifest, &corpus).unwrap();
+        let api: Value = serde_json::from_slice(
+            package
+                .files()
+                .iter()
+                .find(|file| file.path() == "generated/openapi.json")
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap();
         let update = &api["paths"]["/record/update"]["post"];
-        let input = &update["requestBody"]["content"]["application/json"]["schema"]["items"]["properties"]
+        let properties = &update["requestBody"]["content"]["application/json"]["schema"]["items"]["properties"]
             ["change"]["properties"];
-        assert_eq!(input["code"]["title"], "Record code");
-        assert_eq!(input["code"]["description"], "External record code.");
+        assert_eq!(properties["code"]["title"], "Record code");
+        assert_eq!(properties["code"]["description"], "External record code.");
         let query = &api["paths"]["/record/query"]["get"];
         let rows = &query["responses"]["200"]["content"]["application/json"]["schema"]["items"]["oneOf"]
             [0]["properties"]["value"]["oneOf"][0]["properties"]["item"]["items"]["properties"];
         assert_eq!(rows["code"]["title"], "Record code");
         assert_eq!(rows["created_at"]["title"], "created at");
-        let mut duplicate: Value = serde_json::from_slice(&manifest).unwrap();
+        let mut duplicate = serde_json::to_value(&manifest).unwrap();
         duplicate["routes"]["operations"] = json!({
             "record.query": {"id": "record-http", "path": "/record/query"},
             "record.update": {"id": "record-http", "path": "/record/update"}
         });
-        assert!(
-            generate(&GenerationInput::new(
-                &catalog,
-                &serde_json::to_vec(&duplicate).unwrap(),
-                &[],
-                &facts
-            ))
-            .is_err()
-        );
+        let duplicate =
+            PackageManifest::from_slice(&serde_json::to_vec(&duplicate).unwrap()).unwrap();
+        let duplicate_corpus = sql_corpus(&input, &duplicate).unwrap();
+        assert!(generate_described(&input, &duplicate, &duplicate_corpus).is_err());
 
         let attachments: BTreeMap<String, wamn_package::ServingAttachment> =
-            serde_json::from_slice(package.file(ATTACHMENTS).unwrap().bytes()).unwrap();
+            serde_json::from_slice(
+                package
+                    .files()
+                    .iter()
+                    .find(|file| file.path() == ATTACHMENTS)
+                    .unwrap()
+                    .bytes(),
+            )
+            .unwrap();
         for attachment in attachments.values().filter(|attachment| {
             attachment.registered_operation.as_ref()
-                == Some(&package.operations()["record.query"].operation.operation)
+                == Some(&package.operations["record.query"].operation.operation)
         }) {
             let schema = attachment.definition["input-schema"].clone();
             let mut compiler = boon::Compiler::new();
@@ -575,8 +588,18 @@ mod tests {
                 assert!(schemas.validate(&invalid, input).is_err());
             }
         }
-        let declarations: BTreeMap<String, crate::publication::CompiledComponentDeclaration> =
-            serde_json::from_slice(package.file(COMPONENTS).unwrap().bytes()).unwrap();
+        let declarations: BTreeMap<
+            String,
+            wamn_package::manifest::deploy::CompiledComponentDeclaration,
+        > = serde_json::from_slice(
+            package
+                .files()
+                .iter()
+                .find(|file| file.path() == COMPONENTS)
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap();
         for declaration in declarations.values() {
             for (identity, operation) in &declaration.operations {
                 for port in &operation.output_ports {
@@ -588,7 +611,7 @@ mod tests {
                     let mut schemas = boon::Schemas::new();
                     let output = compiler.compile("mem://output.json", &mut schemas).unwrap();
                     if identity
-                        == package.operations()["record.update"]
+                        == package.operations["record.update"]
                             .operation
                             .operation
                             .as_str()
@@ -632,8 +655,8 @@ mod tests {
             attachment["definition"]["route"]["path"] = json!(format!("/record/{{{name}}}"));
         }
         let api = openapi(
-            &PackageManifest::from_slice(&manifest).unwrap(),
-            package.operations(),
+            &manifest,
+            &package.operations,
             &routed,
             &serde_json::to_value(declarations).unwrap(),
         );

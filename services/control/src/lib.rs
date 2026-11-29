@@ -273,17 +273,19 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
     maintenance.spawn(async move {
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut history = retention::HistoryPositions::default();
         loop {
             ticks.tick().await;
             if let Err(error) = retention::identities(
                 &pool,
                 &config.org,
                 &config.identity_issuer,
+                &mut history,
                 |triple, instance| {
                     let logins = &retention_logins;
                     async move {
                         let login = logins.login(&triple, &instance).await;
-                        (triple, login)
+                        (triple, instance, login)
                     }
                 },
             )

@@ -7,12 +7,12 @@ use sqlx::postgres::PgRow as Row;
 use std::fmt::Write as _;
 
 use std::sync::Arc;
-use wamn_app::database::{Claim, DatabaseTarget, SqlError, SqlValue};
+use wamn_app::database::{Claim, DatabaseTarget, SqlError};
 
 use wamn_postgres::WamnPostgres;
 
 use super::transaction::{Transaction, restore_connection, take_conn};
-use super::values::{PgParam, checkout_pg_error};
+use super::values::checkout_pg_error;
 use wamn_postgres::ConnectionGuard;
 use wamn_postgres::map_pg_error;
 
@@ -100,55 +100,42 @@ fn log_operation(operation: &wamn_package::canonical_name::CanonicalName) -> &st
         .map_or(operation.as_str(), |(operation, _)| operation)
 }
 
+type LogQuery = sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>;
+
 /// Claim opaque request bytes on either the operation transaction or an autocommit connection.
 async fn claim_with<F, Fut>(
     operation: &wamn_package::canonical_name::CanonicalName,
     key: &str,
     request: Vec<u8>,
     run: F,
-) -> Result<Option<Claim>, SqlError>
+) -> Result<Claim, SqlError>
 where
-    F: Fn(&'static str, Vec<SqlValue>) -> Fut,
+    F: Fn(LogQuery) -> Fut,
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
     let operation = log_operation(operation);
-    let params = vec![
-        SqlValue::Text(operation.to_owned()),
-        SqlValue::Text(key.to_owned()),
-        SqlValue::Bytes(request.clone()),
-    ];
-    if !run(CLAIM_SQL, params).await?.is_empty() {
-        return Ok(Some(Claim::New));
+    loop {
+        let insert = sqlx::query(CLAIM_SQL)
+            .bind(operation)
+            .bind(key)
+            .bind(request.as_slice());
+        if !run(insert).await?.is_empty() {
+            return Ok(Claim::New);
+        }
+        let rows = run(sqlx::query(READ_SQL).bind(operation).bind(key)).await?;
+        let Some(row) = rows.first() else {
+            // Retention or a refused call can remove the conflicting claim.
+            continue;
+        };
+        let stored: &[u8] = row.get(0);
+        if stored != request.as_slice() {
+            return Ok(Claim::Conflict);
+        }
+        return Ok(match row.get::<Option<String>, _>(1) {
+            Some(result) => Claim::Finished(result),
+            None => unfinished(row.get(2)),
+        });
     }
-    let rows = run(
-        READ_SQL,
-        vec![
-            SqlValue::Text(operation.to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
-    )
-    .await?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let stored: Vec<u8> = row.get(0);
-    let result: Option<String> = row.get(1);
-    if stored != request {
-        return Ok(Some(Claim::Conflict));
-    }
-    Ok(Some(match result {
-        Some(result) => Claim::Finished(result),
-        None => unfinished(row.get(2)),
-    }))
-}
-
-fn opaque_claim(claim: Option<Claim>) -> Result<Claim, SqlError> {
-    claim.ok_or_else(|| {
-        SqlError::QueryError((
-            "P0002".to_owned(),
-            "the write log claim has no row".to_owned(),
-        ))
-    })
 }
 
 /// Allow five seconds for database clock adjustments relative to the host's monotonic clock.
@@ -170,17 +157,13 @@ async fn complete_with<F, Fut>(
     run: F,
 ) -> Result<bool, SqlError>
 where
-    F: Fn(&'static str, Vec<SqlValue>) -> Fut,
+    F: Fn(LogQuery) -> Fut,
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
-    let rows = run(
-        FINISH_SQL,
-        vec![
-            SqlValue::Text(log_operation(operation).to_owned()),
-            SqlValue::Text(key.to_owned()),
-            SqlValue::Text(result),
-        ],
-    )
+    let rows = run(sqlx::query(FINISH_SQL)
+        .bind(log_operation(operation))
+        .bind(key)
+        .bind(result))
     .await?;
     Ok(!rows.is_empty())
 }
@@ -192,11 +175,7 @@ impl Transaction {
         key: &str,
         request: Vec<u8>,
     ) -> Result<Claim, SqlError> {
-        let claim = claim_with(operation, key, request, |sql, params| {
-            self.log_statement(sql, params)
-        })
-        .await?;
-        opaque_claim(claim)
+        claim_with(operation, key, request, |query| self.log_statement(query)).await
     }
 
     pub(super) fn stage_result(
@@ -213,24 +192,13 @@ impl Transaction {
     }
 
     /// Run one write log statement on this transaction's connection.
-    async fn log_statement(
-        &self,
-        sql: &'static str,
-        params: Vec<SqlValue>,
-    ) -> Result<Vec<Row>, SqlError> {
+    async fn log_statement(&self, query: LogQuery) -> Result<Vec<Row>, SqlError> {
         let state = &self.state;
         let mut connection = ConnectionGuard::new(take_conn(state)?, Arc::clone(&self.destroyed));
-        let result = async {
-            let mut query = sqlx::query(sql);
-            for value in &params {
-                query = query.bind(PgParam(value, None));
-            }
-            query
-                .fetch_all(connection.connection())
-                .await
-                .map_err(|error| map_pg_error(&error))
-        }
-        .await;
+        let result = query
+            .fetch_all(connection.connection())
+            .await
+            .map_err(|error| map_pg_error(&error));
         match result {
             Ok(rows) => {
                 restore_connection(connection, state);
@@ -274,11 +242,7 @@ impl WriteLog<'_> {
         key: &str,
         request: Vec<u8>,
     ) -> Result<Claim, SqlError> {
-        let claim = claim_with(operation, key, request, |sql, params| {
-            self.statement(sql, params)
-        })
-        .await?;
-        opaque_claim(claim)
+        claim_with(operation, key, request, |query| self.statement(query)).await
     }
 
     /// Record late completion without changing an already completed outcome.
@@ -298,10 +262,7 @@ impl WriteLog<'_> {
         key: &str,
         result: String,
     ) -> Result<bool, SqlError> {
-        complete_with(operation, key, result, |sql, params| {
-            self.statement(sql, params)
-        })
-        .await
+        complete_with(operation, key, result, |query| self.statement(query)).await
     }
 
     /// Release a refused external claim without recording a result.
@@ -321,31 +282,21 @@ impl WriteLog<'_> {
     ) -> Result<bool, SqlError> {
         let rows = self
             .statement(
-                RELEASE_SQL,
-                vec![
-                    SqlValue::Text(log_operation(operation).to_owned()),
-                    SqlValue::Text(key.to_owned()),
-                ],
+                sqlx::query(RELEASE_SQL)
+                    .bind(log_operation(operation))
+                    .bind(key),
             )
             .await?;
         Ok(!rows.is_empty())
     }
 
     /// Run one write log statement alone, so it commits at once.
-    async fn statement(
-        &self,
-        sql: &'static str,
-        params: Vec<SqlValue>,
-    ) -> Result<Vec<Row>, SqlError> {
+    async fn statement(&self, query: LogQuery) -> Result<Vec<Row>, SqlError> {
         let (mut connection, _pool) = self
             .postgres
             .checkout_guest(self.target.project, self.target.env)
             .await
             .map_err(checkout_pg_error)?;
-        let mut query = sqlx::query(sql);
-        for value in &params {
-            query = query.bind(PgParam(value, None));
-        }
         let result = query.fetch_all(&mut *connection).await;
         match result {
             Ok(rows) => Ok(rows),

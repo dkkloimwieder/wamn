@@ -1,7 +1,7 @@
 //! Generates deterministic package artifacts from migration-derived schema IR.
 //!
 //! Core generation is a deterministic transformation: callers provide the
-//! normalized [`CatalogIr`](wamn_schema::ir::CatalogIr), exact manifest bytes, and authored SQL bytes.
+//! normalized [`CatalogIr`](wamn_schema::ir::CatalogIr), a typed manifest, and authored SQL bytes.
 //!
 //! Generated identifiers follow
 //! `docs/architecture/naming.md`. Migration introspection owns
@@ -16,8 +16,8 @@ mod authored_wit;
 mod authoring;
 /// `wamn build`: the two-pass package build (docs/operations/building.md#wamn-build).
 pub mod build;
-pub mod build_database;
-pub mod catalog;
+mod build_database;
+mod catalog;
 mod describe;
 mod describe_cache;
 /// Catalog facts for authored query feeds.
@@ -25,28 +25,18 @@ pub mod feed;
 pub mod fingerprint;
 mod generate;
 mod inheritance;
-pub mod kcl;
+mod kcl;
 mod key;
 mod materialize;
 mod openapi;
 mod output;
-mod package_catalog;
-pub mod publication;
+mod publication;
 mod sql;
 mod sql_analysis;
 mod sql_quote;
 
-pub use authoring::{
-    AUTHORED_MANIFEST, COMPILED_MANIFEST, compile_manifest, is_authored, is_package_root,
-    manifest_package_root, package_manifest_path,
-};
-pub use generate::{
-    AuthoredSql, GeneratedFile, GeneratedPackage, GenerationInput, OperationDescription,
-    StatementTransactionality, derive_manifest, generate,
-};
-pub use materialize::introspect_package;
+pub use authoring::{AUTHORED_MANIFEST, COMPILED_MANIFEST, is_authored, package_manifest_path};
 pub use output::{is_input_path, output_root, package_workspace, source_root};
-pub use package_catalog::project_package_catalog;
 
 mod history;
 

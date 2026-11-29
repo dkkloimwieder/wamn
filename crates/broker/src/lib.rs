@@ -1,4 +1,4 @@
-//! NATS connections, event streams, and shared memory buckets.
+//! NATS connections and event streams.
 
 pub mod events;
 pub mod nats;

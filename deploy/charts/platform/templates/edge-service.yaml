@@ -11,7 +11,7 @@ metadata:
     cloud.google.com/neg: '{"exposed_ports":{"80":{"name":"wamn-edge"}}}'
   {{- end }}
 spec:
-  type: {{ .Values.edge.service.type }}
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: wamn-edge
     app.kubernetes.io/instance: wamn-edge
@@ -19,6 +19,3 @@ spec:
     - name: http
       port: 80
       targetPort: http
-      {{- if .Values.edge.service.nodePort }}
-      nodePort: {{ .Values.edge.service.nodePort }}
-      {{- end }}

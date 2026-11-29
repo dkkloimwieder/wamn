@@ -1,7 +1,7 @@
 //! File references cross the platform boundary through the approved UUID key.
 
+use super::{PostgresIntrospectionErrorType, read_catalog};
 use sqlx::Row as _;
-use wamn_codegen::catalog::{PostgresIntrospectionErrorType, read_catalog};
 
 #[tokio::test]
 #[ignore = "requires: docker"]
@@ -50,7 +50,7 @@ async fn file_reference_is_introspected_and_other_platform_keys_are_refused() {
         assert!(!attributes.get::<bool, _>(column));
     }
     sqlx::raw_sql(sqlx::AssertSqlSafe(
-        (include_str!("../../env/tests/support/file_package/migrations/0001_documents.sql"))
+        (include_str!("../../../env/tests/support/file_package/migrations/0001_documents.sql"))
             .to_string(),
     ))
     .execute(&mut client)

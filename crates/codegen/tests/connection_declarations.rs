@@ -5,7 +5,6 @@ use wamn_package::manifest::ConnectionMode;
 
 fn manifest() -> serde_json::Value {
     json!({"package":{"id":"fixture","version":"1.0.0"},
-        "required_platform_policy_contract":{"id":"fixture_data_access","state":"satisfied"},
         "models":{},"components":{"fixture":{}},
         "custom_operations":{"fixture.call":{
             "type":"command","visibility":"public","permission":"fixture.call",
@@ -108,7 +107,6 @@ interface call {
                 r#"import manifest
 manifest.Package {{
  package = {{id = "fixture", version = "1.0.0"}}
- required_platform_policy_contract = {{id = "fixture_data_access", state = "satisfied"}}
  models = {{}}
  components = {{fixture = {{}}}}
  custom_operations = {{"fixture.call" = manifest.Command("fixture.call") {{
@@ -123,7 +121,10 @@ manifest.Package {{
             ),
         )
         .unwrap();
-        let compiled = wamn_codegen::compile_manifest(&directory);
+        let compiled = wamn_codegen::build::prepare_source(&directory).and_then(|source| {
+            let bytes = serde_json::to_vec(source.document())?;
+            Ok(PackageManifest::from_authored_slice(&bytes)?)
+        });
         assert_eq!(compiled.is_ok(), valid, "{entry}: {compiled:?}");
     }
     std::fs::remove_dir_all(directory).unwrap();

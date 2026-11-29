@@ -27,7 +27,7 @@ pub fn operation_token(
 
 /// A sealed operation id split at its last `@` into its reference and its
 /// version, or `None` when the id carries no version.
-pub fn split_sealed_operation(sealed: &str) -> Option<(&str, &str)> {
+fn split_sealed_operation(sealed: &str) -> Option<(&str, &str)> {
     sealed.rsplit_once('@')
 }
 
@@ -47,17 +47,6 @@ pub struct OperationDescription {
     pub result: serde_json::Value,
     #[serde(default)]
     pub errors: serde_json::Value,
-}
-
-/// Borrow one operation's compiled facts. Old documents carry no descriptions.
-pub fn operation_contract<'a>(
-    operations: &'a std::collections::BTreeMap<
-        crate::local_operation::LocalOperation,
-        OperationDescription,
-    >,
-    local: &crate::local_operation::LocalOperation,
-) -> Option<&'a OperationDescription> {
-    operations.get(local)
 }
 
 /// Build facts for one exported operation. Each consumer borrows this view.

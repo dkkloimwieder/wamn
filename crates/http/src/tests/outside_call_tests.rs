@@ -16,18 +16,11 @@ use wamn_plugin::host_policy::CONNECTION_HOST_POLICY;
 
 /// The project database is never read: a call without OAuth reads no connection row.
 fn facts() -> ConnectionFacts {
-    let pools = wamn_postgres::WamnPostgres::new(wamn_postgres::WamnPostgresConfig {
-        credentials: None,
-        guest_pool_max_size: 1,
-        platform_pool_max_size: 1,
-        wait_timeout_ms: 100,
-        statement_timeout_ms: 100,
-    })
-    .expect("offline project pools build");
-    let database = Arc::new(pools);
+    let database = Arc::new(wamn_postgres::WamnPostgres::with_provider(Arc::new(
+        wamn_postgres::StaticCredentialProvider::default(),
+    )));
     let org = "acme".parse().unwrap();
     ConnectionFacts::new(
-        Arc::default(),
         Arc::new(ConnectionCredentials::for_org(&org, None)),
         &database,
         &"acme--dev--erp".parse().unwrap(),

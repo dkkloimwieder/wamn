@@ -41,61 +41,7 @@ pub fn is_authored(package_root: &Path) -> bool {
 /// The compiled manifest in the package's [`output_root`].
 #[must_use]
 pub fn package_manifest_path(package_root: &Path) -> PathBuf {
-    compiled_manifest_path(package_root)
-}
-
-/// The compiled manifest file of a package tree, in its [`output_root`].
-pub(crate) fn compiled_manifest_path(package_root: &Path) -> PathBuf {
     output_root(package_root).join(COMPILED_MANIFEST_NAME)
-}
-
-/// The package root of a manifest path that [`package_manifest_path`] gives:
-/// the authored package whose `generated/` directory holds a compiled
-/// manifest, otherwise the manifest's own directory. A manifest in a build
-/// output directory, `target/wamn/<package>`, names that directory, which is
-/// its own [`output_root`].
-#[must_use]
-pub fn manifest_package_root(manifest: &Path) -> Option<&Path> {
-    let directory = manifest.parent()?;
-    match directory.parent() {
-        Some(root) if is_authored(root) && output_root(root) == directory => Some(root),
-        _ => Some(directory),
-    }
-}
-
-/// Whether a directory has package authorship or compiled package output.
-#[must_use]
-pub fn is_package_root(directory: &Path) -> bool {
-    is_authored(directory) || package_manifest_path(directory).is_file()
-}
-
-/// Compile package authorship with the SQL facts from its describe evidence.
-///
-/// # Errors
-///
-/// Returns an error if KCL or WIT is invalid or a statement description is missing.
-pub fn compile_manifest(package_root: &Path) -> Result<Vec<u8>> {
-    let source = crate::build::prepare_source(package_root)?;
-    let mut descriptions = std::collections::BTreeMap::new();
-    if source.document()["custom_operations"]
-        .as_object()
-        .is_some_and(|operations| {
-            operations.values().any(|operation| {
-                operation["statements"]
-                    .as_object()
-                    .is_some_and(|statements| !statements.is_empty())
-            })
-        })
-    {
-        let evidence: crate::describe_cache::Evidence =
-            serde_json::from_slice(&crate::describe_cache::read(package_root)?)?;
-        descriptions = evidence.statements;
-    }
-    let mut document = source.document().clone();
-    crate::build::apply_statement_types(&mut document, &descriptions)?;
-    let bytes = serde_json::to_vec(&document)?;
-    wamn_component_policy::PackageManifest::from_authored_slice(&bytes)?;
-    Ok(bytes)
 }
 
 /// Compile a package's `wamn.k` to its authored form: every fact the author
@@ -124,7 +70,10 @@ pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GenerationInput, StatementTransactionality, generate};
+    use crate::build::prepare_source;
+    use crate::generate::{
+        GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
+    };
     use wamn_component_policy::PackageManifest;
     use wamn_package::manifest::CustomOperationResultDeclaration;
     use wamn_schema::ir::CatalogIr;
@@ -136,7 +85,6 @@ mod tests {
         let source = r#"import manifest
 manifest.Package {
     package = {id = "files", version = "1.0.0"}
-    required_platform_policy_contract = {id = "files_access", state = "satisfied"}
     models = {}
     custom_operations = {
         "file.read" = manifest.Command("file.read") {
@@ -171,21 +119,31 @@ interface read {
     run: async func(ctx: node-context, input: list<read-item>) -> result<list<read-outcome>, node-error>;
 }
 ").unwrap();
-        let compiled = compile_manifest(&root);
+        let source = prepare_source(&root);
         fs::remove_dir_all(&root).unwrap();
-        let bytes = compiled.unwrap();
+        let source = source.unwrap();
+        let document = source.document();
+        let bytes = serde_json::to_vec(document).unwrap();
         let catalog = CatalogIr::new(Vec::new());
+        let mut manifest = PackageManifest::parse_authored(&bytes).unwrap();
+        derive_model(&catalog, &mut manifest, &[], &[]).unwrap();
         let transactions = StatementTransactionality::default();
-        let package =
-            generate(&GenerationInput::new(&catalog, &bytes, &[], &transactions)).unwrap();
-        let result: CustomOperationResultDeclaration =
-            serde_json::from_value(package.operations()["file.read"].result.clone()).unwrap();
+        let input = GenerationInput::new(&catalog, &[], &transactions);
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let mut package = generate_described(&input, &manifest, &corpus).unwrap();
+        let result: CustomOperationResultDeclaration = serde_json::from_value(
+            package
+                .take_operations()
+                .remove("file.read")
+                .unwrap()
+                .result,
+        )
+        .unwrap();
         assert_eq!(
             result.signed_reads["document"].lifetime_seconds().unwrap(),
             300
         );
 
-        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         for (member, value) in [
             ("relations", serde_json::json!([])),
             ("feed_source", serde_json::Value::Null),
@@ -194,7 +152,6 @@ interface read {
             invalid["custom_operations"]["file.read"][member] = value;
             let bytes = serde_json::to_vec(&invalid).unwrap();
             assert!(PackageManifest::from_authored_slice(&bytes).is_err());
-            assert!(crate::derive_manifest(&catalog, &bytes, &[], &[]).is_err());
         }
         for seconds in [0, 901] {
             let mut invalid = document.clone();

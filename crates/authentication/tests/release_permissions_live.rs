@@ -15,7 +15,7 @@ use wamn_authentication::administration::{
 };
 use wamn_authentication::authorization::Authorization;
 use wamn_identity_protocol::AuthorityClass;
-use wamn_postgres::{ClassCredentials, WamnPostgres};
+use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, WamnPostgres};
 
 use wamn_test_infrastructure::identity as common;
 
@@ -214,8 +214,6 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
         .unwrap();
     let credentials =
         ClassCredentials::default().with_class(AuthorityClass::Platform, platform_url);
-    let authorization =
-        Authorization::new(Arc::new(WamnPostgres::from_env(Some(credentials)).unwrap()));
     let app = wamn_app::app_config::AppConfig {
         org: "t1".parse().unwrap(),
         project: wamn_registry::DEFAULT_PROJECT.to_owned(),
@@ -224,6 +222,19 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
         grant_cache_seconds: 3600,
         components: Vec::new(),
     };
+    let mut provider = StaticCredentialProvider::default();
+    provider.insert(
+        app.project.clone(),
+        ProjectConfig {
+            credentials,
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 2,
+            wait_timeout_ms: 2_000,
+            statement_timeout_ms: 5_000,
+        },
+    );
+    let authorization =
+        Authorization::new(Arc::new(WamnPostgres::with_provider(Arc::new(provider))));
     authorization.configure_app(&app).unwrap();
     let key = wamn_registry::project_env_key(&app.org, &app.project, &app.env);
     let user = change!(client, |tx| sqlx::query_scalar::<_, uuid::Uuid>(

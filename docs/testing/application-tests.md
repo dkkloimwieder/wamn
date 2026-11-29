@@ -60,7 +60,7 @@ Retain these observations through generated and application-owned operator code:
 - Pending submissions block a second submission, and allowed retries preserve the captured command body exactly while rebuilding authorization headers.
 - A direct claim-backed route permits captured retry, while a composed route offers refresh with a warning about repeated effects.
 - Compare first-attempt authorization refusal with retry refusal after uncertainty, which must retain the captured intent and its uncertainty.
-- Confirmed partial completion shows the committed result and failure, spends the submission, and prevents whole-command resubmission.
+- A reply that reports partial completion makes the platform UI report an unknown result.
 - Unknown errors, malformed responses, and transport failures do not become editable refusals.
 - Target replacement resets data-dependent state and blocks submissions even when generated contracts are unchanged.
 - An intact previous target remains usable after failed replacement, while an invalidated target remains unavailable until matching activation succeeds.

@@ -214,7 +214,7 @@ impl Workflow {
                 tracing::warn!(%error, "read enabled data-change consumers");
                 Refusal::Unavailable
             })?;
-        let stream = wamn_event::stream_name(&app.org, &app.project, &app.env);
+        let stream = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
         Ok(workflows
             .into_iter()
             .map(|id| wit_run::DataChangeConsumer {

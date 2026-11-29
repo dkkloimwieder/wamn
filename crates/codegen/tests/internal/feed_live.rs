@@ -1,7 +1,7 @@
 use std::fs;
 
+use crate::build::{BuildRequest, DescribeMode, generate_prepared, package_output, prepare_source};
 use sqlx::Row as _;
-use wamn_codegen::build::{BuildRequest, generate_prepared, package_output, prepare_source};
 use wamn_test_infrastructure::containers::Postgres;
 
 async fn install_feed(
@@ -45,7 +45,6 @@ async fn install_feed(
 
 manifest.Package {{
     package = {{id = "fixture", version = "1.0.0"}}
-    required_platform_policy_contract = {{id = "fixture", state = "satisfied"}}
     models = {{{models}
     }}
     components = {{fixture = {{}}}}
@@ -90,7 +89,7 @@ manifest.Package {{
     ).unwrap();
 
     let source = prepare_source(&root).unwrap();
-    let request = BuildRequest::refresh(&root, &output, server.admin_url());
+    let request = BuildRequest::new(&root, &output, DescribeMode::Refresh(server.admin_url()));
     let (manifest, _) = generate_prepared(&request, &source, &[], None)
         .await
         .unwrap();
@@ -98,7 +97,7 @@ manifest.Package {{
     let sql = fs::read_to_string(built.join("sql/feed_load/feed_changes.sql")).unwrap();
 
     let database = server.create_database(database_name).await.unwrap();
-    wamn_codegen::build_database::migrate(database.as_str(), &["app".into()], &[&built], &[])
+    super::migrate(database.as_str(), &["app".into()], &[&built], &[])
         .await
         .unwrap();
     let connection = wamn_postgres::connect(database.as_str()).await.unwrap();

@@ -2,7 +2,6 @@ import manifest
 
 manifest.Package {
     package = {id = "netsuite", version = "0.1.1"}
-    required_platform_policy_contract = {id = "netsuite_data_access", state = "satisfied"}
     base_dependencies = {
         integration = {
             package = "wamn_integration"

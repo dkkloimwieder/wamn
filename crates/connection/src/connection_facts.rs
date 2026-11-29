@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 
 use crate::connection_credentials::{ConnectionCredentials, ConnectionGeneration, Secret};
-use crate::connection_memory::{ConnectionFact, ConnectionMemory, EnvConnections};
+use crate::connection_memory::{ConnectionFact, EnvConnections};
 use wamn_postgres::WamnPostgres;
 
 /// The active connection facts and their generation.
@@ -55,7 +55,6 @@ pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct ConnectionFacts {
     oauth_encryption: Option<Arc<wamn_envelope::encryption::Envelope>>,
-    memory: Arc<ConnectionMemory>,
     reader: ConnectionCredentials,
     project_env_key: wamn_registry::ProjectEnvKey,
     project: wamn_registry::ProjectId,
@@ -66,7 +65,6 @@ pub struct ConnectionFacts {
 
 impl ConnectionFacts {
     pub fn new(
-        memory: Arc<ConnectionMemory>,
         reader: Arc<ConnectionCredentials>,
         database: &Arc<WamnPostgres>,
         project_env_key: &wamn_registry::ProjectEnvKey,
@@ -76,7 +74,6 @@ impl ConnectionFacts {
         let database = Arc::downgrade(database);
         Self {
             oauth_encryption: None,
-            memory,
             reader: Arc::unwrap_or_clone(reader).with_project_database(database, project, env),
             project_env_key: project_env_key.to_owned(),
             project: project.to_owned(),
@@ -104,9 +101,6 @@ impl ConnectionFacts {
     pub fn oauth_encryption(&self) -> Option<Arc<wamn_envelope::encryption::Envelope>> {
         self.oauth_encryption.as_ref().map(Arc::clone)
     }
-    pub fn oauth_tokens(&self) -> Arc<crate::oauth_token::Cache> {
-        Arc::clone(&self.memory.oauth_tokens)
-    }
     pub fn env(&self) -> &wamn_registry::EnvName {
         &self.env
     }
@@ -119,10 +113,6 @@ impl ConnectionFacts {
     pub fn reader(&self) -> &ConnectionCredentials {
         &self.reader
     }
-    pub fn credential_handle(&self, name: &str, generation: i64) -> anyhow::Result<String> {
-        self.reader.connection_handle(name, generation)
-    }
-
     /// Read the live connection fact before reusing cached generation metadata.
     pub async fn answer(&self, id: &uuid::Uuid) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
         let Some(fact) = self
@@ -145,9 +135,6 @@ impl ConnectionFacts {
             .connection_generation(&self.project, &self.env, id, fact.active_generation)
             .await?
             .context("connection generation unavailable")?;
-        self.memory
-            .oauth_tokens
-            .retain_generation(*id, Some(fact.active_generation));
         let answer = Arc::new(ConnectionAnswer {
             fact,
             generation: Arc::new(generation),

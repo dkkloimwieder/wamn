@@ -204,8 +204,9 @@ The `oauth2_client_credentials` type uses a client secret from the store and pub
 The `scopes` field is an array of strings.
 The host requests a client-credentials token with HTTP Basic authentication and a form body.
 The token endpoint stays inside the bound authority and base path and uses the same transport and address policy.
-The host caches tokens for the connection and active credential generation until `expires_in` minus 60 seconds.
-Missing expiry, expiry at most 60 seconds, or an unrepresentable expiry permits only the current send.
+On each OAuth2 attempt, `oauth2_token` reads the encrypted token from the project database.
+The host normally reuses the token only if more than 60 seconds remain before expiry.
+A caller that waits for a refresh can reuse the new token until it expires.
 
 The `oauth2_client_credentials_jwt` type authenticates with a signed JWT, a JSON Web Token, instead of a client secret.
 The credential holds a PEM private key. RSA accepts PKCS#8 or PKCS#1, and P-256 accepts PKCS#8.
@@ -226,10 +227,10 @@ The [execution contract](execution.md#connection-memory) describes the locked re
 The host injects `Authorization: Bearer` into the API request.
 For every authentication type, an API 401 or 403 causes the host to reload the connection fact and refresh the credential.
 If the connection is active, the host sends the request once more with the current credential.
-Concurrent rejections of the same cached value share the refresh.
+Concurrent rejections of the same cached credential share the reload.
 For OAuth2, the host also refreshes a rejected token if the generation stays the same.
 If that token refresh fails, the guest receives the first API response.
-A second 401 or 403 returns to the guest and removes the cached OAuth2 token.
+The host returns a second 401 or 403 to the guest.
 A token failure before any API request returns `credential-unavailable` without the token endpoint's response body.
 The guest receives no credential. The workflow queue owns other retries.
 

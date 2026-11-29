@@ -24,7 +24,6 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
             std::fs::create_dir_all(root.join("migrations/notes"))?;
             std::fs::write(root.join("migrations/README.md"), "migration notes")?;
             let manifest = serde_json::json!({"package":{"id":name,"version":version},
-            "required_platform_policy_contract":{"id":"fixture_access","state":"satisfied"},
             "models":{(entity):{"schema":"fixture_app","table":"item","owner":name,
                 "audit_log":{"columns":[],"retention":"none"},"operations":{}}},
             "connections":{},"components":{}});

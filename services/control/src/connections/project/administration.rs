@@ -309,8 +309,16 @@ impl<'a, 'session> Administration<'a, 'session> {
     ) -> Result<i64, ConnectionError> {
         let next: i64=sqlx::query_scalar("SELECT coalesce(max(generation),0)+1 FROM platform.connection_generation WHERE connection_id=$1").bind(id).fetch_one(&mut **self.project).await.map_err(database_error)?;
         if let Some(stored) = stored {
-            sqlx::query("INSERT INTO platform.credential(id,connection_id,store,ref,version) VALUES($1,$2,$3,$4,$5)")
-                .bind(stored.id).bind(id).bind(stored.version.store).bind(&stored.version.reference).bind(&stored.version.version).execute(&mut **self.project).await.map_err(database_error)?;
+            sqlx::query(
+                "INSERT INTO platform.credential(id,connection_id,ref,version) VALUES($1,$2,$3,$4)",
+            )
+            .bind(stored.id)
+            .bind(id)
+            .bind(&stored.version.reference)
+            .bind(&stored.version.version)
+            .execute(&mut **self.project)
+            .await
+            .map_err(database_error)?;
         }
         match token_change {
             TokenChange::Delete => {
@@ -414,7 +422,7 @@ impl<'a, 'session> Administration<'a, 'session> {
         &mut self,
         id: Uuid,
     ) -> Result<Value, ConnectionError> {
-        Ok(sqlx::query_scalar("SELECT jsonb_build_object('store',k.store,'ref',k.ref,'version',k.version) FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) JOIN platform.credential k ON k.id=g.credential_id WHERE c.id=$1").bind(id).fetch_optional(&mut **self.project).await.map_err(database_error)?.unwrap_or(Value::Null))
+        Ok(sqlx::query_scalar("SELECT jsonb_build_object('ref',k.ref,'version',k.version) FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) JOIN platform.credential k ON k.id=g.credential_id WHERE c.id=$1").bind(id).fetch_optional(&mut **self.project).await.map_err(database_error)?.unwrap_or(Value::Null))
     }
 
     pub(crate) async fn activate_connection(&mut self, id: Uuid) -> Result<(), ConnectionError> {
@@ -434,7 +442,7 @@ impl<'a, 'session> Administration<'a, 'session> {
             "UPDATE platform.connection SET active=false WHERE id=$1
              RETURNING jsonb_build_object('service_principal_id',service_principal_id,
                   'credentials',(SELECT coalesce(jsonb_agg(jsonb_build_object(
-                       'store',store,'ref',ref,'version',version)),'[]'::jsonb)
+                       'ref',ref,'version',version)),'[]'::jsonb)
                   FROM platform.credential WHERE connection_id=$1)), active_generation",
         )
         .bind(id)

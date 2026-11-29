@@ -2,9 +2,8 @@
 //! Publication admits the build's components and pins the stock OCI images.
 
 pub(super) mod plan;
-use plan::{package_coordinate, refuse_workflow_declarations, tar_layer, validate_append};
+use plan::{package_coordinate, tar_layer, validate_append};
 use wamn_package::PackageCoordinate;
-use wamn_package::manifest::PolicyContractState;
 use wamn_package::manifest::deploy::PublishedComponent;
 
 use std::collections::BTreeMap;
@@ -211,7 +210,6 @@ pub fn verify_package(
         Path::new("wamn.json"),
         bytes_sha256(&directory.manifest_bytes),
     )?;
-    refuse_workflow_declarations(&directory.manifest_bytes)?;
     let coordinate = wamn_package::package_schema::package_metadata::<
         wamn_component_policy::ComponentDescriptor,
     >(&directory)
@@ -257,14 +255,6 @@ fn admit_components(
     finished: &wamn_codegen::fingerprint::Fingerprint,
     manifest: &mut PackageManifest,
 ) -> anyhow::Result<Vec<VerifiedComponent>> {
-    let contract = &manifest.required_platform_policy_contract;
-    ensure!(
-        contract.state == PolicyContractState::Satisfied,
-        "{}@{} requires platform policy contract {}, which is not satisfied",
-        manifest.package.id,
-        manifest.package.version,
-        contract.id
-    );
     let base_digests = manifest
         .base_dependencies
         .values()
@@ -809,7 +799,6 @@ mod tests {
             "generated/wamn.json",
             &serde_json::to_vec(&serde_json::json!({
                 "package": {"id": "orders", "version": version},
-                "required_platform_policy_contract": {"id": "access", "state": "satisfied"},
                 "models": {}, "connections": {}, "components": {}, "deploy": {"routes": {}}
             }))?,
         );
@@ -852,20 +841,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn publication_refuses_retired_declarations_before_manifest_reading_drops_them() {
-        for document in [
-            serde_json::json!({"workflows": {}}),
-            serde_json::json!({"custom_operations": {"changed": {"registration": null}}}),
-        ] {
-            assert!(
-                super::refuse_workflow_declarations(&serde_json::to_vec(&document).unwrap())
-                    .is_err()
-            );
-        }
-        super::refuse_workflow_declarations(br#"{"custom_operations":{}}"#).unwrap();
-    }
-
     use super::*;
 
     fn write(root: &Path, relative: &str, bytes: &[u8]) {
@@ -882,7 +857,7 @@ mod tests {
         write(
             &root,
             "generated/wamn.json",
-            br#"{"package":{"id":"wamn_receiving","version":"2.1.0"},"required_platform_policy_contract":{"id":"access","state":"satisfied"},"models":{},"connections":{},"components":{}}"#,
+            br#"{"package":{"id":"wamn_receiving","version":"2.1.0"},"models":{},"connections":{},"components":{}}"#,
         );
         write(&root, "generated/web/index.html", b"old output\n");
         write(&root, "web/src/main.ts", b"old source\n");
@@ -902,6 +877,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod development;

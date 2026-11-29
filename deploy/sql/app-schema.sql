@@ -308,8 +308,8 @@ GRANT SELECT ON platform.env TO wamn_app;
 -- no project column or row policy. Each log keeps unlimited history.
 -- ---------------------------------------------------------------------------
 DO $history_tables$ BEGIN
-  PERFORM wamn_history.create_history_table('platform', 'user', false);
-  PERFORM wamn_history.create_history_table('platform', relation, false)
+  PERFORM wamn_history.create_history_table('platform', 'user');
+  PERFORM wamn_history.create_history_table('platform', relation)
      FROM unnest(ARRAY['role', 'user_role', 'permission', 'env', 'pat']) AS relation;
 END $history_tables$;
 
@@ -527,7 +527,7 @@ DO $platform_configuration_history$
 DECLARE relation text;
 BEGIN
   FOREACH relation IN ARRAY ARRAY['file', 'number_sequence', 'setting'] LOOP
-    PERFORM wamn_history.create_history_table('platform', relation, false);
+    PERFORM wamn_history.create_history_table('platform', relation);
     EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
                    'ON platform.%I FOR EACH ROW EXECUTE FUNCTION '
                    'wamn_history.log_row_change(''unlimited'')',

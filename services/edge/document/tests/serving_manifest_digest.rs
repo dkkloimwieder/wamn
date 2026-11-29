@@ -1,4 +1,4 @@
-//! Digest and field checks for the canonical serving manifest.
+//! Digest and wire format tests for the serving manifest.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,8 +12,8 @@ use wamn_edge_document::{
 };
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::{
-    AttachmentAuthPolicy, AttachmentTarget, AttachmentType, OperationType, PackageCoordinate,
-    ServingAttachment, parse_attachment_auth_policy,
+    AttachmentAuthPolicy, OperationType, PackageCoordinate, ServingAttachment,
+    parse_attachment_auth_policy,
 };
 
 const COMPONENT_A: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -146,12 +146,9 @@ fn manifest() -> ServingManifest {
         BTreeMap::from([(
             "widget-get-http".parse().unwrap(),
             ServingAttachment {
-                type_: AttachmentType::Http,
                 package_id: "platform_fixture_overlay".parse().unwrap(),
-                target: AttachmentTarget::Route {
-                    component: "http-request".parse().unwrap(),
-                    operation: "platform-fixture-overlay:widget/get@3.0.0".parse().unwrap(),
-                },
+                component: "http-request".parse().unwrap(),
+                operation: "platform-fixture-overlay:widget/get@3.0.0".parse().unwrap(),
                 definition_hash: DEFINITION
                     .parse()
                     .expect("fixture definition hash is canonical"),
@@ -167,7 +164,7 @@ fn manifest() -> ServingManifest {
             },
         )]),
     )
-    .expect("the serving manifest fixture is valid")
+    .expect("the fixture manifest is valid")
 }
 
 #[test]

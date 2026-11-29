@@ -6,6 +6,7 @@ Run commands from the repository root unless a command changes directories.
 
 ## Run the tests
 
+Make sure that `WAMN_KCL` points to KCL or that `kcl` is on `PATH`. [KCL installation](building.md#package-manifests)
 Run these commands in this order:
 
 ```bash
@@ -25,7 +26,6 @@ It builds every application under `apps/` that has a `wamn.k` file.
 It builds each base before its overlays, with the committed SQL describe evidence and no database.
 For the rollback variants, set `DATABASE_URL` to a PostgreSQL 18 superuser URL. The package build creates a temporary verification database and generates SQL describe evidence and history migrations in the staged variants.
 The output of each application goes to `apps/target/wamn/<package>`.
-If `WAMN_KCL` is not set, the command installs the pinned KCL compiler under `.tools/kcl/`.
 It also builds the pinned `ingress` guest from `apps/guests/ingress` and the workflow service from `apps/guests/workflow-service`.
 
 The command then prints one `export` line for each prepared input.
@@ -197,8 +197,9 @@ cargo run --locked --offline -p wamn-test-infrastructure --example exclusion_dia
 ```
 
 The example copies the tracked application sources into a temporary directory.
-It starts PostgreSQL, applies the platform fixture migration and adds an exclusion constraint on `widget`.
-It captures the server diagnostics of a refused update, and generates the fixture code again in the copy.
+It adds an exclusion constraint on `widget` to the copied migration.
+The package build uses PostgreSQL to generate fixture code from that migration.
+The example applies the same migration to a separate database and captures the diagnostics of a refused update.
 Then it runs the ignored test with the diagnostics, through `cargo xtask require-test-result`.
 The checkout does not change.
 

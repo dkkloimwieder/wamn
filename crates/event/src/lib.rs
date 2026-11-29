@@ -71,13 +71,6 @@ pub struct Envelope {
     pub causation: Option<Causation>,
 }
 
-impl Envelope {
-    /// The subject's `<entity>` segment: the required stable package-local id.
-    pub fn entity_segment(&self) -> &str {
-        &self.entity
-    }
-}
-
 /// The broker identity of a captured row in one project environment.
 pub fn msg_id(
     project: &wamn_registry::ProjectId,
@@ -210,34 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_names_keep_all_declared_coordinates_distinct() {
-        assert_ne!(
-            stream_name(
-                &"acme".parse().unwrap(),
-                &"receiving".parse().unwrap(),
-                &"dev".parse().unwrap()
-            ),
-            stream_name(
-                &"acme".parse().unwrap(),
-                &"wms".parse().unwrap(),
-                &"dev".parse().unwrap()
-            )
-        );
-        assert_ne!(
-            stream_name(
-                &"acme".parse().unwrap(),
-                &"receiving".parse().unwrap(),
-                &"dev".parse().unwrap()
-            ),
-            stream_name(
-                &"acme".parse().unwrap(),
-                &"receiving".parse().unwrap(),
-                &"prod".parse().unwrap()
-            )
-        );
-    }
-
-    #[test]
     fn envelope_round_trip_preserves_optional_fields() {
         // A MAPPED event carries the package-local entity id and its owning
         // package; `table` remains the physical name at decode time.
@@ -345,8 +310,6 @@ mod tests {
         );
     }
 }
-
-pub use wamn_registry::name::{stream_name, stream_subjects};
 
 /// A source-event coordinate that matches the delivered NATS identity.
 #[derive(Debug, Clone, PartialEq, Eq)]

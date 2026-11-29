@@ -1,4 +1,0 @@
-package wamn:modbus-example;
-world app {
-    include modbus-reader:generated/generated;
-}

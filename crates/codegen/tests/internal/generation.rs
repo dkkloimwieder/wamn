@@ -1,17 +1,15 @@
+use super::{AuthoredSql, GeneratedPackage};
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use wamn_codegen::{AuthoredSql, GeneratedPackage};
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_package::manifest::{CrudAction, validate_operation_vocabulary};
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{CatalogIr, Column, Constraint, ConstraintType, Table};
 
-#[path = "support/generation.rs"]
-mod support;
-use support::{
+use super::generation_fixture::{
     QUERY_SOURCES, catalog, description_json, manifest, parsed_manifest, platform_user_key,
     projection_operation, published_input, rebuilt_table, replacing_table, run, table,
 };
@@ -324,7 +322,9 @@ async fn a_contains_filter_matches_a_part_of_a_text_field() {
     };
     let sql = std::str::from_utf8(
         package
-            .file("generated/sql/gadget/query_created_at_ascending.sql")
+            .files()
+            .iter()
+            .find(|file| file.path() == "generated/sql/gadget/query_created_at_ascending.sql")
             .unwrap()
             .bytes(),
     )
@@ -484,7 +484,9 @@ async fn a_query_searches_its_declared_text_fields() {
     };
     let sql = std::str::from_utf8(
         package
-            .file("generated/sql/gadget/query_created_at_ascending.sql")
+            .files()
+            .iter()
+            .find(|file| file.path() == "generated/sql/gadget/query_created_at_ascending.sql")
             .unwrap()
             .bytes(),
     )
@@ -590,7 +592,9 @@ async fn a_required_band_reads_its_default_and_states_its_minimum() {
     );
     let sql = std::str::from_utf8(
         package
-            .file("generated/sql/gadget/query_created_at_ascending.sql")
+            .files()
+            .iter()
+            .find(|file| file.path() == "generated/sql/gadget/query_created_at_ascending.sql")
             .unwrap()
             .bytes(),
     )
@@ -827,10 +831,6 @@ fn inventory_item_fixture() -> (CatalogIr, Value) {
     );
     let manifest = json!({
         "package": {"id": "wamn_inventory", "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "inventory_data_access",
-            "state": "unsatisfied"
-        },
         "models": {
             "inventory_item": {
                 "schema": "inventory",
@@ -900,7 +900,9 @@ fn compile_inventory_item_component(package: &GeneratedPackage, export_tests: &s
         std::fs::write(
             scratch.join(target),
             package
-                .file(source)
+                .files()
+                .iter()
+                .find(|file| file.path() == source)
                 .unwrap_or_else(|| panic!("missing {source}"))
                 .bytes(),
         )
@@ -1179,7 +1181,7 @@ fn generated_errors_exclude_only_stamp_principal_keys() {
     });
     let package = run(&catalog, &manifest, &QUERY_SOURCES).unwrap();
     for operation in ["gadget.create", "gadget.update", "gadget.delete"] {
-        let foreign_keys = package.operations()[operation].errors["cases"]
+        let foreign_keys = package.operations[operation].errors["cases"]
             .as_array()
             .unwrap()
             .iter()
@@ -1730,11 +1732,17 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
             model["operations"]["create"] = json!({"permission": "gadget.create", "writable_fields": ["stock_id"], "result": "one"});
             model["operations"]["delete"] = json!({"permission": "gadget.delete", "revision_field": "row_version", "result": "one"});
             let package = run(&catalog, &manifest, &[]).unwrap();
-            let data =
-                std::str::from_utf8(package.file("generated/data/gadget.rs").unwrap().bytes())
-                    .unwrap();
+            let data = std::str::from_utf8(
+                package
+                    .files()
+                    .iter()
+                    .find(|file| file.path() == "generated/data/gadget.rs")
+                    .unwrap()
+                    .bytes(),
+            )
+            .unwrap();
             let parsed = syn::parse_file(data).unwrap();
-            for (local, description) in package.operations() {
+            for (local, description) in &package.operations {
                 if !local.as_str().starts_with("gadget.")
                     || !["get", "update", "delete"].contains(&description.operation.type_.as_str())
                 {
@@ -1760,7 +1768,9 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
             }
             let create = std::str::from_utf8(
                 package
-                    .file("generated/sql/gadget/create.sql")
+                    .files()
+                    .iter()
+                    .find(|file| file.path() == "generated/sql/gadget/create.sql")
                     .unwrap()
                     .bytes(),
             )
@@ -1925,37 +1935,6 @@ fn a_feed_refuses_missing_history() {
         .unwrap()
         .remove("audit_log");
     let _refusal = run(&catalog(false), &value, &[]).unwrap_err();
-}
-
-#[test]
-fn an_append_only_operation_refuses_a_revision_guard() {
-    let mut value = manifest();
-    value["models"]["gadget"]["operations"]["update"]["append_only"] = json!(true);
-    let refusal = run(&catalog(false), &value, &QUERY_SOURCES).unwrap_err();
-    assert_eq!(refusal.error_type(), GenerateErrorType::InvalidOperation);
-
-    for revision in [json!(true), json!("gadget_id"), json!(false)] {
-        let mut value = manifest();
-        let mut operation = projection_operation();
-        operation["type"] = json!("command");
-        operation["transaction"] = json!("explicit_per_input");
-        operation["automatic_retry"] = json!(false);
-        operation["append_only"] = json!(true);
-        operation["input"]["fields"][0]["references"] = json!({"model": "gadget"});
-        operation["idempotent_by"] =
-            json!({"state": {"guards": {"gadget": "expected_row_version"}}});
-        operation["input"]["fields"].as_array_mut().unwrap().push(json!({
-            "path": "expected_row_version", "type": "int64", "nullable": false, "revision": revision
-        }));
-        value["custom_operations"]["quality.load_gadget_part"] = operation;
-        let mut sources = QUERY_SOURCES.to_vec();
-        sources.push(AuthoredSql::new(
-            "query/quality_gadget_part.sql",
-            b"SELECT id FROM gadget WHERE id = $1;",
-        ));
-        let refusal = run(&catalog(false), &value, &sources).unwrap_err();
-        assert_eq!(refusal.error_type(), GenerateErrorType::InvalidOperation);
-    }
 }
 
 #[test]

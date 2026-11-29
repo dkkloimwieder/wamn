@@ -1,7 +1,7 @@
 use super::{
-    AttachmentTarget, AuthoredHttpRoute, AuthoredRoute, BTreeMap, BTreeSet, PathBuf,
-    PublishManifestError, PublishManifestErrorType, RouteContracts, ServingAttachment,
-    canonical_http_route_template, normalize_http_route,
+    AuthoredHttpRoute, AuthoredRoute, BTreeMap, BTreeSet, PathBuf, PublishManifestError,
+    PublishManifestErrorType, RouteContracts, ServingAttachment, canonical_http_route_template,
+    normalize_http_route,
 };
 
 pub fn merge_package_attachment_documents(
@@ -59,12 +59,6 @@ pub fn resolve_owned_route_methods(
     validate_authored_attachment_routes(&resolved)?;
     let mut route_keys = BTreeSet::new();
     for (attachment_id, attachment) in &mut resolved {
-        if !matches!(
-            attachment.type_,
-            wamn_package::AttachmentType::Http | wamn_package::AttachmentType::Studio
-        ) {
-            continue;
-        }
         let method = route_method(attachment_id, attachment, route_contracts)?;
         let route = attachment
             .definition
@@ -152,14 +146,13 @@ pub fn resolve_owned_route_methods(
     Ok(resolved)
 }
 
-/// The method of one routed attachment: GET for a route to a read operation,
-/// POST for every other route and for every graph.
+/// The HTTP method of the operation that the attachment calls.
 pub(super) fn route_method(
     attachment_id: &wamn_package::canonical_name::CanonicalName,
     attachment: &ServingAttachment,
     route_contracts: &RouteContracts,
 ) -> Result<&'static str, PublishManifestError> {
-    let AttachmentTarget::Route { operation, .. } = &attachment.target;
+    let operation = &attachment.operation;
     route_contracts
         .get(&(attachment.package_id.clone(), operation.clone()))
         .map(|contract| contract.type_.http_method())
@@ -188,11 +181,7 @@ pub(super) fn validate_authored_attachment_routes(
                 ),
             ));
         }
-        if matches!(
-            attachment.type_,
-            wamn_package::AttachmentType::Http | wamn_package::AttachmentType::Studio
-        ) && attachment.definition.pointer("/route/method").is_some()
-        {
+        if attachment.definition.pointer("/route/method").is_some() {
             return Err(PublishManifestError::new(
                 PublishManifestErrorType::Document,
                 format!(

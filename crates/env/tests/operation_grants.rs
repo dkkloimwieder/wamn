@@ -28,7 +28,6 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
             path.join("generated/wamn.json"),
             serde_json::to_vec(&serde_json::json!({
                 "package": {"id": package_id, "version": "1.0.0"},
-                "required_platform_policy_contract": {"id": "fixture_access", "state": "satisfied"},
                 "models": {}, "connections": {}, "components": {}
             }))?,
         )?;

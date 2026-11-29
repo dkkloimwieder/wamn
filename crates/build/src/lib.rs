@@ -7,7 +7,6 @@ pub mod eject;
 mod git_source;
 mod guest_workspace;
 mod inputs;
-pub mod kcl;
 pub mod palette;
 pub mod source_build;
 pub mod source_deploy;
@@ -59,22 +58,14 @@ pub struct BuiltPackage {
     pub manifest_digest: Digest,
 }
 
-/// Install pinned KCL if needed and compile one frozen authored document.
-pub async fn prepare_source(root: &Path) -> Result<PreparedSource> {
-    if std::env::var_os(wamn_codegen::kcl::KCL_ENV).is_none() {
-        kcl::install(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .as_path(),
-        )
-        .await?;
-    }
+/// Compile and freeze one authored package.
+pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
     wamn_codegen::build::prepare_source(&root.canonicalize()?)
 }
 
 /// Build into the package workspace output.
 pub async fn build_package(request: &BuildRequest<'_>) -> Result<BuiltPackage> {
-    let source = prepare_source(&request.package_root).await?;
+    let source = prepare_source(&request.package_root)?;
     build_prepared(request, &source, BuildMode::Published).await
 }
 
@@ -268,6 +259,20 @@ pub fn source_dependencies(
                 .map(|path| path.as_std_path().to_owned())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::development_version;
+
+    #[test]
+    fn development_versions_require_a_content_digest() {
+        let digest = wamn_digest::bytes_sha256(b"source");
+        let version = development_version(&"1.0.0".parse().unwrap(), &digest).unwrap();
+        assert!(wamn_oci::package_artifact::is_dev_tag(
+            &version.as_str().parse().unwrap()
+        ));
+    }
 }
 
 #[cfg(test)]

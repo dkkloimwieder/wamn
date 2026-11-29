@@ -349,7 +349,6 @@ impl ConnectionCache for Authorization {
         let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
         Ok(Arc::new(
             ConnectionFacts::new(
-                Arc::default(),
                 Arc::new(ConnectionCredentials::for_org(
                     &app.org,
                     self.credentials.as_ref().map(Arc::clone),

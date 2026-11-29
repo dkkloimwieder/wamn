@@ -52,12 +52,8 @@ fn vendored_wasi_packages(root: &Path) -> BTreeSet<String> {
 /// registered or deliberately absent. This is the other direction: adding a
 /// WASI dependency without a registry row must not pass unnoticed.
 pub(super) fn report_problems(root: &Path, problems: &mut Problems) {
-    // Deliberately unregistered: reachable in the tree's WIT, refused by
-    // admission. `wasi:sockets` is the denied egress package; `wasi:http` is
-    // imported only by `ingress`, a `wash push` workload on the
-    // non-project path the registry does not govern. Publication supplies route
-    // data through wasi:config only to that platform workload (P12). The platform
-    // The SQL command fixture exports wasi:cli/run as a service workload.
+    // The project registry excludes `wasi:sockets` to deny raw sockets.
+    // The platform ingress guest uses `wasi:http` and reads route data through `wasi:config`.
     const DELIBERATELY_ABSENT: [&str; 3] = ["wasi:sockets", "wasi:http", "wasi:config"];
 
     let vendored = vendored_wasi_packages(root);
