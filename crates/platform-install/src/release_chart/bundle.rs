@@ -2,6 +2,8 @@
 
 use std::{
     borrow::Cow,
+    fs::File,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -66,7 +68,11 @@ impl SelectedChart {
 ///
 /// # Errors
 /// Returns an error for missing payload files, invalid metadata, or unpinned images.
-pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
+pub fn select(
+    chart: &Path,
+    registry_auth_file: Option<&Path>,
+    oci_ca_paths: &[PathBuf],
+) -> anyhow::Result<SelectedChart> {
     let reference = chart.to_str().context("chart reference must be UTF-8")?;
     let download = if let Some(oci_reference) = reference.strip_prefix("oci://") {
         let (_, digest) = reference
@@ -82,7 +88,29 @@ pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
             Cow::Borrowed(reference)
         };
         let plain_http = loopback || authority == POD_REGISTRY;
-        wamn_kubernetes::helm::pull_chart(&pull_reference, directory.path(), plain_http)?;
+        let mut ca_file = None;
+        if !plain_http && !oci_ca_paths.is_empty() {
+            // Helm accepts one file. Copy each configured PEM bundle into it.
+            let mut bundle = tempfile::NamedTempFile::new_in(directory.path())
+                .context("create the chart registry CA bundle")?;
+            for path in oci_ca_paths {
+                let mut source = File::open(path)
+                    .with_context(|| format!("open registry CA file {}", path.display()))?;
+                io::copy(&mut source, &mut bundle)
+                    .with_context(|| format!("copy registry CA file {}", path.display()))?;
+                bundle
+                    .write_all(b"\n")
+                    .context("write the chart registry CA bundle")?;
+            }
+            ca_file = Some(bundle);
+        }
+        wamn_kubernetes::helm::pull_chart(
+            &pull_reference,
+            directory.path(),
+            plain_http,
+            registry_auth_file,
+            ca_file.as_ref().map(tempfile::NamedTempFile::path),
+        )?;
         Some(directory)
     } else {
         None
@@ -288,7 +316,7 @@ mod tests {
     #[test]
     fn selection_accepts_independent_registries_and_tags() {
         let chart = prepared_chart();
-        let selected = select(&chart.path().join("platform/..")).unwrap();
+        let selected = select(&chart.path().join("platform/.."), None, &[]).unwrap();
         assert_eq!(selected.directory(), chart.path().canonicalize().unwrap());
         assert_eq!(
             selected.version,
@@ -313,18 +341,18 @@ mod tests {
     #[test]
     fn selection_refuses_the_previous_env_chart_version() {
         let chart = prepared_chart();
-        select(chart.path()).unwrap();
+        select(chart.path(), None, &[]).unwrap();
         let path = chart.path().join("platform/env/Chart.yaml");
         let mut metadata = read_yaml(&path).unwrap();
         metadata["version"] = "0.1.143".into();
         std::fs::write(&path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        assert!(select(chart.path()).is_err());
+        assert!(select(chart.path(), None, &[]).is_err());
     }
 
     #[test]
     fn selection_requires_each_selected_core_image() {
         let chart = prepared_chart();
-        let mut values = select(chart.path()).unwrap().values;
+        let mut values = select(chart.path(), None, &[]).unwrap().values;
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         for pointer in pointers {
@@ -332,7 +360,7 @@ mod tests {
             for missing in [Value::Null, json!("")] {
                 *values.pointer_mut(&pointer).unwrap() = missing;
                 write_values(&chart, &values);
-                assert!(select(chart.path()).is_err(), "{pointer}");
+                assert!(select(chart.path(), None, &[]).is_err(), "{pointer}");
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }
@@ -341,14 +369,14 @@ mod tests {
     #[test]
     fn selection_validates_all_selected_images_recursively() {
         let chart = prepared_chart();
-        let mut values = select(chart.path()).unwrap().values;
+        let mut values = select(chart.path(), None, &[]).unwrap().values;
         let digest = "a".repeat(64);
         values["platform"]["extra"] =
             json!({"nested": [{"image": format!("extra.example/optional@sha256:{digest}")}]});
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         write_values(&chart, &values);
-        assert!(select(chart.path()).is_ok());
+        assert!(select(chart.path(), None, &[]).is_ok());
         for pointer in pointers {
             let original = values.pointer_mut(&pointer).unwrap().take();
             let image = original.as_str().unwrap();
@@ -361,7 +389,7 @@ mod tests {
             ] {
                 *values.pointer_mut(&pointer).unwrap() = invalid;
                 write_values(&chart, &values);
-                assert!(select(chart.path()).is_err(), "{pointer}");
+                assert!(select(chart.path(), None, &[]).is_err(), "{pointer}");
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }

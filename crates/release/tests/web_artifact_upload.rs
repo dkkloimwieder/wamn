@@ -4,7 +4,7 @@ use futures_util::TryStreamExt as _;
 use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
 use wamn_release::web_artifact::upload::upload_platform_ui_to_store;
-use wamn_release::web_artifact::{RegistryWebArtifacts, pack_web_artifact, platform_ui::pack};
+use wamn_release::web_artifact::{pack_web_artifact, platform_ui::pack};
 use wamn_test_infrastructure::publish::{Server, artifact_fixture, fixture_registry};
 
 #[tokio::test]
@@ -31,7 +31,7 @@ async fn missing_corrupt_and_app_artifacts_write_nothing() {
         let store = InMemory::new();
         assert!(
             upload_platform_ui_to_store(
-                &RegistryWebArtifacts(&fixture_registry(scratch.path(), &server)),
+                &fixture_registry(scratch.path(), &server),
                 digest,
                 "",
                 &store
@@ -89,7 +89,7 @@ async fn partial_upload_keeps_equal_objects_and_conflicts_never_publish_the_inde
         let key = object_store::path::Path::from(format!("{root}/{}", path.display()));
         store.put(&key, original.into()).await.unwrap();
         let result = upload_platform_ui_to_store(
-            &RegistryWebArtifacts(&fixture_registry(scratch.path(), &server)),
+            &fixture_registry(scratch.path(), &server),
             &packed.digest,
             "",
             &store,
@@ -138,7 +138,7 @@ async fn upload_refuses_digest_mismatches_and_non_web_artifacts_before_any_write
         let server = Server::start(responses).await;
         let store = InMemory::new();
         let _error = wamn_release::web_artifact::upload::upload_web_to_store(
-            &RegistryWebArtifacts(&fixture_registry(scratch.path(), &server)),
+            &fixture_registry(scratch.path(), &server),
             &digest,
             "",
             &store,

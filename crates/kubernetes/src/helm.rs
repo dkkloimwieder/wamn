@@ -70,6 +70,8 @@ pub fn pull_chart(
     reference: &str,
     directory: &std::path::Path,
     plain_http: bool,
+    registry_auth_file: Option<&std::path::Path>,
+    ca_file: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let mut command = std::process::Command::new("helm");
     command
@@ -78,8 +80,11 @@ pub fn pull_chart(
     if plain_http {
         command.arg("--plain-http");
     }
-    if let Some(configuration) = std::env::var_os("WAMN_REGISTRY_AUTH_FILE") {
+    if let Some(configuration) = registry_auth_file {
         command.arg("--registry-config").arg(configuration);
+    }
+    if let Some(ca_file) = ca_file {
+        command.arg("--ca-file").arg(ca_file);
     }
     let output = command.output().context("fetch the selected chart")?;
     ensure!(

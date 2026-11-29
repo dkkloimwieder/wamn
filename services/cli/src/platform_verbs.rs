@@ -92,7 +92,9 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     let infrastructure = !matches!(args.only, Some(DeployChart::Platform));
     let platform = !matches!(args.only, Some(DeployChart::Infrastructure));
     let registry_egress = platform.then(|| registry_egress(&values)).transpose()?;
-    let chart = bundle::select(&args.chart)?;
+    let registry_auth_file = crate::package_verbs::registry_auth_file();
+    let ca_paths = crate::package_verbs::registry_ca_paths()?;
+    let chart = bundle::select(&args.chart, registry_auth_file.as_deref(), &ca_paths)?;
     let app_chart = app_chart_reference(&args.chart, chart.directory())?;
     let target = Target::developer("platform").await?;
     wamn_platform_install::install::install(

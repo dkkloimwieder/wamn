@@ -1,6 +1,6 @@
 use object_store::memory::InMemory;
+use wamn_release::web_artifact::pack_web_artifact;
 use wamn_release::web_artifact::upload::upload_web_to_store;
-use wamn_release::web_artifact::{RegistryWebArtifacts, pack_web_artifact};
 use wamn_test_infrastructure::publish::{Server, artifact_fixture, fixture_registry};
 
 #[tokio::test]
@@ -26,15 +26,13 @@ async fn two_envs_with_the_same_web_digest_share_one_completed_upload() {
     second.settings.env = "staging".parse().unwrap();
     let store = InMemory::new();
     let web = &first.apps["fixture"].client.as_ref().unwrap().web;
-    let (_, _, written) =
-        upload_web_to_store(&RegistryWebArtifacts(&registry), web, "prefix", &store)
-            .await
-            .unwrap();
+    let (_, _, written) = upload_web_to_store(&registry, web, "prefix", &store)
+        .await
+        .unwrap();
     assert!(written);
     let web = &second.apps["fixture"].client.as_ref().unwrap().web;
-    let (_, _, written) =
-        upload_web_to_store(&RegistryWebArtifacts(&registry), web, "prefix", &store)
-            .await
-            .unwrap();
+    let (_, _, written) = upload_web_to_store(&registry, web, "prefix", &store)
+        .await
+        .unwrap();
     assert!(!written);
 }

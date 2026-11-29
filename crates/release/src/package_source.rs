@@ -1,6 +1,8 @@
-use anyhow::Context as _;
-use std::path::{Path, PathBuf};
+use anyhow::{Context as _, ensure};
+use std::path::{Component, Path, PathBuf};
 use wamn_package::package_schema::{MigrationSource, PackageDirectory};
+
+const MIGRATION_DIRECTORIES: [&str; 2] = ["migrations", "history"];
 
 /// A package tree and the digest of the verified package artifact it was
 /// opened from. The opener holds the digest in memory and passes it here; no
@@ -24,11 +26,14 @@ pub fn read_package_root(root: &PackageRoot) -> anyhow::Result<PackageDirectory>
 /// carries no artifact digest, so the result has none
 /// ([`read_package_root`] adds it).
 pub fn read_package_directory(root: &Path) -> anyhow::Result<PackageDirectory> {
-    let artifact_digest = None;
     let manifest_path = wamn_codegen::package_manifest_path(root);
     let manifest_bytes = std::fs::read(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
-    read_migrations(&migration_root(root), manifest_bytes, artifact_digest)
+    Ok(PackageDirectory {
+        manifest_bytes,
+        migrations: read_migrations(root)?,
+        artifact_digest: None,
+    })
 }
 
 pub fn migration_root(root: &Path) -> PathBuf {
@@ -39,37 +44,55 @@ pub fn migration_root(root: &Path) -> PathBuf {
     }
 }
 
-fn read_migrations(
-    root: &Path,
-    manifest_bytes: Vec<u8>,
-    artifact_digest: Option<wamn_digest::Digest>,
-) -> anyhow::Result<PackageDirectory> {
+pub(super) fn is_migration_path(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(Component::Normal(directory)), Some(Component::Normal(_)), None)
+            if MIGRATION_DIRECTORIES.iter().any(|name| directory == *name)
+    )
+}
+
+/// Read regular files at the depth SQLx uses for migrations.
+pub(super) fn read_migrations(root: &Path) -> anyhow::Result<Vec<MigrationSource>> {
+    let root = migration_root(root);
     let mut migrations = Vec::new();
-    for relative in ["migrations", "history"] {
-        let migrations_path = root.join(relative);
-        if !migrations_path.exists() {
-            continue;
-        }
-        let entries = std::fs::read_dir(&migrations_path)
-            .with_context(|| format!("read {}", migrations_path.display()))?;
+    for relative in MIGRATION_DIRECTORIES {
+        let directory = root.join(relative);
+        let metadata = match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", directory.display()));
+            }
+        };
+        ensure!(
+            metadata.is_dir(),
+            "{} is not a directory",
+            directory.display()
+        );
+        let entries = std::fs::read_dir(&directory)
+            .with_context(|| format!("read {}", directory.display()))?;
         for entry in entries {
             let entry = entry.context("read package migration directory entry")?;
-            // SQLx ignores directories and unrelated files during native resolution.
-            if !entry.path().is_file() {
+            let path = entry.path();
+            let type_ = entry
+                .file_type()
+                .with_context(|| format!("inspect {}", path.display()))?;
+            if type_.is_dir() {
                 continue;
             }
-            let file_name = entry.file_name().to_string_lossy().into_owned();
+            ensure!(type_.is_file(), "{} is not a regular file", path.display());
+            let name = entry.file_name();
+            let file_name = name
+                .to_str()
+                .with_context(|| format!("{} is not UTF-8", path.display()))?;
             migrations.push(MigrationSource {
                 relative_path: format!("{relative}/{file_name}"),
-                bytes: std::fs::read(entry.path())
-                    .with_context(|| format!("read {}", entry.path().display()))?,
+                bytes: std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
             });
         }
     }
     migrations.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    Ok(PackageDirectory {
-        manifest_bytes,
-        migrations,
-        artifact_digest,
-    })
+    Ok(migrations)
 }
