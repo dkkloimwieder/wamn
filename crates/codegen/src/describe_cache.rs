@@ -15,7 +15,7 @@ use crate::history::RelationColumn;
 use wamn_package::manifest::source_name::SourceName;
 
 const DIRECTORY: &str = ".wamn/describe";
-const FILE: &str = "v1.json";
+const FILE: &str = "v2.json";
 const POSTGRES_MAJOR: u32 = 18;
 
 #[derive(Debug, Serialize, Deserialize)]

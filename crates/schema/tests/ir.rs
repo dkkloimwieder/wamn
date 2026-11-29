@@ -1,9 +1,9 @@
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{
-    CatalogIr, Column, ColumnDefault, ColumnGeneration, Constraint, Exclusion,
-    ExclusionAccessMethod, ExclusionElement, ExclusionKey, ForeignKeyAction, IdentityMode, Index,
-    IndexColumn, IndexDirection, IrErrorType, Table, postgres_default, postgres_type,
+    CatalogIr, Column, ColumnGeneration, Constraint, Exclusion, ExclusionAccessMethod,
+    ExclusionElement, ExclusionKey, ForeignKeyAction, IdentityMode, Index, IndexColumn,
+    IndexDirection, IrErrorType, Table, postgres_type,
 };
 
 fn complete_ir(reverse_collections: bool) -> CatalogIr {
@@ -12,14 +12,14 @@ fn complete_ir(reverse_collections: bool) -> CatalogIr {
             "status",
             SqlValueType::Text,
             false,
-            Some(ColumnDefault::text("open")),
+            Some("'open'::text".into()),
             None,
         ),
         Column::new(
             "row_version",
             SqlValueType::Int64,
             false,
-            Some(ColumnDefault::int64(1)),
+            Some("1".into()),
             None,
         ),
         Column::new("ratio", SqlValueType::Float64, false, None, None),
@@ -29,7 +29,7 @@ fn complete_ir(reverse_collections: bool) -> CatalogIr {
             "id",
             SqlValueType::Uuid,
             false,
-            Some(ColumnDefault::Uuidv7),
+            Some("uuidv7()".into()),
             None,
         ),
         Column::new("enabled", SqlValueType::Boolean, false, None, None),
@@ -37,7 +37,7 @@ fn complete_ir(reverse_collections: bool) -> CatalogIr {
             "created_at",
             SqlValueType::Timestamptz,
             false,
-            Some(ColumnDefault::CurrentTimestamp),
+            Some("CURRENT_TIMESTAMP".into()),
             None,
         ),
         Column::new("count", SqlValueType::Int32, false, None, None),
@@ -45,7 +45,7 @@ fn complete_ir(reverse_collections: bool) -> CatalogIr {
             "amount",
             SqlValueType::Numeric,
             false,
-            Some(ColumnDefault::numeric("0")),
+            Some("0".into()),
             None,
         ),
         Column::new(
@@ -142,17 +142,17 @@ fn canonical_bytes_freeze_the_complete_ir() {
     let ir = complete_ir(false);
     let expected = concat!(
         r#"{"tables":[{"schema":"inventory","name":"widget","columns":["#,
-        r#"{"name":"amount","type":"numeric","nullable":false,"default":{"type":"numeric","value":"0"},"generation":null},"#,
+        r#"{"name":"amount","type":"numeric","nullable":false,"default":"0","generation":null},"#,
         r#"{"name":"count","type":"int32","nullable":false,"default":null,"generation":null},"#,
-        r#"{"name":"created_at","type":"timestamptz","nullable":false,"default":{"type":"current_timestamp"},"generation":null},"#,
+        r#"{"name":"created_at","type":"timestamptz","nullable":false,"default":"CURRENT_TIMESTAMP","generation":null},"#,
         r#"{"name":"enabled","type":"boolean","nullable":false,"default":null,"generation":null},"#,
-        r#"{"name":"id","type":"uuid","nullable":false,"default":{"type":"uuidv7"},"generation":null},"#,
+        r#"{"name":"id","type":"uuid","nullable":false,"default":"uuidv7()","generation":null},"#,
         r#"{"name":"metadata","type":"json","nullable":true,"default":null,"generation":null},"#,
         r#"{"name":"payload","type":"bytes","nullable":false,"default":null,"generation":null},"#,
         r#"{"name":"ratio","type":"float64","nullable":false,"default":null,"generation":null},"#,
-        r#"{"name":"row_version","type":"int64","nullable":false,"default":{"type":"int64","value":1},"generation":null},"#,
+        r#"{"name":"row_version","type":"int64","nullable":false,"default":"1","generation":null},"#,
         r#"{"name":"sequence_id","type":"int64","nullable":false,"default":null,"generation":{"type":"identity","mode":"always"}},"#,
-        r#"{"name":"status","type":"text","nullable":false,"default":{"type":"text","value":"open"},"generation":null},"#,
+        r#"{"name":"status","type":"text","nullable":false,"default":"'open'::text","generation":null},"#,
         r#"{"name":"status_key","type":"text","nullable":false,"default":null,"generation":{"type":"stored","expression":"lower(status)"}}],"#,
         r#""constraints":[{"name":"widget_amount_check","type":"check","expression":"(amount >= (0)::numeric)"},"#,
         r#"{"name":"widget_id_pkey","type":"primary_key","columns":["id"]},"#,
@@ -181,7 +181,7 @@ fn canonical_bytes_ignore_input_collection_order() {
 }
 
 #[test]
-fn frozen_types_and_closed_defaults_refuse_unsupported_input() {
+fn frozen_types_and_names_refuse_unsupported_input() {
     let constraint_name_error = Constraint::primary_key("", ["id"]).unwrap_err();
     assert_eq!(constraint_name_error.error_type(), IrErrorType::EmptyName);
     assert_eq!(constraint_name_error.input(), "constraint");
@@ -213,115 +213,6 @@ fn frozen_types_and_closed_defaults_refuse_unsupported_input() {
     let type_error = postgres_type("date").unwrap_err();
     assert_eq!(type_error.error_type(), IrErrorType::UnsupportedType);
     assert_eq!(type_error.input(), "date");
-
-    assert_eq!(
-        postgres_default(SqlValueType::Text, "'open'::name").unwrap(),
-        ColumnDefault::text("open")
-    );
-
-    assert_eq!(
-        postgres_default(SqlValueType::Uuid, "uuidv7()").unwrap(),
-        ColumnDefault::Uuidv7
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Timestamptz, "CURRENT_TIMESTAMP").unwrap(),
-        ColumnDefault::CurrentTimestamp
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Text, "'open'::text").unwrap(),
-        ColumnDefault::text("open")
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Text, "'not_required'::text").unwrap(),
-        ColumnDefault::text("not_required")
-    );
-    for spelling in ["'pending'", "'pending'::text"] {
-        assert_eq!(
-            postgres_default(SqlValueType::Text, spelling).unwrap(),
-            ColumnDefault::text("pending")
-        );
-    }
-    assert_eq!(
-        postgres_default(SqlValueType::Boolean, "false").unwrap(),
-        ColumnDefault::boolean(false)
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Int64, "1").unwrap(),
-        ColumnDefault::int64(1)
-    );
-    // An application integer is int32 by default, so an int4 column carries a
-    // literal default like every other admitted type.
-    assert_eq!(
-        postgres_default(SqlValueType::Int32, "1").unwrap(),
-        ColumnDefault::int32(1)
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Int32, "'-12'::integer").unwrap(),
-        ColumnDefault::int32(-12)
-    );
-    assert!(postgres_default(SqlValueType::Int32, "2147483648").is_err());
-    assert_eq!(
-        postgres_default(SqlValueType::Numeric, "0::numeric").unwrap(),
-        ColumnDefault::numeric("0")
-    );
-
-    // A word nobody enumerated. Three agents wrote exactly this shape and all
-    // three were refused before wamn-frru; the allowlist closes over FORMS now.
-    assert_eq!(
-        postgres_default(SqlValueType::Text, "'scheduled'::text").unwrap(),
-        ColumnDefault::text("scheduled")
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Boolean, "true").unwrap(),
-        ColumnDefault::boolean(true)
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Int64, "'-12'::bigint").unwrap(),
-        ColumnDefault::int64(-12)
-    );
-    assert_eq!(
-        postgres_default(SqlValueType::Numeric, "'0.00'::numeric").unwrap(),
-        ColumnDefault::numeric("0.00")
-    );
-    // A doubled quote is one quote, and it does not end the literal.
-    assert_eq!(
-        postgres_default(SqlValueType::Text, "'it''s'::text").unwrap(),
-        ColumnDefault::text("it's")
-    );
-
-    // THE WALL THAT REMAINS. A form that is not a literal of the column's own
-    // type still refuses, and each of these is a different way to miss it.
-    for (column_type, expression) in [
-        // an expression, not a literal
-        (SqlValueType::Int64, "1 + 1"),
-        // a function call that is not one of the two admitted by name
-        (SqlValueType::Text, "upper('open')"),
-        (SqlValueType::Timestamptz, "now()"),
-        // the right shape cast to the WRONG type
-        (SqlValueType::Text, "'open'::uuid"),
-        (SqlValueType::Int64, "'1'::integer"),
-        // a literal of another type entirely
-        (SqlValueType::Boolean, "'open'"),
-        (SqlValueType::Int64, "'not a number'"),
-        (SqlValueType::Numeric, "'1.2.3'"),
-        // a bare identifier
-        (SqlValueType::Text, "open"),
-        (SqlValueType::Uuid, "gen_random_uuid()"),
-        // A UUID function on a non-UUID column.
-        (SqlValueType::Text, "uuidv7()"),
-        // a type with no literal default form yet
-        (SqlValueType::Json, "'{}'::json"),
-    ] {
-        let error = postgres_default(column_type, expression).expect_err(&format!(
-            "{expression} is not a default for {column_type:?}"
-        ));
-        assert_eq!(
-            error.error_type(),
-            IrErrorType::UnsupportedDefault,
-            "{expression}"
-        );
-        assert_eq!(error.column_type(), Some(column_type), "{expression}");
-    }
 }
 
 fn exclusion_ir(reverse_collections: bool) -> CatalogIr {

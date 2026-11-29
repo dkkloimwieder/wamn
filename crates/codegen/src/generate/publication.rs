@@ -478,7 +478,7 @@ mod tests {
     use super::*;
     use crate::{GenerationInput, StatementTransactionality, generate};
     use wamn_scalar::SqlValueType;
-    use wamn_schema::ir::{CatalogIr, Column, ColumnDefault, Constraint, Table};
+    use wamn_schema::ir::{CatalogIr, Column, Constraint, Table};
 
     #[test]
     fn published_schemas_accept_outcomes_and_refuse_unbounded_reads() {
@@ -493,14 +493,14 @@ mod tests {
                     "revision",
                     SqlValueType::Int32,
                     false,
-                    Some(ColumnDefault::int32(1)),
+                    Some("1".into()),
                     None,
                 ),
                 Column::new(
                     "created_at",
                     SqlValueType::Timestamptz,
                     false,
-                    Some(ColumnDefault::CurrentTimestamp),
+                    Some("CURRENT_TIMESTAMP".into()),
                     None,
                 ),
             ],

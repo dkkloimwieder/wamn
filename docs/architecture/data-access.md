@@ -173,7 +173,8 @@ A generated CRUD operation needs no authored Rust, WIT, route entry, or declarat
 
 Generated CRUD requires the client to supply a UUID key on create.
 A UUID key that the database generates defaults to `uuidv7()`.
-The build admits `uuidv7()`, `gen_random_uuid()`, and `CURRENT_TIMESTAMP` as default functions.
+The build stores each column default as the expression text that PostgreSQL returns from `pg_get_expr`.
+The generator uses only the presence of a default to decide if a create can omit a field.
 Integer keys (`int4` or `int8`) must be `GENERATED AS IDENTITY` or have a sequence `DEFAULT`.
 The build refuses a plain integer key.
 The database generates the integer id, and create returns it.
