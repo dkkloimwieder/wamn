@@ -6482,8 +6482,6 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "wamn-digest",
- "wamn-package",
  "wamn-registry",
 ]
 
@@ -7297,7 +7295,6 @@ dependencies = [
  "wamn-codegen",
  "wamn-component-admission",
  "wamn-component-policy",
- "wamn-connection-type",
  "wamn-digest",
  "wamn-edge-document",
  "wamn-fixture-package",

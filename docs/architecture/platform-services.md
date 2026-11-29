@@ -38,7 +38,7 @@ A foreign namespace alone does not make an import an application dependency.
 
 A guest-visible host service requires one pinned WIT contract and its corresponding host world.
 The implementation translates failures to that contract's error types.
-Its connection descriptor, publication mapping, binding coordinates, and plugin registration must agree.
+Its publication mapping, binding coordinates, and plugin registration must agree.
 Per-effect spans and latency series belong to the implementation.
 The [native alignment page](native-alignment.md) records retained differences and their removal conditions.
 

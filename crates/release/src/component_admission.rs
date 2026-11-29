@@ -4,7 +4,6 @@
 //! `push-package` pushes each admitted component with stock `push_component`.
 
 pub(super) mod plan;
-pub use plan::portable_requirement;
 use plan::{
     bind_signed_file_results, ensure_component_package_matches, expected_operation_contracts,
     host_transaction_exports, validate_component_operation_assignment,
@@ -18,10 +17,8 @@ use wamn_component_policy::{
     AdmittedComponent, ComponentAdmissionEngine, ComponentAdmissionRequest, ComponentDescriptor,
     ComponentPackageCoordinate,
 };
-use wamn_connection_type::ComponentConnectionRequirement;
-use wamn_connection_type::ConnectionTypeDescriptor;
 use wamn_package::package_schema::package_metadata;
-use wamn_package::{ComponentConnection, ComponentConnectionType, ComponentDeclaration};
+use wamn_package::{ComponentConnection, ComponentDeclaration};
 
 /// Stable prefix for package/component projection refusals.
 pub const COMPONENT_PROJECTION_REFUSAL: &str = "component-projection-refused";
@@ -92,7 +89,6 @@ pub struct ComponentAdmission {
     component_bytes: Box<[u8]>,
     component: AdmittedComponent,
     connections: Box<[ComponentConnection]>,
-    requirements: Box<[ComponentConnectionRequirement]>,
 }
 
 impl fmt::Debug for ComponentAdmission {
@@ -104,7 +100,6 @@ impl fmt::Debug for ComponentAdmission {
             .field("component", &self.component.component)
             .field("component_digest", &self.component.component_digest)
             .field("component_bytes_len", &self.component_bytes.len())
-            .field("requirement_count", &self.requirements.len())
             .finish_non_exhaustive()
     }
 }
@@ -117,10 +112,6 @@ impl ComponentAdmission {
 
     pub fn facts(&self) -> &AdmittedComponent {
         &self.component
-    }
-
-    pub fn requirements(&self) -> &[ComponentConnectionRequirement] {
-        &self.requirements
     }
 
     /// The admitted descriptor (docs/operations/building.md#reading-a-pushed-package
@@ -190,7 +181,7 @@ pub fn admit_component(
         .is_some_and(|component| component.data_change.is_some());
 
     let (declaration, target) = wamn_component_policy::split_target(declaration);
-    let (descriptor, requirements) = admit(
+    let descriptor = admit(
         engine,
         &package.manifest,
         &component_bytes,
@@ -204,7 +195,6 @@ pub fn admit_component(
         component_bytes: component_bytes.into_boxed_slice(),
         component: facts.component,
         connections: facts.connections.into_boxed_slice(),
-        requirements: requirements.into_boxed_slice(),
     })
 }
 
@@ -216,7 +206,7 @@ pub(crate) fn admit(
     declaration: ComponentDeclaration,
     admitted_platform_packages: BTreeSet<String>,
     base_digests: BTreeSet<wamn_digest::Digest>,
-) -> anyhow::Result<(ComponentDescriptor, Vec<ComponentConnectionRequirement>)> {
+) -> anyhow::Result<ComponentDescriptor> {
     wamn_component_policy::validate_app_member(component_bytes)
         .context("refuse application-owned entry authority")?;
     let mut admitted = engine.validate(
@@ -235,21 +225,12 @@ pub(crate) fn admit(
     }
     bind_signed_file_results(&mut admitted, package_manifest)
         .context("bind package signed file results")?;
-    let requirements = admitted
-        .connections
-        .iter()
-        .map(|connection| {
-            let alias = connection
-                .store_alias
-                .name()
-                .context("package admission requires concrete connection aliases")?;
-            Ok(portable_requirement(
-                &admitted.component_digest,
-                connection,
-                alias,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    for connection in &admitted.connections {
+        connection
+            .store_alias
+            .name()
+            .context("package admission requires concrete connection aliases")?;
+    }
     for connection in &mut admitted.connections {
         let alias = connection
             .store_alias
@@ -267,7 +248,7 @@ pub(crate) fn admit(
     admitted
         .connections
         .sort_by(|left, right| left.store_alias.cmp(&right.store_alias));
-    Ok((admitted, requirements))
+    Ok(admitted)
 }
 
 #[cfg(test)]

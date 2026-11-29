@@ -22,123 +22,7 @@ impl std::fmt::Display for RuntimeType {
     }
 }
 
-/// A portable component-owned connection requirement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ComponentConnectionRequirement {
-    component_digest: wamn_digest::Digest,
-    store_alias: wamn_package::canonical_name::CanonicalName,
-    requirement: ConnectionTypeDescriptor,
-}
-
-impl ComponentConnectionRequirement {
-    /// Construct one requirement from its admitted component identity.
-    pub fn new(
-        component_digest: wamn_digest::Digest,
-        store_alias: wamn_package::canonical_name::CanonicalName,
-        requirement: ConnectionTypeDescriptor,
-    ) -> Self {
-        Self {
-            component_digest,
-            store_alias,
-            requirement,
-        }
-    }
-
-    pub fn component_digest(&self) -> &wamn_digest::Digest {
-        &self.component_digest
-    }
-
-    pub fn store_alias(&self) -> &wamn_package::canonical_name::CanonicalName {
-        &self.store_alias
-    }
-
-    pub fn requirement(&self) -> &ConnectionTypeDescriptor {
-        &self.requirement
-    }
-
-    /// Canonical environment-independent bytes persisted with the component.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("portable component connection requirement serializes")
-    }
-}
-
-/// Shape version for portable connection-type descriptors.
-pub const CONNECTION_DESCRIPTOR_VERSION: &str = "2";
-
-/// A field whose ownership is fixed by a connection-type descriptor.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConnectionField {
-    Method,
-    RelativeTarget,
-    Headers,
-    Body,
-    Authority,
-    Tls,
-    Redirect,
-    Proxy,
-    Credential,
-    /// Object-store container the binding confines the component to.
-    Bucket,
-    /// Key prefix within [`ConnectionField::Bucket`] that walls the component
-    /// off from the rest of the container.
-    Prefix,
-}
-
-/// The principal allowed to supply one connection field.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConnectionFieldOwner {
-    Author,
-    Env,
-    System,
-}
-
-/// Canonical ownership for one connection field.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ConnectionFieldOwnership {
-    pub field: ConnectionField,
-    pub owner: ConnectionFieldOwner,
-}
-
-/// The authority interpretation fixed by a connection type.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConnectionAuthorityModel {
-    HttpOrigin,
-    /// Endpoint plus a fixed container and key prefix. Unlike an HTTP origin,
-    /// the authority is not just *where* to reach but *how far in*: the bucket
-    /// and prefix are walls, and a key that escapes them is refused rather
-    /// than redirected.
-    ObjectStoreBucket,
-}
-
-/// How environment-owned credentials enter a request.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum CredentialInjection {
-    EnvSelectedHttpHeader,
-    /// The host signs the request itself. Unlike a header injection, no
-    /// credential-shaped value ever exists in a structure the guest composes,
-    /// names or observes — the signature is computed host-side over a request
-    /// the guest can only describe, so there is no boundary for credential
-    /// bytes to cross.
-    HostSignedRequest,
-}
-
-/// The connection types that connection binding can bind today. The enum is
-/// the closed vocabulary a caller chooses from, so a descriptor is never
-/// authored from a string.
+/// The connection types that connection binding supports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RequirementType {
@@ -155,13 +39,6 @@ impl RequirementType {
             "http" => Some(Self::Http),
             "gcs" | "s3" => Some(Self::Blobstore),
             _ => None,
-        }
-    }
-
-    pub fn descriptor(self) -> ConnectionTypeDescriptor {
-        match self {
-            Self::Blobstore => ConnectionTypeDescriptor::blobstore_v1(),
-            Self::Http => ConnectionTypeDescriptor::http_v1(),
         }
     }
 }
@@ -376,88 +253,6 @@ pub fn parse_org_credential_handle(handle: &str) -> Result<(wamn_registry::OrgId
     Ok((org, name))
 }
 
-/// Versioned portable semantics for one connection type.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ConnectionTypeDescriptor {
-    #[serde(deserialize_with = "read_descriptor_version")]
-    pub descriptor_version: String,
-    pub requirement_type: String,
-    pub contract: String,
-    pub authority_model: ConnectionAuthorityModel,
-    pub field_ownership: Vec<ConnectionFieldOwnership>,
-    pub credential_injection: CredentialInjection,
-}
-
-fn read_descriptor_version<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<String, D::Error> {
-    let version = String::deserialize(deserializer)?;
-    if version != CONNECTION_DESCRIPTOR_VERSION {
-        return Err(serde::de::Error::custom(format_args!(
-            "unsupported connection descriptor version {version}"
-        )));
-    }
-    Ok(version)
-}
-
-impl ConnectionTypeDescriptor {
-    /// The minimum portable HTTP connection descriptor.
-    pub fn http_v1() -> Self {
-        let author = ConnectionFieldOwner::Author;
-        let env = ConnectionFieldOwner::Env;
-        Self {
-            descriptor_version: CONNECTION_DESCRIPTOR_VERSION.to_owned(),
-            requirement_type: "http".to_owned(),
-            contract: "wamn:connection/http@0.1.0".to_owned(),
-            authority_model: ConnectionAuthorityModel::HttpOrigin,
-            field_ownership: vec![
-                ownership(ConnectionField::Method, author),
-                ownership(ConnectionField::RelativeTarget, author),
-                ownership(ConnectionField::Headers, author),
-                ownership(ConnectionField::Body, author),
-                ownership(ConnectionField::Authority, env),
-                ownership(ConnectionField::Tls, env),
-                ownership(ConnectionField::Redirect, env),
-                ownership(ConnectionField::Proxy, env),
-                ownership(ConnectionField::Credential, env),
-            ],
-            credential_injection: CredentialInjection::EnvSelectedHttpHeader,
-        }
-    }
-
-    /// The minimum portable object-store connection descriptor.
-    ///
-    /// The author owns only what varies per call — the object key, relative to
-    /// the prefix wall, and the body. Everything that constitutes authority is
-    /// environment-owned: the endpoint, the bucket, the prefix that confines
-    /// the component within it, and the credential. That split is the
-    /// confinement: an author can name an object, and cannot name a container.
-    pub fn blobstore_v1() -> Self {
-        let author = ConnectionFieldOwner::Author;
-        let env = ConnectionFieldOwner::Env;
-        Self {
-            descriptor_version: CONNECTION_DESCRIPTOR_VERSION.to_owned(),
-            requirement_type: "blobstore".to_owned(),
-            contract: "wasmcloud:blobstore/blobstore@0.1.0".to_owned(),
-            authority_model: ConnectionAuthorityModel::ObjectStoreBucket,
-            field_ownership: vec![
-                ownership(ConnectionField::RelativeTarget, author),
-                ownership(ConnectionField::Body, author),
-                ownership(ConnectionField::Authority, env),
-                ownership(ConnectionField::Bucket, env),
-                ownership(ConnectionField::Prefix, env),
-                ownership(ConnectionField::Credential, env),
-            ],
-            credential_injection: CredentialInjection::HostSignedRequest,
-        }
-    }
-}
-
-fn ownership(field: ConnectionField, owner: ConnectionFieldOwner) -> ConnectionFieldOwnership {
-    ConnectionFieldOwnership { field, owner }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,14 +274,6 @@ mod tests {
         assert_eq!(
             RequirementType::for_integration(&"unimplemented".parse().unwrap()),
             None
-        );
-    }
-
-    #[test]
-    fn http_uses_the_existing_descriptor() {
-        assert_eq!(
-            RequirementType::Http.descriptor(),
-            ConnectionTypeDescriptor::http_v1()
         );
     }
 
@@ -571,97 +358,6 @@ mod tests {
         );
     }
 
-    /// Confinement is the split itself: an author may name an OBJECT, and may
-    /// not name a CONTAINER. If a bucket or prefix ever became author-owned,
-    /// the guest could address the whole store and the wall would be gone.
-    #[test]
-    fn the_blobstore_author_may_name_an_object_but_never_a_container() {
-        let descriptor = ConnectionTypeDescriptor::blobstore_v1();
-        let owner_of = |field: ConnectionField| {
-            descriptor
-                .field_ownership
-                .iter()
-                .find(|entry| entry.field == field)
-                .unwrap_or_else(|| panic!("{field:?} must be owned by someone"))
-                .owner
-        };
-
-        assert_eq!(
-            owner_of(ConnectionField::RelativeTarget),
-            ConnectionFieldOwner::Author
-        );
-        assert_eq!(
-            owner_of(ConnectionField::Body),
-            ConnectionFieldOwner::Author
-        );
-        for walled in [
-            ConnectionField::Authority,
-            ConnectionField::Bucket,
-            ConnectionField::Prefix,
-            ConnectionField::Credential,
-        ] {
-            assert_eq!(
-                owner_of(walled),
-                ConnectionFieldOwner::Env,
-                "{walled:?} is authority; author ownership would breach the confinement"
-            );
-        }
-    }
-
-    /// The credential never enters a structure the guest composes. Header
-    /// injection puts a credential-shaped value into a request the guest
-    /// authored; host-signing does not, which is why blobstore uses it.
-    #[test]
-    fn the_blobstore_credential_is_host_signed_not_header_injected() {
-        assert_eq!(
-            ConnectionTypeDescriptor::blobstore_v1().credential_injection,
-            CredentialInjection::HostSignedRequest
-        );
-        assert_eq!(
-            ConnectionTypeDescriptor::http_v1().credential_injection,
-            CredentialInjection::EnvSelectedHttpHeader
-        );
-    }
-
-    /// Each integration selects its own connection contract.
-    #[test]
-    fn each_descriptor_has_its_own_identity() {
-        let http = ConnectionTypeDescriptor::http_v1();
-        let blobstore = ConnectionTypeDescriptor::blobstore_v1();
-
-        assert_eq!(http.requirement_type, "http");
-        assert_eq!(blobstore.requirement_type, "blobstore");
-        assert_eq!(blobstore.contract, "wasmcloud:blobstore/blobstore@0.1.0");
-        assert_eq!(blobstore.descriptor_version, CONNECTION_DESCRIPTOR_VERSION);
-    }
-
-    /// Adding a variant to a single-variant enum inside a `deny_unknown_fields`
-    /// descriptor is a wire change: an older host deserializing the new value
-    /// hard-fails rather than degrading. Pin the wire spellings so that change
-    /// is deliberate and visible in a diff.
-    #[test]
-    fn the_new_wire_spellings_are_pinned() {
-        let value = serde_json::to_value(ConnectionTypeDescriptor::blobstore_v1()).unwrap();
-        assert_eq!(value["authority-model"], "object-store-bucket");
-        assert_eq!(value["credential-injection"], "host-signed-request");
-        let fields = value["field-ownership"].as_array().unwrap();
-        for field in [ConnectionField::Bucket, ConnectionField::Prefix] {
-            let name = serde_json::to_value(field).unwrap();
-            assert!(fields.iter().any(|entry| entry["field"] == name));
-        }
-    }
-
-    #[test]
-    fn the_descriptor_reader_refuses_the_previous_version() {
-        let descriptor = RequirementType::Http.descriptor();
-        let mut document = serde_json::to_value(&descriptor).unwrap();
-        assert_eq!(
-            ConnectionTypeDescriptor::deserialize(&document).unwrap(),
-            descriptor
-        );
-        document["descriptor-version"] = "1".into();
-        assert!(serde_json::from_value::<ConnectionTypeDescriptor>(document).is_err());
-    }
     #[test]
     fn blobstore_cdn_host_is_optional_and_accepts_only_an_http_origin() {
         for (provider, name) in [

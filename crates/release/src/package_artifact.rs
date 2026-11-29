@@ -41,7 +41,7 @@ pub fn verify_component(
     admitted_platform_packages: BTreeSet<String>,
     base_digests: BTreeSet<Digest>,
 ) -> anyhow::Result<VerifiedComponent> {
-    let (descriptor, _) = admit(
+    let descriptor = admit(
         engine,
         manifest,
         &bytes,

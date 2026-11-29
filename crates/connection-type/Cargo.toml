@@ -6,8 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-wamn-digest.workspace = true
-wamn-package.workspace = true
 wamn-registry.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
