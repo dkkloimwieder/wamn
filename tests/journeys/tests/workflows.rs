@@ -91,7 +91,10 @@ impl Workflows<'_> {
             .json(body)
             .send()
             .await?;
-        Ok((response.status().as_u16(), response.json().await?))
+        Ok((
+            response.status().as_u16(),
+            serde_json::from_slice(&common::response_body(response).await?)?,
+        ))
     }
 }
 

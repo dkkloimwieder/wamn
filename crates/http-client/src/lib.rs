@@ -1,12 +1,8 @@
 //! Shared Hyper transport, TLS trust, request deadlines and response bodies.
 
-use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,15 +12,11 @@ use hyper::{Request, Response, StatusCode, header};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{
     Builder, Client,
-    connect::{
-        Connect, HttpConnector,
-        dns::{GaiResolver, Name},
-    },
+    connect::{Connect, HttpConnector},
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::time::{Instant, timeout_at};
-use tower_service::Service;
 use url::Url;
 
 fn builder() -> Builder {
@@ -93,18 +85,8 @@ where
     builder().build_http()
 }
 
-type Transport = Client<HttpsConnector<HttpConnector<Resolver>>, Full<Bytes>>;
+type Transport = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 type BoxError = Box<dyn StdError + Send + Sync>;
-
-/// Whether a client follows HTTP redirects.
-#[derive(Clone, Copy, Debug, Default)]
-pub enum Redirects {
-    /// Return the first response.
-    None,
-    /// Follow at most ten redirects, removing credentials on another origin.
-    #[default]
-    Follow,
-}
 
 /// A shared Hyper client, with trust and connection policy fixed at construction.
 #[derive(Debug)]
@@ -114,9 +96,7 @@ pub struct HttpClient(Arc<ClientState>);
 struct ClientState {
     transport: Transport,
     timeout: Option<Duration>,
-    headers: header::HeaderMap,
     https_only: bool,
-    redirects: Redirects,
 }
 
 impl Clone for HttpClient {
@@ -130,10 +110,7 @@ impl Clone for HttpClient {
 pub struct HttpClientBuilder {
     tls: Option<rustls::ClientConfig>,
     timeout: Option<Duration>,
-    headers: header::HeaderMap,
     https_only: bool,
-    redirects: Redirects,
-    addresses: HashMap<String, SocketAddr>,
     idle_per_host: Option<usize>,
     idle_timeout: Option<Duration>,
 }
@@ -180,30 +157,6 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Set the redirect policy. Requests are never automatically retried.
-    pub fn redirects(mut self, redirects: Redirects) -> Self {
-        self.redirects = redirects;
-        self
-    }
-
-    /// Add default request headers.
-    pub fn default_headers(mut self, headers: header::HeaderMap) -> Self {
-        self.headers = headers;
-        self
-    }
-
-    /// Set the maximum idle connections retained per host.
-    pub fn pool_max_idle_per_host(mut self, count: usize) -> Self {
-        self.idle_per_host = Some(count);
-        self
-    }
-
-    /// Connect to an explicit address while retaining the URL's TLS identity.
-    pub fn resolve(mut self, host: &str, address: SocketAddr) -> Self {
-        self.addresses.insert(host.to_owned(), address);
-        self
-    }
-
     /// Replace ambient trust with a nonempty PEM bundle.
     pub fn roots(mut self, pem: &[u8]) -> anyhow::Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
@@ -228,7 +181,7 @@ impl HttpClientBuilder {
         let tls = self.tls.map_or_else(platform_tls, Ok)?;
         let connector = tls_connector(
             tls,
-            HttpConnector::new_with_resolver(Resolver(Arc::new(self.addresses))),
+            HttpConnector::new(),
             Schemes::HttpAndHttps,
             Protocols::Http1AndHttp2,
         );
@@ -247,9 +200,7 @@ impl HttpClientBuilder {
         Ok(HttpClient(Arc::new(ClientState {
             transport,
             timeout: self.timeout,
-            headers: self.headers,
             https_only: self.https_only,
-            redirects: self.redirects,
         })))
     }
 }
@@ -257,7 +208,6 @@ impl HttpClientBuilder {
 impl HttpClient {
     fn platform_builder() -> HttpClientBuilder {
         HttpClientBuilder {
-            redirects: Redirects::None,
             idle_per_host: Some(2),
             idle_timeout: Some(Duration::from_secs(30)),
             ..Self::builder()
@@ -298,19 +248,9 @@ impl HttpClient {
         Ok(Response::from_parts(bytes.0, bytes.1))
     }
 
-    /// Prepare a GET request.
-    pub fn get(&self, url: impl AsRef<str>) -> HttpRequest {
-        self.request(hyper::Method::GET, url)
-    }
-
     /// Prepare a POST request.
     pub fn post(&self, url: impl AsRef<str>) -> HttpRequest {
         self.request(hyper::Method::POST, url)
-    }
-
-    /// Prepare a PUT request.
-    pub fn put(&self, url: impl AsRef<str>) -> HttpRequest {
-        self.request(hyper::Method::PUT, url)
     }
 
     /// Prepare a request. Invalid URLs and headers fail before dispatch.
@@ -375,13 +315,6 @@ impl fmt::Debug for HttpRequest {
 }
 
 impl HttpRequest {
-    /// Add request headers.
-    pub fn headers(mut self, headers: header::HeaderMap) -> Self {
-        if let Ok(request) = &mut self.request {
-            request.headers_mut().extend(headers);
-        }
-        self
-    }
     /// Add a request header.
     pub fn header<K, V>(mut self, name: K, value: V) -> Self
     where
@@ -426,16 +359,9 @@ impl HttpRequest {
         self
     }
 
-    /// Send without retries. The same deadline covers redirects and body reads.
+    /// Send once and return the first response. The deadline also covers body reads.
     pub async fn send(self) -> Result<HttpResponse, HttpError> {
         let mut request = self.request?;
-        for name in self.client.0.headers.keys() {
-            if !request.headers().contains_key(name) {
-                for value in self.client.0.headers.get_all(name) {
-                    request.headers_mut().append(name, value.clone());
-                }
-            }
-        }
         request
             .headers_mut()
             .entry(header::ACCEPT)
@@ -445,98 +371,12 @@ impl HttpRequest {
             .0
             .timeout
             .map(|timeout| Instant::now() + timeout);
-        let follow = matches!(self.client.0.redirects, Redirects::Follow);
-        for redirects in 0..=10 {
-            // Bytes shares the payload allocation only when a redirect can need it.
-            let retry = follow.then(|| {
-                (
-                    request.method().clone(),
-                    request.uri().clone(),
-                    request.headers().clone(),
-                    request.body().clone(),
-                )
-            });
-            let response = self.client.send_head(request, deadline).await?;
-            let status = response.status();
-            let redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
-            let Some((mut method, uri, mut headers, mut body)) =
-                retry.filter(|_| redirect && response.headers().contains_key(header::LOCATION))
-            else {
-                let (parts, body) = response.into_parts();
-                return Ok(HttpResponse {
-                    parts,
-                    body,
-                    deadline,
-                });
-            };
-            let mut previous = Url::parse(&uri.to_string()).map_err(|_| HttpError::input())?;
-            let next = response.headers()[header::LOCATION]
-                .to_str()
-                .ok()
-                .and_then(|location| previous.join(location).ok());
-            let Some(mut next) = next else {
-                let (parts, body) = response.into_parts();
-                return Ok(HttpResponse {
-                    parts,
-                    body,
-                    deadline,
-                });
-            };
-            next.set_fragment(None);
-            if redirects == 10 {
-                return Err(HttpError::new(
-                    ErrorType::Redirect,
-                    std::io::Error::other("HTTP redirect limit exceeded"),
-                ));
-            }
-            if !matches!(next.scheme(), "http" | "https")
-                || !next.username().is_empty()
-                || next.password().is_some()
-            {
-                return Err(HttpError::input());
-            }
-            if previous.origin() != next.origin() {
-                headers.remove("cookie2");
-                for name in [
-                    header::AUTHORIZATION,
-                    header::COOKIE,
-                    header::PROXY_AUTHORIZATION,
-                    header::WWW_AUTHENTICATE,
-                ] {
-                    headers.remove(name);
-                }
-            }
-            headers.remove(header::HOST);
-            if !(previous.scheme() == "https" && next.scheme() == "http") {
-                previous.set_fragment(None);
-                if let Ok(referer) = previous.as_str().parse() {
-                    headers.insert(header::REFERER, referer);
-                }
-            }
-            if status == StatusCode::SEE_OTHER
-                || (matches!(status.as_u16(), 301 | 302) && method == hyper::Method::POST)
-            {
-                if method != hyper::Method::HEAD {
-                    method = hyper::Method::GET;
-                }
-                body = Bytes::new();
-                for name in [
-                    header::CONTENT_TYPE,
-                    header::CONTENT_LENGTH,
-                    header::CONTENT_ENCODING,
-                    header::TRANSFER_ENCODING,
-                ] {
-                    headers.remove(name);
-                }
-            }
-            request = Request::builder()
-                .method(method)
-                .uri(next.as_str())
-                .body(body)
-                .map_err(|_| HttpError::input())?;
-            *request.headers_mut() = headers;
-        }
-        unreachable!("the last redirect returns an error")
+        let (parts, body) = self.client.send_head(request, deadline).await?.into_parts();
+        Ok(HttpResponse {
+            parts,
+            body,
+            deadline,
+        })
     }
 }
 
@@ -553,8 +393,7 @@ impl HttpResponse {
     pub fn status(&self) -> StatusCode {
         self.parts.status
     }
-    /// The HTTP response headers.
-    pub fn headers(&self) -> &header::HeaderMap {
+    fn headers(&self) -> &header::HeaderMap {
         &self.parts.headers
     }
     /// The declared body length, when present.
@@ -599,21 +438,6 @@ impl HttpResponse {
             .to_bytes();
         Ok((self.parts, body))
     }
-    /// Collect the response body.
-    pub async fn bytes(self) -> Result<Bytes, HttpError> {
-        Ok(self.collect(usize::MAX).await?.1)
-    }
-    /// Read response text, replacing invalid UTF-8.
-    pub async fn text(self) -> Result<String, HttpError> {
-        Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
-    }
-    /// Decode a JSON response body.
-    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, HttpError> {
-        serde_json::from_slice(&self.bytes().await?).map_err(|_| HttpError {
-            type_: ErrorType::Body,
-            source: None,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -623,7 +447,6 @@ enum ErrorType {
     Transport,
     Timeout,
     Body,
-    Redirect,
 }
 
 /// A typed HTTP failure. Diagnostics never retain request URLs or credentials.
@@ -645,14 +468,6 @@ impl HttpError {
             type_: ErrorType::Input,
             source: None,
         }
-    }
-    /// Whether no HTTP connection was established.
-    pub fn is_connect(&self) -> bool {
-        matches!(self.type_, ErrorType::Connect)
-    }
-    /// Whether the request deadline elapsed.
-    pub fn is_timeout(&self) -> bool {
-        matches!(self.type_, ErrorType::Timeout)
     }
 }
 
@@ -676,35 +491,5 @@ async fn within<T>(
             .await
             .map_err(|source| HttpError::new(ErrorType::Timeout, source)),
         None => Ok(future.await),
-    }
-}
-
-#[derive(Debug)]
-struct Resolver(Arc<HashMap<String, SocketAddr>>);
-impl Clone for Resolver {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl Service<Name> for Resolver {
-    type Response = std::vec::IntoIter<SocketAddr>;
-    type Error = std::io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, name: Name) -> Self::Future {
-        let address = self.0.get(name.as_str()).copied();
-        Box::pin(async move {
-            match address {
-                Some(address) => Ok(vec![address].into_iter()),
-                None => Ok(GaiResolver::new()
-                    .call(name)
-                    .await?
-                    .collect::<Vec<_>>()
-                    .into_iter()),
-            }
-        })
     }
 }

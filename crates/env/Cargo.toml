@@ -49,10 +49,11 @@ wamn-identity-protocol.workspace = true
 wamn-release = { workspace = true }
 
 [dev-dependencies]
+hyper.workspace = true
 wamn-scalar.workspace = true
 url = { workspace = true }
 object_store.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 wamn-test-infrastructure = { workspace = true }
 wamn-identity-protocol = { workspace = true }

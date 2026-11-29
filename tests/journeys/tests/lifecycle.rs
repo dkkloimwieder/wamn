@@ -25,7 +25,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 use wamn_env::app_chart::plan::workload_name;
-use wamn_http_client::{HttpClient, Redirects};
+use wamn_http_client::HttpClient;
 use wamn_registry::{name, resource_names};
 
 /// The CLI allows 16 minutes for a Job after submission, including the host drain.
@@ -181,7 +181,6 @@ common::journey! {
         .await?;
         app.routes.client = HttpClient::builder()
             .timeout(CALL_DEADLINE)
-            .redirects(Redirects::None)
             .build()?;
         let env = &app.env;
         let routes = &app.routes;
@@ -350,7 +349,7 @@ async fn widget_version(routes: &Routes, widget: &str, start: Instant) -> Call {
         // Keep the status even if the body cannot be read within the call deadline.
         let response = routes
             .client
-            .get(url.as_str())
+            .request(hyper::Method::GET, url.as_str())
             .header("Host", &routes.host)
             .bearer_auth(&routes.bearer)
             .send()
@@ -361,7 +360,9 @@ async fn widget_version(routes: &Routes, widget: &str, start: Instant) -> Call {
             response.status() == StatusCode::OK,
             "unexpected HTTP status"
         );
-        let bytes = response.bytes().await.context("read widget list body")?;
+        let bytes = common::response_body(response)
+            .await
+            .context("read widget list body")?;
         let answer: Value = serde_json::from_slice(&bytes).context("decode widget list body")?;
         let Some([element]) = answer.as_array().map(Vec::as_slice) else {
             anyhow::bail!("invalid widget list answer: {answer}");

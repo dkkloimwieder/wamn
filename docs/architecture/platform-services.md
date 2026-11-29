@@ -339,7 +339,7 @@ It can publish and subscribe under its own key-based inbox prefix. It publishes 
 Each environment has its own account for project events and for the host group's data user.
 The system database stores the environment's limits. The defaults are 64 connections, 2,000 consumers per stream, and 10,000 subscriptions per connection.
 The account and server both default to a 1 MiB message limit. The account allows unlimited total data.
-Each project adds two stream slots and 512 MiB of file storage to the account. JetStream memory storage is zero for environment accounts.
+Each project adds capacity for two streams and 512 MiB of file storage to the account. JetStream memory storage is zero for environment accounts.
 Identity reserves file storage across environments in a short SQL transaction.
 Identity publishes the signed account revision after commit and keeps the previous reservation until the resolver acknowledges a decrease.
 The account contains all the environment's project streams. Accounts exchange no imports or exports.
@@ -398,7 +398,6 @@ Each pull gets its credential from the shared pod metadata service and sends it 
 Registry, GCS and KMS share that service's token and account email.
 The service serializes token refreshes and stops reusing a token thirty seconds before expiry.
 Each pull builds a new upstream registry client because that client remembers its first credential.
-The server's host is `GCE_METADATA_HOST` when it is set, as Google's client libraries read it, and `metadata.google.internal` otherwise.
 The registry credential module owns the file and metadata readers. [Source](../../crates/oci/src/package_artifact/registry_credentials.rs)
 The artifact crate also owns the shared registry client configuration, trust roots and release artifact transfer.
 Platform endpoint calls share its Hyper client. They use explicit trust, bounded bodies and request deadlines, without proxies or redirects.
