@@ -25,7 +25,7 @@ mod package_sources;
 
 pub use attachments::{merge_package_attachment_documents, resolve_route_methods};
 use components::{resolve_component_dependency_closure, resolve_route_component};
-pub use package_sources::{package_route, route_contracts};
+pub use package_sources::route_contracts;
 
 /// Inputs owned by the release publisher.
 #[derive(Debug)]

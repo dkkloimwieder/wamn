@@ -1,12 +1,10 @@
 //! Package manifest bytes and generated operation contracts.
 
-pub(super) mod plan;
-
 use wamn_package::record_history::{HISTORY_TABLE_SUFFIX, is_history_table_name};
 
 use super::{
     BTreeMap, BTreeSet, OperationType, PublishManifestError, PublishManifestErrorType,
-    RouteContract, RouteContracts, ServingRelation, ServingRoute,
+    RouteContract, RouteContracts, ServingRelation,
 };
 
 /// Collect the compiled operation contracts for the packages in one deployment.
@@ -94,14 +92,4 @@ fn operation_contracts(
             format!("read compiled operations of {}", manifest.package.id),
         )
     })
-}
-
-/// Project one route from its compiled package manifest.
-pub fn package_route(
-    manifest: &wamn_component_policy::PackageManifest,
-    component: &wamn_package::canonical_name::CanonicalName,
-    operation: &wamn_package::registered_operation::RegisteredOperation,
-) -> Result<ServingRoute, PublishManifestError> {
-    let contracts = operation_contracts(manifest)?;
-    plan::package_route(contracts, &manifest.package.id, component, operation)
 }

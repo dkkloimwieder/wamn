@@ -2,7 +2,7 @@
 //! Publication admits the build's components and pins the stock OCI images.
 
 pub(super) mod plan;
-use plan::{package_coordinate, refuse_workflow_declarations, tar_layer, validate_append};
+use plan::{package_coordinate, tar_layer, validate_append};
 use wamn_package::PackageCoordinate;
 use wamn_package::manifest::deploy::PublishedComponent;
 
@@ -210,7 +210,6 @@ pub fn verify_package(
         Path::new("wamn.json"),
         bytes_sha256(&directory.manifest_bytes),
     )?;
-    refuse_workflow_declarations(&directory.manifest_bytes)?;
     let coordinate = wamn_package::package_schema::package_metadata::<
         wamn_component_policy::ComponentDescriptor,
     >(&directory)
@@ -842,20 +841,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn publication_refuses_retired_declarations_before_manifest_reading_drops_them() {
-        for document in [
-            serde_json::json!({"workflows": {}}),
-            serde_json::json!({"custom_operations": {"changed": {"registration": null}}}),
-        ] {
-            assert!(
-                super::refuse_workflow_declarations(&serde_json::to_vec(&document).unwrap())
-                    .is_err()
-            );
-        }
-        super::refuse_workflow_declarations(br#"{"custom_operations":{}}"#).unwrap();
-    }
-
     use super::*;
 
     fn write(root: &Path, relative: &str, bytes: &[u8]) {
@@ -892,6 +877,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod development;

@@ -6,8 +6,6 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use wamn_component_policy::ComponentAdmissionEngine;
-#[cfg(test)]
-use wamn_edge_document::ServingRoute;
 use wamn_package::{ServingAttachment, canonical_name::CanonicalName};
 use wamn_registry::ProjectEnvKey;
 
@@ -200,52 +198,6 @@ impl Drop for TemporaryFile {
 }
 
 #[cfg(test)]
-/// The manifest route of one route attachment of the package at `root`, as
-/// publish writes it from the generated contract of its operation.
-///
-/// A local application assembly calls it, so a test release carries the same
-/// route facts as a published one. `roots` holds the directory of every
-/// assembled package.
-///
-/// # Errors
-///
-/// Returns [`PublishManifestError`] when no generated contract declares the
-/// operation, or a contract cannot be read.
-fn package_route(
-    roots: &BTreeMap<wamn_package::PackageName, &Path>,
-    package_id: &wamn_package::PackageName,
-    component: &wamn_package::canonical_name::CanonicalName,
-    operation: &wamn_package::registered_operation::RegisteredOperation,
-) -> Result<ServingRoute, PublishManifestError> {
-    let unassembled = |package: &wamn_package::PackageName| {
-        PublishManifestError::new(
-            PublishManifestErrorType::PackageManifest,
-            format!("package {package:?} is not assembled"),
-        )
-    };
-    let root = roots
-        .get(package_id)
-        .ok_or_else(|| unassembled(package_id))?;
-    let path = wamn_codegen::package_manifest_path(root);
-    let bytes = std::fs::read(&path).map_err(|source| {
-        PublishManifestError::with_source(
-            PublishManifestErrorType::PackageManifest,
-            format!("read {}", path.display()),
-            source,
-        )
-    })?;
-    let manifest =
-        wamn_component_policy::PackageManifest::from_slice(&bytes).map_err(|source| {
-            PublishManifestError::with_source(
-                PublishManifestErrorType::PackageManifest,
-                format!("parse {}", path.display()),
-                source,
-            )
-        })?;
-    crate::publish_release::package_route(&manifest, component, operation)
-}
-
-#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
@@ -254,7 +206,7 @@ mod tests {
     use wamn_package::OperationType;
     use wamn_test_infrastructure::operations::sealed;
 
-    use super::BTreeMap;
+    use crate::publish_release::RouteContract;
 
     #[test]
     fn publication_reads_built_packages_with_and_without_source_migrations() {
@@ -309,17 +261,15 @@ mod tests {
             .join(name)
     }
 
-    fn fixture_route(reference: &str) -> wamn_edge_document::ServingRoute {
-        let fixture = app("platform_fixture");
-        let roots = BTreeMap::from([("platform_fixture".parse().unwrap(), fixture.as_path())]);
-        let (package, _) = roots.first_key_value().unwrap();
-        super::package_route(
-            &roots,
-            package,
-            &"fixture".parse().unwrap(),
-            &sealed(reference),
-        )
-        .expect("the fixture operation has a contract")
+    fn fixture_route(reference: &str) -> RouteContract {
+        let (_, mut contracts) = super::read_package_manifests(&[app("platform_fixture")])
+            .expect("read the fixture package manifest");
+        contracts
+            .remove(&(
+                "platform_fixture".parse().unwrap(),
+                sealed(reference).into(),
+            ))
+            .expect("the fixture operation has a contract")
     }
 
     fn relations(names: &[(&str, &str)]) -> BTreeSet<ServingRelation> {
@@ -332,24 +282,27 @@ mod tests {
             .collect()
     }
 
-    /// A route carries the relations its read reads and the revision field of
-    /// its `get`, from the generated contract that publish reads.
+    /// A read contract names its relations.
+    /// A `get` contract names a revision field only when its model declares one.
     #[test]
     fn a_read_route_carries_its_relations_and_a_get_its_revision() {
         let get = fixture_route("platform-fixture:widget/get");
         assert_eq!(get.type_, OperationType::Get);
-        assert_eq!(get.revision.as_deref(), Some("edit_version"));
-        assert_eq!(get.reads, relations(&[("inventory", "widget")]));
+        assert_eq!(get.revision(), Some("edit_version"));
+        assert_eq!(get.reads(), &relations(&[("inventory", "widget")]));
 
         let query = fixture_route("platform-fixture:widget/query");
-        assert_eq!((query.type_, query.revision), (OperationType::Query, None));
-        assert_eq!(query.reads, relations(&[("inventory", "widget")]));
+        assert_eq!(
+            (query.type_, query.revision()),
+            (OperationType::Query, None)
+        );
+        assert_eq!(query.reads(), &relations(&[("inventory", "widget")]));
 
         let projection = fixture_route("platform-fixture:widget/list");
-        assert_eq!(projection.reads, relations(&[("inventory", "widget")]));
+        assert_eq!(projection.reads(), &relations(&[("inventory", "widget")]));
 
         let write = fixture_route("platform-fixture:widget/hold");
-        assert_eq!((write.reads, write.revision), (BTreeSet::new(), None));
+        assert_eq!((write.reads(), write.revision()), (&BTreeSet::new(), None));
     }
 
     /// A read and a keyless write name no idempotency field.

@@ -3,8 +3,6 @@
 //! This module reads compiled base digests and component declarations. It
 //! supplies the coordinate used by the declaration consumer.
 
-pub(super) mod plan;
-
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -13,19 +11,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-const COMPONENT_DECLARATION_PLACEHOLDER: &str = "__PROJECT_ENV_KEY__";
-
 /// Stable category of a component declaration failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ComponentDeclarationErrorType {
-    /// The manifest or template file could not be read.
+enum ComponentDeclarationErrorType {
+    /// The manifest file could not be read.
     Read,
-    /// The manifest or template file is not JSON.
+    /// The manifest file is not JSON.
     Parse,
     /// A manifest base dependency does not carry a package, version and digest.
     ManifestInvalid,
-    /// The template does not leave its placeholders for the render to fill.
-    TemplateInvalid,
 }
 
 /// Contextual failure to read authored digests or render a declaration.
@@ -69,12 +63,7 @@ impl ComponentDeclarationError {
         }
     }
 
-    /// Stable failure category.
-    pub const fn error_type(&self) -> ComponentDeclarationErrorType {
-        self.type_
-    }
-
-    /// The manifest or template this failure names.
+    /// The manifest this failure names.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -89,8 +78,7 @@ impl fmt::Display for ComponentDeclarationError {
             ComponentDeclarationErrorType::Parse => {
                 write!(formatter, "parse {}", self.path.display())
             }
-            ComponentDeclarationErrorType::ManifestInvalid
-            | ComponentDeclarationErrorType::TemplateInvalid => {
+            ComponentDeclarationErrorType::ManifestInvalid => {
                 write!(formatter, "{} {}", self.path.display(), self.detail)
             }
         }
@@ -208,40 +196,4 @@ pub(crate) fn package_declaration<T>(
         operations: declaration.operations,
         connections: declaration.connections,
     })
-}
-
-/// Resolve a palette declaration into concrete connection names for a package fixture.
-pub fn render_palette_declaration(
-    template: &Path,
-    target: &wamn_component_policy::ComponentPackageCoordinate,
-    store_alias: Option<&str>,
-) -> Result<Value, ComponentDeclarationError> {
-    let bytes =
-        fs::read(template).map_err(|source| ComponentDeclarationError::read(template, source))?;
-    let document: Value = serde_json::from_slice(&bytes)
-        .map_err(|source| ComponentDeclarationError::parse(template, source))?;
-    plan::render_palette_declaration(template, document, target, store_alias)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A configured palette connection requires a binding selection.
-    #[test]
-    fn a_palette_declaration_requires_a_binding_selection() {
-        let palette = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/guests");
-        let target = wamn_component_policy::ComponentPackageCoordinate {
-            project_env_key: "org-a--dev--project".parse().unwrap(),
-            package_id: "wamn_wms".parse().unwrap(),
-            package_version: "1.0.0".parse().unwrap(),
-        };
-        let template = palette.join("blob-put/declaration.json.in");
-        let refusal = render_palette_declaration(&template, &target, None)
-            .expect_err("an unnamed store alias is refused");
-        assert_eq!(
-            refusal.error_type(),
-            ComponentDeclarationErrorType::TemplateInvalid
-        );
-    }
 }
