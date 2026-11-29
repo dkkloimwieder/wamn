@@ -40,7 +40,6 @@ pub struct OperationRequest<Caller> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
-    pub content_type: &'static str,
     pub body: Vec<u8>,
     /// The cache facts of a read that responded or was not modified. None is
     /// `no-store` with no ETag. Boxed, because every refusal is an
@@ -121,20 +120,18 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-/// The host refused the mapped payload against the route input schema.
+/// The payload failed route input validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaInvalid {
-    /// The RFC 6901 pointer of the offending value. A platform-side cause has none.
-    pub pointer: Option<String>,
+    /// The RFC 6901 pointer to the offending value. An empty string points to the root.
+    pub pointer: String,
 }
 
 impl SchemaInvalid {
-    /// Read the host refusal. Only an empty string or a string that starts
-    /// with `/` is a pointer. Any other string names a platform-side cause.
+    /// Read the pointer from the refusal.
     #[must_use]
     pub fn from_refusal(refusal: String) -> Self {
-        let pointer = (refusal.is_empty() || refusal.starts_with('/')).then_some(refusal);
-        Self { pointer }
+        Self { pointer: refusal }
     }
 }
 
@@ -166,11 +163,7 @@ pub trait BodyReader {
 pub trait Backend {
     type AuthenticatedCaller;
 
-    fn routes(
-        &mut self,
-        method: &str,
-        authority: &str,
-    ) -> Result<Vec<RouteDefinition>, ProviderError>;
+    fn routes(&mut self, method: &str) -> Result<Vec<RouteDefinition>, ProviderError>;
     async fn authenticate(
         &mut self,
         route: &RouteDefinition,
@@ -187,11 +180,6 @@ pub trait Backend {
         route: &RouteDefinition,
         request: OperationRequest<Self::AuthenticatedCaller>,
     ) -> HttpResponse;
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct MatchedRoute {
-    definition: RouteDefinition,
 }
 
 /// Adapt one HTTP request without accessing graph or run-state storage.
@@ -217,29 +205,31 @@ async fn try_handle(
     }
     let method =
         normalize_method(&head.method).ok_or_else(|| error_response(405, "method-not-allowed"))?;
-    let authority = normalize_authority(&head.authority)
-        .ok_or_else(|| error_response(400, "invalid-authority"))?;
+    let authority = &head.authority;
+    if authority.is_empty() || authority.contains('/') || authority.chars().any(char::is_whitespace)
+    {
+        return Err(error_response(400, "invalid-authority"));
+    }
     let (path, _query) =
         split_target(&head.target).ok_or_else(|| error_response(400, "invalid-target"))?;
     if method == "HEAD" && path == "/api/health" {
         return Ok(HttpResponse {
             status: 204,
-            content_type: "application/json",
             body: Vec::new(),
             read: None,
         });
     }
     let routes = backend
-        .routes(&method, &authority)
+        .routes(&method)
         .map_err(|_| error_response(503, "routing-provider-failed"))?;
-    let mut matched =
+    let mut route =
         select_route(routes, &method, path).map_err(|code| error_response(404, code))?;
-    let body_limit = usize::try_from(matched.definition.body_limit)
+    let body_limit = usize::try_from(route.body_limit)
         .unwrap_or(usize::MAX)
         .min(limits.body_bytes);
     let raw_body = read_bounded(body, body_limit).await?;
     let caller = backend
-        .authenticate(&matched.definition, &head.headers, &raw_body)
+        .authenticate(&route, &head.headers, &raw_body)
         .await
         .map_err(|rejection| rejection_response(&rejection))?;
 
@@ -252,16 +242,19 @@ async fn try_handle(
     } else {
         serde_json::from_slice(&raw_body).map_err(|_| error_response(400, "malformed-json"))?
     };
-    let mapped = body_json;
-    let payload = mapped.to_string();
+    let payload = body_json.to_string();
     backend
-        .validate_input(&matched.definition, &payload)
+        .validate_input(&route, &payload)
         .map_err(|refusal| {
-            let data = refusal.pointer.map(|pointer| json!({ "pointer": pointer }));
-            detailed_error_response(400, "schema-invalid", None, data)
+            detailed_error_response(
+                400,
+                "schema-invalid",
+                None,
+                Some(json!({ "pointer": refusal.pointer })),
+            )
         })?;
-    let cache_control = matched.definition.cache_control.take().map(|value| {
-        if is_feed_read(&mapped) {
+    let cache_control = route.cache_control.take().map(|value| {
+        if is_feed_read(&body_json) {
             feed_cache_control(&value)
         } else {
             value
@@ -277,7 +270,7 @@ async fn try_handle(
         trace,
         if_none_match,
     };
-    let mut response = backend.invoke(&matched.definition, request).await;
+    let mut response = backend.invoke(&route, request).await;
     if matches!(response.status, 200 | 304) {
         let read = response.read.get_or_insert_with(|| {
             Box::new(ReadCache {
@@ -332,14 +325,6 @@ fn normalize_method(method: &str) -> Option<String> {
     .then_some(normalized)
 }
 
-fn normalize_authority(authority: &str) -> Option<String> {
-    let normalized = authority.to_ascii_lowercase();
-    (!normalized.is_empty()
-        && !normalized.contains('/')
-        && !normalized.chars().any(char::is_whitespace))
-    .then_some(normalized)
-}
-
 fn split_target(target: &str) -> Option<(&str, &str)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     path.starts_with('/').then_some((path, query))
@@ -348,11 +333,10 @@ fn select_route(
     routes: Vec<RouteDefinition>,
     method: &str,
     path: &str,
-) -> Result<MatchedRoute, &'static str> {
+) -> Result<RouteDefinition, &'static str> {
     routes
         .into_iter()
         .find(|route| route.method == method && route.path == path)
-        .map(|definition| MatchedRoute { definition })
         .ok_or("route-not-found")
 }
 
@@ -417,7 +401,6 @@ fn detailed_error_response(
     HttpResponse {
         read: None,
         status,
-        content_type: "application/json",
         body: serde_json::to_vec(&ErrorEnvelope {
             error: Value::Object(error),
         })

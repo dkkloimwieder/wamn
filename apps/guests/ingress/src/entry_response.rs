@@ -36,7 +36,6 @@ fn operation_refusal_response(code: &str, operation: &str) -> HttpResponse {
     HttpResponse {
         read: None,
         status: 403,
-        content_type: "application/json",
         body: serde_json::to_vec(&json!({
             "error": { "code": code, "operation": operation }
         }))
