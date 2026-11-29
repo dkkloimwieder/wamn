@@ -256,7 +256,7 @@ pub fn render_platform() -> Result<Vec<Value>> {
         &std::fs::read(chart.join("Chart.yaml")).context("read the platform chart metadata")?,
     )?;
     let (name, namespace) = PLATFORM_RELEASE;
-    wamn_kubernetes::helm::template(&json!({
+    crate::helm::template(&json!({
         "chart": chart,
         "version": metadata["version"],
         "name": name,

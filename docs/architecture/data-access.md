@@ -84,8 +84,10 @@ The native runtime refuses absent membership at the existing guest error boundar
 `wamn.k` declares application choices that another source cannot determine exactly.
 The generator supplies fixed protocol rules and rejects authored fields for them.
 
-Every package under `apps/` authors its manifest in `wamn.k`, a KCL file, and `cargo xtask repo-lint` refuses a `wamn.json` at its root. Test fixtures outside `apps/` keep a hand-written `wamn.json`.
-`wamn build` compiles it to `wamn.json` in the package's build output, and every reader reads that compiled file.
+Every package under `apps/` declares its manifest in `wamn.k`, a KCL file.
+`wamn build` refuses an authored `wamn.json` beside `wamn.k`.
+Test fixtures outside `apps/` keep a hand-written `wamn.json`.
+`wamn build` compiles `wamn.k` to `wamn.json` in the package build output. All readers use this file.
 The author states a fact once, in the place that owns it.
 The schema module fills authoring defaults, and generation adds each member that the table below marks derived, so the compiled file states what an authored `wamn.json` states.
 The schema module and generation refuse a derived member that `wamn.k` states.

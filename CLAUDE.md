@@ -147,7 +147,7 @@ In journeys, use the product naming functions for Kubernetes namespaces and obje
 Run a new or changed test tool against a real target before merge.
 
 At epic close, build both workspaces and run Clippy on both. Run the unit and service tests, the unused dependency check, and `cargo xtask build-platform`.
-Apply the schema to a fresh local PostgreSQL instance. Use `cargo xtask helm-size` to check application Helm records against the 1 MiB Secret limit.
+Apply the schema to a fresh local PostgreSQL instance.
 Before a kind install, build the platform images and run preflight with the required resource types installed.
 Make sure that every rendered image resolves. Run each rendered WAMN container command with `--help`. Make sure that server-side dry run accepts the objects.
 At epic close, smoke-test platform install, org creation, environment apply, and application deploy on kind. Call the application and control through web.

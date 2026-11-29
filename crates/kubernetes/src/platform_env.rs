@@ -1,18 +1,10 @@
 //! Render and observe named Helm and CloudNativePG resources.
 
 use anyhow::Context as _;
-use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use serde_json::Value;
+use std::time::Duration;
 
 use crate::Target;
-
-pub fn entry(chart: &Path, namespace: &str, name: &str, values: Value) -> anyhow::Result<Value> {
-    let metadata: Value = serde_yaml::from_slice(&std::fs::read(chart.join("Chart.yaml"))?)?;
-    let mut entry =
-        json!({"chart":chart,"name":name,"namespace":namespace,"version":metadata["version"]});
-    entry["values"] = values;
-    Ok(entry)
-}
 
 pub fn resource(objects: Vec<Value>, type_: &str) -> anyhow::Result<Value> {
     objects

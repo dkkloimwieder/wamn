@@ -31,12 +31,6 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let chart = scratch.path().join("chart");
     release_chart::stamp(&repository.join("deploy/charts/app"), &image_set, &chart)?;
-    let defaults = chart.join("values.yaml");
-    let mut values: serde_json::Value = serde_yaml::from_slice(&std::fs::read(&defaults)?)?;
-    for name in ["ctl", "control", "identity", "edge"] {
-        values["platform"][name]["image"] = json!(image_set.host);
-    }
-    std::fs::write(defaults, serde_yaml::to_string(&values)?)?;
     bundle::prepare_payload(&repository, &chart)?;
     let chart = bundle::select(&chart)?;
 

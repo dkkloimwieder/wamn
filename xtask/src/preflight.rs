@@ -7,7 +7,7 @@
 //! time are stand-ins:
 //! - the project instance suffix (`STAND_IN_INSTANCE`);
 //! - the NATS public keys behind the host's workflow and ingress inboxes (`STAND_IN_NATS_KEY`);
-//! - the release package digest and the component image digests (`helm_size` placeholders);
+//! - the release package digest and the component image digests.
 //! - with `--print-cluster-requests` only, the registry endpoint and the API server addresses.
 //!
 //! Cluster steps use kube-rs, not kubectl: kube-rs is already a dependency, it
@@ -28,11 +28,15 @@ use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams
 use kube::core::GroupVersionKind;
 use kube::discovery::{ApiCapabilities, ApiResource, Scope};
 use serde_json::{Value, json};
+use wamn_component_policy::PackageManifest;
+use wamn_digest::{Digest, bytes_sha256};
 use wamn_env::env::document::EnvFile;
 use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
 use wamn_kubernetes::org_resources;
+use wamn_package::PackageName;
+use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_platform_install::release_chart::POD_REGISTRY;
 use wamn_platform_install::release_chart::bundle;
 use wamn_platform_install::{deployment, env_install, org_install, platform_install};
@@ -470,7 +474,7 @@ async fn render(
         .apps
         .get_mut(&app)
         .context("the application is declared")?;
-    let digest = crate::helm_size::package_digest(&package);
+    let digest = package_digest(&package);
     selection.current = Some(digest);
     selection.packages = BTreeSet::from([package.clone()]);
     let schemas: Vec<wamn_package::canonical_name::CanonicalName> = manifest
@@ -582,7 +586,7 @@ fn org_create_objects(
 }
 
 /// The published manifest of the deployed application, with placeholder digests.
-async fn app_manifest(root: &Path) -> anyhow::Result<wamn_component_policy::PackageManifest> {
+async fn app_manifest(root: &Path) -> anyhow::Result<PackageManifest> {
     let source = wamn_build::prepare_source(&root.join(APP))?;
     ensure!(
         source.bases().is_empty(),
@@ -597,10 +601,55 @@ async fn app_manifest(root: &Path) -> anyhow::Result<wamn_component_policy::Pack
     wamn_build::build_prepared(&request, &source, wamn_build::BuildMode::Published)
         .await
         .with_context(|| format!("build {APP}"))?;
-    crate::helm_size::published_manifest(&wamn_build::package_output(
+    published_manifest(&wamn_build::package_output(
         &output_root,
         &source.package().id,
     ))
+}
+
+/// Build a published manifest with placeholder registry digests.
+fn published_manifest(output: &Path) -> anyhow::Result<PackageManifest> {
+    let mut verified = wamn_release::release_package::verify_package(
+        &wamn_component_admission::ReleaseComponentAdmission,
+        output,
+    )?;
+    let base_packages = verified
+        .manifest
+        .base_dependencies
+        .iter()
+        .map(|(alias, base)| (alias.clone(), package_digest(&base.package)))
+        .collect();
+    let components = verified
+        .components
+        .into_iter()
+        .map(|component| {
+            let descriptor = component.into_descriptor();
+            let image_digest =
+                bytes_sha256(format!("image {}", descriptor.component_digest).as_bytes());
+            (
+                descriptor.component.clone(),
+                PublishedComponent {
+                    descriptor,
+                    image_digest,
+                },
+            )
+        })
+        .collect();
+    let deploy = verified
+        .manifest
+        .deploy
+        .as_mut()
+        .context("the build has no deploy section")?;
+    deploy.base_packages = base_packages;
+    deploy.components = components;
+    // Read the published bytes back, as the deploy reads a package artifact.
+    let bytes = wamn_digest::canonical_json_bytes(&serde_json::to_value(&verified.manifest)?);
+    PackageManifest::from_slice(&bytes).context("read the published manifest")
+}
+
+/// A placeholder for the registry's package artifact digest.
+fn package_digest(id: &PackageName) -> Digest {
+    bytes_sha256(format!("package {id}").as_bytes())
 }
 
 /// Run helm template, keep its output under `render/`, and parse its objects.
