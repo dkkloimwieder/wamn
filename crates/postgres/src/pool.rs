@@ -9,12 +9,13 @@ use sqlx::PgPool;
 pub type Object = sqlx::pool::PoolConnection<sqlx::Postgres>;
 
 use wamn_identity_protocol::AuthorityClass;
-use wamn_registry::DEFAULT_PROJECT;
 
 use wamn_app::MAX_HOST_CALL_DURATION;
 
-const DEFAULT_GUEST_POOL_MAX_SIZE: usize = 14;
-const DEFAULT_PLATFORM_POOL_MAX_SIZE: usize = 2;
+pub(super) const HOST_GUEST_POOL_MAX_SIZE: usize = 16;
+pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
+pub(super) const HOST_WAIT_TIMEOUT_MS: u64 = 2_000;
+pub(super) const HOST_STATEMENT_TIMEOUT_MS: u64 = 5_000;
 
 /// The host call ceiling in milliseconds. The constant is well under an hour,
 /// so it fits every width these bounds convert to.
@@ -28,53 +29,6 @@ pub(super) fn bounded_wait_timeout_ms(value: u64) -> u64 {
 
 pub(super) fn bounded_statement_timeout_ms(value: u64) -> u32 {
     u32::try_from(value.clamp(1, max_host_call_ms())).unwrap_or(u32::MAX)
-}
-
-#[derive(Clone, Debug)]
-pub struct WamnPostgresConfig {
-    /// The default project's per-class credentials. None = plugin registers but
-    /// every call returns `connection-unavailable`.
-    pub credentials: Option<ClassCredentials>,
-    /// Connections reserved for guest-visible `wamn:postgres` calls.
-    pub guest_pool_max_size: usize,
-    /// Connections reserved for host-owned identity, authorization, and plan-supply work.
-    pub platform_pool_max_size: usize,
-    /// Max wait for a pool checkout before `connection-unavailable`.
-    pub wait_timeout_ms: u64,
-    /// Host-enforced `statement_timeout`, injected per transaction.
-    pub statement_timeout_ms: u32,
-}
-
-impl WamnPostgresConfig {
-    pub fn from_env() -> Self {
-        fn num<T: std::str::FromStr>(key: &str, default: T) -> T {
-            std::env::var(key)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(default)
-        }
-        Self {
-            // wamn-0h0g.22.8.2: the ambient WAMN_PG_URL read is GONE. A
-            // credential must arrive through an explicit source, because
-            // `credential_exactness::AmbientCredentialState` already states the
-            // contract that an explicit source plus ANY ambient source is a
-            // CONFLICT. Reading the environment here made the runtime its own
-            // second source, which is the acceptance-forbidden behaviour.
-            credentials: None,
-            // Preserve the former total of 16 while reserving one measured
-            // platform operation plus capacity against guest starvation.
-            guest_pool_max_size: num("WAMN_PG_GUEST_POOL_MAX", DEFAULT_GUEST_POOL_MAX_SIZE),
-            platform_pool_max_size: num(
-                "WAMN_PG_PLATFORM_POOL_MAX",
-                DEFAULT_PLATFORM_POOL_MAX_SIZE,
-            ),
-            wait_timeout_ms: bounded_wait_timeout_ms(num("WAMN_PG_WAIT_TIMEOUT_MS", 2_000)),
-            statement_timeout_ms: bounded_statement_timeout_ms(num(
-                "WAMN_PG_STATEMENT_TIMEOUT_MS",
-                5_000,
-            )),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -110,10 +64,6 @@ impl ClassCredentials {
     pub fn url(&self, class: AuthorityClass) -> Option<&str> {
         self.urls.get(&class).map(String::as_str)
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.urls.is_empty()
-    }
 }
 
 /// Per-project credentials + policy. In production one project = one database
@@ -131,36 +81,6 @@ pub struct ProjectConfig {
 }
 
 impl ProjectConfig {
-    /// The default project's config, consuming the single-DB
-    /// [`WamnPostgresConfig`]. `None` when it names no credential.
-    pub(super) fn from_global_config(cfg: WamnPostgresConfig) -> Option<Self> {
-        let WamnPostgresConfig {
-            credentials,
-            guest_pool_max_size,
-            platform_pool_max_size,
-            wait_timeout_ms,
-            statement_timeout_ms,
-        } = cfg;
-        Some(Self {
-            credentials: credentials?,
-            guest_pool_max_size,
-            platform_pool_max_size,
-            wait_timeout_ms,
-            statement_timeout_ms,
-        })
-    }
-
-    /// The default project's config, from the single-DB [`WamnPostgresConfig`].
-    pub(super) fn from_global(credentials: ClassCredentials, cfg: &WamnPostgresConfig) -> Self {
-        Self {
-            credentials,
-            guest_pool_max_size: cfg.guest_pool_max_size,
-            platform_pool_max_size: cfg.platform_pool_max_size,
-            wait_timeout_ms: cfg.wait_timeout_ms,
-            statement_timeout_ms: cfg.statement_timeout_ms,
-        }
-    }
-
     /// This class's credential, carrying the project's policy. `None` = the
     /// class has no configured credential and the caller must refuse.
     pub fn select(&self, class: AuthorityClass) -> Option<ResolvedCredential> {
@@ -211,7 +131,7 @@ pub trait CredentialProvider: Send + Sync {
     ) -> anyhow::Result<Option<ResolvedCredential>>;
 }
 
-/// Stores database credentials by project, with the default configuration under [`DEFAULT_PROJECT`].
+/// Stores database credentials by project.
 /// Credential lookup returns no match for an unlisted project.
 #[derive(Debug, Default)]
 pub struct StaticCredentialProvider {
@@ -219,16 +139,8 @@ pub struct StaticCredentialProvider {
 }
 
 impl StaticCredentialProvider {
-    /// `default`, when present, is registered under [`DEFAULT_PROJECT`] rather
-    /// than acting as a fallback for every unlisted project.
-    pub fn new(
-        projects: HashMap<wamn_registry::ProjectId, ProjectConfig>,
-        default: Option<ProjectConfig>,
-    ) -> Self {
-        let mut projects = projects;
-        if let Some(cfg) = default {
-            projects.entry((*DEFAULT_PROJECT).clone()).or_insert(cfg);
-        }
+    /// Use the supplied configuration for each listed project.
+    pub fn new(projects: HashMap<wamn_registry::ProjectId, ProjectConfig>) -> Self {
         Self { projects }
     }
 
@@ -242,11 +154,6 @@ impl StaticCredentialProvider {
     /// Register a project's explicit credentials without changing other projects.
     pub fn insert(&mut self, project: wamn_registry::ProjectId, config: ProjectConfig) {
         self.projects.insert(project, config);
-    }
-
-    /// Default-only provider (single database = the default project).
-    pub(super) fn default_only(default: Option<ProjectConfig>) -> Self {
-        Self::new(HashMap::new(), default)
     }
 }
 
@@ -283,7 +190,7 @@ impl CredentialProvider for StaticCredentialProvider {
                 wamn_role::QUERY_LOGIN
             };
             let options: sqlx::postgres::PgConnectOptions =
-                crate::configuration(&resolved.database_url)?.parse()?;
+                crate::connection_options::configuration(&resolved.database_url)?.parse()?;
             let database = options
                 .get_database()
                 .context("project database is absent")?;
@@ -363,15 +270,6 @@ pub struct WamnPostgres {
 }
 
 impl WamnPostgres {
-    /// Pools for a single default database (the [`WamnPostgresConfig`]
-    /// credentials). Pools are built lazily; `credentials: None` ⇒ every call
-    /// returns `connection-unavailable`.
-    pub fn new(cfg: WamnPostgresConfig) -> anyhow::Result<Self> {
-        Ok(Self::with_provider(Arc::new(
-            StaticCredentialProvider::default_only(ProjectConfig::from_global_config(cfg)),
-        )))
-    }
-
     /// Pools for an explicit [`CredentialProvider`] (multi-project / tests).
     pub fn with_provider(provider: Arc<dyn CredentialProvider>) -> Self {
         Self {
@@ -382,15 +280,6 @@ impl WamnPostgres {
             pools: std::sync::RwLock::new(HashMap::new()),
             destroyed: Arc::new(AtomicU64::new(0)),
         }
-    }
-
-    /// Read the pool policy from the environment and use the supplied credentials.
-    pub fn from_env(credentials: Option<ClassCredentials>) -> anyhow::Result<Self> {
-        let cfg = WamnPostgresConfig::from_env();
-        let default = credentials.map(|credentials| ProjectConfig::from_global(credentials, &cfg));
-        Ok(Self::with_provider(Arc::new(
-            StaticCredentialProvider::default_only(default),
-        )))
     }
 
     /// Projects configured with host-owned database logins.
@@ -407,13 +296,18 @@ impl WamnPostgres {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wamn_registry::DEFAULT_PROJECT;
 
     /// Guest-sql must never be usable as a platform authority, and the refusal
     /// must survive `--release`, where a `debug_assert` would not exist.
     #[tokio::test]
     async fn a_platform_checkout_refuses_the_guest_authority() {
-        let postgres =
-            WamnPostgres::from_env(Some(credentials("acme--dev--default"))).expect("compose");
+        let mut provider = StaticCredentialProvider::default();
+        provider.insert(
+            DEFAULT_PROJECT.to_owned(),
+            project_config(credentials("acme--dev--default")),
+        );
+        let postgres = WamnPostgres::with_provider(Arc::new(provider));
         let refused = postgres
             .checkout_platform(&DEFAULT_PROJECT, AuthorityClass::GuestSql)
             .await;
@@ -423,15 +317,6 @@ mod tests {
         );
     }
 
-    /// REGRESSION GUARD (`wamn-0h0g.22.8.3`).
-    ///
-    /// Removing the ambient read in split B silently cut the HOST's default
-    /// project, because `from_env` derived it from the config field that split
-    /// had just forced to `None`. Nothing in the run exercised that path, so
-    /// the only thing standing between that and a deployed host with no
-    /// database is this test. It asserts the composed credential actually
-    /// reaches resolution, and that composing without one resolves NOTHING
-    /// rather than falling back.
     /// A guest credential for `project_env_key`, named the way a host binds one:
     /// the application login on the primary of the project's database.
     fn guest_url(project_env_key: &str) -> String {
@@ -471,10 +356,13 @@ mod tests {
     /// caller names no project_env_key at all.
     #[test]
     fn a_guest_credential_resolves_for_its_own_project_env_key_and_no_other() {
-        let host = WamnPostgres::from_env(Some(credentials("test--dev--default")))
-            .expect("compose with a credential");
+        let mut provider = StaticCredentialProvider::default();
+        provider.insert(
+            DEFAULT_PROJECT.to_owned(),
+            project_config(credentials("test--dev--default")),
+        );
         assert!(
-            host.provider
+            provider
                 .resolve(
                     &DEFAULT_PROJECT,
                     AuthorityClass::GuestSql,
@@ -484,7 +372,7 @@ mod tests {
                 .is_some()
         );
         assert!(
-            host.provider
+            provider
                 .resolve(
                     &DEFAULT_PROJECT,
                     AuthorityClass::GuestSql,
@@ -494,7 +382,7 @@ mod tests {
             "a credential issued for another project_env_key must be REFUSED, not borrowed"
         );
         assert!(
-            host.provider
+            provider
                 .resolve(&DEFAULT_PROJECT, AuthorityClass::GuestSql, None)
                 .is_err(),
             "guest resolution without an project_env_key has no authority to validate"
@@ -502,44 +390,10 @@ mod tests {
         // Platform classes are project-environment scoped, so the project_env_key is not
         // part of their binding and its absence is not an error.
         assert!(
-            host.provider
+            provider
                 .resolve(&DEFAULT_PROJECT, AuthorityClass::Platform, None)
                 .expect("platform resolution needs no project_env_key")
                 .is_some()
-        );
-    }
-
-    #[test]
-    fn the_composed_credential_becomes_the_default_project() {
-        let composed = WamnPostgres::from_env(Some(credentials("test--dev--default")))
-            .expect("compose with a credential");
-        assert!(
-            composed
-                .provider
-                .resolve(
-                    &DEFAULT_PROJECT,
-                    AuthorityClass::GuestSql,
-                    Some(&"test--dev--default".parse().unwrap())
-                )
-                .expect("resolve default")
-                .is_some(),
-            "a host composed WITH a credential must resolve the default project; \
-             deploy/platform injects it via secretKeyRef and a host that cannot \
-             resolve it has no database at all"
-        );
-
-        let bare = WamnPostgres::from_env(None).expect("compose without a credential");
-        assert!(
-            bare.provider
-                .resolve(
-                    &DEFAULT_PROJECT,
-                    AuthorityClass::GuestSql,
-                    Some(&"test--dev--default".parse().unwrap())
-                )
-                .expect("resolve default")
-                .is_none(),
-            "composing without a credential must resolve nothing, not reach for \
-             an ambient one"
         );
     }
 
@@ -549,9 +403,6 @@ mod tests {
     // now rides `wamn_digest::Digest`, so what is pinned here is that the TYPE admits
     // exactly what the run-plane CHECK admits. Same coupling, one owner.
     // wamn-cjv.2 — the in-band identity/role mutation guard.
-
-    /// Marks the re-exec'd child of the ambient-credential test below.
-    const AMBIENT_PROBE_VAR: &str = "WAMN_POOL_AMBIENT_PROBE";
 
     fn config(url: &str) -> ProjectConfig {
         project_config(ClassCredentials::default().with_class(AuthorityClass::Platform, url))
@@ -581,7 +432,7 @@ mod tests {
             .with_class(AuthorityClass::GuestSql, guest_url("evil--dev--billing"));
         let mut projects = HashMap::new();
         projects.insert("billing".parse().unwrap(), project_config(credentials));
-        let provider = StaticCredentialProvider::new(projects, None);
+        let provider = StaticCredentialProvider::new(projects);
 
         assert!(
             provider
@@ -620,15 +471,7 @@ mod tests {
         );
     }
 
-    /// The acceptance-forbidden silent fallback. An unprovisioned project used
-    /// to be indistinguishable from a provisioned one, because it quietly
-    /// borrowed whichever config was configured as the default.
-    ///
-    /// Resolved as a PLATFORM class deliberately: the subject here is the
-    /// project MAP, and guest resolution additionally verifies the credential's
-    /// project binding (`wamn-0h0g.22.6.7`), which has its own test. Mixing the
-    /// two would make a project-selection failure and a project-binding failure
-    /// indistinguishable.
+    /// Platform lookup tests project selection. The guest tests cover project binding.
     #[test]
     fn an_unlisted_project_does_not_borrow_another_projects_credential() {
         let mut projects = HashMap::new();
@@ -636,8 +479,8 @@ mod tests {
             "billing".parse().unwrap(),
             config("postgres://wamn_app_billing:pw@db/billing"),
         );
-        let provider =
-            StaticCredentialProvider::new(projects, Some(config("postgres://d_a:pw@db/d")));
+        projects.insert(DEFAULT_PROJECT.to_owned(), config("postgres://d_a:pw@db/d"));
+        let provider = StaticCredentialProvider::new(projects);
 
         assert!(
             provider
@@ -655,69 +498,7 @@ mod tests {
                 )
                 .expect("resolve unlisted")
                 .is_none(),
-            "an unlisted project must FAIL, not fall back onto the default              project's credential"
-        );
-    }
-
-    /// A deployment with one database resolves its credentials under the default project.
-    #[test]
-    fn the_default_config_is_registered_under_the_default_project() {
-        let provider =
-            StaticCredentialProvider::default_only(Some(config("postgres://wamn_app_d:pw@db/d")));
-        assert!(
-            provider
-                .resolve(&DEFAULT_PROJECT, AuthorityClass::Platform, None)
-                .expect("resolve default")
-                .is_some(),
-            "the default project must resolve, or single-DB deployments break"
-        );
-        assert!(
-            provider
-                .resolve(
-                    &"somethingelse".parse().unwrap(),
-                    AuthorityClass::Platform,
-                    None
-                )
-                .expect("resolve other")
-                .is_none(),
-            "registering the default must not resurrect the catch-all"
-        );
-    }
-
-    /// A url that names no credential cannot produce a probe: there would be
-    /// nothing to compare the server's answer against.
-    #[test]
-    fn from_env_ignores_an_ambient_database_url() {
-        if std::env::var(AMBIENT_PROBE_VAR).is_ok() {
-            assert!(
-                std::env::var("WAMN_PG_URL").is_ok(),
-                "the child must run WITH the ambient url set to test its refusal"
-            );
-            assert!(
-                WamnPostgresConfig::from_env().credentials.is_none(),
-                "from_env read an ambient WAMN_PG_URL; the runtime must not be its                  own second credential source"
-            );
-            return;
-        }
-
-        let path = module_path!();
-        let filter = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let exe = std::env::current_exe().expect("test binary path");
-        let status = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                &format!("{filter}::from_env_ignores_an_ambient_database_url"),
-            ])
-            .env(AMBIENT_PROBE_VAR, "1")
-            .env(
-                "WAMN_PG_URL",
-                "postgres://ambient_a:pw@ambient-host/ambient",
-            )
-            .status()
-            .expect("re-exec this test binary with an ambient url");
-        assert!(
-            status.success(),
-            "the child, running with WAMN_PG_URL set, saw from_env pick it up"
+            "an unlisted project must not borrow a credential"
         );
     }
 }

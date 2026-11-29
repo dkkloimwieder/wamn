@@ -118,7 +118,7 @@ pub struct EffectIdentity<'a> {
 /// (`wamn-b2m6.7`).
 #[derive(Clone, Copy, Debug)]
 pub struct EffectGraph<'a> {
-    pub source: EffectSource<'a>,
+    pub package_id: &'a wamn_package::PackageName,
     pub graph_id: &'a str,
     pub graph_version: u32,
     pub node_id: &'a str,
@@ -126,22 +126,6 @@ pub struct EffectGraph<'a> {
     pub component_digest: Option<&'a wamn_digest::Digest>,
     pub component_name: &'a str,
     pub operation: &'a str,
-}
-
-/// The typed identity written to the published `wamn.package_id` trace field.
-#[derive(Clone, Copy, Debug)]
-pub enum EffectSource<'a> {
-    Package(&'a wamn_package::PackageName),
-    App(&'a wamn_registry::AppName),
-}
-
-impl<'a> EffectSource<'a> {
-    fn as_str(self) -> &'a str {
-        match self {
-            Self::Package(name) => name.as_str(),
-            Self::App(name) => name.as_str(),
-        }
-    }
 }
 
 /// The run coordinates of one effect, for a surface whose contract carries them.
@@ -273,7 +257,7 @@ pub fn record_run(span: &tracing::Span, run: Option<EffectRun<'_>>) {
 pub fn record_graph(span: &tracing::Span, graph: Option<EffectGraph<'_>>) {
     span.record(
         "wamn.package_id",
-        graph.map_or("", |graph| graph.source.as_str()),
+        graph.map_or("", |graph| graph.package_id.as_str()),
     );
     span.record("wamn.graph_id", graph.map_or("", |graph| graph.graph_id));
     span.record(

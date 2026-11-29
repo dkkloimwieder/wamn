@@ -19,9 +19,9 @@ moka = { workspace = true, features = ["sync"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "uuid", "json"] }
-tokio = { workspace = true, features = ["time", "fs", "net", "io-util", "rt", "macros", "sync"] }
+tokio = { workspace = true, features = ["time", "fs", "net", "io-util", "sync"] }
 tracing = { workspace = true }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde"] }
 wamn-authority = { workspace = true }
 wamn-digest.workspace = true
 wamn-registry = { workspace = true }

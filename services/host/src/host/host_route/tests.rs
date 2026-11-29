@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -135,22 +134,18 @@ async fn generated_app_client_live() -> anyhow::Result<()> {
     .await?;
     seed.commit().await?;
 
-    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
-        StaticCredentialProvider::new(
-            HashMap::from([(
-                config.project.clone(),
-                ProjectConfig {
-                    credentials: ClassCredentials::default()
-                        .with_class(AuthorityClass::Platform, login),
-                    guest_pool_max_size: 1,
-                    platform_pool_max_size: 2,
-                    wait_timeout_ms: 2_000,
-                    statement_timeout_ms: 5_000,
-                },
-            )]),
-            None,
-        ),
-    )));
+    let mut provider = StaticCredentialProvider::default();
+    provider.insert(
+        config.project.clone(),
+        ProjectConfig {
+            credentials: ClassCredentials::default().with_class(AuthorityClass::Platform, login),
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 2,
+            wait_timeout_ms: 2_000,
+            statement_timeout_ms: 5_000,
+        },
+    );
+    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(provider)));
     let authorization = Arc::new(Authorization::new(Arc::clone(&pools)));
     authorization.configure_app(&config)?;
     let postgres = Arc::new(OperationHost::new(

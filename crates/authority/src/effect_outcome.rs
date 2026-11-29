@@ -1,7 +1,5 @@
 //! The platform's closed vocabulary for observed host service outcomes.
 
-use serde::{Deserialize, Serialize};
-
 /// What the platform says happened to one effect.
 ///
 /// Six words, and never a seventh. See
@@ -23,8 +21,7 @@ use serde::{Deserialize, Serialize};
 ///   the answer confirms it, so nothing is unknown. The guest received no
 ///   response, so nothing was delivered. That is [`Self::ResponseLost`], and it
 ///   is a word because its remedy is its own (owner ruling, `wamn-b2m6.3`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectOutcome {
     /// The platform declined the effect and sent nothing.
     RefusedBeforeDispatch,
@@ -36,9 +33,7 @@ pub enum EffectOutcome {
     Cancelled,
     /// The platform sent an attempt and recorded no outcome for it.
     ///
-    /// The same state the premium durable shelf contract in
-    /// `docs/architecture/execution.md#results-and-effects` describes.
-    /// The two use one vocabulary for this fact.
+    /// See `docs/architecture/execution.md#results-and-effects`.
     EffectUncertain,
     /// The far side acted and its response did not arrive.
     ///
@@ -50,16 +45,6 @@ pub enum EffectOutcome {
 }
 
 impl EffectOutcome {
-    /// The complete effect vocabulary, in its stable declaration order.
-    pub const ALL: [Self; 6] = [
-        Self::RefusedBeforeDispatch,
-        Self::Responded,
-        Self::Timeout,
-        Self::Cancelled,
-        Self::EffectUncertain,
-        Self::ResponseLost,
-    ];
-
     /// The frozen attribute value one outcome is recorded as.
     ///
     /// A trace reader matches these six strings, so a rename breaks every
@@ -79,33 +64,5 @@ impl EffectOutcome {
 impl std::fmt::Display for EffectOutcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.label())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::EffectOutcome;
-
-    #[test]
-    fn serialized_outcomes_and_schema_labels_keep_the_frozen_vocabulary() {
-        let expected = [
-            "refused-before-dispatch",
-            "responded",
-            "timeout",
-            "cancelled",
-            "effect-uncertain",
-            "response-lost",
-        ];
-        assert_eq!(EffectOutcome::ALL.map(EffectOutcome::label), expected);
-        for (outcome, label) in EffectOutcome::ALL.into_iter().zip(expected) {
-            let wire = serde_json::Value::String(label.to_owned());
-            assert_eq!(serde_json::to_value(outcome).unwrap(), wire);
-            assert_eq!(
-                serde_json::from_value::<EffectOutcome>(wire).unwrap(),
-                outcome
-            );
-        }
-        assert!(serde_json::from_str::<EffectOutcome>("\"failed\"").is_err());
-        assert!(serde_json::from_str::<EffectOutcome>("\"rolled-back\"").is_err());
     }
 }
