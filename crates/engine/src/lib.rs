@@ -45,7 +45,6 @@ pub mod operation;
 mod route_bindings;
 
 pub use engine::{
-    DEFAULT_CORE_INSTANCES, HostMemoryBudgets, MEMORY_CAP_BYTES, build_engine,
-    build_engine_with_host_memory, default_host_memory_budgets, host_memory_budgets,
+    DEFAULT_CORE_INSTANCES, build_engine, build_engine_with_host_memory, host_memory_budgets,
 };
 pub use wash_runtime::plugin::HostPlugin;

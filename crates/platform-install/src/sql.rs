@@ -3,11 +3,7 @@
 mod database_grants;
 
 #[doc(inline)]
-pub use database_grants::{
-    non_template_databases_sql, public_connect_databases_sql,
-    public_temporary_on_current_database_sql, revoke_public_connect_base_grants_sql,
-    role_database_grants_sql,
-};
+pub use database_grants::revoke_public_connect_base_grants_sql;
 
 /// Create shared system roles before selecting the database owner.
 pub fn ensure_system_roles_sql() -> &'static str {

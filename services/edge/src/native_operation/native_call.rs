@@ -37,8 +37,6 @@ pub enum NativeInput {
     Encoded(String),
 }
 
-pub use wamn_engine::operation::native_call::NativeOutcome;
-
 impl fmt::Debug for NativeInvocation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -51,7 +49,7 @@ impl fmt::Debug for NativeInvocation {
 
 struct NativeCall {
     request: NativeInvocation,
-    reply: oneshot::Sender<NativeOutcome>,
+    reply: oneshot::Sender<Result<node_types::Emission, node_types::NodeError>>,
     trace: InvocationTrace,
     retired_after_reply: Arc<AtomicBool>,
     scope_id: Box<str>,
@@ -191,19 +189,16 @@ impl GuestCall for NativeCall {
                             .context("native invocation ended")?
                             .map_err(anyhow::Error::from)
                             .context("typed operation trapped")?;
-                        NativeOutcome::Json(super::json::emission(&results[0])?)
+                        super::json::emission(&results[0])?
                     }
-                    Err(error) => NativeOutcome::Json(Err(node_types::NodeError::InvalidInput(
+                    Err(error) => Err(node_types::NodeError::InvalidInput(
                         node_types::ErrorDetail {
                             code: Some("invalid_input".into()),
                             message: error.to_string(),
                         },
-                    ))),
+                    )),
                 };
-                let refused = match &outcome {
-                    NativeOutcome::Json(value) => value.is_err(),
-                }
-                .then_some("handler");
+                let refused = outcome.is_err().then_some("handler");
                 reply
                     .send(outcome)
                     .map_err(|_| anyhow::anyhow!("native-node-response-abandoned"))?;
@@ -231,7 +226,7 @@ impl GuestCall for NativeCall {
 pub async fn invoke_raw(
     target: &DispatchTarget,
     mut request: NativeInvocation,
-) -> anyhow::Result<NativeOutcome> {
+) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
     let deadline = request
         .deadline
         .min(Instant::now() + wamn_app::MAX_HOST_CALL_DURATION);

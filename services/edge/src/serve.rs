@@ -18,8 +18,8 @@ use anyhow::Context as _;
 use chrono::{SecondsFormat, Utc};
 use wamn_digest::bytes_sha256;
 use wamn_engine::engine::{
-    build_engine_with_host_memory_and_compilation_cache, core_instances_of_component,
-    host_memory_budgets,
+    MEMORY_CAP_BYTES, build_engine_with_host_memory_and_compilation_cache,
+    core_instances_of_component, host_memory_budgets,
 };
 use wamn_engine::expected_router::expected_host_router;
 use wamn_engine::ingress::IngressRouting;
@@ -98,8 +98,6 @@ impl EdgeHost {
     }
 }
 
-/// The cap for each linear memory on the edge.
-const EDGE_MEMORY_CAP_BYTES: usize = 256 << 20;
 /// The number of route requests used to size the device engine's memory pool.
 const EDGE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(4).expect("four is not zero");
 /// The compile cache directory, beside the run-state file.
@@ -131,7 +129,7 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
     );
     build_engine_with_host_memory_and_compilation_cache(
         &[],
-        host_memory_budgets(EDGE_MEMORY_CAP_BYTES, core_instances)?,
+        host_memory_budgets(MEMORY_CAP_BYTES, core_instances)?,
         GuestMemoryMode::Count,
         EgressMode::Enforce,
         &compile_cache_dir(db)?,

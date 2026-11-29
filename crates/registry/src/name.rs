@@ -94,13 +94,13 @@ pub fn credential_secret_name(
 }
 
 /// Name budget or prefix.
-pub const DB_PREFIX: &str = "wamn-db-";
+const DB_PREFIX: &str = "wamn-db-";
 
 /// Name budget or prefix.
 pub const MAX_DB_NAME_LEN: usize = 63;
 
 /// Name budget or prefix.
-pub const NAMESPACE_PREFIX: &str = "wamn-";
+const NAMESPACE_PREFIX: &str = "wamn-";
 
 /// Name budget or prefix.
 pub const MAX_NAMESPACE_LEN: usize = 63;
@@ -116,10 +116,10 @@ pub const MAX_NAMESPACE_STEM_LEN: usize =
     MAX_NAMESPACE_LEN - INSTANCE_SUFFIX_SEPARATOR.len() - INSTANCE_SUFFIX_LEN;
 
 /// Name budget or prefix.
-pub const CDC_SECRET_PREFIX: &str = "wamn-cdc-";
+const CDC_SECRET_PREFIX: &str = "wamn-cdc-";
 
 /// Name budget or prefix.
-pub const CDC_OBJECT_PREFIX: &str = "wamn_cdc_";
+const CDC_OBJECT_PREFIX: &str = "wamn_cdc_";
 
 /// The per-project-env database name:
 /// `wamn-db-<org>--<env>--<project>--<instance>`
@@ -239,7 +239,7 @@ pub fn cdc_object_name(
     format!("{}__{instance}", cdc_object_name_stem(org, project, env))
 }
 
-pub fn cdc_object_name_stem(
+fn cdc_object_name_stem(
     org: &crate::OrgId,
     project: &crate::ProjectId,
     env: &crate::EnvName,
@@ -291,9 +291,9 @@ pub fn project_operation_account(
 pub const REGISTRY_PULL: &str = "wamn-registry-pull";
 
 /// The longest slug in a release name: the env name cut to this length.
-pub const SLUG_LEN: usize = 24;
+pub(super) const SLUG_LEN: usize = 24;
 /// The hex characters of the coordinate hash in a release name (80 bits).
-pub const HASH_LEN: usize = 20;
+pub(super) const HASH_LEN: usize = 20;
 
 /// The name of one project deployment's resources: `e-<slug>-<hash>`.
 ///

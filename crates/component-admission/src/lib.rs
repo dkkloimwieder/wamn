@@ -7,7 +7,7 @@ use wamn_package::canonical_name::CanonicalName;
 
 use wamn_component_policy::{
     AdmittedComponentEffect, ComponentAdmission, ComponentAdmissionRequest, ComponentDescriptor,
-    ComponentEffectProvenance, normalize_component_fact,
+    normalize_component_fact,
 };
 use wamn_engine::build_engine;
 use wamn_engine::operation::node_types;
@@ -47,17 +47,16 @@ pub enum ComponentAdmissionErrorType {
 /// Contextual refusal from the byte-to-catalog-fact boundary.
 #[derive(Debug)]
 pub struct ComponentAdmissionError {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The type is part of the debug output.")
+    )]
     type_: ComponentAdmissionErrorType,
     component: Box<str>,
     source: anyhow::Error,
 }
 
 impl ComponentAdmissionError {
-    /// Stable refusal class for callers that must not match display text.
-    pub fn error_type(&self) -> ComponentAdmissionErrorType {
-        self.type_
-    }
-
     fn new(
         type_: ComponentAdmissionErrorType,
         component: &str,
@@ -300,9 +299,8 @@ pub fn validate_component_admission(
             ),
         ));
     }
-    let policy_imports = wamn_component_policy::ComponentImports::new(imports.iter().cloned());
     wamn_component_policy::analyze_project(
-        &policy_imports,
+        &imports,
         &request.admitted_platform_packages,
         component_name.as_str(),
     )
@@ -315,19 +313,16 @@ pub fn validate_component_admission(
     })?;
 
     let component_digest = wamn_digest::bytes_sha256(component_bytes);
-    normalize_component_fact(
-        request.declaration,
-        component_digest,
-        imports,
-        derive_effects(&policy_imports),
+    let effects = derive_effects(&imports);
+    normalize_component_fact(request.declaration, component_digest, imports, effects).map_err(
+        |source| {
+            ComponentAdmissionError::new(
+                ComponentAdmissionErrorType::InvalidComponentFacts,
+                component_name.as_str(),
+                source,
+            )
+        },
     )
-    .map_err(|source| {
-        ComponentAdmissionError::new(
-            ComponentAdmissionErrorType::InvalidComponentFacts,
-            component_name.as_str(),
-            source,
-        )
-    })
 }
 
 // Nested calls use separate stores. Only owned values can cross that boundary.
@@ -392,30 +387,11 @@ fn operation_signature_mismatch(
     )
 }
 
-/// Group the audited imports into the authority packages that leave the host,
-/// union the posture of the declared operation dependencies.
-///
-/// Called with the policy import list after exact operation dependencies have
-/// been removed, so every remaining package is authority-free or an admitted
-/// platform import. `effectful_dependencies` carries the other half of the
-/// union: a wrapper with an empty import list reaches an effect
-/// through the operations it calls, and an empty projection declares it pure.
-///
-/// A dependency contributes its PACKAGE and no interface, so its fact carries
-/// the INHERITED provenance and the audited-imports test stays with the
-/// IMPORTED one. The interface this component imports is the dependency
-/// operation itself, and `wamn_component_policy` excludes an operation-dependency
-/// import from the effect interfaces by rule. The package never collides with
-/// a platform package: an operation dependency is by construction an
-/// unregistered package.
-fn derive_effects(
-    imports: &wamn_component_policy::ComponentImports,
-) -> Vec<AdmittedComponentEffect> {
+/// Group audited effect interfaces by their package.
+fn derive_effects(imports: &[String]) -> Vec<AdmittedComponentEffect> {
     let mut grouped: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    for name in imports.iter() {
-        // Posture comes from the registry row matched on package AND version.
-        // Grouping stays package-grain because the persisted projection is
-        // package-grain; only the classification moved.
+    for name in imports {
+        // The registry matches both the package and the version.
         if wamn_component_policy::import_posture(name)
             == Some(wamn_component_policy::Posture::Effect)
         {
@@ -431,7 +407,6 @@ fn derive_effects(
             package: package
                 .parse()
                 .expect("an admitted WIT package has a canonical name"),
-            provenance: ComponentEffectProvenance::Imported,
             interfaces: interfaces.into_iter().collect(),
         })
         .collect()
@@ -727,14 +702,14 @@ mod tests {
         let error = validate_component_admission(&engine, &bytes, request())
             .expect_err("modbus needs a grant");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
         let bytes = component_bytes("import wamn:integration/bound@0.1.0;");
         let error = validate_component_admission(&engine, &bytes, granted)
             .expect_err("private binding never reaches applications");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
     }
@@ -779,7 +754,7 @@ mod tests {
         let error = validate_component_admission(&engine, &missing, request())
             .expect_err("missing declared handler export refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationExportMismatch
         );
 
@@ -795,7 +770,7 @@ mod tests {
         let error = validate_component_admission(&engine, &extra, request())
             .expect_err("undeclared handler export refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationExportMismatch
         );
     }
@@ -813,7 +788,7 @@ mod tests {
         let error = validate_component_admission(&engine, &wrong, request())
             .expect_err("an export without the live handler signature refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationSignatureMismatch
         );
     }
@@ -824,7 +799,7 @@ mod tests {
         let error = validate_component_admission(&engine, b"not-wasm", request())
             .expect_err("malformed bytes must refuse");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::InvalidComponentBytes
         );
     }
@@ -947,7 +922,7 @@ mod tests {
                 result.expect("owned typed values are admitted");
             } else {
                 assert_eq!(
-                    result.unwrap_err().error_type(),
+                    result.unwrap_err().type_,
                     ComponentAdmissionErrorType::OperationSignatureMismatch
                 );
             }
@@ -1032,7 +1007,7 @@ mod tests {
         let error = validate_component_admission(&engine, &bytes, request())
             .expect_err("socket import must refuse");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::ImportPolicyRefused
         );
     }
@@ -1062,7 +1037,7 @@ mod tests {
         let error = validate_component_admission(&engine, &reexporting, request_pinning(&base))
             .expect_err("an export of no embedded member refuses");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::OperationExportMismatch
         );
 
@@ -1114,7 +1089,7 @@ mod tests {
         )
         .expect_err("a composed base that the manifest does not pin refuses");
         assert_eq!(
-            unpinned.error_type(),
+            unpinned.type_,
             ComponentAdmissionErrorType::OperationDependencyMismatch
         );
 
@@ -1126,7 +1101,7 @@ mod tests {
             validate_component_admission(&engine, &composed(&component_bytes(""), &base), other)
                 .expect_err("a base embedded under another digest than the pin refuses");
         assert_eq!(
-            other.error_type(),
+            other.type_,
             ComponentAdmissionErrorType::OperationDependencyMismatch
         );
 
@@ -1140,7 +1115,7 @@ mod tests {
         )
         .expect_err("a base operation left as an import refuses");
         assert_eq!(
-            imported.error_type(),
+            imported.type_,
             ComponentAdmissionErrorType::OperationDependencyMismatch
         );
     }
@@ -1183,12 +1158,10 @@ mod tests {
             vec![
                 AdmittedComponentEffect {
                     package: "wamn:connection".parse().unwrap(),
-                    provenance: ComponentEffectProvenance::Imported,
                     interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
                 },
                 AdmittedComponentEffect {
                     package: "wamn:postgres".parse().unwrap(),
-                    provenance: ComponentEffectProvenance::Imported,
                     interfaces: vec!["wamn:postgres/statements@0.4.0".to_string()],
                 },
             ]
@@ -1237,7 +1210,7 @@ mod tests {
         let error = validate_component_admission(&engine, &bytes, request)
             .expect_err("undeclared connection authority must refuse");
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentAdmissionErrorType::InvalidComponentFacts
         );
     }

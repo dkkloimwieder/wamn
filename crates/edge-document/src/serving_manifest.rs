@@ -287,10 +287,10 @@ impl ServingManifest {
                         .clone()
                 };
                 let target = wamn_component_policy::ComponentPackageCoordinate::new(
-                    project_env_key,
+                    project_env_key.clone(),
                     component.package_id.clone(),
                     version,
-                )?;
+                );
                 Ok(component.descriptor.clone().into_admitted(target).component)
             })
             .collect()

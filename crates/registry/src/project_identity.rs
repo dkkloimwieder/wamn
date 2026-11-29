@@ -1,9 +1,6 @@
-//! Length-prefixed digests for project identities and control logins.
+//! Length-prefixed digests for control logins.
 
 use sha2::{Digest as _, Sha256};
-
-/// Digest domain for project identities.
-pub(crate) const APP_IDENTITY_DOMAIN: &[u8] = b"wamn.app.identity.v0.1";
 
 /// Hex width every identity digest is truncated to (160 bits).
 pub(crate) const IDENTITY_HASH_HEX_LEN: usize = 40;
@@ -15,17 +12,6 @@ pub(crate) fn frame(output: &mut Vec<u8>, value: &[u8]) {
     let length = u64::try_from(value.len()).expect("identity field length fits u64");
     output.extend_from_slice(&length.to_be_bytes());
     output.extend_from_slice(value);
-}
-
-/// Return a 160-bit digest of the project environment key and database name.
-pub fn app_identity_hash(project_env_key: &crate::ProjectEnvKey, database: &str) -> String {
-    identity_hash(
-        APP_IDENTITY_DOMAIN,
-        [
-            ("project_env_key", project_env_key.as_str()),
-            ("database", database),
-        ],
-    )
 }
 
 /// The control login hash used by SQL's `registry.login_org()`.
@@ -49,27 +35,16 @@ fn identity_hash(domain: &[u8], fields: [(&str, &str); 2]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::app_identity_hash;
+    use super::control_identity_hash;
 
-    /// The framing is what makes the digest unambiguous, so the case it exists
-    /// for is the case that gets asserted.
     #[test]
     fn framing_separates_fields_that_concatenate_alike() {
-        let first = "a--dev--bc".parse().unwrap();
-        let second = "a--dev--b".parse().unwrap();
+        // Without length prefixes, both inputs write the same bytes with the field tags.
+        let first = "adatabaseb".parse().unwrap();
+        let second = "a".parse().unwrap();
         assert_ne!(
-            app_identity_hash(&first, "d"),
-            app_identity_hash(&second, "cd")
+            control_identity_hash(&first, "c"),
+            control_identity_hash(&second, "bdatabasec")
         );
-    }
-
-    #[test]
-    fn the_digest_is_the_forty_hex_identity_convention() {
-        let key = app_identity_hash(
-            &"acme--dev--project".parse().unwrap(),
-            "wamn-db-acme--billing--dev",
-        );
-        assert_eq!(key.len(), 40);
-        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

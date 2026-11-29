@@ -150,20 +150,6 @@ pub fn environment(job: &mut Value, values: &[(&str, &str)]) {
     );
 }
 
-pub fn mount(job: &mut Value, name: &str, secret: &str, path: &str, keys: &[&str]) {
-    job["spec"]["template"]["spec"]["volumes"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "name":name, "secret":{"secretName":secret, "defaultMode":256,
-                "items":keys.iter().map(|key| json!({"key":key,"path":key})).collect::<Vec<_>>()}
-        }));
-    container(job)["volumeMounts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name":name, "mountPath":path, "readOnly":true}));
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum State {
