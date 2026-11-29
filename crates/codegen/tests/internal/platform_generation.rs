@@ -540,19 +540,18 @@ fn authored_sql_for_a_query_generation_writes_refuses() {
         .expect("a grouped query stays authored");
 }
 
-/// A screen follows its read through the sync store only when the read has a
-/// feed. The contract carries the field, and the build names a read without one.
+/// A read must have a feed to use sync.
 #[test]
 fn a_sync_screen_needs_a_feed_on_its_read() {
     let mut manifest = fixture::manifest();
     manifest["custom_operations"]["feed_line.screen"]["sync"] = json!(true);
-    let package = fixture::generate_with(&fixture::catalog(), &manifest);
-    assert!(package.operations["feed_line.screen"].operation.sync);
-    let silent = fixture::generate_fixture();
-    assert!(!silent.operations["feed_line.screen"].operation.sync);
+    parsed(&manifest)
+        .validate()
+        .expect("a read with a feed accepts sync");
 
     manifest["custom_operations"]["widget.list"]["sync"] = json!(true);
-    let error = fixture::try_generate_with(&fixture::catalog(), &manifest)
+    let error = parsed(&manifest)
+        .validate()
         .expect_err("a read without a feed takes no sync screen");
     assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
 }

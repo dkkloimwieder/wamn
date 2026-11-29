@@ -1,6 +1,7 @@
 use wamn_scalar::SqlValueType;
 mod adapter;
 mod authored_feed;
+mod client_fields;
 mod component;
 mod data;
 mod numbering;
@@ -19,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
-use serde_json::{Value, json};
 use wamn_package::record_history::history_table_name;
 use wamn_schema::ir::{
     CatalogIr, Column, Constraint, ConstraintType, Exclusion, ForeignKeyAction, Table,
@@ -38,8 +38,6 @@ use wamn_package::manifest::{
 };
 
 const CURSOR_VERSION: u8 = 1;
-/// The create input field that carries the caller's idempotency key.
-pub(crate) const CREATE_KEY_FIELD: &str = "idempotency_key";
 /// Insert the row and return it, including any database-generated key.
 const CREATE_STATEMENT: &str = "create";
 /// The change feed statement of a list read with a feed.
@@ -295,23 +293,14 @@ pub(crate) fn generate_described(
             &corpus.models[model_name],
         )?;
     }
-    let custom = manifest
-        .custom_operations
-        .iter()
-        .map(|(name, operation)| {
-            (
-                name.clone(),
-                operations::compile_custom(
-                    operation,
-                    corpus
-                        .custom_operations
-                        .get(name.as_str())
-                        .unwrap_or(operation),
-                ),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    for operation_name in custom.keys() {
+    for (operation_name, operation) in &manifest.custom_operations {
+        let compiled = operations::compile_custom(
+            operation,
+            corpus
+                .custom_operations
+                .get(operation_name.as_str())
+                .unwrap_or(operation),
+        );
         emit_custom_operation(
             &mut files,
             input.paths,
@@ -321,12 +310,16 @@ pub(crate) fn generate_described(
             input.catalog,
             manifest,
             operation_name,
-            &custom,
+            compiled,
         )?;
     }
     data::emit_package_data(&mut files, manifest)?;
     component::emit_package_component(&mut files, manifest)?;
     publication::emit_package_publication(&mut files, manifest, &operations)?;
+    let operations = operations
+        .into_iter()
+        .map(|(name, operation)| (name, operation.description))
+        .collect();
 
     let files = files
         .into_iter()

@@ -1,7 +1,7 @@
 //! An npm package name used by generated clients.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 /// An npm package name used by generated clients.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,62 +19,36 @@ impl fmt::Display for ParseClientPackageNameError {
 }
 impl std::error::Error for ParseClientPackageNameError {}
 
-impl TryFrom<String> for ClientPackageName {
-    type Error = ParseClientPackageNameError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.is_empty() || value.len() > 214 {
+crate::text_name::text_name!(ClientPackageName, ParseClientPackageNameError, |value| {
+    if value.is_empty() || value.len() > 214 {
+        return Err(ParseClientPackageNameError);
+    }
+    let name = if let Some(scoped) = value.strip_prefix('@') {
+        if scoped.matches('/').count() != 1 {
             return Err(ParseClientPackageNameError);
         }
-        let name = if let Some(scoped) = value.strip_prefix('@') {
-            if scoped.matches('/').count() != 1 {
-                return Err(ParseClientPackageNameError);
-            }
-            scoped
-        } else {
-            if value.contains('/') {
-                return Err(ParseClientPackageNameError);
-            }
-            value.as_str()
-        };
-        for segment in name.split('/') {
-            if !segment
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-                || !segment.bytes().all(|byte| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'-' | b'.' | b'_')
-                })
-            {
-                return Err(ParseClientPackageNameError);
-            }
+        scoped
+    } else {
+        if value.contains('/') {
+            return Err(ParseClientPackageNameError);
         }
-        Ok(Self(value.into_boxed_str()))
+        value.as_str()
+    };
+    for segment in name.split('/') {
+        if !segment
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            || !segment.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'.' | b'_')
+            })
+        {
+            return Err(ParseClientPackageNameError);
+        }
     }
-}
-impl FromStr for ClientPackageName {
-    type Err = ParseClientPackageNameError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-impl From<ClientPackageName> for String {
-    fn from(value: ClientPackageName) -> Self {
-        value.0.into()
-    }
-}
-impl fmt::Display for ClientPackageName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl ClientPackageName {
-    /// Text for a wire or storage boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {

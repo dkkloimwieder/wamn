@@ -191,7 +191,7 @@ Generation writes these files for each package. A path below is a logical path: 
 6. `generated/data/sequences.rs` holds `sequences::<name>::next` and `sequences::<name>::peek` for each sequence that the package declares `callable`. The package has no such file without a callable sequence.
 
 The shared crate `wamn-guest` holds the keyset cursor, the query page, scalar parsers, and statement error translation.
-The compiled `wamn.json` carries `compiled_operations`, including described statements and their transaction facts.
+The compiled `wamn.json` lists each operation and its statement signatures under `compiled_operations`.
 Each entry uses the local operation name as its key. The compiler emits no separate contract files, source maps, or native verifier rows.
 `generated/openapi.json` describes the published HTTP interface with OpenAPI 3.1. GET parameters carry separate JSON values.
 Field schemas use the authored label as their `title` and carry the authored `description` when supplied.

@@ -241,8 +241,9 @@ fn read_input(
             "idempotency key {key} needs a non-null text input field"
         );
         ensure!(
-            key == "idempotency_key",
-            "the claim key field must be idempotency_key"
+            key == wamn_package::manifest::IDEMPOTENCY_KEY_FIELD,
+            "the claim key field must be {}",
+            wamn_package::manifest::IDEMPOTENCY_KEY_FIELD
         );
     } else {
         ensure!(

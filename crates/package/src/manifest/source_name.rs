@@ -1,7 +1,7 @@
 //! The singular snake_case name in authored declarations.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 /// The singular snake_case name in authored declarations.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,42 +19,16 @@ impl fmt::Display for ParseSourceNameError {
 }
 impl std::error::Error for ParseSourceNameError {}
 
-impl TryFrom<String> for SourceName {
-    type Error = ParseSourceNameError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let mut bytes = value.bytes();
-        if !bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
-            || !bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-            || value.ends_with('_')
-            || value.contains("__")
-        {
+crate::text_name::text_name!(
+    SourceName,
+    ParseSourceNameError,
+    |value| {
+        if !crate::is_snake_name(&value) {
             return Err(ParseSourceNameError);
         }
-        Ok(Self(value.into_boxed_str()))
-    }
-}
-impl FromStr for SourceName {
-    type Err = ParseSourceNameError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-impl From<SourceName> for String {
-    fn from(value: SourceName) -> Self {
-        value.0.into()
-    }
-}
-impl fmt::Display for SourceName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl SourceName {
-    /// Text for a wire or storage boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+    },
+    text
+);
 
 impl From<ParseSourceNameError> for crate::manifest::ManifestError {
     fn from(source: ParseSourceNameError) -> Self {
@@ -70,41 +44,11 @@ impl std::borrow::Borrow<str> for SourceName {
         self.as_str()
     }
 }
-impl PartialEq<str> for SourceName {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-impl PartialEq<&str> for SourceName {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
 impl From<SourceName> for crate::canonical_name::CanonicalName {
     fn from(value: SourceName) -> Self {
         String::from(value)
             .try_into()
             .expect("source names are canonical names")
-    }
-}
-impl PartialEq<SourceName> for str {
-    fn eq(&self, other: &SourceName) -> bool {
-        self == other.as_str()
-    }
-}
-impl PartialEq<SourceName> for &str {
-    fn eq(&self, other: &SourceName) -> bool {
-        *self == other.as_str()
-    }
-}
-impl PartialEq<String> for SourceName {
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-impl PartialEq<SourceName> for String {
-    fn eq(&self, other: &SourceName) -> bool {
-        self.as_str() == other.as_str()
     }
 }
 #[cfg(test)]

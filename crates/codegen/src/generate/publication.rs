@@ -1,4 +1,6 @@
 //! Inline publication schemas and OpenAPI from compiled operations.
+use super::client_fields::{FieldIr, fields_of};
+use super::operations::CompiledOperation;
 use super::{OperationDescription, insert_json_line};
 use crate::openapi::{add_route, document, scalar};
 use serde::Serialize;
@@ -6,14 +8,12 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_component_policy::PackageManifest;
 use wamn_package::canonical_name::CanonicalName;
-use wamn_package::client_fields::FieldIr;
-use wamn_package::client_fields::{fields_of, input_fields_of};
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::deploy::CompiledComponentDeclaration;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
-    ContractFieldDeclaration, ENVELOPE, ManifestErrorType, PAGE_LIMIT, RAW_BODY_MAXIMUM,
-    ResultClass,
+    ContractFieldDeclaration, ENVELOPE, ManifestErrorType, OperationVisibility, PAGE_LIMIT,
+    RAW_BODY_MAXIMUM, ResultClass,
 };
 use wamn_package::registered_operation::RegisteredOperation;
 use wamn_package::{ComponentOperationDeclaration, ComponentPortDeclaration, PackageName};
@@ -63,7 +63,7 @@ struct AuthPolicy<'a> {
 pub(super) fn emit_package_publication(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &PackageManifest,
-    operations: &BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription>,
+    operations: &BTreeMap<wamn_package::local_operation::LocalOperation, CompiledOperation>,
 ) -> Result<(), GenerateError> {
     let mut attachments = BTreeMap::new();
     let mut components = BTreeMap::new();
@@ -96,7 +96,8 @@ pub(super) fn emit_package_publication(
     let single = (manifest.components.len() == 1)
         .then(|| manifest.components.keys().next())
         .flatten();
-    for (local, description) in operations {
+    for (local, compiled) in operations {
+        let description = &compiled.description;
         let (module, action) = local
             .as_str()
             .split_once('.')
@@ -119,12 +120,12 @@ pub(super) fn emit_package_publication(
             .or(single)
             .expect("validated component owner");
         let identity = &description.operation.operation;
-        let input = input_schema(description);
-        let result = result_schema(description);
+        let input = input_schema(compiled);
+        let result = result_schema(description, &input);
         let declaration = components
             .get_mut(component)
             .expect("validated component owner");
-        let registered = description.operation.visibility.as_deref() != Some("private");
+        let registered = description.operation.visibility == OperationVisibility::Public;
         let published = ComponentOperationDeclaration {
             registered_operation: registered.then(|| identity.clone()),
             committed_result_schema: (registered
@@ -221,18 +222,14 @@ pub(super) fn emit_package_publication(
     )
 }
 
-pub(crate) fn input_schema(description: &OperationDescription) -> Value {
+fn input_schema(compiled: &CompiledOperation) -> Value {
+    let description = &compiled.description;
     if description.input.writable_fields.is_some() {
         return super::routes::route_input_schema(&description.input);
     }
-    let fields = input_fields_of(&description.input);
-    let mut object = object_schema(&fields);
+    let mut object = object_schema(&compiled.input_fields);
     if description.operation.lists.is_some() && description.result.is_some() {
-        let wrapped = crate::authored_wit::request_is_wrapped(
-            description.operation.type_,
-            description.operation.idempotent_by.as_ref(),
-        );
-        let (path, pointer) = if wrapped {
+        let (path, pointer) = if compiled.request_wrapped {
             ("value.limit", "/properties/value/properties/limit")
         } else {
             ("limit", "/properties/limit")
@@ -373,9 +370,9 @@ fn document_fields(schema: &mut Value, fields: &[FieldIr]) {
     }
 }
 
-pub(crate) fn result_schema(description: &OperationDescription) -> Value {
+fn result_schema(description: &OperationDescription, input: &Value) -> Value {
     let Some(result) = &description.result else {
-        return input_schema(description);
+        return input.clone();
     };
     let row = object_schema(&fields_of(&result.fields));
     let mut value = match result.class {
@@ -468,19 +465,20 @@ pub(crate) fn result_schema(description: &OperationDescription) -> Value {
 
 fn openapi(
     manifest: &PackageManifest,
-    operations: &BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription>,
+    operations: &BTreeMap<wamn_package::local_operation::LocalOperation, CompiledOperation>,
     attachments: &BTreeMap<CanonicalName, HttpAttachment<'_>>,
     components: &BTreeMap<&SourceName, CompiledComponentDeclaration>,
 ) -> oas3::Spec {
     let mut paths = oas3::Map::new();
     for attachment in attachments.values() {
         let identity = attachment.registered_operation;
-        let Some(operation) = operations
+        let Some(compiled) = operations
             .values()
-            .find(|operation| &operation.operation.operation == identity)
+            .find(|compiled| &compiled.description.operation.operation == identity)
         else {
             continue;
         };
+        let operation = &compiled.description;
         let path = &attachment.definition.route.path;
         let method = operation.operation.type_.http_method();
         let mut input = attachment.definition.input_schema.clone();
@@ -493,11 +491,14 @@ fn openapi(
                     .iter()
                     .find(|port| port.name == "main")
             })
-            .map_or_else(|| result_schema(operation), |port| port.schema.clone());
+            .map_or_else(
+                || result_schema(operation, &input),
+                |port| port.schema.clone(),
+            );
         // The attachment and port schemas participate in release identity.
         // Add documentation only to the OpenAPI copies.
-        let input_fields = input_fields_of(&operation.input);
-        document_fields(&mut input, &input_fields);
+        let input_fields = &compiled.input_fields;
+        document_fields(&mut input, input_fields);
         if let Some(result) = &operation.result {
             if let Some(value) = output.pointer_mut("/items/oneOf/0/properties/value") {
                 let fields = fields_of(&result.fields);
@@ -518,7 +519,7 @@ fn openapi(
                 }
             }
         } else {
-            document_fields(&mut output, &input_fields);
+            document_fields(&mut output, input_fields);
         }
         add_route(
             &mut paths,
@@ -724,9 +725,16 @@ mod tests {
                 },
             );
         }
-        let mut files = BTreeMap::new();
-        emit_package_publication(&mut files, &routed, &package.operations).unwrap();
-        let api: Value = serde_json::from_slice(&files["generated/openapi.json"]).unwrap();
+        let routed_package = generate_described(&input, &routed, &corpus).unwrap();
+        let api: Value = serde_json::from_slice(
+            routed_package
+                .files()
+                .iter()
+                .find(|file| file.path() == "generated/openapi.json")
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap();
         for (path, methods) in api["paths"].as_object().unwrap() {
             for method in methods.as_object().unwrap().values() {
                 let parameters = method["parameters"].as_array().unwrap();

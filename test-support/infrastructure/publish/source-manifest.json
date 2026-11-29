@@ -50,8 +50,7 @@
           }
         ],
         "type": "get",
-        "permission_token": "item.get",
-        "grant": null
+        "visibility": "public"
       }
     }
   }

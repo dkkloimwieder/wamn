@@ -4,12 +4,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::PackageIdentityError;
 
-use std::{borrow::Borrow, fmt, str::FromStr};
+use std::{borrow::Borrow, fmt};
 
 /// A package name in its persisted snake_case spelling.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct PackageName(String);
+pub struct PackageName(Box<str>);
 
 /// A refusal to parse a package name in its persisted snake_case spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,49 +23,11 @@ impl fmt::Display for ParsePackageNameError {
 
 impl std::error::Error for ParsePackageNameError {}
 
-impl TryFrom<String> for PackageName {
-    type Error = ParsePackageNameError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let mut bytes = value.bytes();
-        if !bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
-            || !bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-            || value.ends_with('_')
-            || value.contains("__")
-            || value == "wamn"
-        {
-            return Err(ParsePackageNameError);
-        }
-        Ok(Self(value))
+crate::text_name::text_name!(PackageName, ParsePackageNameError, |value| {
+    if !crate::is_snake_name(&value) || value == "wamn" {
+        return Err(ParsePackageNameError);
     }
-}
-
-impl FromStr for PackageName {
-    type Err = ParsePackageNameError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-
-impl PackageName {
-    /// Borrow the wire spelling at a text boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for PackageName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl From<PackageName> for String {
-    fn from(value: PackageName) -> Self {
-        value.0
-    }
-}
+});
 
 impl AsRef<str> for PackageName {
     fn as_ref(&self) -> &str {
