@@ -7,9 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, Result, ensure};
 use wamn_schema::ir::CatalogIr;
 
-use crate::authoring::package_manifest_path;
 use crate::build_database;
-use crate::{AuthoredSql, GeneratedPackage};
+use crate::generate::{AuthoredSql, GeneratedPackage};
 use wamn_component_policy::PackageManifest;
 
 #[derive(Debug)]
@@ -18,18 +17,7 @@ pub(crate) struct SourceFile {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// Introspect the package-owned schemas in one already-migrated PostgreSQL database.
-pub async fn introspect_package(database_url: &str, package_root: &Path) -> Result<CatalogIr> {
-    let (_, manifest) = load_manifest(package_root)?;
-    let sources = load_authored_sql(&crate::output_root(package_root), &manifest)?;
-    let authored = sources
-        .iter()
-        .map(|source| AuthoredSql::new(&source.path, &source.bytes))
-        .collect::<Vec<_>>();
-    introspect_with_manifest(database_url, &manifest, &authored).await
-}
-
-/// Introspect the schemas that `manifest` names, as [`introspect_package`] does.
+/// Introspect the schemas that the manifest names.
 pub(crate) async fn introspect_with_manifest(
     database_url: &str,
     manifest: &PackageManifest,
@@ -60,42 +48,6 @@ pub(crate) async fn introspect_with_manifest(
     }
     let selected = selected.into_iter().collect::<Vec<_>>();
     build_database::read_catalog(database_url, &schema_names, &selected).await
-}
-
-/// Generate from compiled manifest bytes that the caller holds. `manifest` is
-fn load_manifest(package_root: &Path) -> Result<(Vec<u8>, PackageManifest)> {
-    let bytes = fs::read(package_manifest_path(package_root))?;
-    let manifest = PackageManifest::from_slice(&bytes)?;
-    Ok((bytes, manifest))
-}
-
-pub(crate) fn load_authored_sql(
-    package_root: &Path,
-    manifest: &PackageManifest,
-) -> Result<Vec<SourceFile>> {
-    let mut paths = manifest
-        .models
-        .values()
-        .flat_map(|model| model.operations.values())
-        .filter_map(|operation| operation.authored_sql.as_ref())
-        .flat_map(|authored| {
-            std::iter::once(authored.default.as_str()).chain(
-                authored
-                    .variants
-                    .iter()
-                    .map(|variant| variant.path.as_str()),
-            )
-        })
-        .collect::<BTreeSet<_>>();
-    paths.extend(
-        manifest
-            .custom_operations
-            .values()
-            .flat_map(|operation| operation.statements.values())
-            .map(|statement| statement.path.as_str()),
-    );
-
-    read_sql_sources(package_root, paths)
 }
 
 pub(crate) fn read_sql_sources<'a>(

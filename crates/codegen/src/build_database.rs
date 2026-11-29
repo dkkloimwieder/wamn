@@ -16,9 +16,9 @@ use wamn_package::manifest::CONTROL_OWNED_RELATION_TABLES;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_schema::ir::CatalogIr;
 
-use crate::AuthoredSql;
 use crate::catalog::read_catalog_excluding_relations;
 use crate::describe::{DescribedColumn, DescribedStatement};
+use crate::generate::AuthoredSql;
 use crate::history::RelationColumn;
 use wamn_postgres::package_migrations::migrator;
 use wamn_postgres::{connect, database_configuration, identity, pool};
@@ -52,7 +52,7 @@ impl fmt::Debug for VerificationDatabase {
 
 /// A history table and the SQL that creates it.
 #[derive(Debug)]
-pub struct HistoryTable<'a> {
+pub(crate) struct HistoryTable<'a> {
     pub schema: &'a str,
     pub table: &'a str,
     pub sql: String,
@@ -107,7 +107,7 @@ pub(crate) async fn drop_verification_database(server_url: &str, name: &str) -> 
     .with_context(|| format!("drop the verification database {name}"))
 }
 /// Apply package and history migrations in an isolated verification database.
-pub async fn migrate(
+pub(crate) async fn migrate(
     database_url: &str,
     schemas: &[String],
     directories: &[&Path],
@@ -443,3 +443,7 @@ mod tests {
         client.close().await;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/feed_live.rs"]
+mod feed_live;
