@@ -35,6 +35,7 @@ wasmtime = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros", "net", "io-util", "rt"] }
 wamn-engine = { workspace = true }
 wat = "=1.254.2"
+tempfile.workspace = true
 wamn-test-infrastructure = { workspace = true }
 
 [lints]

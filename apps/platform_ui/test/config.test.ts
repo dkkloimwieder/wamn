@@ -5,11 +5,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { envSegment, matchPath } from "../src/address.js";
-import { readAppConfig, readConfig } from "../src/index.js";
+import { readConfig } from "../src/config.js";
 
-function answering(status: number, body: string, path = "/config.json") {
+function answering(status: number, body: string) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-    expect(String(input)).toBe(path);
+    expect(String(input)).toBe("/config.json");
     return new Response(body, { status, headers: { "content-type": "application/json" } });
   });
 }
@@ -22,14 +22,6 @@ describe("the config of the page", () => {
     const config = await readConfig();
     expect(config.org).toBe("acme");
     expect(config).not.toHaveProperty("project");
-  });
-
-  it("reads the same app configuration from its entry and a deep link", async () => {
-    const mount = "/warehouse/receiving/";
-    answering(200, '{"org":"acme","project":"warehouse"}', `${mount}config.json`);
-    for (const pathname of [mount, `${mount}orders/123/edit`]) {
-      await expect(readAppConfig(pathname)).resolves.toEqual({ org: "acme", mount });
-    }
   });
 
   it("refuse a missing file", async () => {

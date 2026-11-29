@@ -45,6 +45,7 @@ wamn-digest.workspace = true
 kube = { workspace = true }
 hyper-util = { workspace = true, features = ["client-legacy"] }
 sqlx = { workspace = true, features = ["macros", "migrate"] }
+tempfile.workspace = true
 wamn-test-infrastructure = { workspace = true }
 wamn-registry = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

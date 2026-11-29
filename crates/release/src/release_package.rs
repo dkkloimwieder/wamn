@@ -791,7 +791,7 @@ mod tests {
     async fn dev_artifact_keeps_its_publication_time_when_opened_and_repacked() -> anyhow::Result<()>
     {
         use wamn_test_infrastructure::publish::Server;
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+        let scratch = tempfile::tempdir()?;
         let root = scratch.path().join("package");
         let version = "1.0.0-dev.h0123456789ab";
         write(
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn web_edits_leave_the_package_digest_unchanged() {
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("wamn_receiving");
         write(&root, "wamn.k", b"# package\n");
         write(

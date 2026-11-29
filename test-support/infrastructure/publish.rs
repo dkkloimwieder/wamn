@@ -10,8 +10,6 @@ use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::scratch::ScratchRoot;
-
 /// The compiled manifest of the one-model `source_fixture` package.
 pub const SOURCE_MANIFEST: &str = include_str!("publish/source-manifest.json");
 
@@ -55,16 +53,13 @@ pub fn artifact_fixture(root: &Path, reversed: bool) {
 }
 
 /// The package registry configuration for the `web` repository of `server`,
-/// with a registry auth file under `scratch`.
+/// with a registry auth file under `root`.
 ///
 /// The caller's type is the product's registry configuration, read through
 /// its own deserializer.
-pub fn fixture_registry<R: serde::de::DeserializeOwned>(
-    scratch: &ScratchRoot,
-    server: &Server,
-) -> R {
+pub fn fixture_registry<R: serde::de::DeserializeOwned>(root: &Path, server: &Server) -> R {
     let registry = server.reference.registry();
-    let auth = scratch.path().join("registry-auth.json");
+    let auth = root.join("registry-auth.json");
     fs::write(
         &auth,
         serde_json::to_vec(&serde_json::json!({"auths": {registry: {

@@ -229,24 +229,3 @@ Pass the application API base URL, including `/<project>/<app>/api`, in `--host-
 Pass `--workflow-id`, `--run-as admin`, `--idempotency-key` and `--input`.
 Set `WAMN_TOKEN` or pass `--token`. A repeated call with the same workflow, key and input returns the first run ID.
 Read the result of a run from `wamn_run.run` in the project database.
-
-## Kind fixture
-
-The ignored `env_apply_kind` target first applies a release with `wamn_integration`, `rest_connector` and `rest_consumer_fixture`.
-It then applies a second release that replaces `rest_connector` with `netsuite`.
-The NetSuite release binds one environment connection to the HTTP fixture, which acts as the SuiteTalk authority.
-The fixture verifies an ES256 client assertion before it returns a bearer token.
-The assertion carries the certificate ID, token audience, comma-separated scopes, and a five-minute lifetime.
-The case does not call a RESTlet. The fixture unit tests cover the RESTlet echo route.
-
-The test needs the platform images and stamped chart described in `env_apply_kind.rs`.
-Build `edge_device`, `wamn_integration`, `rest_consumer_fixture`, `rest_connector` and `netsuite`, plus the debug CLI and CDC reader, before the run.
-The fixture image builds the named `http-fixture` binary in `test-support/infrastructure` from the repository root.
-
-The case uses two SuiteQL pages, with a limit of two and `hasMore: false` on the second page.
-It seeds four consumer rows and advances the private, inactive CDC slot past those seed writes before starting the reader.
-The consumer command result proves that the pull delivered all four keys.
-A later insert triggers one push, and a replay of its input sends the same external-ID path again.
-The case reads HTTP evidence from `/recorded` and application state from PostgreSQL.
-It authors and enables the pull as a minutely schedule workflow after seeding, and disables it after the first pull, so a second pull cannot race the assertions.
-The lead runs the ignored kind target once at epic close.

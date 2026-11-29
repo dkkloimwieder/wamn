@@ -2,7 +2,6 @@
 # lock file. The platform UI consumes wfe through workspace dependencies.
 packages:
   - web/runtime
-  - web/shell
   - apps/platform_ui
   # wfe, the UI library, is the git submodule web/wfe pinned by commit (docs/plan/platform-ui-app.md D3).
   - web/wfe/packages/components

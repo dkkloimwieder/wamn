@@ -8,10 +8,7 @@ import { controlSections } from "./projects";
 const root = document.getElementById("app")!;
 readConfig().then(
   (config) =>
-    render(
-      () => <Shell title="WAMN" {...config} sections={[]} controlSections={[...controlSections, ...userSections]} />,
-      root,
-    ),
+    render(() => <Shell title="WAMN" {...config} controlSections={[...controlSections, ...userSections]} />, root),
   (error: unknown) => {
     root.textContent = String(error);
   },

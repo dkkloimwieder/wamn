@@ -19,7 +19,6 @@ use kube::Api;
 use kube::api::{ListParams, PostParams};
 use serde_json::json;
 use wamn_identity_protocol::nats::{SIGN_HOST_USER_PATH, SignHostUser, SignedUser};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 /// A second application with the fixture package, for the stop and status path.
 const SECOND: &str = "second-fixture";
@@ -142,7 +141,7 @@ common::journey! {
             .data
             .and_then(|mut data| data.remove("ca.crt"))
             .context("the NATS CA has no ca.crt")?;
-        let scratch = ScratchRoot::create()?;
+        let scratch = tempfile::tempdir()?;
         let ca_file = scratch.path().join("nats-ca.crt");
         std::fs::write(&ca_file, ca)?;
         let forward = Forward::start(client, "platform", "wamn-nats-0", 4222).await?;
