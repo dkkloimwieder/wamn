@@ -107,7 +107,7 @@ async fn unfinished(
     let runs = sqlx::query(
         "SELECT package_id, run_id FROM wamn_run.run
           WHERE env = $1 AND ($2::text IS NULL OR package_id = $2)
-            AND status IN ('dispatched', 'running')
+            AND status = 'running'
           ORDER BY package_id, run_id",
     )
     .bind(env.as_str())

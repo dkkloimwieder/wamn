@@ -12,6 +12,7 @@ use std::sync::Arc;
 use wamn_app::database::{Claim, DatabaseTarget, SqlError};
 use wamn_app::session_identity::SessionIdentity;
 use wamn_event::Causation;
+use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
 pub use native::{administration_transaction, begin_administration, executor_write};
@@ -22,20 +23,19 @@ use write_log::WriteLog;
 
 pub(crate) async fn begin(
     postgres: &WamnPostgres,
-    scope: &str,
     target: DatabaseTarget<'_>,
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
 ) -> Result<Arc<Transaction>, SqlError> {
-    let (connection, policy, authority) = postgres
-        .checkout_workload(scope, target.project, target.env)
+    let (connection, policy) = postgres
+        .checkout_guest(target.project, target.env)
         .await
         .map_err(checkout_pg_error)?;
     let mut connection =
         ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
     let bound = prepare_identity(
-        authority,
+        AuthorityClass::GuestSql,
         read,
         &identity.into(),
         policy.statement_timeout_ms,

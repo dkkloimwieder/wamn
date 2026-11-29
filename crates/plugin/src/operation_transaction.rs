@@ -111,7 +111,7 @@ impl OperationHost {
         } else {
             scope_registry::current_run_for(&self.scopes, scope)
         };
-        let session = operation_sql::begin(&self.store, scope, target, &identity, read, causation)
+        let session = operation_sql::begin(&self.store, target, &identity, read, causation)
             .await
             .map_err(into_guest_error)?;
         Ok(OperationTransaction {

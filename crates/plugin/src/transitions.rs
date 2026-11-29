@@ -8,7 +8,6 @@ pub enum TerminalizeResult {
     Terminalized,
     RunTerminal(RunStatus),
     LeaseLost,
-    CrossRunAuthority,
     NotFound,
 }
 
@@ -20,7 +19,6 @@ impl TerminalizeResult {
                 run_status,
             )?)),
             "lease-lost" => Some(TerminalizeResult::LeaseLost),
-            "cross-run-authority" => Some(TerminalizeResult::CrossRunAuthority),
             "not-found" => Some(TerminalizeResult::NotFound),
             _ => None,
         }

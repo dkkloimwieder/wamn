@@ -1,10 +1,7 @@
 //! Run state transitions that require a valid lease.
 //!
-//! Every executor-owned mutation joins `run` to the queue-owned
-//! `(lease_owner, lease_generation)` authority and returns one typed result row.
-//! The explicit authority run id is deliberately separate from the target run
-//! id. If the caller uses one run's lease for another run, the transition
-//! returns `cross-run-authority`.
+//! Each transition locks the run and its queue entry by run ID. The queue
+//! entry must have the supplied lease owner and generation and a live lease.
 
 use crate::RunStatus;
 
@@ -12,13 +9,11 @@ static LEASE_CHECK_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     format!(
         "\
 WITH input AS ( \
-    SELECT $1::text AS target_run_id, $2::text AS authority_run_id, \
-           $3::text AS lease_owner, $4::bigint AS lease_generation \
+    SELECT $1::text AS run_id, $2::text AS lease_owner, $3::bigint AS lease_generation \
 ), \
 locked_run AS MATERIALIZED ( \
     SELECT r.* FROM run AS r, input AS i \
-     WHERE i.target_run_id = i.authority_run_id \
-       AND r.run_id = i.target_run_id \
+     WHERE r.run_id = i.run_id \
      FOR UPDATE OF r \
 ), \
 locked_queue AS MATERIALIZED ( \
@@ -29,7 +24,6 @@ locked_queue AS MATERIALIZED ( \
 ), \
 authority AS ( \
     SELECT CASE \
-             WHEN i.target_run_id <> i.authority_run_id THEN 'cross-run-authority' \
              WHEN r.run_id IS NULL THEN 'not-found' \
              WHEN r.status IN ('{completed}', '{failed}', '{infrastructure_failure}') \
                THEN 'run-terminal' \
@@ -52,14 +46,14 @@ authority AS ( \
 });
 
 /// Store the Response checkpoint with the same lease check as terminalization.
-/// Parameters are target run, authority run, owner, generation, and JSON text.
+/// Parameters are run ID, lease owner, lease generation, and JSON text.
 pub(super) fn checkpoint_sql() -> String {
     format!(
         "{prefix}, recorded AS ( \
-             UPDATE run AS r SET state_json = $5::text::jsonb \
+             UPDATE run AS r SET state_json = $4::text::jsonb \
                FROM authority AS a WHERE a.result_code = 'ready' \
                 AND r.run_id = a.run_id \
-                AND (r.state_json IS NULL OR r.state_json = $5::text::jsonb) \
+                AND (r.state_json IS NULL OR r.state_json = $4::text::jsonb) \
              RETURNING r.run_id \
          ) SELECT EXISTS (SELECT 1 FROM recorded)",
         prefix = *LEASE_CHECK_PREFIX,
@@ -68,19 +62,18 @@ pub(super) fn checkpoint_sql() -> String {
 
 /// Take the first durable terminal result and remove its queue row atomically.
 ///
-/// Params: target run id, authority run id, lease owner, lease generation,
-/// terminal status, terminal reason, result JSON text, failure type, terminal
-/// instant. The queue lease authorizes the transition.
+/// Parameters are run ID, lease owner, lease generation, terminal status,
+/// terminal reason, result JSON text, failure type, and terminal timestamp.
 ///
-/// The caller supplies the terminal timestamp.
+/// The queue lease authorizes the transition.
 pub(super) fn terminalize_sql() -> String {
     format!(
         "{prefix}, \
          terminalized AS ( \
              UPDATE run AS r \
-                SET status = $5, terminal_reason = $6, \
-                    result_json = $7::text::jsonb, fail_type = $8, \
-                    updated_at = $9::timestamptz \
+                SET status = $4, terminal_reason = $5, \
+                    result_json = $6::text::jsonb, fail_type = $7, \
+                    updated_at = $8::timestamptz \
                FROM authority AS c \
               WHERE c.result_code = 'ready' \
                 AND r.run_id = c.run_id \

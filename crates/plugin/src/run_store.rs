@@ -232,7 +232,6 @@ impl PostgresRunStore<'_> {
         let sql = terminalize_sql();
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(run_id)
-            .bind(run_id)
             .bind(runner)
             .bind(lease_generation)
             .bind(completion.status().as_sql())
@@ -250,11 +249,6 @@ impl PostgresRunStore<'_> {
             }
             TerminalizeResult::LeaseLost => Ok(ProductionCompletionResult::LeaseLost),
             TerminalizeResult::NotFound => Ok(ProductionCompletionResult::NotFound),
-            TerminalizeResult::CrossRunAuthority => Err(ProductionLeaseError::new(
-                ProductionLeaseErrorType::Contract,
-                "terminalize production run",
-                "production-cross-run-authority",
-            )),
         }
     }
 
@@ -279,17 +273,6 @@ impl PostgresRunStore<'_> {
             return Ok(LeaseTurn::Leased(ProductionLeaseResult::Empty));
         };
         let selected = decode_selected_lease(&row)?;
-        if !matches!(selected.status, RunStatus::Dispatched | RunStatus::Running) {
-            return Err(ProductionLeaseError::new(
-                ProductionLeaseErrorType::Contract,
-                "validate selected run",
-                format!(
-                    "queue row {} references non-runnable status {}",
-                    selected.run_id,
-                    selected.status.as_sql()
-                ),
-            ));
-        }
 
         // Crash evidence advances in its own statement outside the grant's
         // subtransaction.
@@ -372,54 +355,23 @@ impl PostgresRunStore<'_> {
         else {
             return Ok(ProductionReapResult::Empty);
         };
-        let status_text: String = row_value(&row, 1, "exhausted run status")?;
-        let status = RunStatus::from_sql(&status_text).ok_or_else(|| {
-            ProductionLeaseError::new(
-                ProductionLeaseErrorType::Contract,
-                "decode exhausted run",
-                format!("unknown run status {status_text:?}"),
-            )
-        })?;
-        let graph_id = graph_id_value(&row, 2, "exhausted graph id")?;
-        let graph_version: Option<i32> = row_value(&row, 3, "exhausted graph version")?;
-        let identity = match (graph_id, graph_version) {
-            (Some(graph_id), Some(graph_version)) if graph_version > 0 => {
-                ExhaustedExecutionIdentity {
-                    graph_id,
-                    graph_version,
-                }
-            }
-            _ => {
-                return Err(ProductionLeaseError::new(
-                    ProductionLeaseErrorType::Contract,
-                    "decode exhausted run",
-                    "run-execution-grain-corrupt",
-                ));
-            }
-        };
-        let selected = ExhaustedLease {
-            run_id: row_value(&row, 0, "exhausted run id")?,
-            status,
-            identity,
-        };
-        if !matches!(selected.status, RunStatus::Dispatched | RunStatus::Running) {
-            return Err(ProductionLeaseError::new(
-                ProductionLeaseErrorType::Contract,
-                "validate exhausted run",
-                format!("non-runnable status {}", selected.status.as_sql()),
-            ));
-        }
-
-        let body = generic_failure_outcome(
-            "infrastructure-failure",
-            &selected.identity,
-            &selected.run_id,
-        );
+        let run_id: String = row_value(&row, 0, "exhausted run id")?;
+        let graph_id = graph_id_value(&row, 1, "exhausted graph id")?;
+        let graph_version: i32 = row_value(&row, 2, "exhausted graph version")?;
+        let body = serde_json::json!({
+            "error": {
+                "code": RunStatus::InfrastructureFailure.as_sql(),
+                "graph-id": graph_id.as_str(),
+                "graph-version": graph_version,
+                "run-id": run_id,
+            },
+        })
+        .to_string();
         let terminalize_sql = terminalize_exhausted_production_sql();
         // D2b: this host owns the instant the reap stamps.
         let reaped_at = SystemTime::now();
         let row = sqlx::query(sqlx::AssertSqlSafe(terminalize_sql))
-            .bind(&selected.run_id)
+            .bind(&run_id)
             .bind(&body)
             .bind(chrono::DateTime::<chrono::Utc>::from(reaped_at))
             .fetch_optional(&mut *connection)
@@ -440,9 +392,7 @@ impl PostgresRunStore<'_> {
                 format!("unexpected status {status:?}"),
             ));
         }
-        Ok(ProductionReapResult::Reaped {
-            run_id: selected.run_id,
-        })
+        Ok(ProductionReapResult::Reaped { run_id })
     }
 
     /// Record the Response checkpoint if the lease is valid.
@@ -457,14 +407,13 @@ impl PostgresRunStore<'_> {
         validate_generation(lease_generation)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(transitions::checkpoint_sql()))
             .bind(run_id)
-            .bind(run_id)
             .bind(runner)
             .bind(lease_generation)
             .bind(state.to_string())
             .fetch_one(connection)
             .await
             .map_err(|error| postgres_error("store Response checkpoint", &error))?;
-        row_value(&row, 0, "Response checkpoint fence")
+        row_value(&row, 0, "Response checkpoint result")
     }
 
     /// Check that the host still owns the unexpired lease before dispatching a node.
@@ -492,25 +441,11 @@ impl PostgresRunStore<'_> {
 #[derive(Debug)]
 struct SelectedLease {
     run_id: String,
-    status: RunStatus,
     input_json: String,
     checkpoint_json: Option<String>,
     graph_id: CanonicalName,
     graph_version: i32,
     workflow: Box<ProductionWorkflow>,
-}
-
-#[derive(Debug)]
-struct ExhaustedLease {
-    run_id: String,
-    status: RunStatus,
-    identity: ExhaustedExecutionIdentity,
-}
-
-#[derive(Debug)]
-struct ExhaustedExecutionIdentity {
-    graph_id: CanonicalName,
-    graph_version: i32,
 }
 
 fn decode_terminalization(row: &Row) -> Result<TerminalizeResult, ProductionLeaseError> {
@@ -525,45 +460,24 @@ fn decode_terminalization(row: &Row) -> Result<TerminalizeResult, ProductionLeas
     })
 }
 
-fn generic_failure_outcome(
-    code: &str,
-    identity: &ExhaustedExecutionIdentity,
-    run_id: &str,
-) -> String {
-    let coordinate = serde_json::json!({
-        "code": code,
-        "graph-id": identity.graph_id,
-        "graph-version": identity.graph_version,
-        "run-id": run_id,
-    });
-    let body = serde_json::json!({ "error": coordinate });
-    body.to_string()
-}
-
 fn decode_selected_lease(row: &Row) -> Result<SelectedLease, ProductionLeaseError> {
-    let status: String = row_value(row, 1, "run status")?;
-    let status = RunStatus::from_sql(&status).ok_or_else(|| {
-        ProductionLeaseError::contract("decode production lease", "unknown run status")
-    })?;
-    let (graph_id, graph_version) = decode_graph_identity(
-        graph_id_value(row, 3, "graph id")?,
-        row_value(row, 4, "graph version")?,
-    )?;
+    let graph_id = graph_id_value(row, 2, "graph id")?;
+    let graph_version = row_value(row, 3, "graph version")?;
     let run_id: String = row_value(row, 0, "run id")?;
-    let graph_hash = row_value::<&str>(row, 5, "graph hash")?
+    let graph_hash = row_value::<&str>(row, 4, "graph hash")?
         .parse()
         .map_err(|error| {
             ProductionLeaseError::invalid("decode production lease graph hash", error)
         })?;
-    let principal = row_value::<sqlx::types::Uuid>(row, 6, "execution principal")?;
+    let principal = row_value::<sqlx::types::Uuid>(row, 5, "execution principal")?;
     let mut workflow = ProductionWorkflow {
         graph_hash,
         execution_principal_id: wamn_identity_protocol::PrincipalId::from(principal),
-        execution_role: row_value(row, 7, "execution role")?,
+        execution_role: row_value(row, 6, "execution role")?,
         causation: None,
     };
-    let root: Option<String> = row_value(row, 9, "event root")?;
-    let depth: Option<i32> = row_value(row, 10, "event depth")?;
+    let root: Option<String> = row_value(row, 8, "event root")?;
+    let depth: Option<i32> = row_value(row, 9, "event depth")?;
     if let (Some(root), Some(depth)) = (root, depth) {
         workflow.causation = Some(wamn_event::Causation {
             run: run_id.clone(),
@@ -574,37 +488,12 @@ fn decode_selected_lease(row: &Row) -> Result<SelectedLease, ProductionLeaseErro
     }
     Ok(SelectedLease {
         run_id,
-        status,
-        input_json: row_value(row, 2, "input")?,
-        checkpoint_json: row_value(row, 8, "response checkpoint")?,
+        input_json: row_value(row, 1, "input")?,
+        checkpoint_json: row_value(row, 7, "response checkpoint")?,
         graph_id,
         graph_version,
         workflow: Box::new(workflow),
     })
-}
-
-fn decode_graph_identity(
-    graph_id: Option<CanonicalName>,
-    graph_version: Option<i32>,
-) -> Result<(CanonicalName, i32), ProductionLeaseError> {
-    let (graph_id, graph_version) = match (graph_id, graph_version) {
-        (Some(graph_id), Some(graph_version)) if graph_version > 0 => (graph_id, graph_version),
-        (None, None) => {
-            return Err(ProductionLeaseError::new(
-                ProductionLeaseErrorType::GraphIdentity,
-                "decode production lease",
-                "run-graph-identity-missing",
-            ));
-        }
-        _ => {
-            return Err(ProductionLeaseError::new(
-                ProductionLeaseErrorType::GraphIdentity,
-                "decode production lease",
-                "run-graph-identity-corrupt",
-            ));
-        }
-    };
-    Ok((graph_id, graph_version))
 }
 
 fn row_value<'value, T>(
@@ -623,19 +512,16 @@ fn graph_id_value(
     row: &Row,
     index: usize,
     field: &'static str,
-) -> Result<Option<CanonicalName>, ProductionLeaseError> {
-    row_value::<Option<String>>(row, index, field)?
-        .map(CanonicalName::try_from)
-        .transpose()
-        .map_err(|source| {
-            decode_row_error(
-                field,
-                &sqlx::Error::ColumnDecode {
-                    index: index.to_string(),
-                    source: Box::new(source),
-                },
-            )
-        })
+) -> Result<CanonicalName, ProductionLeaseError> {
+    CanonicalName::try_from(row_value::<String>(row, index, field)?).map_err(|source| {
+        decode_row_error(
+            field,
+            &sqlx::Error::ColumnDecode {
+                index: index.to_string(),
+                source: Box::new(source),
+            },
+        )
+    })
 }
 
 fn decode_row_error(field: &str, error: &sqlx::Error) -> ProductionLeaseError {
@@ -683,26 +569,4 @@ fn validate_duration(duration_ms: i64) -> Result<(), ProductionLeaseError> {
         return Err(invalid_parameters("lease duration must be positive"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn missing_and_corrupt_graph_identity_are_dedicated_stable_refusals() {
-        let missing = decode_graph_identity(None, None).unwrap_err();
-        assert_eq!(
-            missing.error_type(),
-            ProductionLeaseErrorType::GraphIdentity
-        );
-
-        for corrupt in [
-            decode_graph_identity(Some("orders".parse().unwrap()), None),
-            decode_graph_identity(None, Some(1)),
-            decode_graph_identity(Some("orders".parse().unwrap()), Some(0)),
-        ] {
-            let error = corrupt.unwrap_err();
-            assert_eq!(error.error_type(), ProductionLeaseErrorType::GraphIdentity);
-        }
-    }
 }

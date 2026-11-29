@@ -206,20 +206,6 @@ impl WamnPostgres {
             .await
     }
 
-    /// acquire the credential selected by the host-owned workload binding.
-    /// Absence is exactly the existing guest path; only the closed
-    /// event-materializer binding selects a platform credential.
-    pub async fn checkout_workload(
-        &self,
-        _component_id: &str,
-        project: &wamn_registry::ProjectId,
-        project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> Result<(Object, Arc<ProjectPool>, AuthorityClass), CheckoutError> {
-        let class = AuthorityClass::GuestSql;
-        let (connection, pool) = self.checkout_guest(project, project_env_key).await?;
-        Ok((connection, pool, class))
-    }
-
     /// acquire a connection reserved for host-owned platform work.
     ///
     /// The class is REQUIRED because the platform lifecycle serves three

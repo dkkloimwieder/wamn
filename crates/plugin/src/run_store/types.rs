@@ -1,15 +1,11 @@
 //! Results and errors from the queued-run lifecycle.
 
 use crate::{FailType, RunStatus};
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 
 /// Stable category for a production-lease failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductionLeaseErrorType {
-    /// Required host identity or database role authority was absent.
-    Identity,
-    /// The admitted run has no complete, valid frozen graph identity.
-    GraphIdentity,
     /// PostgreSQL checkout, transaction, query, or commit failed.
     Storage,
     /// Stored data or a typed database result violated the lease contract.
@@ -17,7 +13,6 @@ pub enum ProductionLeaseErrorType {
 }
 
 /// Contextual failure from the host-only production lease boundary.
-#[derive(Debug)]
 pub struct ProductionLeaseError {
     type_: ProductionLeaseErrorType,
     operation: &'static str,
@@ -75,15 +70,17 @@ impl ProductionLeaseError {
     ) -> Self {
         Self::with_source(ProductionLeaseErrorType::Contract, operation, source)
     }
+}
 
-    /// Return the stable failure category.
-    pub fn error_type(&self) -> ProductionLeaseErrorType {
-        self.type_
-    }
-
-    /// Return the operation that failed.
-    pub fn operation(&self) -> &'static str {
-        self.operation
+impl Debug for ProductionLeaseError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProductionLeaseError")
+            .field("type_", &self.type_)
+            .field("operation", &self.operation)
+            .field("detail", &self.detail)
+            .field("source", &self.source)
+            .finish()
     }
 }
 
