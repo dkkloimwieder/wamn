@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use wamn_event::deploy_broker::CREDENTIALS_KEY;
+use wamn_broker::nats::{CREDENTIALS_KEY, credentials_inbox};
 use wamn_identity_client::nats::NatsClient;
 use wamn_identity_protocol::nats::{EnsureAccount, SignUser, UserPurpose, UserRefusal};
 use wamn_registry::{EnvName, OrgId, Triple, name};
@@ -60,7 +60,7 @@ pub(super) async fn configure_project(
         public_key,
     };
     if let Some(creds) = read_user(platform, &secret).await? {
-        let inbox = platform.broker.credentials_inbox(&creds)?;
+        let inbox = credentials_inbox(&creds)?;
         let (_, public_key) = inbox
             .rsplit_once('.')
             .context("CDC credentials have no NATS user key")?;
@@ -76,7 +76,7 @@ pub(super) async fn configure_project(
     let key = nkeys::KeyPair::new_user();
     let request = request(key.public_key());
     let signed = identity.sign_user(&request).await?;
-    let creds = credentials(platform, &key, &signed)?;
+    let creds = credentials(&key, &signed)?;
     platform
         .cluster
         .write_credentials(&secret, CREDENTIALS_KEY, creds.as_bytes())
@@ -142,7 +142,7 @@ async fn ensure_user(
             public_key: key.public_key(),
         })
         .await?;
-    let creds = credentials(platform, &key, &signed)?;
+    let creds = credentials(&key, &signed)?;
     platform
         .cluster
         .write_credentials(secret_name, CREDENTIALS_KEY, creds.as_bytes())
@@ -150,13 +150,12 @@ async fn ensure_user(
 }
 
 fn credentials(
-    platform: &Platform,
     key: &nkeys::KeyPair,
     signed: &wamn_identity_protocol::nats::SignedUser,
 ) -> anyhow::Result<Zeroizing<String>> {
     let creds = wamn_identity::nats::credentials(&signed.jwt, key)?;
     anyhow::ensure!(
-        platform.broker.credentials_inbox(&creds)? == signed.inbox_prefix,
+        credentials_inbox(&creds)? == signed.inbox_prefix,
         "identity returned an unexpected NATS inbox"
     );
     Ok(creds)
@@ -188,7 +187,7 @@ pub(super) async fn workflow_inbox(
     let creds = read_user(platform, &name)
         .await?
         .context("workflow NATS credential is absent")?;
-    platform.broker.credentials_inbox(&creds)
+    credentials_inbox(&creds)
 }
 
 /// Obtain short-lived credentials bound to this Job's key and projected pod token.
@@ -208,5 +207,5 @@ pub(super) async fn job_user(
             public_key: key.public_key(),
         })
         .await?;
-    credentials(platform, &key, &signed)
+    credentials(&key, &signed)
 }

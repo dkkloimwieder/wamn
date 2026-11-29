@@ -49,8 +49,6 @@ pub struct Platform {
     pub nats_url: String,
     /// Provider for the host's OAuth wrapping key.
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
-    /// The event broker for application capture and entity consumers.
-    pub broker: Arc<dyn wamn_event::deploy_broker::DeploymentBroker>,
 }
 
 impl Platform {

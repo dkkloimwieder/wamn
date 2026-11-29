@@ -87,10 +87,13 @@ pub(super) async fn recover_capture_gap(
         },
     )
     .await?;
-    let last = platform
-        .broker
-        .last_capture_event(&platform.nats_url, &credentials, &stream, &triple)
-        .await?;
+    let last = wamn_broker::deployment::last_capture_event(
+        &platform.nats_url,
+        &credentials,
+        &stream,
+        &triple,
+    )
+    .await?;
     let start_lsn = if reason == MISSING_CAPTURE_REASON {
         last.map(|(lsn, _)| pg_lsn(lsn))
     } else {

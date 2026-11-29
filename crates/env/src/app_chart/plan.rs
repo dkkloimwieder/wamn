@@ -65,7 +65,6 @@ pub fn roles(
     grant_cache_seconds: u32,
     bindings: &[Binding],
     integration_repository: &str,
-    wasm_authority_port: impl Fn(&str) -> anyhow::Result<u16>,
 ) -> anyhow::Result<Role> {
     use wamn_app::app_config::{
         AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
@@ -149,7 +148,7 @@ pub fn roles(
                     .authority
                     .as_deref()
                     .context("wasm connection has no fixed authority")?;
-                let port = wasm_authority_port(authority)
+                let port = wamn_http::wasm_authority::wasm_authority_port(authority)
                     .with_context(|| format!("wasm connection {}", binding.alias))?;
                 integrations.entry(&binding.alias).or_insert_with(|| {
                     serde_json::json!({
@@ -542,7 +541,6 @@ mod tests {
             60,
             bindings,
             "registry.example/integrations",
-            |_| anyhow::bail!("the fixture declares no wasm authority"),
         )
     }
 

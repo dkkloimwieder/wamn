@@ -133,7 +133,6 @@ impl Configuration {
             identity_issuer: self.identity_issuer.clone(),
             nats_url: self.nats_url.clone(),
             oauth_encryption: self.oauth_encryption.clone(),
-            broker: std::sync::Arc::new(wamn_broker::deployment::NatsDeployment),
         })
     }
 }
