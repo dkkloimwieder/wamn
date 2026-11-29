@@ -377,15 +377,7 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
             "registry.env_app_connection",
             &at_target(&[("app", "web"), ("alias", "erp"), ("connection_name", "erp")]),
         ),
-        Seed::new(
-            "registry.event_reader",
-            &at_target(&[
-                ("publication", "capture"),
-                ("slot", "capture"),
-                ("stream", "capture"),
-                ("replication_secret_name", "capture"),
-            ]),
-        ),
+        Seed::new("registry.event_reader", &target),
         Seed::new(
             "registry.capture_gap",
             &at_target(&[

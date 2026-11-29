@@ -50,7 +50,7 @@ pub(super) async fn analyse(
 ) -> Result<Vec<Binding>, BindingError> {
     let packages = packages.into_iter().collect::<Vec<_>>();
     let mut selected = BTreeMap::new();
-    // Only referenced integrations of the selected package closure need connections.
+    // Resolve only the integrations that the selected packages and their dependencies reference.
     let apps: Vec<_> = document
         .apps
         .iter()
@@ -192,9 +192,6 @@ pub(super) async fn analyse(
                 Some(ResolvedConnection {
                     requirement_type,
                     definition: connection.parameters.clone(),
-                    credential_handle: (integration_type.as_str() != "gcs")
-                        .then(|| format!("org:{}:{integration}", document.settings.org)),
-                    org_connection_name: Some(integration.as_str().to_owned()),
                 })
             } else {
                 None
@@ -223,11 +220,8 @@ pub(super) async fn analyse(
                 authority: connection.authority.clone(),
                 integration_type,
                 exclusive: row.exclusive,
-                generation: connection.generation,
                 mode: declaration.mode,
                 digest: *digest,
-                exports: exports.clone(),
-                write_interfaces: write_interfaces.clone(),
                 resolved,
             });
         }

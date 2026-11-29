@@ -59,8 +59,7 @@ Run `prepare-tests` first, because the apps workspace compiles the generated app
 Then run Clippy on the apps workspace:
 
 ```bash
-cargo clippy --manifest-path apps/Cargo.toml --locked --workspace \
-  --exclude connection-http-standard --all-targets -- -D warnings
+cargo clippy --manifest-path apps/Cargo.toml --locked --workspace --all-targets -- -D warnings
 ```
 
 `cargo xtask repo-lint run` runs this command and the other Clippy variants of both workspaces.

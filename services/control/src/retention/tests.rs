@@ -1,7 +1,8 @@
 use std::cell::Cell;
 
 use wamn_authentication::administration::AppTarget;
-use wamn_identity::identity::{create_user, org};
+use wamn_identity::identity::{create_or_reuse_user, org};
+use wamn_identity_protocol::records::MemberGrants;
 use wamn_platform_install::provision_org::create_org_control_login;
 use wamn_platform_install::provision_system::SYSTEM_DATABASE;
 use wamn_test_infrastructure::identity as common;
@@ -36,15 +37,10 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     )
     .execute(&mut *tx)
     .await?;
-    let member = *create_user(
-        &mut tx,
-        "member@example.invalid",
-        "member@example.invalid",
-        "Member",
-    )
-    .await?
-    .id();
-    org::activate_org_membership(&mut tx, &member, &org).await?;
+    let member = create_or_reuse_user(&mut tx, "member@example.invalid", "Member")
+        .await?
+        .principal_id;
+    org::invite_member(&mut tx, &member, &org, &MemberGrants::default()).await?;
     org::grant_project_admin(&mut tx, &member, &org, &project).await?;
     tx.commit().await?;
 

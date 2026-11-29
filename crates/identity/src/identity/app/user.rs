@@ -53,13 +53,6 @@ pub(super) async fn disable_project_user(
     if disabled.rows_affected() == 0 {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE platform.pat SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(principal)
-    .execute(&mut *client)
-    .await
-    .map_err(|error| database_error(&error))?;
     sqlx::query("DELETE FROM platform.user_role WHERE user_id = $1")
         .bind(principal)
         .execute(client)

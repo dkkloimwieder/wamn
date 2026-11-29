@@ -401,7 +401,7 @@ mod tests {
             &[("alice", "alice@example.invalid", "Alice")],
         )
         .await;
-        let principal = *members[0].id();
+        let principal = members[0];
         let mut issuer = connect_database(url.as_str()).await.unwrap();
         let earlier = issue_invitation(
             &mut issuer.client,

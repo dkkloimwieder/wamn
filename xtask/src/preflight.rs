@@ -383,7 +383,6 @@ async fn render(
         env,
         &env_namespace,
         &host_image,
-        &serde_json::Map::new(),
         document.drain_bound_seconds,
         &serde_json::Map::from_iter([(
             project.to_string(),

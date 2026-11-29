@@ -6,7 +6,7 @@ Native builds require system compiler tools and `protoc`.
 The web workspace uses Node 24.21.0 LTS and pnpm 12.9.1.
 TypeScript 7 compiles the web packages. The TypeScript 6 compatibility package supplies the API that ESLint requires.
 The guest workspace is `apps/Cargo.toml`.
-It includes application components, platform components under `apps/guests/`, guest libraries under `apps/crates/`, and guest fixtures under `apps/fixtures/guests/`.
+It includes application components, platform components under `apps/guests/`, and guest libraries under `apps/crates/`.
 [Components](../architecture/components.md) defines artifact and interface boundaries.
 
 Before a lane or test run, prepare the checkout once from its repository root.

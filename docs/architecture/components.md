@@ -130,7 +130,7 @@ The build preserves their WASI imports, and admission applies the ordinary impor
 The host supplies an empty application environment. Guest bytes are never rewritten.
 Platform component sources live under `apps/guests/`. Each component has one directory.
 The palette and Modbus guests use standard WASI in the guest workspace.
-Shared guest libraries live under `apps/crates/`. Guest fixtures live under `apps/fixtures/guests/`.
+Shared guest libraries live under `apps/crates/`.
 The [directory map](overview.md#directory-owners) names each owner once.
 Each dependency inherits its governed identity from its workspace.
 Directory containment does not define dependency ownership.

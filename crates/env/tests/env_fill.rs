@@ -5,6 +5,8 @@ use wamn_authentication::administration::{
     mutate_grant, write_env_status,
 };
 use wamn_env::env_fill::fill;
+use wamn_identity::identity::{create_or_reuse_user, org};
+use wamn_identity_protocol::records::MemberGrants;
 use wamn_registry::EnvStatus;
 
 use wamn_test_infrastructure::identity as common;
@@ -38,17 +40,19 @@ async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     let provisioner = wamn_principal::PlatformComponent::Provisioning.principal_id();
     let mut authority =
         common::transaction(&mut authority_connection, &provisioner, "admin:env-fill").await?;
-    let admin = *wamn_identity::identity::create_user(
+    let admin = create_or_reuse_user(&mut authority, "admin@example.invalid", "Admin")
+        .await?
+        .principal_id;
+    org::invite_member(
         &mut authority,
-        "admin@example.invalid",
-        "admin@example.invalid",
-        "Admin",
+        &admin,
+        target.org,
+        &MemberGrants {
+            org_admin: true,
+            ..MemberGrants::default()
+        },
     )
-    .await?
-    .id();
-    wamn_identity::identity::org::activate_org_membership(&mut authority, &admin, target.org)
-        .await?;
-    wamn_identity::identity::org::grant_org_admin(&mut authority, &admin, target.org).await?;
+    .await?;
     sqlx::query("UPDATE registry.project SET active = false WHERE org = $1 AND id = $2")
         .bind(target.org.as_str())
         .bind(target.project.as_str())
@@ -101,18 +105,14 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
         "admin:env-fill",
     )
     .await?;
-    let member = *wamn_identity::identity::create_user(
-        &mut authority,
-        "member@example.invalid",
-        "member@example.invalid",
-        "Member",
-    )
-    .await?
-    .id();
-    wamn_identity::identity::org::activate_org_membership(
+    let member = create_or_reuse_user(&mut authority, "member@example.invalid", "Member")
+        .await?
+        .principal_id;
+    org::invite_member(
         &mut authority,
         &member,
         &"fill".parse().unwrap(),
+        &MemberGrants::default(),
     )
     .await?;
     wamn_identity::identity::org::grant_member(
@@ -147,14 +147,6 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
         .bind(member_id)
         .execute(&mut *app)
         .await?;
-    let pat_id: sqlx::types::Uuid = sqlx::query_scalar(
-        "INSERT INTO platform.pat (user_id, prefix, hash, label, expires_at)
-         VALUES ($1, 'aabbccddeeff0011', 'sha256:' || repeat('0', 64), 'old human PAT', now() + interval '1 hour')
-         RETURNING id",
-    )
-    .bind(member_id)
-    .fetch_one(&mut *app)
-    .await?;
     app.commit().await?;
     let mut authority = common::transaction(
         &mut authority_connection,
@@ -189,12 +181,6 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
             .iter()
             .all(|user| user.id != member)
     );
-    let revoked: bool =
-        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM platform.pat WHERE id = $1")
-            .bind(pat_id)
-            .fetch_one(&mut client)
-            .await?;
-    assert!(revoked);
     let has_roles: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM platform.user_role WHERE user_id = $1)")
             .bind(member_id)
@@ -239,16 +225,14 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
         target,
     )
     .await?;
-    let (active, has_roles, pat_revoked): (bool, bool, bool) = sqlx::query_as(
+    let (active, has_roles): (bool, bool) = sqlx::query_as(
         "SELECT active,
-                EXISTS(SELECT FROM platform.user_role WHERE user_id = u.id),
-                (SELECT revoked_at IS NOT NULL FROM platform.pat WHERE id = $2)
+                EXISTS(SELECT FROM platform.user_role WHERE user_id = u.id)
            FROM platform.\"user\" u WHERE id = $1",
     )
     .bind(member_id)
-    .bind(pat_id)
     .fetch_one(&mut client)
     .await?;
-    assert_eq!((active, has_roles, pat_revoked), (true, false, true));
+    assert_eq!((active, has_roles), (true, false));
     Ok(())
 }

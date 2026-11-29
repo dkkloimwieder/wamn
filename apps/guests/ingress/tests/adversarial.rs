@@ -86,11 +86,7 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     type AuthenticatedCaller = String;
 
-    fn routes(
-        &mut self,
-        _method: &str,
-        _authority: &str,
-    ) -> Result<Vec<RouteDefinition>, ProviderError> {
+    fn routes(&mut self, _method: &str) -> Result<Vec<RouteDefinition>, ProviderError> {
         (self.fault != Fault::Routes)
             .then(|| self.routes.clone())
             .ok_or(ProviderError)
@@ -656,7 +652,6 @@ fn read_query(request: &serde_json::Map<String, serde_json::Value>) -> String {
 fn response(status: u16, body: &str) -> HttpResponse {
     HttpResponse {
         status,
-        content_type: "application/json",
         body: body.as_bytes().to_vec(),
         read: None,
     }

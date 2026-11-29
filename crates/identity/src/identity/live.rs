@@ -3,14 +3,13 @@
 use sqlx::Row as _;
 
 use wamn_authentication::identity_error::IdentityErrorType;
-use wamn_identity::identity::{
-    create_user, disable_principal, grant_project_env_membership, org, resolve_principal,
-    revoke_project_env_membership,
-};
-use wamn_identity::principal::{Principal, PrincipalStatus, PrincipalType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_principal::PlatformComponent;
 
+use super::{
+    create_or_reuse_user, disable_principal, grant_project_env_membership, org, resolve_principal,
+    revoke_project_env_membership,
+};
 use wamn_test_infrastructure::identity as common;
 
 #[tokio::test]
@@ -46,36 +45,19 @@ async fn platform_identity_round_trip_on_postgres() {
     .expect("seed registered project");
     platform_principal_constraint_refuses_other_rows(&mut client).await;
 
-    let user = create_user(
-        &mut client,
-        "Author@Example.com",
-        "author@example.com",
-        "Widget Author",
-    )
-    .await
-    .expect("create user principal");
+    let user = create_or_reuse_user(&mut client, "author@example.com", "Widget Author")
+        .await
+        .expect("create user principal")
+        .principal_id;
     let org = "demo".parse().unwrap();
     let project = "widgets".parse().unwrap();
-    org::activate_org_membership(&mut client, user.id(), &org)
+    org::activate_org_membership(&mut client, &user, &org)
         .await
         .expect("active org membership fixture");
-    assert_eq!(user.principal_type(), PrincipalType::User);
-    assert_eq!(user.subject(), "author@example.com");
-    assert_eq!(user.status(), PrincipalStatus::Active);
-
-    let duplicate = create_user(
-        &mut client,
-        "author@example.com",
-        "author@example.com",
-        "Duplicate",
-    )
-    .await
-    .expect_err("duplicate user identity must fail");
-    assert_eq!(duplicate.error_type(), IdentityErrorType::Conflict);
 
     one_address_admits_one_user(&mut client).await;
 
-    org::grant_project_admin(&mut client, user.id(), &org, &project)
+    org::grant_project_admin(&mut client, &user, &org, &project)
         .await
         .expect("grant project administration");
     let stamped: bool = sqlx::query_scalar(
@@ -84,32 +66,34 @@ async fn platform_identity_round_trip_on_postgres() {
          FROM identity.principal p JOIN identity.project_role r ON r.principal_id = p.id
          WHERE p.id = $1",
     )
-    .bind(sqlx::types::Uuid::from(*user.id()))
+    .bind(sqlx::types::Uuid::from(user))
     .bind(sqlx::types::Uuid::from(provisioning))
     .fetch_one(&mut client)
     .await
     .expect("read principal and role stamps");
     assert!(stamped, "the principal and role stamp wamn:provisioning");
     project_delete_refuses_when_referenced(&mut client, project.as_str()).await;
-    org::revoke_project_admin(&mut client, user.id(), &org, &project)
+    org::revoke_project_admin(&mut client, &user, &org, &project)
         .await
         .expect("clear the administration grant before testing membership");
 
     project_env_membership_round_trip(&mut client, &user).await;
     project_delete_refuses_when_referenced(&mut client, "inventory").await;
 
-    let disabled = disable_principal(&mut client, user.id())
+    disable_principal(&mut client, &user)
         .await
         .expect("disable user");
-    assert_eq!(disabled.status(), PrincipalStatus::Disabled);
-    assert_eq!(
-        resolve_principal(&mut client, user.id())
-            .await
-            .expect("resolve disabled user")
-            .expect("disabled user remains stored")
-            .status(),
-        PrincipalStatus::Disabled
-    );
+    let active: bool = sqlx::query_scalar("SELECT active FROM identity.principal WHERE id = $1")
+        .bind(sqlx::types::Uuid::from(user))
+        .fetch_one(&mut client)
+        .await
+        .expect("read the retained user");
+    assert!(!active);
+    let resolved = resolve_principal(&mut client, &user)
+        .await
+        .expect("resolve the disabled user")
+        .expect("the disabled user remains resolvable");
+    assert_eq!(resolved.id(), &user);
 
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         ("DROP SCHEMA identity CASCADE; \
@@ -124,39 +108,27 @@ async fn platform_identity_round_trip_on_postgres() {
     drop(client);
 }
 
-/// Two spellings of one address are one address (`wamn-0h0g.9.18`).
-/// `require_email` folds the case in full, and `UNIQUE (email)` then
-/// refuses the second user. The two users carry different subjects, so only
-/// the email constraint can refuse the second one.
+/// PostgreSQL refuses duplicate email addresses even when subjects differ.
 async fn one_address_admits_one_user(client: &mut sqlx::PgConnection) {
-    let first = create_user(
-        client,
-        "case-fold-first",
-        "Case.Fold@Example.Invalid",
-        "Case Fold First",
+    let user = create_or_reuse_user(client, "case.fold@example.invalid", "Case Fold First")
+        .await
+        .expect("create the first user of the address");
+    let error = sqlx::query(
+        "INSERT INTO identity.principal (type, subject, email, display_name)
+         SELECT 'user', 'case-fold-second', email, 'Case Fold Second'
+         FROM identity.principal WHERE id = $1",
     )
-    .await
-    .expect("create the first user of the address");
-    let stored: String =
-        sqlx::query("SELECT email FROM identity.principal WHERE id = $1::text::uuid")
-            .bind(first.id().to_string().as_str())
-            .fetch_one(&mut *client)
-            .await
-            .expect("read the stored email")
-            .get(0);
-    assert_eq!(
-        stored, "case.fold@example.invalid",
-        "the stored address is folded in full"
-    );
-    let second = create_user(
-        client,
-        "case-fold-second",
-        "case.fold@example.invalid",
-        "Case Fold Second",
-    )
+    .bind(sqlx::types::Uuid::from(user.principal_id))
+    .execute(client)
     .await
     .expect_err("one address admits one user");
-    assert_eq!(second.error_type(), IdentityErrorType::Conflict);
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code)
+            .as_deref(),
+        Some("23505")
+    );
 }
 
 /// A role or deployment prevents deletion of its project.
@@ -192,7 +164,7 @@ async fn has_project_access(
         .await
 }
 
-async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user: &Principal) {
+async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user: &PrincipalId) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         ("INSERT INTO registry.org (id) \
              VALUES ('other'); \
@@ -203,32 +175,26 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
              INSERT INTO registry.project_env \
                (org, env, project, secret_name, instance_suffix) \
              SELECT p.org, e.env, p.id, 'membership-test-secret', 'a1b2c3d4' \
-             FROM registry.project p JOIN registry.env e ON p.org = e.org;")
+             FROM registry.project p JOIN registry.env e ON p.org = e.org; \
+             UPDATE registry.project_env SET active = false \
+             WHERE org = 'demo' AND project = 'inventory' AND env = 'prod';")
             .to_string(),
     ))
     .execute(&mut *client)
     .await
     .map(drop)
     .expect("seed distinct registered project-environments");
-    let other_user = create_user(
-        client,
-        "other@example.com",
-        "other@example.com",
-        "Other User",
-    )
-    .await
-    .expect("create another user");
-    for (principal, org) in [(user, "demo"), (user, "other"), (&other_user, "demo")] {
-        wamn_identity::identity::org::activate_org_membership(
-            client,
-            principal.id(),
-            &org.parse().unwrap(),
-        )
+    let other_user = create_or_reuse_user(client, "other@example.com", "Other User")
         .await
-        .expect("active org membership fixture");
+        .expect("create another user")
+        .principal_id;
+    for (principal, org) in [(user, "demo"), (user, "other"), (&other_user, "demo")] {
+        org::activate_org_membership(client, principal, &org.parse().unwrap())
+            .await
+            .expect("active org membership fixture");
     }
     assert!(
-        !has_project_access(client, user.id(), "demo", "widgets", "dev")
+        !has_project_access(client, user, "demo", "widgets", "dev")
             .await
             .expect("read membership before grant")
     );
@@ -236,7 +202,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     for _ in 0..2 {
         grant_project_env_membership(
             client,
-            user.id(),
+            user,
             &"demo".parse().unwrap(),
             &"widgets".parse().unwrap(),
             &"dev".parse().unwrap(),
@@ -251,7 +217,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     .fetch_one(&mut *client)
     .await
     .expect("read the stored grant");
-    assert_eq!(stored.get::<String, _>(0), user.id().to_string().as_str());
+    assert_eq!(stored.get::<String, _>(0), user.to_string().as_str());
     assert_eq!(stored.get::<i64, _>(1), 1);
     let stamped: bool = sqlx::query(
         "SELECT created_by = updated_by AND created_by = (SELECT wamn_authority.current_principal_id()) \
@@ -266,7 +232,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
         "the grant stamps the bound wamn:provisioning actor"
     );
     assert!(
-        has_project_access(client, user.id(), "demo", "widgets", "dev")
+        has_project_access(client, user, "demo", "widgets", "dev")
             .await
             .expect("new grant confers project access")
     );
@@ -279,29 +245,31 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     ];
     for (principal, org, project, env) in other_memberships {
         assert!(
-            !has_project_access(client, principal.id(), org, project, env)
+            !has_project_access(client, principal, org, project, env)
                 .await
                 .expect("read another principal or environment")
         );
     }
-    assert_eq!(
-        grant_project_env_membership(
-            client,
-            user.id(),
-            &"demo".parse().unwrap(),
-            &"widgets".parse().unwrap(),
-            &"missing".parse().unwrap()
-        )
-        .await
-        .expect_err("unregistered environment cannot receive a membership")
-        .error_type(),
-        IdentityErrorType::NotFound
-    );
+    for (project, env) in [("widgets", "missing"), ("inventory", "prod")] {
+        assert_eq!(
+            grant_project_env_membership(
+                client,
+                user,
+                &"demo".parse().unwrap(),
+                &project.parse().unwrap(),
+                &env.parse().unwrap()
+            )
+            .await
+            .expect_err("missing or inactive deployments refuse new memberships")
+            .error_type(),
+            IdentityErrorType::NotFound
+        );
+    }
 
     for (principal, org, project, env) in other_memberships {
         grant_project_env_membership(
             client,
-            principal.id(),
+            principal,
             &org.parse().unwrap(),
             &project.parse().unwrap(),
             &env.parse().unwrap(),
@@ -312,7 +280,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     assert!(
         revoke_project_env_membership(
             client,
-            user.id(),
+            user,
             &"demo".parse().unwrap(),
             &"widgets".parse().unwrap(),
             &"dev".parse().unwrap()
@@ -321,7 +289,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
         .expect("revoke membership")
     );
     assert!(
-        !has_project_access(client, user.id(), "demo", "widgets", "dev")
+        !has_project_access(client, user, "demo", "widgets", "dev")
             .await
             .unwrap(),
         "revocation removes project access"
@@ -329,7 +297,7 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     assert!(
         !revoke_project_env_membership(
             client,
-            user.id(),
+            user,
             &"demo".parse().unwrap(),
             &"widgets".parse().unwrap(),
             &"dev".parse().unwrap()
@@ -339,22 +307,17 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     );
     for (principal, org, project, env) in other_memberships {
         assert!(
-            has_project_access(client, principal.id(), org, project, env)
+            has_project_access(client, principal, org, project, env)
                 .await
                 .expect("revocation preserves every other principal and environment")
         );
     }
 
     // Give this principal only the foreign key reference under test.
-    let member = create_user(
-        client,
-        "env-member@example.com",
-        "env-member@example.com",
-        "Env Member",
-    )
-    .await
-    .expect("create a principal with no existing references");
-    let member_id = sqlx::types::Uuid::from(*member.id());
+    let member = create_or_reuse_user(client, "env-member@example.com", "Env Member")
+        .await
+        .expect("create a principal with no existing references");
+    let member_id = sqlx::types::Uuid::from(member.principal_id);
     sqlx::query(
         "INSERT INTO identity.project_env_membership (principal_id, org, project, env) \
          VALUES ($1, 'demo', 'widgets', 'dev')",
@@ -384,7 +347,7 @@ async fn provisioning_principal_is_seeded(client: &mut sqlx::PgConnection) -> Pr
     let component = PlatformComponent::Provisioning;
     let id: PrincipalId = component.principal_id();
     let row = sqlx::query(
-        "SELECT subject, display_name, created_by::text, updated_by::text \
+        "SELECT subject, display_name, created_by::text, updated_by::text, type \
              FROM identity.principal WHERE id = $1::text::uuid",
     )
     .bind(id.to_string().as_str())
@@ -395,11 +358,12 @@ async fn provisioning_principal_is_seeded(client: &mut sqlx::PgConnection) -> Pr
     assert_eq!(row.get::<String, _>(1), component.principal_name());
     assert_eq!(row.get::<String, _>(2), id.to_string().as_str());
     assert_eq!(row.get::<String, _>(3), id.to_string().as_str());
+    assert_eq!(row.get::<String, _>(4), "platform");
     let principal = resolve_principal(client, &id)
         .await
         .expect("resolve the platform principal")
         .expect("the platform principal is stored");
-    assert_eq!(principal.principal_type(), PrincipalType::Platform);
+    assert_eq!(principal.id(), &id);
     id
 }
 
