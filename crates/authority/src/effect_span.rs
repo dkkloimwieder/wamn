@@ -8,11 +8,8 @@
 //! something outside it. Before `wamn-0h0g.24.3`, only `wamn:postgres` recorded
 //! these calls in spans.
 //!
-//! What every one of those spans should agree on is the ENRICHMENT: which
-//! project, project and component, resolved host-side and unspoofable. What they
-//! must NOT share is the name — `wamn.postgres` is a published identifier that
-//! trace consumers and `tests/integration/src/metricbench.rs`
-//! match on, and the other surfaces need names of their own.
+//! Each span records the project environment key, project, and component from the host.
+//! Each surface uses its own span name, including `wamn.postgres` for PostgreSQL.
 //!
 //! A shared *function* cannot do that. `tracing::info_span!` puts the span name
 //! into a `static META` (tracing 0.1 `callsite2!`), so the name must be a const
@@ -367,14 +364,8 @@ macro_rules! effect_span {
 
 pub use crate::effect_span;
 
-/// [9.8] Record one effect's elapsed time on the calling surface's histogram.
-///
-/// The histogram and the operation-label KEY belong to the caller because they
-/// are published identifiers, not implementation detail: `wamn:postgres` exports
-/// `wamn.postgres.query.duration_ms` labelled `db.operation`, which
-/// `tests/integration/src/metricbench.rs` polls and asserts and which
-/// `docs/archive/observability/dashboards.md` slices a Grafana panel by. Only
-/// the recording body is shared.
+/// Record one effect's elapsed time in milliseconds on the caller's histogram.
+/// The caller supplies the operation label key, and this function adds `wamn.project`.
 pub fn record_effect_ms(
     duration_ms: &opentelemetry::metrics::Histogram<f64>,
     operation_key: &'static str,

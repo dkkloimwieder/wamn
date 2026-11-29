@@ -1,4 +1,4 @@
-//! Shared Wasmtime engine configuration for host and bench.
+//! Shared Wasmtime engine configuration for WAMN hosts.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -121,9 +121,8 @@ pub fn build_engine_with_socket_policy(
 
 /// Build the platform engine with this host group's native memory budgets.
 ///
-/// Serving deployables pass their resolved [`HostMemoryBudgets`]. Component
-/// admission, benches, and tests use [`build_engine`] and the compiled
-/// defaults because their subject is the artifact, not host capacity.
+/// Serving processes pass their resolved [`HostMemoryBudgets`]. Component
+/// admission and tests use [`build_engine`] with the compiled defaults.
 pub fn build_engine_with_host_memory(
     proposals: &[WasmProposal],
     host_memory: HostMemoryBudgets,

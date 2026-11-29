@@ -127,9 +127,8 @@ pub const PROJECT_ENV_KEY_CONFIG_KEY: &str = "wamn.project_env_key";
 /// the guest), like the project identity.
 pub const SCHEMA_CONFIG_KEY: &str = "wamn.schema";
 
-/// Per-workload config key naming the project whose database this component
-/// uses. Optional: absent ⇒ the default project (single-DB deployments and the
-/// S2 bench). Set by the platform, not the guest.
+/// The platform sets this key to select the component's project database.
+/// If the key is absent, the plugin uses the default project.
 pub const PROJECT_CONFIG_KEY: &str = "wamn.project";
 
 /// Per-workload config key carrying the runner's durable-queue LEASE OWNER

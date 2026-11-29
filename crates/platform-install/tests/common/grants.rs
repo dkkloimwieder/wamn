@@ -1,7 +1,7 @@
 //! Shared installation of a login fixture for the definer tests.
 
 use postgres_protocol::escape::escape_identifier;
-use wamn_identity_protocol::workload_role::{WorkloadRoleFamily, WorkloadRoleIdentityType};
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::migration_scope::MigrationDatabase;
 
 #[derive(Debug)]
@@ -18,40 +18,31 @@ pub async fn execute(connection: &mut sqlx::PgConnection, statement: &str) {
         .unwrap_or_else(|error| panic!("{statement}: {error}"));
 }
 
-/// Install the schemas of `family` on the database of `url` and create its login.
+/// Install the project schemas and create the login for `family`.
 pub async fn prepare(url: url::Url, family: WorkloadRoleFamily) -> Fixture {
     let database = url.path().trim_start_matches('/');
     let mut admin = wamn_postgres::connect(url.as_str()).await.unwrap();
-    match family.identity_type() {
-        WorkloadRoleIdentityType::Control | WorkloadRoleIdentityType::Org => {
-            super::database::system(url.as_str()).await;
-        }
-        _ => {
-            // As in production, the migration login owns the project database
-            // and installs its schemas.
-            execute(
-                &mut admin,
-                wamn_env::project_setup::ensure_project_roles_sql(),
-            )
-            .await;
-            super::database::platform_migration_input(url.as_str(), MigrationDatabase::Project)
-                .await;
-            let owner = MigrationDatabase::Project.login(database);
-            execute(
-                &mut admin,
-                &format!("SET ROLE {}", escape_identifier(owner.as_str())),
-            )
-            .await;
-            for batch in [
-                wamn_env::project_setup::CATALOG_SCHEMA_SQL,
-                wamn_env::project_setup::APP_SCHEMA_SQL,
-                include_str!("../../../../deploy/sql/run-state.sql"),
-                include_str!("../../../../deploy/sql/run-queue.sql"),
-                "RESET ROLE",
-            ] {
-                execute(&mut admin, batch).await;
-            }
-        }
+    // The migration login owns the project database and installs its schemas.
+    execute(
+        &mut admin,
+        wamn_env::project_setup::ensure_project_roles_sql(),
+    )
+    .await;
+    super::database::platform_migration_input(url.as_str(), MigrationDatabase::Project).await;
+    let owner = MigrationDatabase::Project.login(database);
+    execute(
+        &mut admin,
+        &format!("SET ROLE {}", escape_identifier(owner.as_str())),
+    )
+    .await;
+    for batch in [
+        wamn_env::project_setup::CATALOG_SCHEMA_SQL,
+        wamn_env::project_setup::APP_SCHEMA_SQL,
+        include_str!("../../../../deploy/sql/run-state.sql"),
+        include_str!("../../../../deploy/sql/run-queue.sql"),
+        "RESET ROLE",
+    ] {
+        execute(&mut admin, batch).await;
     }
     let login = family.login_name().parse().unwrap();
     execute(

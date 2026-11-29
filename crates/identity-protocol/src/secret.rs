@@ -114,12 +114,6 @@ impl fmt::Debug for PatToken {
     }
 }
 
-impl fmt::Display for PatToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.expose())
-    }
-}
-
 fn random_hex<const N: usize>() -> Result<String, TokenError> {
     let mut bytes = Zeroizing::new([0; N]);
     SystemRandom::new()
