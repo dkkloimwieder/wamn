@@ -6,7 +6,7 @@ description = "Bound Modbus TCP register operations."
 license = "Apache-2.0"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = { workspace = true }
