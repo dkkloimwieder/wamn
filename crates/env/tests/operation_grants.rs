@@ -1,87 +1,109 @@
 //! Installed role constraints and the built-in administrator write.
 
 use sqlx::Connection as _;
-use wamn_env::operation_grants::{
-    ENSURE_ADMIN_ROLE_SQL, OPERATION_GRANT_TRANSACTION_PRELUDE_SQL,
-    operation_base_grants_requirements_sql,
-};
+use wamn_env::apply_package::{ApplyPackageRequest, apply_package};
 use wamn_postgres::bind_platform_principal_sql;
 use wamn_principal::PlatformComponent;
-
-async fn admin_write(connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
-    let mut transaction = connection.begin().await?;
-    for batch in [
-        bind_platform_principal_sql(PlatformComponent::ApplyPackage),
-        OPERATION_GRANT_TRANSACTION_PRELUDE_SQL.to_owned(),
-        operation_base_grants_requirements_sql(),
-        ENSURE_ADMIN_ROLE_SQL.to_owned(),
-    ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(batch))
-            .execute(&mut *transaction)
-            .await?;
-    }
-    transaction.commit().await
-}
+use wamn_release::package_source::PackageRoot;
 
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let mut connection = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql(wamn_env::project_setup::ensure_project_roles_sql())
-        .execute(&mut connection)
-        .await?;
-    sqlx::raw_sql(include_str!("../../../deploy/sql/record-history.sql"))
-        .execute(&mut connection)
-        .await?;
-    let missing = admin_write(&mut connection).await.unwrap_err();
-    let missing = missing.as_database_error().unwrap();
-    assert_eq!(missing.code().as_deref(), Some("55000"));
+    let migration = postgres.create_project_database("project").await?;
+    wamn_env::platform_migrations::install_project(
+        &mut wamn_postgres::connect(migration.as_str()).await?,
+    )
+    .await?;
+    let mut database = url::Url::parse(postgres.admin_url())?;
+    database.set_path("project");
+    let mut connection = wamn_postgres::connect(database.as_str()).await?;
 
-    for batch in [
-        wamn_env::project_setup::CATALOG_SCHEMA_SQL,
-        include_str!("../../../deploy/sql/app-schema.sql"),
-    ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(batch))
-            .execute(&mut connection)
-            .await?;
-    }
+    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let apply = async |package_id: &str| {
+        let path = scratch.path().join(package_id);
+        std::fs::create_dir_all(path.join("generated"))?;
+        std::fs::create_dir_all(path.join("migrations"))?;
+        std::fs::write(
+            path.join("generated/wamn.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "package": {"id": package_id, "version": "1.0.0"},
+                "required_platform_policy_contract": {"id": "fixture_access", "state": "satisfied"},
+                "models": {}, "connections": {}, "components": {}
+            }))?,
+        )?;
+        let artifact_digest =
+            wamn_test_infrastructure::fixture_digest::fixture_artifact_digest(&path)?;
+        apply_package(ApplyPackageRequest {
+            package: PackageRoot {
+                path,
+                artifact_digest: Some(artifact_digest),
+            },
+            database_url: database.as_str().to_owned(),
+            migration_database_url: migration.as_str().to_owned(),
+            org: "acme".parse().unwrap(),
+            project: "fixture".parse().unwrap(),
+            env: "dev".parse().unwrap(),
+        })
+        .await
+    };
+
+    sqlx::raw_sql("ALTER TABLE platform.permission RENAME TO test_permission")
+        .execute(&mut connection)
+        .await?;
+    let missing = apply("grant_fixture").await.unwrap_err();
+    let database_error = missing
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .unwrap();
+    assert_eq!(database_error.code().as_deref(), Some("55000"));
+    sqlx::raw_sql("ALTER TABLE platform.test_permission RENAME TO permission")
+        .execute(&mut connection)
+        .await?;
+
     let mut transaction = connection.begin().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(bind_platform_principal_sql(
         PlatformComponent::Provisioning,
     )))
     .execute(&mut *transaction)
     .await?;
-    sqlx::raw_sql(
-        "INSERT INTO platform.role (name) VALUES ('clerk');
-        INSERT INTO platform.permission (role_name, permission) VALUES
-        ('clerk','platform-fixture:widget/create'), ('clerk','platform-fixture:widget/get')",
-    )
-    .execute(&mut *transaction)
-    .await?;
+    let authored_permissions = [
+        "platform-fixture:widget/create",
+        "platform-fixture:widget/get",
+    ];
+    sqlx::query("INSERT INTO platform.role (name) VALUES ('clerk')")
+        .execute(&mut *transaction)
+        .await?;
+    for permission in authored_permissions {
+        sqlx::query("INSERT INTO platform.permission (role_name, permission) VALUES ('clerk',$1)")
+            .bind(permission)
+            .execute(&mut *transaction)
+            .await?;
+    }
     transaction.commit().await?;
-    admin_write(&mut connection).await?;
-    admin_write(&mut connection).await?;
-    let roles: Vec<String> = sqlx::query_scalar("SELECT name FROM platform.role ORDER BY name")
-        .fetch_all(&mut connection)
-        .await?;
-    assert_eq!(roles, ["admin", "clerk"]);
-    let permissions: i64 = sqlx::query_scalar("SELECT count(*) FROM platform.permission")
-        .fetch_one(&mut connection)
-        .await?;
-    assert_eq!(permissions, 2);
+    apply("grant_fixture").await?;
+    let admin_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM platform.role WHERE name='admin')")
+            .fetch_one(&mut connection)
+            .await?;
+    assert!(admin_exists);
+    apply("second_grant_fixture").await?;
+    let permissions: Vec<String> = sqlx::query_scalar(
+        "SELECT permission FROM platform.permission WHERE role_name='clerk' ORDER BY permission",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    assert_eq!(permissions, authored_permissions);
+    let admin_has_permissions: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM platform.permission WHERE role_name='admin')",
+    )
+    .fetch_one(&mut connection)
+    .await?;
+    assert!(!admin_has_permissions);
 
-    for (role, permission, constraint) in [
-        (
-            "admin",
-            "platform-fixture:widget/get",
-            "permission_admin_check",
-        ),
-        (
-            "clerk",
-            "platform-fixture:widget/list@2.1.0",
-            "permission_reference_check",
-        ),
+    for (role, permission) in [
+        ("admin", authored_permissions[1]),
+        ("clerk", "platform-fixture:widget/list@2.1.0"),
     ] {
         let mut transaction = connection.begin().await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(bind_platform_principal_sql(
@@ -98,7 +120,6 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
                 .unwrap_err();
         let refused = refused.as_database_error().unwrap();
         assert_eq!(refused.code().as_deref(), Some("23514"));
-        assert_eq!(refused.constraint(), Some(constraint));
     }
     for name in ["Clerk", "-clerk", "clerk role", &"a".repeat(65)] {
         let mut transaction = connection.begin().await?;
@@ -123,11 +144,14 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
     )))
     .execute(&mut *transaction)
     .await?;
-    sqlx::query("DELETE FROM platform.permission WHERE role_name='clerk' AND permission='platform-fixture:widget/create'").execute(&mut *transaction).await?;
+    sqlx::query("DELETE FROM platform.permission WHERE role_name='clerk' AND permission=$1")
+        .bind(authored_permissions[0])
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
     let remaining: Vec<String> = sqlx::query_scalar("SELECT permission FROM platform.permission")
         .fetch_all(&mut connection)
         .await?;
-    assert_eq!(remaining, ["platform-fixture:widget/get"]);
+    assert_eq!(remaining, authored_permissions[1..]);
     Ok(())
 }

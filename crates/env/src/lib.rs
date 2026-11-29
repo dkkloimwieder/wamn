@@ -16,7 +16,6 @@ mod env_sql_effects;
 pub mod error;
 pub mod migrations;
 pub mod name;
-pub mod operation_grants;
 mod package_catalog;
 mod platform_database;
 pub mod platform_env;

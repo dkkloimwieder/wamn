@@ -1,5 +1,8 @@
 //! Statements and transaction scopes for environment deployment.
 
+#[cfg(test)]
+mod lock_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -22,9 +25,8 @@ use wamn_postgres::connect;
 use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction as provision_project_env;
 use wamn_registry::{
-    AppName, EnvName, EnvRow, OrgId, ProjectEnvKey, ProjectId, Triple,
-    configuration::EnvConfiguration, instance_suffix::InstanceSuffix, name,
-    platform_domain::PlatformDomain,
+    AppName, EnvName, OrgId, ProjectEnvKey, ProjectId, Triple, configuration::EnvConfiguration,
+    instance_suffix::InstanceSuffix, name, platform_domain::PlatformDomain,
 };
 use wamn_workflow_graph::WorkflowGraph;
 
@@ -39,7 +41,7 @@ use crate::{
         document::EnvDocument,
         drain::UnfinishedRun,
     },
-    migrations::{MigrationFile, SchemaReport},
+    migrations::SchemaReport,
 };
 
 async fn connect_project(url: &str) -> anyhow::Result<Client> {
@@ -58,26 +60,6 @@ async fn connect_project(url: &str) -> anyhow::Result<Client> {
     .await
     .map(drop)?;
     Ok(client)
-}
-
-async fn read_row(system: &mut Client, triple: &Triple) -> anyhow::Result<Option<EnvRow>> {
-    Ok(
-        sqlx::query(crate::env_sql::CONTROL_ENV_SRC_ENV_ANALYSE_READ_ROW)
-            .bind(triple.org.as_str())
-            .bind(triple.project.as_str())
-            .bind(triple.env.as_str())
-            .fetch_optional(&mut *system)
-            .await
-            .context("read the environment row")?
-            .map(|row| {
-                Ok::<_, sqlx::Error>(EnvRow {
-                    instance_suffix: wamn_postgres::decode_text(row.try_get(0)?, 0)?,
-                    disposable: row.try_get(1)?,
-                    namespace: row.try_get(2)?,
-                })
-            })
-            .transpose()?,
-    )
 }
 
 async fn app_names(system: &PgLifecycleLock, triple: &Triple) -> anyhow::Result<BTreeSet<AppName>> {
@@ -533,33 +515,18 @@ pub(crate) async fn package_baselines(
 }
 
 pub(crate) async fn observe_package_migrations(
-    connection: &mut Option<Client>,
+    connection: &mut Client,
     path: &Path,
     key: &ProjectEnvKey,
     id: &PackageName,
 ) -> anyhow::Result<SchemaReport> {
     let migrator = wamn_postgres::package_migrations::migrator(path).await?;
-    let migrations = if let Some(client) = connection {
-        crate::platform_migrations::observe_history(
-            client,
-            &crate::project_migration::history_table(key, id),
-            &migrator.migrations,
-        )
-        .await?
-    } else {
-        SchemaReport {
-            pending: migrator
-                .iter()
-                .filter(|source| source.migration_type.is_up_migration())
-                .map(|source| MigrationFile {
-                    version: source.version,
-                    checksum: hex::encode(&source.checksum),
-                })
-                .collect(),
-            ..Default::default()
-        }
-    };
-    Ok(migrations)
+    crate::platform_migrations::observe_history(
+        connection,
+        &crate::project_migration::history_table(key, id),
+        &migrator.migrations,
+    )
+    .await
 }
 /// Record deactivation after teardown while the caller holds the lifecycle lock.
 async fn deactivate_registry_row(
@@ -1074,16 +1041,6 @@ pub(crate) async fn read_env_configuration(
     Ok(read_configuration(&mut connect(input).await?, triple).await?)
 }
 
-pub(crate) async fn env_row(input: &str, triple: &Triple) -> anyhow::Result<Option<EnvRow>> {
-    let mut connection = connect(input).await?;
-    let mut transaction = provision_project_env::provisioning_transaction(&mut connection).await?;
-    let row = read_row(&mut transaction, triple).await?;
-    if row.is_some() {
-        transaction.commit().await?;
-    }
-    Ok(row)
-}
-
 pub(crate) async fn unfinished_in_database(
     url: &str,
     database: &str,
@@ -1100,11 +1057,8 @@ pub(crate) async fn installed_packages(
     Ok(crate::package_catalog::installed_package_artifacts(&mut connect(input).await?).await?)
 }
 
-pub(crate) async fn package_migrations(input: Option<&str>) -> anyhow::Result<Option<Client>> {
-    match input {
-        Some(input) => Ok(Some(connect_project(input).await?)),
-        None => Ok(None),
-    }
+pub(crate) async fn package_migrations(input: &str) -> anyhow::Result<Client> {
+    connect_project(input).await
 }
 
 #[derive(Debug)]

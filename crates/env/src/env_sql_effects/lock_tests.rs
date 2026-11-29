@@ -1,8 +1,4 @@
-//! Live test of the lifecycle lock
-//! (docs/architecture/overview.md#environment-lifecycle, wamn-snz0.1): a second
-//! verb on the same coordinate refuses with "deployment in progress",
-//! another coordinate is not blocked, and closing the holder's connection
-//! releases the lock.
+//! Live tests for contention, release, and loss of environment locks.
 
 use sqlx::Row as _;
 use std::time::Duration;
@@ -11,8 +7,9 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use wamn_env::registry::lifecycle_lock::LifecycleLock;
 use wamn_registry::Triple;
+
+use super::{DatabaseConnection, lock_env};
 
 #[tokio::test]
 #[ignore = "requires: docker"]
@@ -28,44 +25,36 @@ async fn a_second_verb_refuses_until_the_holder_is_gone() {
         "wms".parse().unwrap(),
     );
 
-    LifecycleLock::hold(
-        wamn_postgres::connect(url).await.unwrap(),
-        &prod,
-        async |_| {
-            assert!(
-                timeout(
-                    Duration::from_secs(7),
-                    LifecycleLock::acquire(wamn_postgres::connect(url).await.unwrap(), &prod)
-                )
-                .await?
-                .is_err()
-            );
-            let other = LifecycleLock::acquire(
-                wamn_postgres::connect(url).await.unwrap(),
-                &Triple::new(
-                    "acme".parse().unwrap(),
-                    "dev".parse().unwrap(),
-                    "wms".parse().unwrap(),
-                ),
-            )
-            .await?;
-            other.release().await;
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-    let held = LifecycleLock::acquire(wamn_postgres::connect(url).await.unwrap(), &prod)
+    let held = lock_env(DatabaseConnection::Direct(url), &prod.org, &prod.env)
         .await
         .unwrap();
+    assert!(
+        timeout(
+            Duration::from_secs(7),
+            lock_env(DatabaseConnection::Direct(url), &prod.org, &prod.env),
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    let dev = "dev".parse().unwrap();
+    let other = lock_env(DatabaseConnection::Direct(url), &prod.org, &dev)
+        .await
+        .unwrap();
+    other.release().await;
+
     let mut waiting_url = url::Url::parse(url).unwrap();
     waiting_url
         .query_pairs_mut()
         .append_pair("application_name", "lifecycle_wait");
     let mut observer = wamn_postgres::connect(url).await.unwrap();
-    let waiting = LifecycleLock::acquire_wait(
-        wamn_postgres::connect(waiting_url.as_str()).await.unwrap(),
-        &prod,
+    let waiting = lock_env(
+        DatabaseConnection::WaitForEnv {
+            input: waiting_url.as_str(),
+            triple: &prod,
+        },
+        &prod.org,
+        &prod.env,
     );
     // Release only after the waiter has tried the held lock.
     let release = async {
@@ -133,14 +122,15 @@ async fn abandoned_sessions_expire_even_when_a_proxy_keeps_the_socket_open() {
         std::future::pending::<()>().await;
         drop(server);
     });
-    let held = LifecycleLock::acquire(
-        wamn_postgres::connect(proxy_url.as_str()).await.unwrap(),
-        &triple,
+    let held = lock_env(
+        DatabaseConnection::Direct(proxy_url.as_str()),
+        &triple.org,
+        &triple.env,
     )
     .await
     .unwrap();
     let pid: i32 = sqlx::query("SELECT pg_backend_pid()")
-        .fetch_one(&mut *held.client().await)
+        .fetch_one(&mut *held.session.0.client().await)
         .await
         .unwrap()
         .get(0);
@@ -151,10 +141,13 @@ async fn abandoned_sessions_expire_even_when_a_proxy_keeps_the_socket_open() {
         .unwrap();
     assert!(sqlx::query("SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND granted)").bind(pid).fetch_one(&mut observer).await.unwrap().get::<bool, _>(0), "the abandoned server session still holds its lock");
 
-    let client = wamn_postgres::connect(database.as_str()).await.unwrap();
     let recovered = timeout(
         Duration::from_secs(7),
-        LifecycleLock::acquire(client, &triple),
+        lock_env(
+            DatabaseConnection::Direct(database.as_str()),
+            &triple.org,
+            &triple.env,
+        ),
     )
     .await
     .expect("an abandoned lock becomes available within the acquisition bound")
@@ -182,10 +175,14 @@ async fn lock_loss_cancels_the_protected_operation() -> anyhow::Result<()> {
         "wms".parse().unwrap(),
     );
     let mut observer = wamn_postgres::connect(database.as_str()).await?;
-    let lock =
-        LifecycleLock::acquire(wamn_postgres::connect(database.as_str()).await?, &triple).await?;
+    let lock = lock_env(
+        DatabaseConnection::Direct(database.as_str()),
+        &triple.org,
+        &triple.env,
+    )
+    .await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *lock.client().await)
+        .fetch_one(&mut *lock.session.0.client().await)
         .await?;
     sqlx::query("SELECT pg_terminate_backend($1)")
         .bind(pid)
@@ -198,9 +195,13 @@ async fn lock_loss_cancels_the_protected_operation() -> anyhow::Result<()> {
     .await?;
     assert!(result.is_err());
     lock.release().await;
-    LifecycleLock::acquire(wamn_postgres::connect(database.as_str()).await?, &triple)
-        .await?
-        .release()
-        .await;
+    lock_env(
+        DatabaseConnection::Direct(database.as_str()),
+        &triple.org,
+        &triple.env,
+    )
+    .await?
+    .release()
+    .await;
     Ok(())
 }
