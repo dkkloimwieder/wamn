@@ -170,16 +170,10 @@ pub fn admit_component(
     engine: &dyn ComponentAdmissionEngine,
     package: &ComponentPackage,
     component_bytes: Vec<u8>,
-    mut declaration: ComponentDeclaration<ComponentPackageCoordinate>,
+    declaration: ComponentDeclaration<ComponentPackageCoordinate>,
     admitted_platform_packages: BTreeSet<String>,
     base_digests: BTreeSet<wamn_digest::Digest>,
 ) -> anyhow::Result<ComponentAdmission> {
-    declaration.data_change = package
-        .manifest
-        .components
-        .get(declaration.component.as_str())
-        .is_some_and(|component| component.data_change.is_some());
-
     let (declaration, target) = wamn_component_policy::split_target(declaration);
     let descriptor = admit(
         engine,
@@ -292,7 +286,6 @@ mod tests {
             serde_json::from_value(document).expect("two-component manifest parses");
         let operation = "observer-fixture:audit/observe@3.0.0".parse().unwrap();
         let component = ComponentDescriptor {
-            data_change: false,
             connections: Vec::new(),
             component: primary.parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
@@ -411,7 +404,6 @@ mod tests {
         registered: Option<&wamn_package::registered_operation::RegisteredOperation>,
     ) -> ComponentDescriptor {
         ComponentDescriptor {
-            data_change: false,
             connections: Vec::new(),
             component: name.parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),

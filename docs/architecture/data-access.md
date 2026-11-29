@@ -1055,7 +1055,7 @@ The full schema files own the platform schemas and build fresh installations.
 
 - `file` is the only file table. An image is a file with an image media type; `width` and `height` are nullable. `connection_id` names the store. Each row pins its app and connection. Reads and deletes use the active generation's bucket and prefix. The application links `file_id` from its own table (which record, which purpose). No generic attachment-by-(table, id) table.
 
-- Storing is two short calls: `file.put(binding, bytes)` streams the bytes to the store the binding names, inserts the row in its own commit and returns `file_id`; the application operation then carries `file_id` like any reference. No transaction waits on the store. A store is a connection with a store integration (`s3` or `gcs`), declared by the package and bound by name in `env.yaml` with `mode = write`.
+- `POST /api/<app>/files` streams bytes to the named store, commits the file row, and returns `file_id`. The application operation then carries `file_id` as a reference. No transaction waits on the store. A store connection uses an `s3` or `gcs` integration. The package declares it, and `env.yaml` binds it by name with `mode = write`.
 
 - `exposure` is per file: `app` (default; the session holds `file.get` on the owning application, at `/<project>/<app>/api/files/<id>`), `private` (only an operation that returns a short-lived signed url; so the roles holding that operation), `public` (anyone with the link, no login). `url` is stored only for `public`, so old links survive a CDN change. Another application never serves the row.
 

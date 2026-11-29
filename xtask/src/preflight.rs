@@ -6,7 +6,7 @@
 //! The values come from the product's builders. Values that exist only at deploy
 //! time are stand-ins:
 //! - the project instance suffix (`STAND_IN_INSTANCE`);
-//! - the NATS public keys behind the host's workflow and ingress inboxes (`STAND_IN_NATS_KEY`);
+//! - the NATS public key for the workflow inbox (`STAND_IN_NATS_KEY`).
 //! - the release package digest and the component image digests.
 //! - with `--print-cluster-requests` only, the registry endpoint and the API server addresses.
 //!
@@ -398,7 +398,6 @@ async fn render(
         insecure_registry,
         &[],
         &control["oauth_encryption"],
-        &inbox,
         &inbox,
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;

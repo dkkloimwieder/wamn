@@ -20,7 +20,7 @@ After Helm returns success, the worker checks that each workload's current repli
 If the upgraded template does not serve in time, the worker rolls back and checks the restored template. If the release was a first install, the worker uninstalls it. The environment worker Role grants `get` on WorkloadReplicaSets for these checks.
 At the start of a deploy or rollback, the worker checks the deployed Helm revision. If it is unready, the worker restores the newest earlier successful revision or uninstalls an interrupted first install.
 
-Deploy uses the `workflow` NATS binding for the workflow service. It adds the `ingress` binding when the application declares Data change handlers.
+Deploy uses the `workflow` NATS binding for the workflow service.
 
 Each release with wasm integration authorities or bound host HTTP connections adds one egress policy for its environment's host group.
 The deploy resolves each authority to its explicit TCP port or the default socket port for its scheme.

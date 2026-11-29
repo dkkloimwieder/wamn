@@ -7148,7 +7148,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wamn-digest",
- "wamn-role",
  "wamn-scalar",
  "wit-parser 0.254.2",
 ]

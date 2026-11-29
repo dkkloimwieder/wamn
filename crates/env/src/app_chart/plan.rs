@@ -11,7 +11,6 @@ use wamn_routes::http_route_data::RouteDefinition;
 
 use super::binding::Binding;
 
-const INGRESS_BINDING: &str = "ingress";
 const WORKFLOW_BINDING: &str = "workflow";
 
 /// The Helm release name of an application: `r-<slug>-<hash>`.
@@ -69,8 +68,7 @@ pub fn roles(
     wasm_authority_port: impl Fn(&str) -> anyhow::Result<u16>,
 ) -> anyhow::Result<Role> {
     use wamn_app::app_config::{
-        AppComponent, AppConfig, AppConnection, AppDataChange, AppOperation, AppOperationType,
-        DataChangeModel,
+        AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
     };
     let mut components = Vec::new();
     let mut declared_connections = std::collections::BTreeMap::new();
@@ -81,8 +79,6 @@ pub fn roles(
         .chain(std::iter::once("ingress".to_owned()))
         .collect();
     let stream = wamn_registry::name::stream_name(org, project, env);
-    let mut subscriptions = BTreeSet::new();
-    let mut handlers = BTreeMap::new();
     let mut typed_operations = BTreeSet::new();
     for (package_id, component) in published_components(package_manifests) {
         let name = component_name(package_id, &component.descriptor.component);
@@ -220,59 +216,6 @@ pub fn roles(
                 },
             );
         }
-        let package = &package_manifests[package_id];
-        let declaration = package
-            .components
-            .get(component.descriptor.component.as_str())
-            .and_then(|declaration| declaration.data_change.as_ref());
-        ensure!(
-            component.descriptor.data_change == declaration.is_some(),
-            "component {name} has a data change export that differs from its verified package manifest"
-        );
-        let data_change = if let Some(declaration) = declaration {
-            let mut models = Vec::with_capacity(declaration.models.len());
-            for (model, ops) in &declaration.models {
-                let relation = package
-                    .models
-                    .get(model)
-                    .with_context(|| format!("component {name} handles unknown model {model}"))?;
-                // CDC publishes the package-local model name as the entity segment.
-                let entity = model;
-                for op in ops {
-                    let op = op.as_str();
-                    if let Some(previous) = handlers.insert(
-                        (&relation.owner, model, op),
-                        (package_id, &component.descriptor.component),
-                    ) {
-                        anyhow::bail!(
-                            "components {} and {name} both handle data changes for {}/{model}/{op}",
-                            component_name(previous.0, previous.1),
-                            relation.owner,
-                        );
-                    }
-                    let subject = wamn_registry::name::event_subject(
-                        org,
-                        project,
-                        env,
-                        &format!("{entity}.{op}"),
-                    );
-                    subscriptions.insert(format!("{stream}:{subject}:new:{app}-{entity}-{op}"));
-                }
-                models.push(DataChangeModel {
-                    owner_package: relation.owner.clone(),
-                    model: model.clone(),
-                    entity: entity.clone(),
-                    ops: ops.clone(),
-                });
-            }
-            Some(AppDataChange {
-                role: declaration.role.clone(),
-                host_transaction: declaration.host_transaction,
-                models,
-            })
-        } else {
-            None
-        };
         components.push(AppComponent {
             name,
             package: package_id.clone(),
@@ -284,7 +227,6 @@ pub fn roles(
                 .with_context(|| format!("missing runtime schema result for {package_id}"))?
                 .clone(),
             operations,
-            data_change,
         });
     }
     let app = AppConfig {
@@ -322,32 +264,10 @@ pub fn roles(
         "namespace": "wasmcloud",
         "package": "nats",
         "version": "0.1.3",
-        "interfaces": ["jetstream"],
-        "config": {"stream-allow": stream, "subject-allow": subjects},
-    }));
-    host_interfaces.push(serde_json::json!({
-        "namespace": "wasmcloud",
-        "package": "nats",
-        "version": "0.1.3",
         "name": WORKFLOW_BINDING,
         "interfaces": ["jetstream"],
         "config": {"stream-allow": stream, "subject-allow": subjects},
     }));
-    if !subscriptions.is_empty() {
-        host_interfaces.push(serde_json::json!({
-            "namespace": "wasmcloud",
-            "package": "nats",
-            "version": "0.1.3",
-            "name": INGRESS_BINDING,
-            "interfaces": ["jetstream-handler"],
-            "config": {
-                "component": "ingress",
-                "stream-allow": stream,
-                "subject-allow": subjects,
-                "jetstream-subscriptions": subscriptions.into_iter().collect::<Vec<_>>().join(","),
-            },
-        }));
-    }
     Ok(Role {
         config,
         host_interfaces,
@@ -529,16 +449,10 @@ mod tests {
     const OPERATION: &str = "source-fixture:item/get@1.0.0";
 
     /// One admitted component that exports `operations` and imports `imports`.
-    fn component(
-        name: &str,
-        operations: &[&str],
-        imports: &[&str],
-        data_change: bool,
-    ) -> serde_json::Value {
+    fn component(name: &str, operations: &[&str], imports: &[&str]) -> serde_json::Value {
         let digest = wamn_digest::bytes_sha256(name.as_bytes());
         serde_json::json!({
             "descriptor": {
-                "data-change": data_change,
                 "component": name,
                 "interface-version": "1.0.0",
                 "component-digest": digest,
@@ -554,11 +468,8 @@ mod tests {
         })
     }
 
-    /// The fixture package with `components`, each declared with the data
-    /// change operations it handles on the fixture model.
-    fn packages(
-        components: &[(serde_json::Value, &[&str])],
-    ) -> BTreeMap<PackageName, PackageManifest> {
+    /// The fixture package with the supplied components.
+    fn packages(components: &[serde_json::Value]) -> BTreeMap<PackageName, PackageManifest> {
         let name = |component: &serde_json::Value| {
             component["descriptor"]["component"]
                 .as_str()
@@ -567,24 +478,15 @@ mod tests {
         };
         let declarations: serde_json::Map<String, serde_json::Value> = components
             .iter()
-            .map(|(component, ops)| {
-                let declaration = if ops.is_empty() {
-                    serde_json::json!({})
-                } else {
-                    serde_json::json!({"data_change": {"role": "admin", "models": {"item": ops}}})
-                };
-                (name(component), declaration)
-            })
+            .map(|component| (name(component), serde_json::json!({})))
             .collect();
         let deployed: serde_json::Map<String, serde_json::Value> = components
             .iter()
-            .map(|(component, _)| (name(component), component.clone()))
+            .map(|component| (name(component), component.clone()))
             .collect();
         let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
             "package": {"id": "source_fixture", "version": "1.0.0"},
-            "models": {"item": {
-                "schema": "inventory", "table": "item", "owner": "source_fixture", "operations": {}
-            }},
+            "models": {},
             "connections": {},
             "components": declarations,
             "deploy": {"routes": {}, "components": deployed},
@@ -652,7 +554,7 @@ mod tests {
 
     #[test]
     fn a_connection_name_equal_to_a_component_name_is_refused() {
-        let packages = packages(&[(component("a", &[], &[], false), &[])]);
+        let packages = packages(&[component("a", &[], &[])]);
         let a = sibling(&packages, "a");
         render(&packages, &[binding("store", "c1", &a)]).unwrap();
         for name in [a.as_str(), "ingress"] {
@@ -665,10 +567,7 @@ mod tests {
 
     #[test]
     fn a_name_bound_to_two_connections_is_refused() {
-        let packages = packages(&[
-            (component("a", &[], &[], false), &[]),
-            (component("b", &[], &[], false), &[]),
-        ]);
+        let packages = packages(&[component("a", &[], &[]), component("b", &[], &[])]);
         let (a, b) = (sibling(&packages, "a"), sibling(&packages, "b"));
         render(
             &packages,
@@ -689,40 +588,23 @@ mod tests {
         // Palette exports have no operation contract and are exempt.
         render(
             &packages(&[
-                (component("a", &[OPERATION], &[], false), &[]),
-                (component("b", &["palette"], &[], false), &[]),
-                (component("c", &["palette"], &[], false), &[]),
+                component("a", &[OPERATION], &[]),
+                component("b", &["palette"], &[]),
+                component("c", &["palette"], &[]),
             ]),
             &[],
         )
         .unwrap();
         let duplicate = packages(&[
-            (component("a", &[OPERATION], &[], false), &[]),
-            (component("b", &[OPERATION], &[], false), &[]),
-        ]);
-        assert!(render(&duplicate, &[]).is_err());
-    }
-
-    #[test]
-    fn two_data_change_handlers_of_one_model_and_operation_are_refused() {
-        render(
-            &packages(&[
-                (component("a", &[], &[], true), &["insert"]),
-                (component("b", &[], &[], true), &["update"]),
-            ]),
-            &[],
-        )
-        .unwrap();
-        let duplicate = packages(&[
-            (component("a", &[], &[], true), &["insert"]),
-            (component("b", &[], &[], true), &["insert", "update"]),
+            component("a", &[OPERATION], &[]),
+            component("b", &[OPERATION], &[]),
         ]);
         assert!(render(&duplicate, &[]).is_err());
     }
 
     #[test]
     fn the_connection_ports_are_the_bound_http_authority_ports() {
-        let packages = packages(&[(component("a", &[], &[], false), &[])]);
+        let packages = packages(&[component("a", &[], &[])]);
         let a = sibling(&packages, "a");
         let definitions = [
             serde_json::json!({
@@ -776,15 +658,15 @@ mod tests {
         let (current, next) = ("wamn:postgres/client@0.1.0", "wamn:postgres/client@0.2.0");
         render(
             &packages(&[
-                (component("a", &[], &[statements], false), &[]),
-                (component("b", &[], &[current], false), &[]),
+                component("a", &[], &[statements]),
+                component("b", &[], &[current]),
             ]),
             &[],
         )
         .unwrap();
         let mixed = packages(&[
-            (component("a", &[], &[statements], false), &[]),
-            (component("b", &[], &[next], false), &[]),
+            component("a", &[], &[statements]),
+            component("b", &[], &[next]),
         ]);
         assert!(render(&mixed, &[]).is_err());
     }

@@ -124,10 +124,7 @@ pub(super) async fn read_host_values(
             host_project_values(&triple, &connection)?,
         );
     }
-    let (workflow, ingress) = tokio::try_join!(
-        super::broker::inbox(platform, org, env, "workflow"),
-        super::broker::inbox(platform, org, env, "ingress"),
-    )?;
+    let workflow = super::broker::workflow_inbox(platform, org, env).await?;
     Ok(host_values(
         org,
         env,
@@ -142,7 +139,6 @@ pub(super) async fn read_host_values(
         &platform.packages.oci_ca_paths,
         &serde_json::to_value(&platform.oauth_encryption)?,
         &workflow,
-        &ingress,
     ))
 }
 
@@ -194,7 +190,6 @@ pub fn host_values(
     oci_ca_paths: &[PathBuf],
     oauth_encryption: &Value,
     workflow_inbox: &str,
-    ingress_inbox: &str,
 ) -> Value {
     json!({
         "org":org,
@@ -215,7 +210,6 @@ pub fn host_values(
             "data":name::env_nats_secret(org,env,"data"),
             "native":name::env_nats_secret(org,env,"workflow-native"),
             "workflow":{"secret":name::env_nats_secret(org,env,"workflow"), "inbox":workflow_inbox},
-            "ingress":{"secret":name::env_nats_secret(org,env,"ingress"), "inbox":ingress_inbox},
             "subjects":name::env_event_subjects(org, env),
         },
     })
