@@ -138,9 +138,37 @@ pub fn platform_tls() -> anyhow::Result<rustls::ClientConfig> {
         .with_no_client_auth())
 }
 
+/// A PEM bundle that contains no certificates.
+#[derive(Debug)]
+pub struct EmptyTrustBundle;
+
+impl fmt::Display for EmptyTrustBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HTTPS trust bundle is empty")
+    }
+}
+
+impl StdError for EmptyTrustBundle {}
+
+/// A failure while setting up TLS with the decoded certificates.
+#[derive(Debug)]
+pub struct TrustConfigurationError(rustls::Error);
+
+impl fmt::Display for TrustConfigurationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl StdError for TrustConfigurationError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.0)
+    }
+}
+
 fn certificates(pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let roots = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
-    anyhow::ensure!(!roots.is_empty(), "HTTPS trust bundle is empty");
+    anyhow::ensure!(!roots.is_empty(), EmptyTrustBundle);
     Ok(roots)
 }
 
@@ -161,7 +189,7 @@ impl HttpClientBuilder {
     pub fn roots(mut self, pem: &[u8]) -> anyhow::Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         for certificate in certificates(pem)? {
-            roots.add(certificate)?;
+            roots.add(certificate).map_err(TrustConfigurationError)?;
         }
         let provider = rustls::crypto::CryptoProvider::get_default().map_or_else(
             || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
@@ -169,7 +197,8 @@ impl HttpClientBuilder {
         );
         self.tls = Some(
             rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+                .with_safe_default_protocol_versions()
+                .map_err(TrustConfigurationError)?
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
@@ -393,7 +422,8 @@ impl HttpResponse {
     pub fn status(&self) -> StatusCode {
         self.parts.status
     }
-    fn headers(&self) -> &header::HeaderMap {
+    /// The HTTP response headers.
+    pub fn headers(&self) -> &header::HeaderMap {
         &self.parts.headers
     }
     /// The declared body length, when present.

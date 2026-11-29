@@ -54,7 +54,7 @@ Each top-level member is one parameter, and its value is the compact JSON text o
 The client encoder sorts parameter names and uses one escaping format so its requests share cache entries.
 The parser accepts any parameter order and valid escaping, and parses each value as JSON.
 The router refuses malformed JSON and targets longer than 8 KiB with HTTP 400 and `invalid-target`.
-The [CLI encoder](../../services/cli/src/read_query.rs) writes the query. The [HTTP parser](../../crates/routes/src/read_query.rs) reads it.
+The CLI and HTTP router use the same Rust module to write and read the query. [Read queries](../../crates/routes/src/read_query.rs)
 
 The host derives the `Cache-Control` value of each read route from its operation type and auth policy when it serves the route, and the router only writes it.
 A `get` sends `no-cache`, and a `query` or `projection` sends `max-age=10, stale-while-revalidate=60`.
@@ -634,8 +634,9 @@ A revoked PAT stops authenticating when its cached PAT identity expires. A disab
 Already admitted work retains its caller. Revocation does not cancel that work or undo its effects.
 
 Create an API identity with `wamn create-api-service`.
-Supply the project, environment, name, display name, one or more `--role` values, and `--lifetime-seconds`.
-The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`. The session selects the org.
+Supply the project, environment file, name, display name, one or more `--role` values, and `--lifetime-seconds`.
+The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`.
+The session must belong to the org in the environment file.
 Control builds the project login from `registry.project_env` when it connects.
 `--emit-secret` names a private JSON output file. The verb prints only the principal id.
 Control creates or reuses the service, grants its roles, and issues its PAT in one project transaction. An API service cannot receive the reserved `admin` role through this verb.

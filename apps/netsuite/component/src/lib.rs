@@ -99,5 +99,8 @@ impl finish::Guest for Component {
 }
 
 #[cfg(test)]
+use wamn_jsonata::{evaluate, evaluate_with_parameters};
+
+#[cfg(test)]
 #[path = "../../tests/mappings.rs"]
 mod mappings;

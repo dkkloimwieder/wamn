@@ -18,20 +18,23 @@ mod bindings {
 }
 
 use bindings::exports::wamn::node::handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::node::types::ErrorDetail;
+use node_errors::{invalid_config, parse_config, parse_input, terminal};
+
+#[path = "../../node-errors.rs"]
+mod node_errors;
 
 struct Component;
 
 impl Guest for Component {
     fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let input = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|error| invalid_input(format!("input is not JSON: {error}")))?;
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|error| terminal("invalid-config", format!("config is not JSON: {error}")))?;
+        let input = parse_input(&input, |error| format!("input is not JSON: {error}"))?;
+        let config = parse_config(&context.config, |error| {
+            format!("config is not JSON: {error}")
+        })?;
         let pointer = config
             .get("pointer")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| terminal("invalid-config", "pointer must be a string"))?;
+            .ok_or_else(|| invalid_config("pointer must be a string"))?;
         let value = input.pointer(pointer).ok_or_else(|| {
             terminal(
                 "pointer-not-found",
@@ -46,20 +49,6 @@ impl Guest for Component {
             port: None,
         })
     }
-}
-
-fn invalid_input(message: String) -> NodeError {
-    NodeError::InvalidInput(ErrorDetail {
-        message,
-        code: Some("invalid-json".to_string()),
-    })
-}
-
-fn terminal(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
 }
 
 #[cfg(target_arch = "wasm32")]

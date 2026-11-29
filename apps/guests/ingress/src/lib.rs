@@ -403,6 +403,7 @@ mod guest;
 
 mod entry_response;
 
+#[expect(dead_code, reason = "the ingress guest only decodes read queries")]
 #[path = "../../../../crates/routes/src/read_query.rs"]
 mod read_query;
 

@@ -8,9 +8,8 @@
 //!
 //! The graph declares `input-schema` and `output-schema` for its port contracts.
 //!
-//! An input that is not JSON is `invalid-input`. An expression that does not
-//! parse is a configuration fault, and an evaluation failure repeats on a
-//! retry, so both are `terminal`.
+//! Malformed JSON input produces `invalid_input`. An invalid expression or a
+//! failed evaluation produces a terminal error.
 #![cfg_attr(target_arch = "wasm32", expect(unsafe_code, reason = "wit-bindgen"))]
 #[allow(
     clippy::same_length_and_capacity,
@@ -25,43 +24,37 @@ mod bindings {
 }
 
 use bindings::exports::wamn::node::handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::node::types::ErrorDetail;
-pub use wamn_jsonata::{EvaluationError, EvaluationErrorType, evaluate, evaluate_with_parameters};
+use node_errors::{invalid_config, parse_config, parse_input, terminal};
+use wamn_jsonata::{EvaluationErrorType, evaluate_with_parameters};
+
+#[path = "../../node-errors.rs"]
+mod node_errors;
 
 struct Component;
 
 impl Guest for Component {
     fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let input = serde_json::from_str::<serde_json::Value>(&input).map_err(|error| {
-            NodeError::InvalidInput(ErrorDetail {
-                message: format!("input is not JSON: {error}"),
-                code: Some("invalid_json".to_owned()),
-            })
+        let input = parse_input(&input, |error| format!("input is not JSON: {error}"))?;
+        let config = parse_config(&context.config, |error| {
+            format!("config is not JSON: {error}")
         })?;
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|error| terminal("invalid_config", format!("config is not JSON: {error}")))?;
         let expression = config
             .get("expression")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| terminal("invalid_config", "expression must be a string".to_owned()))?;
+            .ok_or_else(|| invalid_config("expression must be a string"))?;
         let port = config
             .get("port")
             .map(|port| {
                 port.as_str()
                     .filter(|port| [MAIN_PORT, REQUEST_ELEMENTS_PORT].contains(port))
-                    .ok_or_else(|| {
-                        terminal("invalid_config", "port must be main or items".to_owned())
-                    })
+                    .ok_or_else(|| invalid_config("port must be main or items"))
             })
             .transpose()?;
         if config
             .get("parameters")
             .is_some_and(|value| !value.is_object())
         {
-            return Err(terminal(
-                "invalid_config",
-                "parameters must be an object".into(),
-            ));
+            return Err(invalid_config("parameters must be an object"));
         }
         let payload = evaluate_with_parameters(expression, &input, &config["parameters"]).map_err(
             |error| match error.error_type() {
@@ -88,12 +81,9 @@ fn select_port(config: &serde_json::Value, payload: &str) -> Result<Option<Strin
     let Some(pointer) = config.get("port-input-pointer") else {
         return Ok(None);
     };
-    let pointer = pointer.as_str().ok_or_else(|| {
-        terminal(
-            "invalid_config",
-            "port-input-pointer must be a string".into(),
-        )
-    })?;
+    let pointer = pointer
+        .as_str()
+        .ok_or_else(|| invalid_config("port-input-pointer must be a string"))?;
     let value: serde_json::Value = serde_json::from_str(payload)
         .map_err(|error| terminal("invalid_result", error.to_string()))?;
     let port = value
@@ -103,7 +93,7 @@ fn select_port(config: &serde_json::Value, payload: &str) -> Result<Option<Strin
         .ok_or_else(|| {
             terminal(
                 "invalid_port",
-                "port-input-pointer must select main or items".into(),
+                "port-input-pointer must select main or items",
             )
         })?;
     Ok(Some(port.to_owned()))
@@ -114,13 +104,6 @@ const MAIN_PORT: &str = "main";
 /// The alternate output port.
 const REQUEST_ELEMENTS_PORT: &str = "items";
 
-fn terminal(code: &str, message: String) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message,
-        code: Some(code.to_owned()),
-    })
-}
-
 #[cfg(target_arch = "wasm32")]
 bindings::export!(Component with_types_in bindings);
 
@@ -128,22 +111,7 @@ bindings::export!(Component with_types_in bindings);
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{EvaluationErrorType, evaluate};
-
-    #[test]
-    fn parameters_are_bound_without_changing_the_input() {
-        let output = super::evaluate_with_parameters(
-            "{\"key\": key, \"type\": $parameters.record_type}",
-            &json!({"key":"1"}),
-            &json!({"record_type":"customer"}),
-        )
-        .unwrap();
-        {
-            let observed = &(serde_json::from_str::<Value>(&output).unwrap());
-            assert_eq!(observed["key"], serde_json::json!("1"));
-            assert_eq!(observed["type"], serde_json::json!("customer"));
-        };
-    }
+    use wamn_jsonata::evaluate;
 
     #[test]
     fn port_pointer_selects_only_existing_ports() {
@@ -209,22 +177,5 @@ mod tests {
             let observed = &(result(SHAPE, &row));
             assert!(observed.as_array().expect("array").is_empty());
         };
-    }
-
-    #[test]
-    fn a_path_that_matches_nothing_emits_null() {
-        assert_eq!(result("absent.field", &json!({"new": {}})), Value::Null);
-    }
-
-    #[test]
-    fn an_expression_that_does_not_parse_is_an_expression_fault() {
-        let error = evaluate("new.[", &json!({})).unwrap_err();
-        assert_eq!(error.error_type(), EvaluationErrorType::Expression);
-    }
-
-    #[test]
-    fn a_failure_on_the_input_is_an_evaluation_fault() {
-        let error = evaluate("new.id + 1", &json!({"new": {"id": "m-1"}})).unwrap_err();
-        assert_eq!(error.error_type(), EvaluationErrorType::Evaluation);
     }
 }

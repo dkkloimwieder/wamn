@@ -69,3 +69,42 @@ pub fn evaluate_with_parameters(
         message: format!("the result is not JSON: {error}"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{EvaluationErrorType, evaluate, evaluate_with_parameters};
+
+    #[test]
+    fn parameters_are_bound_without_changing_the_input() {
+        let output = evaluate_with_parameters(
+            r#"{"key": key, "type": $parameters.record_type}"#,
+            &json!({"key": "1"}),
+            &json!({"record_type": "customer"}),
+        )
+        .unwrap();
+        let observed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(observed["key"], "1");
+        assert_eq!(observed["type"], "customer");
+    }
+
+    #[test]
+    fn a_path_that_matches_nothing_emits_null() {
+        let output = evaluate("absent.field", &json!({"new": {}})).unwrap();
+        let observed: Value = serde_json::from_str(&output).unwrap();
+        assert!(observed.is_null());
+    }
+
+    #[test]
+    fn an_expression_that_does_not_parse_is_an_expression_fault() {
+        let error = evaluate("new.[", &json!({})).unwrap_err();
+        assert_eq!(error.error_type(), EvaluationErrorType::Expression);
+    }
+
+    #[test]
+    fn a_failure_on_the_input_is_an_evaluation_fault() {
+        let error = evaluate("new.id + 1", &json!({"new": {"id": "m-1"}})).unwrap_err();
+        assert_eq!(error.error_type(), EvaluationErrorType::Evaluation);
+    }
+}

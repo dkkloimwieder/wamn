@@ -603,7 +603,7 @@ Two packages of one application can declare one sequence name only with one defa
 If the patterns differ, env apply refuses before it writes anything, and the refusal names the application, the sequence, and the two packages.
 The `apps` map of `env.yaml` decides which packages form one application.
 The test reads only the package declarations, so a row with an edited pattern does not refuse.
-`wamn dev --config env.yaml` deploys through the same control routes.
+`wamn dev --env env.yaml` deploys through the same control routes.
 Environment apply creates the number sequence rows.
 
 ### Setting a counter

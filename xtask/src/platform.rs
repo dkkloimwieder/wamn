@@ -12,11 +12,10 @@ use wamn_build::GuestTarget;
 use wamn_component_admission::EngineComponentAdmission;
 use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
+use wamn_release::web_artifact::platform_ui;
 
 pub(crate) const BUILDER: &str = "wamn-platform";
 pub(crate) const IMAGES: [&str; 4] = ["host", "control", "identity", "edge-web"];
-const DOCKER_HUB_INDEX: &str = "index.docker.io";
-const UI_REPOSITORY: &str = "wamn/platform-ui";
 const GUESTS: [(&str, &str, GuestTarget); 2] = [
     ("ingress", "ingress", GuestTarget::WasiP2),
     ("workflow-service", "workflow", GuestTarget::WasiP3),
@@ -248,23 +247,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         guests.insert(image, pinned);
     }
     let ui_digest = if ui {
-        let registry = args.registry.as_str();
-        let artifact_base = format!("{registry}/{UI_REPOSITORY}");
+        let (artifact_base, credential_host) = platform_ui::registry_location(&args.registry);
         if args.stamp_only {
             Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
         } else {
-            let packed = wamn_release::web_artifact::platform_ui::pack(
-                &root.join("apps/platform_ui/dist"),
-                &version.parse()?,
-            )?;
-            let (host, path) = registry.split_at(registry.find('/').unwrap_or(registry.len()));
-            // A bare name starts a Docker Hub repository path.
-            let (artifact_base, credential_host) = match host {
-                DOCKER_HUB_INDEX => (format!("docker.io{path}/{UI_REPOSITORY}"), DOCKER_HUB_INDEX),
-                "docker.io" => (artifact_base, DOCKER_HUB_INDEX),
-                host if host == "localhost" || host.contains(['.', ':']) => (artifact_base, host),
-                _ => (format!("docker.io/{artifact_base}"), DOCKER_HUB_INDEX),
-            };
+            let packed = platform_ui::pack(&root.join("apps/platform_ui/dist"), &version.parse()?)?;
             let credentials = match docker_credential::get_credential(credential_host) {
                 Ok(DockerCredential::UsernamePassword(user, password)) => Some(
                     wamn_oci::package_artifact::registry_credentials::RegistryCredentials::new(

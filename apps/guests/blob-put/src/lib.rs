@@ -63,7 +63,10 @@ mod bindings {
 }
 
 use bindings::exports::wamn::node::async_handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::node::types::ErrorDetail;
+use node_errors::{invalid_config, invalid_input, parse_config, parse_input, terminal};
+
+#[path = "../../node-errors.rs"]
+mod node_errors;
 
 /// One JSON-pointer graph parameter.
 ///
@@ -74,17 +77,11 @@ fn pointer_param<'a>(config: &'a serde_json::Value, name: &str) -> Result<&'a st
     let pointer = config
         .get(name)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            terminal(
-                "invalid_config",
-                format!("{name} parameter must be a JSON pointer string"),
-            )
-        })?;
+        .ok_or_else(|| invalid_config(format!("{name} parameter must be a JSON pointer string")))?;
     if !pointer.is_empty() && !pointer.starts_with('/') {
-        return Err(terminal(
-            "invalid_config",
-            format!("{name} {pointer:?} is not a JSON pointer"),
-        ));
+        return Err(invalid_config(format!(
+            "{name} {pointer:?} is not a JSON pointer"
+        )));
     }
     Ok(pointer)
 }
@@ -93,12 +90,11 @@ struct Component;
 
 impl Guest for Component {
     async fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|_| terminal("invalid_config", "config is not JSON"))?;
+        let config = parse_config(&context.config, |_| "config is not JSON".to_owned())?;
         let store_alias = config
             .get("store_alias")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| terminal("invalid_config", "store_alias parameter must be a string"))?
+            .ok_or_else(|| invalid_config("store_alias parameter must be a string"))?
             .to_string();
 
         // WHERE the key and the body live in the payload is the graph's
@@ -111,8 +107,7 @@ impl Guest for Component {
         let key_field = pointer_param(&config, "key_field")?;
         let body_field = pointer_param(&config, "body_field")?;
 
-        let mut envelope = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|_| invalid_input("input_not_json", "input is not JSON"))?;
+        let mut envelope = parse_input(&input, |_| "input is not JSON".to_owned())?;
         let request_elements = envelope.as_array_mut().ok_or_else(|| {
             invalid_input(
                 "input_not_envelope",
@@ -243,20 +238,6 @@ where
         }
     })
     .await
-}
-
-fn invalid_input(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::InvalidInput(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
-}
-
-fn terminal(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
 }
 
 #[cfg(target_arch = "wasm32")]

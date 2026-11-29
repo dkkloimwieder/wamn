@@ -77,7 +77,7 @@ impl<'a> OtherEnv<'a> {
         failure::env(&env.triple);
         org.create_env(&env.triple.env).await?;
         let mut command = org.command();
-        command.args(["env", "apply"]).arg(&env.file);
+        command.args(["env", "apply", "--env"]).arg(&env.file);
         run(command).await?;
         Ok(env)
     }
@@ -111,7 +111,9 @@ pub async fn caller(app: &App, name: &str) -> anyhow::Result<(PrincipalId, Route
     let mut command = env.org.command();
     command
         .args(["create-api-service", "--project", triple.project.as_str()])
-        .args(["--env", triple.env.as_str(), "--name", name])
+        .arg("--env")
+        .arg(&env.file)
+        .args(["--name", name])
         .args(["--display-name", name, "--role", CALLER_ROLE])
         .args(["--lifetime-seconds", "900", "--emit-secret"])
         .arg(&secret);

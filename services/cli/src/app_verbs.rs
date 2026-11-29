@@ -53,7 +53,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         args.package.is_some() || !args.describe.refresh_describe,
         "--refresh-describe requires a source package"
     );
-    let host = ControlHost::from_env()?;
+    let host = ControlHost::from_env(None)?;
     let file = EnvFile::compile(&args.env)?;
     let triple = file.triple(file.app_project(&args.app)?);
     let digest = match args.package {
@@ -79,9 +79,10 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             .release
             .context("select a source package or --release")?,
     };
-    host.run(
+    host.project(
         "app.deploy",
-        &triple,
+        &triple.project,
+        &triple.env,
         json!({"release":digest,"app":args.app}),
     )
     .await
@@ -90,10 +91,11 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
 pub async fn rollback(args: RollbackArgs) -> anyhow::Result<()> {
     let document = EnvFile::compile(&args.env)?;
     let triple = document.triple(document.app_project(&args.app)?);
-    ControlHost::from_env()?
-        .run(
+    ControlHost::from_env(None)?
+        .project(
             "app.rollback",
-            &triple,
+            &triple.project,
+            &triple.env,
             json!({"app":args.app,"revision":args.revision}),
         )
         .await
@@ -109,7 +111,7 @@ pub async fn status(args: StatusArgs) -> anyhow::Result<()> {
             .map(|project| &project.name)
             .collect(),
     };
-    let host = ControlHost::from_env()?;
+    let host = ControlHost::from_env(None)?;
     let mut statuses = Vec::with_capacity(projects.len());
     let mut failed = false;
     for project in projects {

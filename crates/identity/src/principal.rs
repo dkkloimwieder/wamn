@@ -116,43 +116,14 @@ pub fn canonical_subject(value: &str) -> Result<String, IdentityError> {
     Ok(value)
 }
 
-/// Accept the same user email `principal_email_check` accepts: one `@`, no
-/// space on either side, a dot in the domain, and at most 254 bytes. The rule
-/// is deliberately loose, because the address is delivered to, not parsed.
-///
-/// The whole address folds to lower case, exactly as [`canonical_subject`]
-/// folds a subject. By the mail standard the local part is case-sensitive, so
-/// this deployment folds more than the standard allows. That is a decision and
-/// not an oversight. One rule beside an identical rule beats two rules that
-/// split the field, and `UNIQUE (email)` then catches `A@x.test` and
-/// `a@x.test` as the one address a reader already reads them as. The fold is
-/// Unicode and not ASCII, because `principal_email_check` admits a non-ASCII
-/// address and a narrower fold would split that address in two.
 pub fn require_email(value: &str) -> Result<String, IdentityError> {
-    let value = value.trim().to_lowercase();
-    let Some((local, domain)) = value.split_once('@') else {
-        return Err(invalid_email());
-    };
-    if value.len() > MAX_SUBJECT_LEN
-        || local.is_empty()
-        || domain.is_empty()
-        || value.contains(char::is_whitespace)
-        || domain.contains('@')
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-    {
-        return Err(invalid_email());
-    }
-    Ok(value)
-}
-
-fn invalid_email() -> IdentityError {
-    IdentityError::refused(
-        IdentityErrorType::InvalidInput,
-        IdentityRefusal::Invalid("email"),
-        "email must be a local part, an @, and a dotted domain, in at most 254 bytes",
-    )
+    wamn_principal::require_email(value).map_err(|error| {
+        IdentityError::refused(
+            IdentityErrorType::InvalidInput,
+            IdentityRefusal::Invalid(error.field()),
+            error.to_string(),
+        )
+    })
 }
 
 pub fn require_display_name(value: &str) -> Result<String, IdentityError> {
@@ -212,33 +183,6 @@ mod tests {
             assert!(
                 invalid.parse::<RoleName>().is_err(),
                 "accepted role {invalid:?}"
-            );
-        }
-    }
-
-    /// An email folds to lowercase. The database refuses duplicate addresses.
-    #[test]
-    fn a_user_email_folds_to_one_lowercase_address() {
-        assert_eq!(
-            require_email("  Case.User@Example.Test ").unwrap(),
-            "case.user@example.test"
-        );
-        assert_eq!(
-            require_email("CASE.USER@EXAMPLE.TEST").unwrap(),
-            require_email("case.user@example.test").unwrap()
-        );
-        for invalid in [
-            "",
-            "no-at-sign",
-            "no@domaindot",
-            "two words@example.test",
-            "@example.test",
-            "user@",
-            "one@two@example.test",
-        ] {
-            assert!(
-                require_email(invalid).is_err(),
-                "accepted email {invalid:?}"
             );
         }
     }

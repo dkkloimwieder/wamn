@@ -5,6 +5,8 @@ use clap::{Args, Subcommand};
 use wamn_release::web_artifact;
 use wamn_release::web_artifact::upload::{upload_platform_ui, upload_web_artifact};
 
+use crate::package_verbs::{artifact_registry, package_registry};
+
 /// Web client commands.
 #[derive(Debug, Args)]
 pub struct WebArgs {
@@ -34,8 +36,6 @@ pub struct PushArgs {
     /// Source package whose web-artifact directory holds dist and web.json.
     #[arg(long)]
     pub package: std::path::PathBuf,
-    #[command(flatten)]
-    pub registry: crate::package_verbs::RegistryArgs,
 }
 
 #[derive(Debug, Args)]
@@ -47,8 +47,6 @@ pub struct UploadArgs {
         conflicts_with = "platform_ui"
     )]
     pub web: Option<wamn_digest::Digest>,
-    #[command(flatten)]
-    pub registry: crate::package_verbs::RegistryArgs,
     /// The bucket and an optional prefix, `s3://<bucket>[/<prefix>]` or
     /// `gs://<bucket>[/<prefix>]`. For `s3://` the `AWS_*` variables supply
     /// the endpoint and the credentials. For `gs://` the `GOOGLE_*` variables
@@ -72,8 +70,8 @@ pub async fn run(args: WebArgs) -> anyhow::Result<()> {
         WebCommand::Push(args) => {
             let root = web_artifact::artifact_output(&args.package);
             let packed = web_artifact::pack_web_artifact(&root)?;
-            let pushed =
-                web_artifact::push_web_artifact(&packed, &args.registry.registry()).await?;
+            let (registry, _) = package_registry()?;
+            let pushed = web_artifact::push_web_artifact(&packed, &registry).await?;
             println!("{} {} {:?}", pushed.tag, pushed.digest, pushed.disposition);
             Ok(())
         }
@@ -82,8 +80,9 @@ pub async fn run(args: WebArgs) -> anyhow::Result<()> {
 }
 
 async fn upload(args: UploadArgs) -> anyhow::Result<()> {
-    let registry = args.registry.registry();
     let uploaded = if let Some(digest) = args.platform_ui {
+        let registry =
+            artifact_registry(|origin| web_artifact::platform_ui::registry_location(origin).0)?;
         upload_platform_ui(
             &registry,
             &digest,
@@ -91,6 +90,7 @@ async fn upload(args: UploadArgs) -> anyhow::Result<()> {
         )
         .await?
     } else {
+        let (registry, _) = package_registry()?;
         upload_web_artifact(
             &registry,
             args.web.as_ref().context("upload requires --web")?,
@@ -126,24 +126,12 @@ mod tests {
     fn build_and_push_require_their_own_inputs() {
         assert!(Cli::try_parse_from(["web", "build", "--package", "apps/client"]).is_ok());
         assert!(Cli::try_parse_from(["web", "build"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "web",
-                "push",
-                "--package",
-                "apps/client",
-                "--artifact-base",
-                "registry.example/web",
-                "--registry-auth-file",
-                "auth.json",
-            ])
-            .is_ok()
-        );
-        assert!(Cli::try_parse_from(["web", "push", "--package", "apps/client"]).is_err());
+        assert!(Cli::try_parse_from(["web", "push", "--package", "apps/client"]).is_ok());
+        assert!(Cli::try_parse_from(["web", "push"]).is_err());
     }
 
     #[test]
-    fn upload_requires_a_web_digest_bucket_and_registry() {
+    fn upload_requires_a_web_digest_and_bucket() {
         let valid = [
             "web",
             "upload",
@@ -151,21 +139,9 @@ mod tests {
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "--bucket",
             "gs://web/prefix",
-            "--artifact-base",
-            "registry.example/packages",
-            "--registry-auth-file",
-            "auth.json",
-            "--insecure-registry",
-            "--oci-ca-path",
-            "ca.pem",
         ];
         assert!(Cli::try_parse_from(valid).is_ok());
-        for flag in [
-            "--web",
-            "--bucket",
-            "--artifact-base",
-            "--registry-auth-file",
-        ] {
+        for flag in ["--web", "--bucket"] {
             let index = valid.iter().position(|value| *value == flag).unwrap();
             let mut missing = valid.to_vec();
             missing.drain(index..index + 2);
@@ -186,24 +162,15 @@ mod tests {
     }
 
     #[test]
-    fn platform_ui_requires_a_digest_and_registry() {
+    fn platform_ui_requires_a_digest() {
         let valid = [
             "web",
             "upload",
             "--platform-ui",
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "--artifact-base",
-            "registry.example/wamn/platform-ui",
-            "--registry-auth-file",
-            "auth.json",
         ];
         assert!(Cli::try_parse_from(valid).is_ok());
-        for flag in ["--platform-ui", "--artifact-base", "--registry-auth-file"] {
-            let index = valid.iter().position(|value| *value == flag).unwrap();
-            let mut missing = valid.to_vec();
-            missing.drain(index..index + 2);
-            assert!(Cli::try_parse_from(missing).is_err(), "missing {flag}");
-        }
+        assert!(Cli::try_parse_from(&valid[..3]).is_err());
         let mut both = valid.to_vec();
         both.extend(["--web", valid[3]]);
         assert!(Cli::try_parse_from(both).is_err());
