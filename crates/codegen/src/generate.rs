@@ -20,7 +20,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use wamn_record_history::history_table_name;
+use wamn_package::record_history::history_table_name;
 use wamn_schema::ir::{
     CatalogIr, Column, Constraint, ConstraintType, Exclusion, ForeignKeyAction, Table,
 };
@@ -405,7 +405,7 @@ pub(crate) fn generate_described(
 /// The schema and history table name of each logged model.
 ///
 /// A history table stays out of the catalog. Generation recognizes it by the
-/// history suffix, and its columns are [`wamn_record_history::HISTORY_COLUMNS`].
+/// history suffix, and its columns are [`wamn_package::record_history::HISTORY_COLUMNS`].
 pub(crate) fn logged_history_tables(
     manifest: &PackageManifest,
 ) -> impl Iterator<Item = (&str, String)> {

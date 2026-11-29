@@ -55,7 +55,7 @@
     "read": {
       "call": {
         "sibling": "wamn_integration-wamn_integration",
-        "export": "wamn-integration:setting/read@0.1.1"
+        "export": "wamn-integration:setting/read@0.1.2"
       }
     },
     "window": {

@@ -1,16 +1,9 @@
 interface append {
-  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
-
-  enum outcome-value {
-    pushed,
-    refused,
-  }
+  use wamn:node/types@0.2.0.{node-context, node-error};
 
   record append-request {
     delivery-id: string,
-    detail: option<json-value>,
     idempotency-key: string,
-    outcome: outcome-value,
     record-id: string,
   }
 

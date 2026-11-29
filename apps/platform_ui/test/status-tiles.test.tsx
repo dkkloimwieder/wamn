@@ -149,7 +149,6 @@ describe("Control splash", () => {
           params={{ aud: CONTROL }}
           search={{}}
           open={(path) => opened.push(path)}
-          close={() => {}}
         />
       ));
       const widgets = within(await screen.findByRole("region", { name: "widgets" }));

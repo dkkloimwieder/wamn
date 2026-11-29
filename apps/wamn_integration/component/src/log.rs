@@ -1,6 +1,6 @@
-//! Append one outcome, retaining the existing row on redelivery.
+//! Record a delivery and keep its existing row on redelivery.
 use super::exports::wamn_integration::log::append as contract;
-use wamn_guest::postgres_statements::{Json, Transaction};
+use wamn_guest::postgres_statements::Transaction;
 mod operation {
     use super::contract;
     include!(concat!(
@@ -10,7 +10,7 @@ mod operation {
 }
 #[expect(
     dead_code,
-    reason = "an append reads only the record_id its insert returns; the statement also returns delivery_id and outcome"
+    reason = "the insert returns delivery_id, which the reply does not use"
 )]
 mod sql {
     include!(concat!(
@@ -29,19 +29,9 @@ async fn append(
     transaction: &mut Transaction,
     request: contract::AppendRequest,
 ) -> Result<contract::AppendResult, super::NodeError> {
-    let row = sql::append_log(
-        transaction,
-        request.delivery_id,
-        request.record_id.clone(),
-        match request.outcome {
-            contract::OutcomeValue::Pushed => "pushed",
-            contract::OutcomeValue::Refused => "refused",
-        }
-        .to_owned(),
-        request.detail.map(|value| Json(value.encoded_json)),
-    )
-    .await
-    .map_err(|error| super::statement_error(&error))?;
+    let row = sql::append_log(transaction, request.delivery_id, request.record_id.clone())
+        .await
+        .map_err(|error| super::statement_error(&error))?;
     Ok(appended(request.record_id, row))
 }
 export_operation!(
@@ -68,7 +58,6 @@ mod tests {
                 Some(sql::AppendLogRow {
                     delivery_id: "d".into(),
                     record_id: "item-1".into(),
-                    outcome: "pushed".into()
                 })
             )
             .record_id,

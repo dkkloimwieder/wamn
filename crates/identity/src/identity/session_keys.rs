@@ -336,12 +336,12 @@ pub async fn remove_compromised_session_key(
     Ok(removed != 0)
 }
 
-/// Delete expired retiring generations; their public projection already excludes them.
-pub async fn retire_session_keys(client: &mut Client, issuer: &str) -> Result<u64, IdentityError> {
+/// Delete expired keys after the public key set excludes them.
+async fn retire_session_keys(client: &mut Client, issuer: &str) -> Result<(), IdentityError> {
     let mut transaction = client.begin().await.map_err(key_database_error)?;
     bind_identity_service(&mut transaction).await?;
     lock_issuer(&mut transaction, issuer).await?;
-    let removed = sqlx::query(
+    sqlx::query(
         "DELETE FROM identity.session_key WHERE issuer = $1 AND \
          clock_timestamp() >= signing_cutoff + ($2::bigint * interval '1 second')",
     )
@@ -349,10 +349,8 @@ pub async fn retire_session_keys(client: &mut Client, issuer: &str) -> Result<u6
     .bind(KEY_RETENTION_SECONDS)
     .execute(&mut *transaction)
     .await
-    .map(|result| result.rows_affected())
     .map_err(key_database_error)?;
-    transaction.commit().await.map_err(key_database_error)?;
-    Ok(removed)
+    transaction.commit().await.map_err(key_database_error)
 }
 
 // Only this module reads private material. The synchronous message builder runs

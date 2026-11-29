@@ -26,7 +26,7 @@ import { envSegment } from "./address";
 import { value } from "./outcome";
 import type { ScreenProps, ShellSection } from "./shell";
 
-export function Users(props: ScreenProps): JSX.Element {
+function Users(props: ScreenProps): JSX.Element {
   const page = createServerPage<UserListResultUsers>(async (input) => {
     const result = value(await user.list(props.transport, [input]));
     return { ...result, rows: result.users };
@@ -56,7 +56,7 @@ export function Users(props: ScreenProps): JSX.Element {
             : undefined
         }
         rows={page.rows()}
-        rowKey={(person) => person.principal_id}
+        rowKey={(selectedUser) => selectedUser.principal_id}
         columns={[
           { id: "name", header: controlFields.user.display_name.title, size: 180 },
           { id: "email", header: controlFields.user.email.title, accessorKey: "email", size: 250 },
@@ -77,7 +77,7 @@ export function Users(props: ScreenProps): JSX.Element {
   );
 }
 
-export function InviteUser(props: ScreenProps): JSX.Element {
+function InviteUser(props: ScreenProps): JSX.Element {
   const defaults = { email: "", display_name: "" };
   const Email = (field: CustomFieldProps<typeof defaults, "email">) => <Input {...field} type="email" />;
   const [values, setValues] = createSignal(defaults);
@@ -145,10 +145,10 @@ interface ProjectAccess {
   readonly member?: MemberListResultMembers;
 }
 
-export function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.Element {
+function User(props: ScreenProps & { table?: "projects" | "memberships" }): JSX.Element {
   const principalId = () => props.params.principal!;
   const base = () => `users/${encodeURIComponent(principalId())}`;
-  const [person, setPerson] = createSignal<UserListResultUsers>();
+  const [selectedUser, setSelectedUser] = createSignal<UserListResultUsers>();
   const [projects, setProjects] = createSignal<readonly ProjectAccess[]>([]);
   const [missing, setMissing] = createSignal(false);
   const [trouble, setTrouble] = createSignal<string>();
@@ -189,7 +189,7 @@ export function User(props: ScreenProps & { table?: "projects" | "memberships" }
     if (!active || current !== refreshGeneration) return;
     setMissing(!found);
     if (!found) return;
-    setPerson(found);
+    setSelectedUser(found);
     if (!props.table) return;
     if (props.table === "projects") {
       // The table shows its own page error.
@@ -237,7 +237,7 @@ export function User(props: ScreenProps & { table?: "projects" | "memberships" }
   return (
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
-      <Show when={person()}>
+      <Show when={selectedUser()}>
         {(current) => (
           <>
             <Show when={!props.table}>

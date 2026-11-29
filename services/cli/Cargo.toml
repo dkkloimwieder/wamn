@@ -32,7 +32,7 @@ wamn-platform-install.workspace = true
 # `wamn inspect` and `wamn diff` read verified package artifacts.
 wamn-oci = { workspace = true }
 wamn-oci-reference.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 wamn-registry = { workspace = true }
 wamn-identity-protocol = { workspace = true }
 wamn-role.workspace = true

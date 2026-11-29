@@ -523,10 +523,27 @@ pub(crate) mod tests {
     use sqlx::Row as _;
     use std::convert::Infallible;
     use tokio::net::TcpListener;
-    use wamn_http_client::HttpClient;
+    use wamn_http_client::{HttpClient, HttpResponse};
     use wamn_identity_protocol::PlatformComponent;
     use wamn_platform_install::identity_role::identity_issuer_login;
     use wamn_test_infrastructure::containers::{Postgres, start_postgres};
+
+    async fn response_body(mut response: HttpResponse) -> Vec<u8> {
+        const LIMIT: usize = 64 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            assert!(
+                chunk.len() <= LIMIT - body.len(),
+                "response exceeds {LIMIT} bytes"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        body
+    }
+
+    async fn response_json(response: HttpResponse) -> serde_json::Value {
+        serde_json::from_slice(&response_body(response).await).unwrap()
+    }
 
     #[test]
     fn client_address_uses_the_forwarded_header_on_the_password_listener() {
@@ -632,7 +649,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
-            reply.bytes().await.unwrap();
+            response_body(reply).await;
         }
         let forwarded = "192.0.2.7";
         let reply = client
@@ -693,11 +710,7 @@ pub(crate) mod tests {
         postgres: &Postgres,
         issuer: &str,
         users: &[(&str, &str, &str)],
-    ) -> (
-        crate::Database,
-        url::Url,
-        Vec<wamn_identity::principal::Principal>,
-    ) {
+    ) -> (crate::Database, url::Url, Vec<PrincipalId>) {
         let mut url = wamn_test_infrastructure::identity::system(postgres).await;
         let mut admin = connect_database(url.as_str()).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(issuer_login_sql(
@@ -713,16 +726,17 @@ pub(crate) mod tests {
             .bind(sqlx::types::Uuid::from(actor)).execute(&mut admin.client).await.unwrap();
         let mut members = Vec::new();
         for (subject, email, display_name) in users {
-            members.push(
-                wamn_identity::identity::create_user(
-                    &mut admin.client,
-                    subject,
-                    email,
-                    display_name,
-                )
-                .await
-                .unwrap(),
-            );
+            let id = sqlx::query_scalar::<_, sqlx::types::Uuid>(
+                "INSERT INTO identity.principal (type, subject, email, display_name)
+                 VALUES ('user', $1, $2, $3) RETURNING id",
+            )
+            .bind(subject)
+            .bind(email)
+            .bind(display_name)
+            .fetch_one(&mut admin.client)
+            .await
+            .unwrap();
+            members.push(PrincipalId::from(id));
         }
         let mut tx =
             wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin.client)
@@ -736,7 +750,7 @@ pub(crate) mod tests {
             sqlx::query(
                 "INSERT INTO identity.org_membership (principal_id, org) VALUES ($1, 'demo')",
             )
-            .bind(sqlx::types::Uuid::from(*member.id()))
+            .bind(sqlx::types::Uuid::from(*member))
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -827,13 +841,13 @@ pub(crate) mod tests {
         let reply = client
             .post(format!("{endpoint}/invitations"))
             .bearer_auth("fixture-token")
-            .json(&json!({"principal_id":alice.id().to_string().as_str()}))
+            .json(&json!({"principal_id":alice.to_string().as_str()}))
             .send()
             .await
             .unwrap();
         assert_eq!(reply.status(), 201);
         assert_eq!(
-            reply.json::<serde_json::Value>().await.unwrap()["status"],
+            response_json(reply).await["status"],
             "accepted_for_delivery"
         );
         let mail = next_mail();
@@ -844,7 +858,7 @@ pub(crate) mod tests {
             .find_map(|l| l.strip_prefix("Invitation code: "))
             .and_then(|code| code.split_once(':').map(|(_, secret)| secret))
             .unwrap();
-        let reply = client.post(format!("{password_endpoint}/password/enroll")).json(&json!({"principal_id":alice.id().to_string().as_str(),"invitation":secret,"password":"a long enough password"})).send().await.unwrap();
+        let reply = client.post(format!("{password_endpoint}/password/enroll")).json(&json!({"principal_id":alice.to_string().as_str(),"invitation":secret,"password":"a long enough password"})).send().await.unwrap();
         assert_eq!(reply.status(), 204);
         // `/users` creates a user once, folds its email into the subject and
         // reports whether it has a password credential.
@@ -863,14 +877,11 @@ pub(crate) mod tests {
                 .send()
                 .await
                 .unwrap();
-            users.push((
-                reply.status().as_u16(),
-                reply.json::<serde_json::Value>().await.unwrap(),
-            ));
+            users.push((reply.status().as_u16(), response_json(reply).await));
         }
         let carol = users[0].1["principal_id"].as_str().unwrap().to_owned();
-        let alice_id = alice.id().to_string();
-        let bob_id = bob.id().to_string();
+        let alice_id = alice.to_string();
+        let bob_id = bob.to_string();
         for ((status, body), (principal, enrolled)) in users[..4].iter().zip([
             (carol.as_str(), false),
             (carol.as_str(), false),
@@ -904,7 +915,9 @@ pub(crate) mod tests {
                     .to_string()
             ]
         );
-        wamn_identity::identity::disable_principal(&mut admin.client, bob.id())
+        sqlx::query("UPDATE identity.principal SET active = false WHERE id = $1")
+            .bind(sqlx::types::Uuid::from(bob))
+            .execute(&mut admin.client)
             .await
             .unwrap();
         let disabled = client
@@ -922,7 +935,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(unknown.status(), 202);
-        let unknown_body = unknown.bytes().await.unwrap();
+        let unknown_body = response_body(unknown).await;
         let recovery = client
             .post(format!("{password_endpoint}/password/recover"))
             .json(&json!({"email":"alice@example.invalid"}))
@@ -930,7 +943,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(recovery.status(), 202);
-        assert_eq!(recovery.bytes().await.unwrap(), unknown_body);
+        assert_eq!(response_body(recovery).await, unknown_body);
         let mail = next_mail();
         assert!(!mail["subject"].as_str().unwrap().is_empty());
         let secret = mail["text"]
@@ -948,7 +961,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(reset.status(), 200);
         assert_eq!(
-            reset.json::<serde_json::Value>().await.unwrap()["notification"],
+            response_json(reset).await["notification"],
             "accepted_for_delivery"
         );
         let notification = next_mail();

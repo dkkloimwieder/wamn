@@ -63,7 +63,6 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/identity-client` | `wamn-identity-client`: HTTPS client for identity administration |
 | `crates/identity-protocol` | `wamn-identity-protocol`: principal IDs, database login names, roles, credential formats, and public key documents |
 | `apps/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
-| `apps/crates/record-history` | `wamn-record-history`: reconstruction of a row from its history |
 | `apps/guests/ingress` | HTTP matching and JSON invocation of typed application operations |
 | `apps/guests/blob-put` | Palette node that writes one object |
 | `crates/jsonata` | `wamn-jsonata`: expression evaluation for the JSONata guest |
@@ -213,7 +212,7 @@ Inactive org membership grants no access.
 Services retain their explicit application roles.
 
 Deactivation removes the user's system grants within that org and marks the org membership inactive.
-Projection disables the retained user row in each affected project environment, revokes its PATs, and removes its application roles.
+Projection disables the retained user row in each affected project environment and removes its application roles.
 The global principal and access in other orgs stay.
 Reactivation restores the org membership and no removed grants.
 

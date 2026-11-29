@@ -1,118 +1,59 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { describe, expect, it } from "vitest";
-import { control, envRoutes, member, project, projectAdmin, user } from "../src/control-client";
-import { createTransport } from "@wamn/web-runtime";
-import { controlHolds, Shell } from "../src/shell";
-import { GrantMembership } from "../src/membership";
-import { controlSections, Project } from "../src/projects";
-import { CONTROL, identity, input } from "./fixtures";
-
-const admin = controlHolds({ org_admin: true, projects: [] });
-const projectAdminOnly = controlHolds({
-  org_admin: false,
-  projects: [
-    { project: "widgets", project_admin: true },
-    { project: "gadgets", project_admin: false },
-  ],
-});
-const projectOperations = [
-  envRoutes.list.route.operation,
-  envRoutes.status.route.operation,
-  member.list.route.operation,
-  member.grant.route.operation,
-  member.revoke.route.operation,
-  projectAdmin.grant.route.operation,
-  projectAdmin.revoke.route.operation,
-];
-const orgOperations = [
-  user.list.route.operation,
-  project.list.route.operation,
-  project.create.route.operation,
-  project.activate.route.operation,
-  project.deactivate.route.operation,
-  envRoutes.activate.route.operation,
-  envRoutes.deactivate.route.operation,
-];
-
-describe("control holds", () => {
-  it("admits the Projects screen through control.mine only for administrators", () => {
-    expect(admin(control.mine.route.operation)).toBe(true);
-    expect(projectAdminOnly(control.mine.route.operation)).toBe(true);
-    expect(controlHolds({ org_admin: false, projects: [] })(control.mine.route.operation)).toBe(false);
-  });
-  it.each([...projectOperations, ...orgOperations])(
-    "admits an org admin to %s, including newly created projects",
-    (operation) => {
-      expect(admin(operation)).toBe(true);
-      expect(admin(operation, "new-project")).toBe(true);
-    },
-  );
-  it.each(projectOperations)("admits %s only in the caller's administered projects", (operation) => {
-    expect(projectAdminOnly(operation)).toBe(true);
-    expect(projectAdminOnly(operation, "widgets")).toBe(true);
-    expect(projectAdminOnly(operation, "gadgets")).toBe(false);
-    expect(projectAdminOnly(operation, "unknown")).toBe(false);
-  });
-  it.each(orgOperations)("hides the org operation %s from project admins", (operation) => {
-    expect(projectAdminOnly(operation)).toBe(false);
-  });
-  it("grants no control screen to a member without administration", () => {
-    const holds = controlHolds({ org_admin: false, projects: [{ project: "widgets", project_admin: false }] });
-    for (const operation of [...projectOperations, ...orgOperations]) expect(holds(operation, "widgets")).toBe(false);
-    expect(admin("unknown:operation@1.0.0")).toBe(false);
-  });
-});
+import { describe, expect, it, vi } from "vitest";
+import { member } from "../src/control-client";
+import { Shell } from "../src/shell";
+import { controlSections } from "../src/projects";
+import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 describe("Projects and Project", () => {
+  it("refuses the Projects route for a member without an administrative role", async () => {
+    renderControl("projects", controlSections, async () => new Response(null, { status: 404 }), {
+      org_admin: false,
+      projects: [{ project: "widgets", project_admin: false }],
+    });
+    await screen.findByRole("heading", { name: "No page here" });
+    expect(screen.queryByRole("table", { name: "Projects" })).toBeNull();
+  });
+
   it.each(["envs", "members"] as const)("requests %s by project and cursor", async (table) => {
     const requests: unknown[] = [];
-    const transport = createTransport({
-      baseUrl: "",
-      fetch: async (url) => {
-        const address = new URL(String(url), "http://fixture");
-        if (address.pathname.endsWith("/project/list"))
-          return new Response(
-            JSON.stringify([
-              { value: { projects: [{ name: "widgets", state: "active" }], next_cursor: null, total: 1 } },
-            ]),
-          );
-        const input = Object.fromEntries([...address.searchParams].map(([name, value]) => [name, JSON.parse(value)]));
-        requests.push(input);
-        const label = input.cursor ? "Second" : "First";
-        const rows =
-          table === "envs"
-            ? [{ name: label, state: "active" }]
-            : [
-                {
-                  principal_id: label,
-                  email: `${label}@example.invalid`,
-                  display_name: label,
-                  org_admin: false,
-                  project_admin: false,
-                  envs: [],
-                },
-              ];
+    const fetch: typeof globalThis.fetch = async (url) => {
+      const address = new URL(String(url), "http://fixture");
+      if (address.pathname.endsWith("/project/list"))
         return new Response(
-          JSON.stringify([{ value: { [table]: rows, next_cursor: input.cursor ? null : "next", total: null } }]),
+          JSON.stringify([
+            { value: { projects: [{ name: "widgets", state: "active" }], next_cursor: null, total: 1 } },
+          ]),
         );
-      },
-    });
-    render(() => (
-      <Project
-        transport={transport}
-        holds={admin}
-        params={{ project: "widgets" }}
-        search={{}}
-        open={() => {}}
-        close={() => {}}
-        table={table}
-      />
-    ));
-    await screen.findByRole("link", { name: "First" });
+      if (address.pathname.endsWith("/env/list") && !address.searchParams.has("limit"))
+        return new Response(JSON.stringify([{ value: { envs: [] } }]));
+      const input = Object.fromEntries([...address.searchParams].map(([name, value]) => [name, JSON.parse(value)]));
+      requests.push(input);
+      const label = input.cursor ? "Second" : "First";
+      const rows =
+        table === "envs"
+          ? [{ name: label, state: "active" }]
+          : [
+              {
+                principal_id: label,
+                email: `${label}@example.invalid`,
+                display_name: label,
+                org_admin: false,
+                project_admin: false,
+                envs: [],
+              },
+            ];
+      return new Response(
+        JSON.stringify([{ value: { [table]: rows, next_cursor: input.cursor ? null : "next", total: null } }]),
+      );
+    };
+    renderControl(`projects/widgets/${table}`, controlSections, fetch);
+    const grid = within(await screen.findByRole("table", { name: table === "envs" ? "Environments" : "Members" }));
+    await grid.findByRole("link", { name: "First" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    await screen.findByRole("link", { name: "Second" });
-    expect(screen.queryByRole("link", { name: "First" })).toBeNull();
+    await grid.findByRole("link", { name: "Second" });
+    expect(grid.queryByRole("link", { name: "First" })).toBeNull();
     {
       const observed = requests;
       expect(observed).toHaveProperty(["length"], 2);
@@ -126,38 +67,25 @@ describe("Projects and Project", () => {
 
   it("requests the members of the selected environment and filters nothing", async () => {
     const requests: unknown[] = [];
-    const transport = createTransport({
-      baseUrl: "",
-      fetch: async (url) => {
-        const address = new URL(String(url), "http://fixture");
-        if (address.pathname.endsWith("/env/list"))
-          return new Response(JSON.stringify([{ value: { envs: [{ name: "dev", state: "active" }] } }]));
-        if (address.pathname.endsWith("/project/list"))
-          return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]));
-        requests.push(Object.fromEntries([...address.searchParams].map(([name, value]) => [name, JSON.parse(value)])));
-        // The browser shows these rows as the server returns them.
-        const members = ["Alex", "Blair"].map((name, index) => ({
-          principal_id: name,
-          email: `${name}@example.invalid`,
-          display_name: name,
-          org_admin: false,
-          project_admin: false,
-          envs: index === 0 ? ["dev", "prod"] : [],
-        }));
-        return new Response(JSON.stringify([{ value: { members, next_cursor: null, total: 2 } }]));
-      },
-    });
-    render(() => (
-      <Project
-        table="members"
-        transport={transport}
-        holds={admin}
-        params={{ project: "widgets", env: "dev" }}
-        search={{}}
-        open={() => {}}
-        close={() => {}}
-      />
-    ));
+    const fetch: typeof globalThis.fetch = async (url) => {
+      const address = new URL(String(url), "http://fixture");
+      if (address.pathname.endsWith("/env/list"))
+        return new Response(JSON.stringify([{ value: { envs: [{ name: "dev", state: "active" }] } }]));
+      if (address.pathname.endsWith("/project/list"))
+        return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]));
+      requests.push(Object.fromEntries([...address.searchParams].map(([name, value]) => [name, JSON.parse(value)])));
+      // The browser shows these rows as the server returns them.
+      const members = ["Alex", "Blair"].map((name, index) => ({
+        principal_id: name,
+        email: `${name}@example.invalid`,
+        display_name: name,
+        org_admin: false,
+        project_admin: false,
+        envs: index === 0 ? ["dev", "prod"] : [],
+      }));
+      return new Response(JSON.stringify([{ value: { members, next_cursor: null, total: 2 } }]));
+    };
+    renderControl("projects/widgets/dev/members", controlSections, fetch);
     const members = await screen.findByRole("table", { name: "Members" });
     await within(members).findByRole("link", { name: "Alex" });
     expect(within(members).getByRole("link", { name: "Blair" })).toBeTruthy();
@@ -181,9 +109,8 @@ describe("Projects and Project", () => {
       ],
     });
     window.history.pushState({}, "", `/${CONTROL}/projects`);
-    render(() => (
-      <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={session.fetch} />
-    ));
+    vi.stubGlobal("fetch", session.fetch);
+    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
     await within(await screen.findByRole("table", { name: "Projects" })).findByRole(
       "link",
       { name: "widgets" },
@@ -218,7 +145,8 @@ describe("Projects and Project", () => {
         ? new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]))
         : session.fetch(url, init);
     window.history.pushState({}, "", `/${CONTROL}`);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={fetch} />);
+    vi.stubGlobal("fetch", fetch);
+    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
     await screen.findByRole("heading", { name: "Control" });
     expect(window.location.pathname).toBe(`/${CONTROL}`);
     fireEvent.click(screen.getByRole("link", { name: "All projects" }));
@@ -251,7 +179,8 @@ describe("Projects and Project", () => {
       );
     };
     window.history.pushState({}, "", `/${CONTROL}/projects`);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={fetch} />);
+    vi.stubGlobal("fetch", fetch);
+    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
     await screen.findByRole("table", { name: "Projects" });
     fireEvent.click(screen.getByRole("button", { name: "Create project" }));
     await screen.findByRole("heading", { name: "Create project" });
@@ -284,7 +213,8 @@ describe("Projects and Project", () => {
         ? new Response(JSON.stringify([{ value: { projects: [] } }]))
         : session.fetch(url, init);
     window.history.pushState({}, "", `/${CONTROL}/create-project`);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={fetch} />);
+    vi.stubGlobal("fetch", fetch);
+    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
     await screen.findByRole("heading", { name: "Create project" });
     const location = within(screen.getByRole("navigation", { name: "Platform location" }));
     expect(location.getByRole("link", { name: "PROJECTS" })).toBeTruthy();
@@ -301,29 +231,16 @@ describe("Projects and Project", () => {
 
   it("rejects incomplete membership input without reporting success", async () => {
     const writes: RequestInit[] = [];
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (url, init) => {
-        if (init?.method === "POST") writes.push(init);
-        const value = String(url).includes("/env/list")
-          ? { envs: [{ name: "dev", state: "active" }] }
-          : String(url).includes("/project/list")
-            ? { projects: [{ name: "widgets", state: "active" }] }
-            : { members: [] };
-        return new Response(JSON.stringify([{ value }]));
-      },
-    });
-    render(() => (
-      <GrantMembership
-        returnTo="projects/widgets/members"
-        transport={transport}
-        holds={admin}
-        params={{ project: "widgets" }}
-        search={{}}
-        open={() => {}}
-        close={() => {}}
-      />
-    ));
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      if (init?.method === "POST") writes.push(init);
+      const value = String(url).includes("/env/list")
+        ? { envs: [{ name: "dev", state: "active" }] }
+        : String(url).includes("/project/list")
+          ? { projects: [{ name: "widgets", state: "active" }] }
+          : { members: [] };
+      return new Response(JSON.stringify([{ value }]));
+    };
+    renderControl("projects/widgets/members/grant", controlSections, fetch);
     fireEvent.click(await screen.findByRole("button", { name: "Grant membership" }));
     expect((await screen.findByRole("alert")).textContent).not.toBe("");
     expect(screen.queryByRole("status")).toBeNull();
@@ -331,46 +248,30 @@ describe("Projects and Project", () => {
   });
 
   it("shows every environment and member field and links to the member screen", async () => {
-    let opened = "";
     const principalId = "12345678-1234-4000-8000-000000000001";
     const calls: string[] = [];
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (url) => {
-        const path = new URL(String(url), "http://localhost").pathname;
-        calls.push(path);
-        const value = path.endsWith("/env/list")
-          ? { envs: [{ name: "dev", state: "inactive" }] }
-          : path.endsWith("/project/list")
-            ? { projects: [{ name: "widgets", state: "inactive" }] }
-            : {
-                members: [
-                  {
-                    principal_id: principalId,
-                    display_name: "Alex",
-                    email: "alex@example.invalid",
-                    org_admin: true,
-                    project_admin: true,
-                    envs: ["dev"],
-                  },
-                ],
-              };
-        return new Response(JSON.stringify([{ value }]));
-      },
-    });
-    render(() => (
-      <Project
-        table="members"
-        transport={transport}
-        holds={admin}
-        params={{ project: "widgets" }}
-        search={{}}
-        open={(path) => {
-          opened = path;
-        }}
-        close={() => {}}
-      />
-    ));
+    const fetch: typeof globalThis.fetch = async (url) => {
+      const path = new URL(String(url), "http://localhost").pathname;
+      if (!path.endsWith("/env/list")) calls.push(path);
+      const value = path.endsWith("/env/list")
+        ? { envs: [{ name: "dev", state: "inactive" }] }
+        : path.endsWith("/project/list")
+          ? { projects: [{ name: "widgets", state: "active" }] }
+          : {
+              members: [
+                {
+                  principal_id: principalId,
+                  display_name: "Alex",
+                  email: "alex@example.invalid",
+                  org_admin: true,
+                  project_admin: true,
+                  envs: ["dev"],
+                },
+              ],
+            };
+      return new Response(JSON.stringify([{ value }]));
+    };
+    renderControl("projects/widgets/members", controlSections, fetch);
     await screen.findByText("Alex");
     const members = screen.getByRole("table", { name: "Members" });
 
@@ -378,45 +279,34 @@ describe("Projects and Project", () => {
     expect(within(members).getAllByRole("img", { name: "Yes" })).toBeTruthy();
     expect(within(members).getByTitle(principalId)).toBeTruthy();
     expect(screen.queryByRole("table", { name: "Memberships for alex@example.invalid" })).toBeNull();
-    fireEvent.click(within(members).getByRole("link", { name: "Alex" }));
-    expect(opened).toBe(`projects/widgets/members/${principalId}`);
-    expect(members.querySelector("table")).toBeNull();
     {
       const observed = calls.sort();
       expect(observed).toHaveProperty(["length"], 2);
       expect(observed).toHaveProperty(["0"], "/api/wamn_control/member/list");
       expect(observed).toHaveProperty(["1"], "/api/wamn_control/project/list");
     }
+    fireEvent.click(within(members).getByRole("link", { name: "Alex" }));
+    await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members/${principalId}`));
+    const memberships = await screen.findByRole("table", { name: "Memberships for alex@example.invalid" });
+    expect(within(memberships).getByRole("link", { name: "dev" })).toBeTruthy();
   });
 });
 
 describe("Project page errors", () => {
   it("shows a failed member page load once", async () => {
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (url) => {
-        if (String(url).includes("/member/list"))
-          return new Response(
-            JSON.stringify([
-              {
-                error: { code: "permission_denied", detail: { operation: member.list.route.operation } },
-              },
-            ]),
-          );
-        return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]));
-      },
-    });
-    render(() => (
-      <Project
-        table="members"
-        transport={transport}
-        holds={admin}
-        params={{ project: "widgets" }}
-        search={{}}
-        open={() => {}}
-        close={() => {}}
-      />
-    ));
+    const fetch: typeof globalThis.fetch = async (url) => {
+      if (String(url).includes("/env/list")) return new Response(JSON.stringify([{ value: { envs: [] } }]));
+      if (String(url).includes("/member/list"))
+        return new Response(
+          JSON.stringify([
+            {
+              error: { code: "permission_denied", detail: { operation: member.list.route.operation } },
+            },
+          ]),
+        );
+      return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]));
+    };
+    renderControl("projects/widgets/members", controlSections, fetch);
     expect(await screen.findByRole("alert")).toBeTruthy();
     await new Promise((resolve) => setTimeout(resolve, 0));
     flush();
@@ -474,7 +364,8 @@ describe("Project member", () => {
         return session.fetch(url, init);
       };
       window.history.pushState({}, "", `/${CONTROL}/projects/widgets/members/${principalId}`);
-      render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={fetch} />);
+      vi.stubGlobal("fetch", fetch);
+      render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
       fireEvent.click(await screen.findByRole("button", { name: action }));
       await screen.findByRole("table", { name: "Members" });
       expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members`);
@@ -523,15 +414,14 @@ describe("Project member", () => {
         writes.push({ path, value: request.value });
         envs = path.endsWith("/grant") ? ["dev"] : [];
         return new Response(
-          JSON.stringify([
-            { request_id: request.request_id, value: { ...request.value, member: envs.length > 0 } },
-          ]),
+          JSON.stringify([{ request_id: request.request_id, value: { ...request.value, member: envs.length > 0 } }]),
         );
       }
       return session.fetch(url, init);
     };
     window.history.pushState({}, "", `/${CONTROL}/projects/widgets/members`);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={fetch} />);
+    vi.stubGlobal("fetch", fetch);
+    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} />);
     fireEvent.click(await screen.findByRole("link", { name: "Alex" }));
     const table = await screen.findByRole("table", { name: "Memberships for alex@example.invalid" });
     expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members/${principalId}`);
@@ -579,40 +469,28 @@ describe("project state action", () => {
     async (initial) => {
       let state = initial;
       const writes: string[] = [];
-      const transport = createTransport({
-        baseUrl: "/api",
-        fetch: async (url, init) => {
-          const path = String(url);
-          if (path.endsWith("/project/activate") || path.endsWith("/project/deactivate")) {
-            writes.push(path);
-            const body = JSON.parse(String(init?.body));
-            {
-              const observed = body[0].value;
-              expect(observed).toHaveProperty(["project"], "widgets");
-            }
-            state = state === "active" ? "inactive" : "active";
-            return new Response(
-              JSON.stringify([{ request_id: body[0].request_id, value: { project: "widgets", status: state } }]),
-            );
+      const fetch: typeof globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path.endsWith("/project/activate") || path.endsWith("/project/deactivate")) {
+          writes.push(path);
+          const body = JSON.parse(String(init?.body));
+          {
+            const observed = body[0].value;
+            expect(observed).toHaveProperty(["project"], "widgets");
           }
-          const value = path.includes("/project/list")
-            ? { projects: [{ name: "widgets", state }] }
-            : path.includes("/env/list")
-              ? { envs: [] }
-              : { members: [] };
-          return new Response(JSON.stringify([{ value }]));
-        },
-      });
-      render(() => (
-        <Project
-          transport={transport}
-          holds={admin}
-          params={{ project: "widgets" }}
-          search={{}}
-          open={() => {}}
-          close={() => {}}
-        />
-      ));
+          state = state === "active" ? "inactive" : "active";
+          return new Response(
+            JSON.stringify([{ request_id: body[0].request_id, value: { project: "widgets", status: state } }]),
+          );
+        }
+        const value = path.includes("/project/list")
+          ? { projects: [{ name: "widgets", state }] }
+          : path.includes("/env/list")
+            ? { envs: [] }
+            : { members: [] };
+        return new Response(JSON.stringify([{ value }]));
+      };
+      renderControl("projects/widgets", controlSections, fetch);
       const action = initial === "active" ? "Deactivate project" : "Activate project";
       const next = initial === "active" ? "Activate project" : "Deactivate project";
       await screen.findByRole("button", { name: action });

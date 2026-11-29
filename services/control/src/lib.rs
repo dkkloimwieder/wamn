@@ -228,8 +228,8 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
         .map(|configuration| {
             let envelope = match configuration {
                 wamn_envelope::encryption::Configuration::Local => None,
-                wamn_envelope::encryption::Configuration::Gcp { .. } => {
-                    Some(wamn_key::open(configuration)?)
+                wamn_envelope::encryption::Configuration::Gcp { project, region } => {
+                    Some(wamn_key::from_kms(project, region)?)
                 }
             };
             control_route::oauth_authorization::Authorization::new(&config.public_origin, envelope)

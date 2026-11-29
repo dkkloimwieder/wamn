@@ -10,9 +10,8 @@ The `wamn_integration` SQL schema owns `setting` and `log`.
 `setting.write` inserts or replaces that value in the host transaction.
 It inserts the key if absent, then updates the value in the same transaction.
 
-`log.append` retains one row for each `(delivery_id, record_id, outcome)` tuple.
+`log.append` retains one row for each `(delivery_id, record_id)` tuple.
 A repeated append returns the record key and leaves the existing row unchanged.
-The outcomes are `pushed` and `refused`.
 The default timestamp is the transaction start time.
 
 All three operations are private.

@@ -58,7 +58,7 @@ async fn password_exchange_requires_current_org_membership() {
     use std::io::Write as _;
 
     use sqlx::Connection as _;
-    use wamn_identity::identity::{create_user, org, password, session_keys};
+    use wamn_identity::identity::{create_or_reuse_user, password, session_keys};
     use wamn_identity::password::{Password, password_work};
     use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure};
     use wamn_test_infrastructure::identity as fixture;
@@ -78,13 +78,14 @@ async fn password_exchange_requires_current_org_membership() {
         .execute(&mut *setup)
         .await
         .unwrap();
-    let principal = create_user(&mut setup, email, email, "Alice")
+    let principal = create_or_reuse_user(&mut setup, email, "Alice")
         .await
-        .unwrap();
+        .unwrap()
+        .principal_id;
     setup.commit().await.unwrap();
 
     let work = password_work();
-    let invitation = password::issue_invitation(&mut admin, &owner, principal.id())
+    let invitation = password::issue_invitation(&mut admin, &owner, &principal)
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(
@@ -101,7 +102,7 @@ async fn password_exchange_requires_current_org_membership() {
     Issuer(&mut client)
         .enroll(
             &work,
-            principal.id(),
+            &principal,
             invitation.secret(),
             passphrase(),
             &mut Event::new(
@@ -148,7 +149,7 @@ async fn password_exchange_requires_current_org_membership() {
     let persisted = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM identity.password_login WHERE principal_id = $1)",
     )
-    .bind(uuid::Uuid::from(*principal.id()))
+    .bind(uuid::Uuid::from(principal))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -157,7 +158,10 @@ async fn password_exchange_requires_current_org_membership() {
     let mut setup = fixture::transaction(&mut admin, &owner, "wamn:provisioning")
         .await
         .unwrap();
-    org::activate_org_membership(&mut setup, principal.id(), &org)
+    sqlx::query("INSERT INTO identity.org_membership (principal_id, org) VALUES ($1, $2)")
+        .bind(uuid::Uuid::from(principal))
+        .bind(org.as_str())
+        .execute(&mut *setup)
         .await
         .unwrap();
     setup.commit().await.unwrap();
@@ -197,7 +201,7 @@ async fn password_exchange_requires_current_org_membership() {
     )
     .await
     .unwrap();
-    assert_eq!(session.token.claims().sub, *principal.id());
+    assert_eq!(session.token.claims().sub, principal);
     assert_eq!(session.token.claims().aud, audience);
     let (outcome, principal_id, login_id, jti): (String, uuid::Uuid, String, String) =
         sqlx::query_as(
@@ -208,7 +212,7 @@ async fn password_exchange_requires_current_org_membership() {
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Succeeded.code());
-    assert_eq!(principal_id, uuid::Uuid::from(*principal.id()));
+    assert_eq!(principal_id, uuid::Uuid::from(principal));
     assert_eq!(login_id, session.renewal.login.id);
     assert_eq!(jti, session.token.claims().jti);
 }

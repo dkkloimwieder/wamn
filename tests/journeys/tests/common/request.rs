@@ -102,8 +102,8 @@ pub async fn wamn(org: &Org, args: &[&str]) -> anyhow::Result<String> {
     run(command).await
 }
 
-/// Create one more API service of the application's environment with the harness's
-/// route caller role, and return its principal and routes that carry its token.
+/// Create another API service in the environment with the test route caller role.
+/// Return its principal and the routes that carry its token.
 pub async fn caller(app: &App, name: &str) -> anyhow::Result<(PrincipalId, Routes)> {
     let env = &app.env;
     let scratch = ScratchRoot::create()?;
@@ -152,12 +152,15 @@ pub async fn read(routes: &Routes, path: &str, input: &Value) -> anyhow::Result<
     );
     let response = routes
         .client
-        .get(url.as_str())
+        .request(hyper::Method::GET, url.as_str())
         .header("Host", &routes.host)
         .bearer_auth(&routes.bearer)
         .send()
         .await?;
-    Ok((response.status().as_u16(), response.json().await?))
+    Ok((
+        response.status().as_u16(),
+        serde_json::from_slice(&super::response_body(response).await?)?,
+    ))
 }
 
 /// The host pods of one org environment, selected by its host group Deployment.

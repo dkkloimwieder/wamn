@@ -27,7 +27,6 @@ serde_json.workspace = true
 sqlx = { workspace = true, features = ["macros", "migrate", "postgres", "chrono", "uuid", "json"] }
 toml.workspace = true
 wamn-schema = { workspace = true }
-wamn-record-history = { workspace = true }
 wamn-number-pattern = { workspace = true }
 wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true

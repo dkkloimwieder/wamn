@@ -26,7 +26,7 @@ The pull runs as the `workflow` user with its execution role. Grant that role th
 The fixture uses `/pages?limit=2`.
 
 The second workflow starts on a consumer item insert.
-It calls the base's `log.append` with outcome `pushed`, the item key, and the node context's delivery ID.
+It calls the base's `log.append` with the item key and the node context's delivery ID.
 The log primary key prevents duplicate rows for the same delivery and item.
 Change data capture (CDC) includes only the consumer schema because its event registration reads that schema.
 

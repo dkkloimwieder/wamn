@@ -38,7 +38,6 @@ They compare stamp times by order and by equality inside one transaction, not by
 Stamp writes run as the production `wamn_app` guest role where the role is the subject.
 The [stamp rules](../architecture/data-access.md#record-history) define the expected results.
 
-- The [fold tests](../../apps/crates/record-history/tests/fold.rs) reconstruct a complete chain, a truncated chain, a deleted row, a key change, and a row with no retained entries. They keep every value spelling, keep only the retained columns, and refuse rows that do not form one read.
 - The [history retention test](../../crates/env/tests/history_retention_live.rs) checks that history table creation waits for an active prune.
 - The [introspection test](../../crates/codegen/tests/catalog_live.rs) installs a history table and both record history triggers. It makes sure that the schema description bytes do not change.
 - The [platform schema test](../../crates/env/tests/project_schema.rs) tests the platform rows, their pinned ids, and the provisioning stamps. It makes sure that each `platform` relation except `number_counter` logs every row change, including a key change, a cascaded delete, and `api_key.key_hash`. It makes sure that `wamn_history.row_image` spells each `timestamptz` as the platform canonicalizer spells it.
@@ -48,7 +47,7 @@ The [stamp rules](../architecture/data-access.md#record-history) define the expe
 - The [generation tests](../../crates/codegen/tests/generation.rs) refuse each invalid declaration, retention, and history name, and keep the revision on a true no-op. They also make sure that a logged relation keeps the schema state id. A custom operation reads a history table with only its select grant.
 - The [operation grant test](../../crates/env/tests/operation_grants.rs) checks the stored grants and the absence of grant rows for `admin`.
 - The [session identity tests](../../crates/plugin/src/session_identity/tests.rs) test the principal and operation bindings and the refusal before PostgreSQL. A pooled connection keeps no earlier operation.
-- The [identity live test](../../crates/identity/tests/identity_live.rs) reads the system database stamp columns and triggers from the server. It also tests the seeded `wamn:provisioning` row, the platform CHECK, and the `actor-required` refusal.
+- The [identity live test](../../crates/identity/src/identity/live.rs) reads the system database stamp columns and triggers from the server. It also tests the seeded `wamn:provisioning` row, the platform CHECK, and the `actor-required` refusal.
 
 A fixture that installs triggers with its own SQL does not test installation by apply-package.
 These tests run only where test setup applies `app-schema.sql`, so they do not test production provisioning.

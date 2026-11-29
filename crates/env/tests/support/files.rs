@@ -1,6 +1,7 @@
 //! Disposable file metadata and the production administration and guest logins.
 
 use anyhow::Context as _;
+use hyper::{Request, body::Bytes};
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 
@@ -182,6 +183,9 @@ pub async fn metadata(writer: &mut Client) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const RESPONSE_LIMIT: usize = 64 * 1024;
+
 pub const STORE_NAME: &str = "file-store";
 pub const STORE_PASSWORD: &str = "file-fixture-only";
 pub const MINIO_IMAGE: &str =
@@ -244,12 +248,14 @@ impl Minio {
         let address: std::net::SocketAddr = port.parse()?;
         fixture.endpoint = format!("http://{address}");
         fixture.cdn_origin = format!("http://files-a.localhost:{}", address.port());
-        let client = fixture.client()?;
+        let client = HttpClient::shared()?;
         let mut ready = false;
         for _ in 0..100 {
+            let request = Request::get(format!("{}/minio/health/ready", fixture.endpoint))
+                .header(hyper::header::HOST, address.to_string())
+                .body(Bytes::new())?;
             if client
-                .get(format!("{}/minio/health/ready", fixture.endpoint))
-                .send()
+                .send(request, REQUEST_TIMEOUT, RESPONSE_LIMIT)
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
@@ -293,15 +299,6 @@ impl Minio {
     pub fn definition(&self) -> serde_json::Value {
         serde_json::json!({"provider":"s3","endpoint":self.endpoint,"container":"files-a",
             "prefix":"generation-one/","cdn_host":self.cdn_origin})
-    }
-
-    pub fn client(&self) -> anyhow::Result<HttpClient> {
-        let address: std::net::SocketAddr = self.endpoint.trim_start_matches("http://").parse()?;
-        HttpClient::builder()
-            .resolve("files-a.localhost", address)
-            .resolve("files-b.localhost", address)
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
     }
 
     pub async fn mc(&self, args: &[&str], input: &[u8]) -> anyhow::Result<String> {

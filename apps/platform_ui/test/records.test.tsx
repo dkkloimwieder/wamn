@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { createSignal, flush } from "solid-js";
 import { describe, expect, it } from "vitest";
-import { createServerPage, Records, type ServerPage } from "../src/records";
+import { createServerPage, Records } from "../src/records";
 
 import "./fixtures";
+
+type ServerPage<Row> = Awaited<ReturnType<Parameters<typeof createServerPage<Row>>[0]>>;
 
 describe("Records pagination", () => {
   it("pages returned rows, keeps row actions attached, and handles shrinking and empty results", () => {

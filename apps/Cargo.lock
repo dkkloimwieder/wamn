@@ -1057,13 +1057,6 @@ name = "wamn-number-pattern"
 version = "0.1.0"
 
 [[package]]
-name = "wamn-record-history"
-version = "0.1.0"
-dependencies = [
- "wamn-scalar",
-]
-
-[[package]]
 name = "wamn-scalar"
 version = "0.1.0"
 dependencies = [

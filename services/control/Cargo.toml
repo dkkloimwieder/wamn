@@ -36,7 +36,7 @@ zeroize.workspace = true
 wamn-broker.workspace = true
 wamn-env = { workspace = true }
 wamn-platform-install.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 wamn-storage.workspace = true
 boon.workspace = true
 wamn-identity-client.workspace = true

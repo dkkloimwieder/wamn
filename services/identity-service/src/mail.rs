@@ -8,7 +8,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::IdentityServiceError;
-use wamn_http_client::{HttpClient, Redirects};
+use wamn_http_client::HttpClient;
 
 /// Validated sender and API credential for invitation delivery.
 #[derive(Clone)]
@@ -193,7 +193,6 @@ impl ResendMailer {
     pub(super) fn new(config: ResendConfig) -> Result<Self, IdentityServiceError> {
         let client = HttpClient::builder()
             .https_only(true)
-            .redirects(Redirects::None)
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| IdentityServiceError::new("Resend client initialization failed"))?;
@@ -396,7 +395,6 @@ mod tests {
             let mail = ResendMailer {
                 config,
                 client: HttpClient::builder()
-                    .redirects(Redirects::None)
                     .timeout(Duration::from_secs(2))
                     .build()
                     .unwrap(),
