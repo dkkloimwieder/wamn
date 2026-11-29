@@ -50,54 +50,38 @@ fn control_lists_first_next_last_and_legacy() {
         let first = ListPage::new(&json!({"limit":1}), operation, binding(), order).unwrap();
         assert_eq!(first.read_limit(), Some(2));
         assert_eq!(first.after(0), None);
-        let answer = first.answer("rows", keys[..2].to_vec(), Clone::clone);
-        {
-            let observed = &(answer["rows"]);
-            assert_eq!(observed.as_array().expect("array").len(), 1);
-            assert_eq!(observed[0], serde_json::json!(keys[0]));
-        };
-        assert!(answer["total"].is_null());
+        let (rows, next_cursor, total) = first.answer(keys[..2].to_vec(), Clone::clone);
+        assert_eq!(rows, keys[0..1]);
+        assert_eq!(total, None);
         let next = ListPage::new(
-            &json!({"limit":1,"cursor":answer["next_cursor"]}),
+            &json!({"limit":1,"cursor":next_cursor}),
             operation,
             binding(),
             order,
         )
         .unwrap();
         assert_eq!(next.after(0), Some("a"));
-        let answer = next.answer("rows", keys[1..].to_vec(), Clone::clone);
-        {
-            let observed = &(answer["rows"]);
-            assert_eq!(observed.as_array().expect("array").len(), 1);
-            assert_eq!(observed[0], serde_json::json!(keys[1]));
-        };
-        let last = ListPage::new(
-            &json!({"cursor":answer["next_cursor"]}),
-            operation,
-            binding(),
-            order,
-        )
-        .unwrap();
+        let (rows, next_cursor, _) = next.answer(keys[1..].to_vec(), Clone::clone);
+        assert_eq!(rows, keys[1..2]);
+        let last =
+            ListPage::new(&json!({"cursor":next_cursor}), operation, binding(), order).unwrap();
         assert_eq!(last.read_limit(), Some(101));
         assert_eq!(last.after(0), Some("b"));
-        let answer = last.answer("rows", vec![keys[2].clone()], Clone::clone);
-        assert!(answer["next_cursor"].is_null());
-        assert!(answer["total"].is_null()); // A suffix does not establish the full count.
+        let (_, next_cursor, total) = last.answer(vec![keys[2].clone()], Clone::clone);
+        assert_eq!(next_cursor, None);
+        assert_eq!(total, None); // A suffix does not establish the full count.
         let all = ListPage::new(&json!({}), operation, binding(), order).unwrap();
         assert_eq!(all.read_limit(), None);
-        let many = all.answer("rows", (0..101).collect::<Vec<_>>(), |row| json!([row]));
-        assert_eq!(many["rows"].as_array().unwrap().len(), 101);
-        assert_eq!(many["total"], 101);
-        let answer = all.answer("rows", keys.clone(), Clone::clone);
-        assert_eq!(answer["rows"], json!(keys));
-        assert_eq!(answer["total"], 3);
-        assert!(answer["next_cursor"].is_null());
+        let (rows, _, total) = all.answer((0..101).collect::<Vec<_>>(), |row| json!([row]));
+        assert_eq!(rows.len(), 101);
+        assert_eq!(total, Some(101));
+        let (rows, next_cursor, total) = all.answer(keys.clone(), Clone::clone);
+        assert_eq!(rows, keys);
+        assert_eq!(total, Some(3));
+        assert_eq!(next_cursor, None);
         let first = ListPage::new(&json!({"limit":3}), operation, binding(), order).unwrap();
-        assert_eq!(first.answer("rows", keys, Clone::clone)["total"], 3);
-        assert_eq!(
-            first.answer("rows", Vec::<Value>::new(), Clone::clone)["total"],
-            0
-        );
+        assert_eq!(first.answer(keys, Clone::clone).2, Some(3));
+        assert_eq!(first.answer(Vec::<Value>::new(), Clone::clone).2, Some(0));
     }
 }
 
@@ -125,10 +109,10 @@ fn refuses_bad_limits_and_cursors() {
             Some(IdentityRefusal::Invalid("cursor"))
         );
     }
-    let answer = parse(json!({"limit":1}))
+    let (_, next_cursor, _) = parse(json!({"limit":1}))
         .unwrap()
-        .answer("rows", vec!["a", "b"], |key| json!([key]));
-    let encoded = answer["next_cursor"].as_str().unwrap();
+        .answer(vec!["a", "b"], |key| json!([key]));
+    let encoded = next_cursor.as_deref().unwrap();
     let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
     let original: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(bytes, canonical_json_bytes(&original));

@@ -1,6 +1,9 @@
 //! Project records keep their external system references.
 
-use crate::connections::{administration::configure, project::Administration};
+use crate::connections::{
+    administration::configure,
+    project::{Administration, SystemFacts},
+};
 use serde_json::json;
 use sqlx::Connection as _;
 
@@ -20,11 +23,10 @@ async fn record_refuses_external_system_deletion() -> anyhow::Result<()> {
     .execute(&mut client)
     .await?;
     let mut tx = client.begin().await?;
-    let mut system = wamn_postgres::connect(postgres.admin_url()).await?;
-    let mut database = Administration::new(&mut tx, &mut system, None);
+    let mut database = Administration::new(&mut tx);
     let error = configure(
         &mut database,
-        &"acme".parse()?,
+        &SystemFacts::default(),
         "external_system.delete",
         &json!({"project":"app", "env":"dev", "name":"source"}),
     )

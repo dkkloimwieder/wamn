@@ -20,10 +20,9 @@ fn event_type(operation: &str) -> Option<EventType> {
 pub(crate) fn command(
     operation: &str,
     principal_id: PrincipalId,
-    payload: &str,
+    input: &serde_json::Value,
 ) -> Option<Command> {
     let event_type = event_type(operation)?;
-    let input: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
     Some(Command {
         id: uuid::Uuid::new_v4(),
         event_type,

@@ -28,10 +28,10 @@ impl std::fmt::Debug for NatsClient {
 }
 
 impl NatsClient {
-    /// Use the projected worker service account token and the identity server CA.
-    pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
+    /// Use the worker service account token file and identity server CA.
+    pub fn new(endpoint: &str, ca: &Path, token: &Path) -> anyhow::Result<Self> {
         Ok(Self {
-            http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
+            http: IdentityHttp::new(ca, token)?,
             accounts: service_endpoint(endpoint, ENSURE_ACCOUNT_PATH.trim_start_matches('/'))?,
             users: service_endpoint(endpoint, SIGN_USER_PATH.trim_start_matches('/'))?,
         })
