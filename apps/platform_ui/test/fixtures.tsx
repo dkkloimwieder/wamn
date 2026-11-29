@@ -8,14 +8,14 @@
  */
 
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
-import { afterEach, beforeEach } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 
 import { member, user } from "../src/control-client";
 import { permission } from "../src/app-client";
 
-import { createSignal, flush, For } from "solid-js";
+import { createSignal, flush } from "solid-js";
 
-import { Shell, RecordLink, type ScreenProps, type ShellSection } from "../src/index.js";
+import { Shell, type ScreenProps, type ShellSection } from "../src/index.js";
 
 export const AUD = "widgets/stock";
 export const MOUNT = `/${AUD}/`;
@@ -43,16 +43,13 @@ function stubScreen(name: string) {
   };
 }
 
-/** A form page that shows its key and query values, and closes. */
+/** A form page that shows its key and query values. */
 function stubForm(props: ScreenProps) {
   return (
     <>
       <p>
         update {props.params.id} with {props.search.note ?? "no note"}
       </p>
-      <button type="button" onClick={() => props.close()}>
-        done
-      </button>
     </>
   );
 }
@@ -62,13 +59,6 @@ function stubRecord(props: ScreenProps) {
   return (
     <>
       <p>pallet {props.params.id} record</p>
-      <For each={props.actions}>
-        {(action) => (
-          <RecordLink screen={props} path={action.path}>
-            {action.label}
-          </RecordLink>
-        )}
-      </For>
       <button type="button" onClick={() => props.open("pallets/def")}>
         open pallet def
       </button>
@@ -88,7 +78,6 @@ const SECTIONS: readonly ShellSection[] = [
         path: "pallets/:id",
         operation: "acme:pallet/get@1.0.0",
         component: stubRecord,
-        actions: [{ label: "update", path: "pallets/:id/update?note=hi", operation: "acme:pallet/update@1.0.0" }],
       },
       { path: "pallets/:id/update", operation: "acme:pallet/update@1.0.0", component: stubForm },
     ],
@@ -213,6 +202,7 @@ export function identity(signedIn: boolean, mine: unknown = ADMIN, control: unkn
 
 export function open(path: string, fetch: typeof globalThis.fetch) {
   window.history.pushState({}, "", path);
+  vi.stubGlobal("fetch", fetch);
   const mounted = window.location.pathname.startsWith(MOUNT);
   return render(() => (
     <Shell
@@ -221,9 +211,25 @@ export function open(path: string, fetch: typeof globalThis.fetch) {
       {...(mounted ? { mount: MOUNT } : {})}
       sections={[...SECTIONS, ADMINISTRATION]}
       controlSections={CONTROL_SECTIONS}
-      fetch={fetch}
     />
   ));
+}
+
+export function renderControl(
+  path: string,
+  sections: readonly ShellSection[],
+  fetch: typeof globalThis.fetch,
+  mine?: typeof ORG_ADMIN,
+) {
+  const session = identity(true, ADMIN, mine);
+  vi.stubGlobal("fetch", ((url, init) => {
+    const route = new URL(String(url), "http://fixture").pathname;
+    return route.startsWith("/api/wamn_control/") && route !== "/api/wamn_control/control/mine"
+      ? fetch(url, init)
+      : session.fetch(url, init);
+  }) satisfies typeof globalThis.fetch);
+  window.history.pushState({}, "", `/${CONTROL}/${path}`);
+  return render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={sections} />);
 }
 
 /** Signs in once the form shows, which is after the renewal answers. */
@@ -248,7 +254,10 @@ beforeEach(() => {
   })) as unknown as typeof window.matchMedia;
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 /** Browser input events settle before the next user event. */
 export function input(element: HTMLElement, value: string): void {

@@ -132,7 +132,7 @@ function CreateProject(props: ScreenProps): JSX.Element {
   );
 }
 
-export function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Element {
+function Project(props: ScreenProps & { table?: "envs" | "members" }): JSX.Element {
   const name = () => props.params.project!;
   const projectBase = () => `projects/${encodeURIComponent(name())}`;
   const base = () => (props.params.env ? `${projectBase()}/${envSegment(props.params.env)}` : projectBase());
@@ -230,16 +230,16 @@ export function Project(props: ScreenProps & { table?: "envs" | "members" }): JS
     try {
       value(await invoke());
       await refresh();
-      if (active && !missing() && props.params.principal && !person()) props.open(`${base()}/members`);
+      if (active && !missing() && props.params.principal && !selectedMember()) props.open(`${base()}/members`);
     } catch (error) {
       if (active) setTrouble(String(error));
     } finally {
       if (active) setPending(false);
     }
   };
-  const person = () => members().find((entry) => entry.principal_id === props.params.principal);
+  const selectedMember = () => members().find((entry) => entry.principal_id === props.params.principal);
   return (
-    <Show when={!missing() && !(loaded() && props.params.principal && !person())} fallback={<MissingPage />}>
+    <Show when={!missing() && !(loaded() && props.params.principal && !selectedMember())} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={!props.table && !props.params.principal}>
         <Page
@@ -350,7 +350,7 @@ export function Project(props: ScreenProps & { table?: "envs" | "members" }): JS
           />
         </div>
       </Show>
-      <Show when={!!props.params.principal && person()}>
+      <Show when={!!props.params.principal && selectedMember()}>
         {(current) => (
           <>
             <Page

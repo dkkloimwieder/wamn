@@ -219,7 +219,7 @@ pub async fn control_reply(org: &Org, operation: &str, value: Value) -> anyhow::
             url.push('?');
             url.push_str(&query);
         }
-        client.get(url)
+        client.request(hyper::Method::GET, url)
     } else {
         client
             .post(url)
@@ -231,12 +231,13 @@ pub async fn control_reply(org: &Org, operation: &str, value: Value) -> anyhow::
         .send()
         .await?;
     let status = response.status();
-    let text = response.text().await?;
+    let body = super::response_body(response).await?;
+    let text = String::from_utf8_lossy(&body);
     ensure!(
         status == hyper::StatusCode::OK,
         "{operation} answered {status}: {text}"
     );
-    let [answer] = serde_json::from_str::<[Value; 1]>(&text)?;
+    let [answer] = serde_json::from_slice::<[Value; 1]>(&body)?;
     Ok(answer)
 }
 
@@ -259,7 +260,10 @@ pub async fn app_get(
     let host = env.public_host()?;
     let mount = wamn_registry::name::app_mount(&env.triple.project, &app.parse()?);
     Ok(web()?
-        .get(format!("http://{}{mount}api{path}", outputs.web_address))
+        .request(
+            hyper::Method::GET,
+            format!("http://{}{mount}api{path}", outputs.web_address),
+        )
         .header("Host", host)
         .bearer_auth(token)
         .send()
@@ -324,18 +328,17 @@ pub async fn identity_post(
         "{}.{PLATFORM}.svc.cluster.local",
         service.metadata.name.context("identity Service name")?
     );
-    let response = HttpClient::builder()
-        .roots(ca.as_bytes())?
-        .resolve(&host, forward.address)
-        .timeout(Duration::from_secs(60))
-        .build()?
-        .post(format!("https://{host}:{}{path}", forward.address.port()))
-        .bearer_auth(bearer)
-        .json(body)
-        .send()
+    let request = super::json_request(
+        hyper::Request::post(format!("https://{host}:{}{path}", forward.address.port()))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {bearer}")),
+        body,
+    )?;
+    let response = super::https_client(ca.as_bytes(), forward.address)?
+        .send(request)
         .await?;
-    let status = response.status();
-    Ok((status, response.text().await?))
+    let status = response.status;
+    let body = response.body().await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
 /// A local port-forward to one pod port. Drop closes it.

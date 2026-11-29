@@ -63,8 +63,6 @@ fn exchange(listener: &TcpListener, status: u16, answer: Value) -> anyhow::Resul
 }
 
 fn command(root: &Path, url: &str, arguments: &[&str]) -> anyhow::Result<Command> {
-    // A declared application stays a published selection even when its name is a directory.
-    std::fs::create_dir_all(root.join("a"))?;
     let file = root.join("env.yaml");
     std::fs::write(
         &file,

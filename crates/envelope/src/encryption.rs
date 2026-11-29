@@ -18,7 +18,8 @@ pub const NONCE_BYTES: usize = 12;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Configuration {
-    /// Read the envelope key from WAMN_OAUTH_KEY_FILE.
+    /// The host and identity service read mounted key files.
+    /// Control reads the environment's Kubernetes Secret through `ProjectLogins::oauth_key`.
     Local,
     /// Use the regional wamn/oauth-token Cloud KMS key and pod identity.
     Gcp { project: String, region: String },

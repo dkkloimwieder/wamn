@@ -43,7 +43,6 @@ fn main() {
         "../routes/src/route_identity.rs",
         "../schema/src",
         "../scalar/src",
-        "../../apps/crates/record-history/src",
         "../number-pattern/src",
         "../postgres/src/package_migrations.rs",
         "../role/src",

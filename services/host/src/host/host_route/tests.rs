@@ -82,7 +82,7 @@ async fn generated_app_client_live() -> anyhow::Result<()> {
         ("member", member_id, &member_token, false),
     ] {
         let service = uuid::Uuid::new_v4();
-        // The list shows human users. A service principal presents each PAT.
+        // The list shows users. A service principal presents each PAT.
         sqlx::query(
             r#"INSERT INTO platform."user" (id, issuer, sub, type, email, display_name) VALUES
                  ($1, 'https://identity.example.test', $3, 'user', $4, $3),
@@ -165,13 +165,7 @@ async fn generated_app_client_live() -> anyhow::Result<()> {
         Arc::clone(&postgres) as Arc<dyn HostPlugin>,
         Arc::clone(&postgres.scopes),
     ));
-    let workflow = Workflow::new(
-        Arc::clone(&postgres),
-        pools,
-        operations,
-        String::new(),
-        false,
-    );
+    let workflow = Workflow::new(Arc::clone(&postgres), pools, operations, String::new());
     let delivery = HostRouteDelivery::new(postgres, authorization, config);
 
     let ingress = Ingress::new(DynamicRouter::default(), "127.0.0.1:0".parse()?).await?;

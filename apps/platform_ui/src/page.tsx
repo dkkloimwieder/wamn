@@ -5,14 +5,9 @@ import type { ScreenProps } from "./shell";
 import { DashboardPanel, DashboardShell, EntryPanel, type DashboardShellProps } from "@wfe/components/layout";
 import "./page.css";
 
-export function Page(props: {
-  title?: string;
-  actions?: JSX.Element;
-  class?: string;
-  children?: JSX.Element;
-}): JSX.Element {
+export function Page(props: { title?: string; actions?: JSX.Element; children?: JSX.Element }): JSX.Element {
   return (
-    <DashboardPanel class={props.class}>
+    <DashboardPanel>
       <Show when={props.title}>
         {(title) => (
           <div class="ui-form-actions" style={{ "align-items": "center", "justify-content": "space-between" }}>

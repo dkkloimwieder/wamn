@@ -64,7 +64,7 @@ pub(crate) async fn respond(
 }
 
 pub async fn invite(org: &OrgId, email: &str) -> anyhow::Result<()> {
-    use wamn_http_client::{HttpClient, Redirects};
+    use wamn_http_client::HttpClient;
 
     let token = tokio::fs::read_to_string(CONTROL_TOKEN_PATH)
         .await
@@ -72,7 +72,6 @@ pub async fn invite(org: &OrgId, email: &str) -> anyhow::Result<()> {
     let endpoint = format!("http://c-{org}-http.{org}.svc.cluster.local{FIRST_OWNER_PATH}");
     let client = HttpClient::builder()
         .timeout(Duration::from_secs(30))
-        .redirects(Redirects::None)
         .build()?;
     let response = client
         .post(endpoint)

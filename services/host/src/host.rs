@@ -49,25 +49,12 @@ pub struct HostArgs {
     #[arg(long = "scheduler-nats-url")]
     pub scheduler_nats_url: String,
 
-    /// Passed by the runtime-operator chart (runtime.natsConnectTimeoutSeconds).
-    /// Not used: the first connect retries without a bound once the server is
-    /// reachable-but-down (wamn-gdex).
-    #[arg(long, default_value = "0s", value_parser = humantime::parse_duration)]
-    pub nats_connect_timeout: Duration,
-
-    /// Keep broker connections on the chart-configured endpoints.
-    #[arg(long, default_value_t = true)]
-    pub nats_ignore_discovered_servers: bool,
-
     /// Wait during cleanup after refusing new work so traffic removal can propagate.
     #[arg(long, default_value = "5s", value_parser = humantime::parse_duration)]
     pub drain_delay: Duration,
 
     #[arg(long = "scheduler-nats-tls-ca")]
     pub scheduler_nats_tls_ca: Option<PathBuf>,
-
-    #[arg(long = "scheduler-nats-tls-first", default_value_t = false)]
-    pub scheduler_nats_tls_first: bool,
 
     /// NATS URL of the event plane: `wamn:jetstream`, the auth memory and the
     /// connection memory connect here using its PLATFORM credentials
@@ -77,9 +64,6 @@ pub struct HostArgs {
 
     #[arg(long = "data-nats-tls-ca")]
     pub data_nats_tls_ca: Option<PathBuf>,
-
-    #[arg(long = "data-nats-tls-first", default_value_t = false)]
-    pub data_nats_tls_first: bool,
 
     #[arg(long = "data-nats-creds")]
     pub data_nats_creds: Option<PathBuf>,
@@ -123,9 +107,6 @@ pub struct HostArgs {
     #[arg(long = "tls-key-path", requires = "tls_cert_path")]
     pub tls_key_path: Option<PathBuf>,
 
-    #[arg(long = "tls-ca-path")]
-    pub tls_ca_path: Option<PathBuf>,
-
     /// Extra PEM CA bundles trusted when pulling from OCI registries: for a
     /// registry behind a private or in-cluster CA, which the compiled-in public
     /// roots do not cover. Applies to every pull this host makes — the
@@ -162,7 +143,7 @@ pub struct HostArgs {
     )]
     pub default_heap_memory: String,
 
-    /// Core-instance slots reserved by Wasmtime's pooling allocator.
+    /// Core instances that Wasmtime's pooling allocator reserves.
     #[arg(
         long = "core-instances",
         env = "WASH_CORE_INSTANCES",
@@ -202,7 +183,6 @@ struct Settings {
     namespace: String,
     drain_bound_seconds: u64,
     identity_issuer: Option<String>,
-    nats_url: String,
     insecure_registry: bool,
     oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
     projects: BTreeMap<wamn_registry::ProjectId, wamn_postgres::HostProject>,
@@ -302,9 +282,6 @@ fn plugin_bindings(args: &HostArgs, source: &str) -> anyhow::Result<plugin::Plug
                 ));
                 bundle.push(("creds", creds.display().to_string()));
             }
-            if args.data_nats_tls_first {
-                bundle.push(("tls-first", "true".to_owned()));
-            }
             set = set.with_default_bundle("servers", bundle);
         }
         bindings = bindings.with_plugin(set);
@@ -376,15 +353,10 @@ async fn connect_scheduler_nats(
             std::future::ready(key.sign(&nonce).map_err(async_nats::AuthError::new))
         })
         .custom_inbox_prefix(signed.inbox_prefix)
+        .ignore_discovered_servers()
         .max_reconnects(None)
         .client_capacity(SCHEDULER_NATS_BUFFER);
     opts = wamn_broker::nats::tls_options(opts, args.scheduler_nats_tls_ca.as_deref());
-    if args.nats_ignore_discovered_servers {
-        opts = opts.ignore_discovered_servers();
-    }
-    if args.scheduler_nats_tls_first {
-        opts = opts.tls_first();
-    }
     let client = name.to_owned();
     let state = Arc::new(std::sync::Mutex::new((None::<Instant>, 0_u64)));
     opts = opts.event_callback(move |event| {
@@ -483,8 +455,8 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
     )
     .context("decode host settings")?;
     anyhow::ensure!(
-        args.scheduler_nats_url == settings.nats_url && args.data_nats_url == settings.nats_url,
-        "host broker arguments must match the settings NATS URL"
+        args.scheduler_nats_url == args.data_nats_url,
+        "scheduler and data NATS URLs must match"
     );
     let environment = host_environment(args.environment.as_deref(), &settings.namespace)?;
     tracing::info!(org = %settings.org, env = %settings.env, "loaded host settings");
@@ -540,7 +512,9 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
             wamn_envelope::encryption::Configuration::Local => {
                 wamn_key::from_file(Path::new(OAUTH_KEY))
             }
-            wamn_envelope::encryption::Configuration::Gcp { .. } => wamn_key::open(config),
+            wamn_envelope::encryption::Configuration::Gcp { project, region } => {
+                wamn_key::from_kms(project, region)
+            }
         })
         .transpose()?
         .map(Arc::new);
@@ -613,12 +587,12 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         Arc::clone(&postgres) as Arc<dyn plugin::HostPlugin>,
         Arc::clone(&postgres.scopes),
     ));
+    let native_event_bindings = plugin_bindings(&args, &source)?;
     let workflow = Arc::new(workflow::Workflow::new(
         Arc::clone(&postgres),
         pools,
         Arc::clone(&operations),
-        settings.nats_url,
-        args.data_nats_tls_first,
+        args.data_nats_url,
     ));
     let mut plugins: Vec<Arc<dyn plugin::HostPlugin>> = vec![
         Arc::new(
@@ -643,17 +617,13 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
 
     plugins.push(Arc::new(
         plugin::wasmcloud_nats::WasmcloudNats::new()
-            .with_ignore_discovered_servers(args.nats_ignore_discovered_servers)
+            .with_ignore_discovered_servers(true)
             .with_memory_budget(host_memory.max_guest_memory)
             .with_lattice_prefixes(vec![
                 format!("{}.", wash_runtime::washlet::HOST_API_PREFIX),
                 format!("{}.", wash_runtime::washlet::OPERATOR_API_PREFIX),
             ]),
     ));
-    let native_event_bindings = plugin_bindings(&args, &source)?;
-
-    // Count the same plugins supplied to the native host, including the optional bridge.
-    let cleanup_budget = host_cleanup_budget(plugins.len())?;
     for plugin in plugins {
         host_builder = host_builder.with_plugin(plugin)?;
     }
@@ -682,11 +652,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
             ingress = ingress.max_connections(max);
         }
         if let (Some(cert), Some(key)) = (&args.tls_cert_path, &args.tls_key_path) {
-            let mut tls = wash_runtime::host::http::TlsConfig::new(cert, key);
-            if let Some(ca) = args.tls_ca_path.as_deref() {
-                tls = tls.with_ca(ca);
-            }
-            ingress = ingress.tls(tls);
+            ingress = ingress.tls(wash_runtime::host::http::TlsConfig::new(cert, key));
         }
         let server = Arc::new(ingress.build().await?);
         let http_handler: Arc<dyn wash_runtime::host::http::HostHandler> =
@@ -750,7 +716,6 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
     probe_state.started();
     tracing::info!(
         elapsed_ms = %startup_started.elapsed().as_millis(),
-        cleanup_budget_secs = cleanup_budget.as_secs(),
         "wamn-host runtime startup completed"
     );
     let drain_bound_seconds = settings.drain_bound_seconds;
@@ -825,32 +790,6 @@ fn probe_listener_failure(task: Option<&Result<(), tokio::task::JoinError>>) -> 
     anyhow::anyhow!("native probe listener stopped unexpectedly: {task:?}")
 }
 
-// Native timeout accessors are private; this is the documented whole-seconds
-// override and default used by Host::stop in the pinned upstream runtime.
-fn host_cleanup_budget(plugin_count: usize) -> anyhow::Result<Duration> {
-    let plugin_stop = std::env::var("WASH_PLUGIN_STOP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(5);
-    cleanup_budget_for_plugins(plugin_count, Duration::from_secs(plugin_stop))
-}
-
-fn cleanup_budget_for_plugins(
-    plugin_count: usize,
-    plugin_stop: Duration,
-) -> anyhow::Result<Duration> {
-    let plugin_count = u32::try_from(plugin_count).context("too many host plugins")?;
-    let fixed = wash_runtime::washlet::COMMAND_DRAIN_TIMEOUT
-        + wash_runtime::washlet::COMMAND_ABORT_TIMEOUT
-        // Native HTTP stop has no timeout; this caps its coordination overhead.
-        + Duration::from_secs(2);
-    plugin_stop
-        .checked_add(Duration::from_secs(1))
-        .and_then(|budget| budget.checked_mul(plugin_count))
-        .and_then(|budget| budget.checked_add(fixed))
-        .context("native plugin stop override exceeds the supported shutdown budget")
-}
-
 async fn stop_combined_after<I, N>(
     stopped: impl std::future::Future<Output = anyhow::Result<()>>,
     stop_ingress: I,
@@ -898,8 +837,9 @@ where
     result.and(cleanup_result)
 }
 
-// The pinned native supervisor reports listener closure as a failure, including
-// our explicit stop. Preserve every other cleanup failure and the original trigger.
+// The native supervisor reports a failure when the listener stops.
+// Accept that result on explicit stop.
+// Preserve every other cleanup failure and the original trigger.
 fn normalize_explicit_ingress_stop(
     result: anyhow::Result<()>,
     explicitly_stopped: bool,
@@ -1009,23 +949,6 @@ host:
         assert!(
             plugin_bindings(&args, "host:\n  plugins:\n    - id: x\n      image: y\n").is_err()
         );
-    }
-
-    #[test]
-    fn cleanup_budget_accounts_for_every_native_plugin_and_override() {
-        assert_eq!(
-            cleanup_budget_for_plugins(6, Duration::from_secs(5)).unwrap(),
-            Duration::from_secs(45)
-        );
-        assert_eq!(
-            cleanup_budget_for_plugins(7, Duration::from_secs(5)).unwrap(),
-            Duration::from_secs(51)
-        );
-        assert_eq!(
-            cleanup_budget_for_plugins(7, Duration::from_secs(30)).unwrap(),
-            Duration::from_secs(226)
-        );
-        assert!(cleanup_budget_for_plugins(7, Duration::MAX).is_err());
     }
 
     /// The chart's native memory settings reach `HostMemoryBudgets` intact.

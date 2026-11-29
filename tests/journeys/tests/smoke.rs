@@ -15,6 +15,7 @@ use common::{
     run, service_account_can,
 };
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use hyper::{Request, body::Bytes, header::AUTHORIZATION};
 use k8s_openapi::api::authorization::v1::{ResourceAttributes, SubjectAccessReview};
 use k8s_openapi::api::core::v1::{Pod, ServiceAccount};
 use k8s_openapi::api::rbac::v1::{ClusterRole, PolicyRule, Role};
@@ -27,7 +28,6 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use wamn_env::app_chart::plan::workload_name;
-use wamn_http_client::HttpClient;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::name;
 
@@ -69,12 +69,7 @@ common::journey! {
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
         let mut tls_address = outputs.web_address;
         tls_address.set_port(443);
-        let client = HttpClient::builder()
-            .roots(&ca)?
-            .resolve(&prod_host, tls_address)
-            .resolve(&preview_host, tls_address)
-            .timeout(Duration::from_secs(60))
-            .build()?;
+        let client = common::https_client(&ca, tls_address)?;
         let control_path = "/wamn_control/control/mine";
         for (host, path, token) in [
             (&prod_host, prod_path.as_str(), &prod_token),
@@ -83,20 +78,20 @@ common::journey! {
             (&preview_host, control_path, &org.token),
         ] {
             let url = format!("https://{host}{path}");
-            let refused = client.get(&url).send().await?;
-            let status = refused.status();
+            let refused = client.send(Request::get(&url).body(Bytes::new())?).await?;
+            let status = refused.status;
             ensure!(
                 status == hyper::StatusCode::UNAUTHORIZED,
                 "{host} at {url} without a token answered {status}: {}",
-                refused.text().await?
+                String::from_utf8_lossy(&refused.body().await?)
             );
-            let answered = client
-                .get(&url)
-                .bearer_auth(token)
-                .send()
-                .await?;
-            let status = answered.status();
-            let text = answered.text().await?;
+            let request = Request::get(&url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Bytes::new())?;
+            let answered = client.send(request).await?;
+            let status = answered.status;
+            let body = answered.body().await?;
+            let text = String::from_utf8_lossy(&body);
             ensure!(
                 status == hyper::StatusCode::OK,
                 "{host} at {url} with an authorized token answered {status}: {text}"
@@ -108,29 +103,29 @@ common::journey! {
             (&prod_host, &preview_path, &prod_token),
             (&preview_host, &prod_path, &preview_token),
         ] {
-            let status = client.get(format!("https://{host}{path}"))
-                .bearer_auth(token)
-                .send()
-                .await?
-                .status();
+            let request = Request::get(format!("https://{host}{path}"))
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Bytes::new())?;
+            let status = client.send(request).await?.status;
             ensure!(status == hyper::StatusCode::NOT_FOUND, "{host}{path} answered {status}");
         }
         let choice = json!({"project": env.triple.project, "app": FIXTURE});
-        let saved = client
-            .put(format!("https://{prod_host}/wamn_control/app/default"))
-            .bearer_auth(&org.token)
-            .json(&json!([{"request_id": "save-default", "value": choice}]))
-            .send().await?;
-        ensure!(saved.status() == hyper::StatusCode::OK, "save default answered {}", saved.status());
-        let [saved]: [Value; 1] = saved.json().await?;
+        let request = common::json_request(
+            Request::put(format!("https://{prod_host}/wamn_control/app/default"))
+                .header(AUTHORIZATION, format!("Bearer {}", org.token)),
+            &json!([{"request_id": "save-default", "value": choice}]),
+        )?;
+        let saved = client.send(request).await?;
+        ensure!(saved.status == hyper::StatusCode::OK, "save default answered {}", saved.status);
+        let [saved]: [Value; 1] = serde_json::from_slice(&saved.body().await?)?;
         ensure!(saved["value"].is_object(), "save default refused: {saved}");
 
-        let listed = client
-            .get(format!("https://{prod_host}/wamn_control/app/mine"))
-            .bearer_auth(&org.token)
-            .send().await?;
-        ensure!(listed.status() == hyper::StatusCode::OK, "list apps answered {}", listed.status());
-        let [mut listed]: [Value; 1] = listed.json().await?;
+        let request = Request::get(format!("https://{prod_host}/wamn_control/app/mine"))
+            .header(AUTHORIZATION, format!("Bearer {}", org.token))
+            .body(Bytes::new())?;
+        let listed = client.send(request).await?;
+        ensure!(listed.status == hyper::StatusCode::OK, "list apps answered {}", listed.status);
+        let [mut listed]: [Value; 1] = serde_json::from_slice(&listed.body().await?)?;
         let listed: wamn_routes::host_wire::AppMineResult = serde_json::from_value(listed["value"].take())?;
         let default = listed.default.context("no default application")?;
         assert_eq!(default.project, env.triple.project.as_str());

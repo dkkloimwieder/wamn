@@ -428,35 +428,6 @@ impl Releases {
             ),
         );
     }
-
-    /// Resolve the current routes with one metadata list per resource for a one-shot probe.
-    ///
-    /// # Errors
-    /// Returns an error if a Kubernetes list fails.
-    pub async fn list(&self) -> anyhow::Result<BTreeMap<String, Vec<Arc<LiveRelease>>>> {
-        let namespaces = Api::<Namespace>::all(self.api.client());
-        let services = Api::<Service>::all(self.api.client());
-        let ((_, namespaces), (_, services)) = tokio::try_join!(
-            list_metadata(&namespaces, ROUTE_ORG_LABEL),
-            list_metadata(&services, ""),
-        )?;
-        let mut discovery = Discovery::default();
-        discovery.namespaces(namespaces);
-        discovery.services(services);
-        discovery.rebuild(&self.platform_domain);
-        Ok(discovery
-            .routes
-            .into_iter()
-            .map(|(host, routes)| {
-                let releases = routes
-                    .control
-                    .into_iter()
-                    .chain(routes.apps.into_values())
-                    .collect();
-                (host, releases)
-            })
-            .collect())
-    }
 }
 
 #[cfg(test)]

@@ -1,18 +1,18 @@
 import { createSignal, onCleanup } from "solid-js";
 
-/** Browser history belongs to the shell. Screens receive open and close callbacks. */
+/** Browser history belongs to the shell. Screens receive an open callback. */
 export function createAddress(mount?: string) {
   const read = () => new URL(window.location.href);
   const [url, setUrl] = createSignal(read());
   const changed = () => setUrl(read());
   window.addEventListener("popstate", changed);
   onCleanup(() => window.removeEventListener("popstate", changed));
-  const navigate = (path: string, replace = false, opened = false) => {
+  const navigate = (path: string, replace = false) => {
     if (mount !== undefined && !path.startsWith(mount)) {
       window.location.assign(path);
       return;
     }
-    window.history[replace ? "replaceState" : "pushState"]({ opened }, "", path);
+    window.history[replace ? "replaceState" : "pushState"](null, "", path);
     changed();
   };
   return { url, navigate };

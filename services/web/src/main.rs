@@ -1,17 +1,11 @@
 //! Serve web traffic selected by ingress.
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 struct Cli {
     #[arg(long)]
     settings: PathBuf,
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-#[derive(Debug, Subcommand)]
-enum Command {
-    Probe,
 }
 
 #[tokio::main]
@@ -25,8 +19,5 @@ async fn main() -> anyhow::Result<()> {
         .log_internal_errors(false)
         .init();
     let cli = Cli::parse();
-    match cli.command {
-        Some(Command::Probe) => wamn_web::probe(&cli.settings).await,
-        None => wamn_web::serve(&cli.settings).await,
-    }
+    wamn_web::serve(&cli.settings).await
 }

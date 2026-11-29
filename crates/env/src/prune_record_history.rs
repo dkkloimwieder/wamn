@@ -35,6 +35,7 @@ use crate::audit_retention::{
     AUDIT_RETENTION_LOCK_SQL, AUDIT_RETENTION_TARGETS_SQL, WRITE_LOG_RETENTION_SQL,
     WRITE_LOG_RETENTION_TARGET_SQL,
 };
+use wamn_package::record_history::LOG_TRIGGER;
 use wamn_postgres::bind_platform_principal;
 use wamn_principal::PlatformComponent;
 
@@ -79,6 +80,7 @@ pub async fn prune(client: &mut Client) -> anyhow::Result<Vec<PrunedHistory>> {
             .await
             .context("lock the audit retention source")?;
         let next = sqlx::query(AUDIT_RETENTION_TARGETS_SQL)
+            .bind(LOG_TRIGGER)
             .fetch_all(&mut *transaction)
             .await
             .context("read the retention of each logged relation")?

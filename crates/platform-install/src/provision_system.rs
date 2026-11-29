@@ -7,6 +7,7 @@ use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 
 use sqlx::migrate::Migration;
+use wamn_package::record_history::LOG_TRIGGER;
 use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role, wait_role};
 use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::migration_scope::MigrationDatabase;
@@ -289,9 +290,9 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
                 &wamn_role::SYSTEM_ROLE.parse()?,
             )
             .await?;
-            sqlx::raw_sql(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "SELECT wamn_history.create_history_table('registry', '_sqlx_migrations', false);
-                 CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE
+                 CREATE TRIGGER {LOG_TRIGGER} AFTER INSERT OR UPDATE OR DELETE
                      ON registry._sqlx_migrations FOR EACH ROW
                      EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
                  DO $$ BEGIN
@@ -299,7 +300,7 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
                          REVOKE ALL ON registry._sqlx_migrations_history FROM wamn_platform;
                      END IF;
                  END $$;",
-            )
+            )))
             .execute(&mut *admin)
             .await
             .context("log system migration rows")?;

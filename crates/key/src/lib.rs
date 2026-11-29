@@ -5,7 +5,7 @@ use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest as _, Sha256};
-use wamn_envelope::encryption::{Configuration, Envelope, Error, Key, NONCE_BYTES, seal, unseal};
+use wamn_envelope::encryption::{Envelope, Error, Key, NONCE_BYTES, seal, unseal};
 use wamn_gcp_metadata::Metadata;
 use wamn_http_client::HttpClient;
 use zeroize::Zeroizing;
@@ -27,18 +27,12 @@ enum Backend {
     Kms(Kms),
 }
 
-/// Open the configured key for envelope encryption.
-pub fn open(configuration: &Configuration) -> Result<Envelope, Error> {
-    match configuration {
-        Configuration::Local => {
-            let path = std::env::var_os("WAMN_OAUTH_KEY_FILE")
-                .ok_or_else(|| Error::new("open", "WAMN_OAUTH_KEY_FILE is absent"))?;
-            from_file(Path::new(&path))
-        }
-        Configuration::Gcp { project, region } => {
-            Ok(Envelope::new(Box::new(Backend::Kms(kms(project, region)?))))
-        }
-    }
+/// Open the regional Cloud KMS envelope key with pod identity.
+///
+/// # Errors
+/// Returns an error if the project or region is invalid or a client cannot start.
+pub fn from_kms(project: &str, region: &str) -> Result<Envelope, Error> {
+    Ok(Envelope::new(Box::new(Backend::Kms(kms(project, region)?))))
 }
 
 /// Open a local key shared by all hosts of one target.
