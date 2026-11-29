@@ -1,50 +1,28 @@
 import document from "../../target/wamn/platform_ui/control.openapi.json";
+import type { Transport } from "@wamn/web-runtime";
 import type * as Api from "./generated/wamn_control_org/types.gen.js";
-import { hostOperations, type OperationResult } from "./host-client";
+import { hostOperations, requestFields, resultFields, type OperationResult } from "./host-client";
+import { value } from "./outcome";
 
-const bind = hostOperations(document);
+const { bind, controlHolds } = hostOperations(document);
+export { controlHolds };
 
 const paths = document.paths;
 export const controlFields = {
-  deploy:
-    paths["/wamn_control/app/deploy"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  stop: paths["/wamn_control/app/stop"].post.requestBody.content["application/json"].schema.items.properties
-    .value.properties,
-  rollback:
-    paths["/wamn_control/app/rollback"].post.requestBody.content["application/json"].schema.items.properties
-      .value.properties,
-  diff: paths["/wamn_control/schema/diff"].post.requestBody.content["application/json"].schema.items.properties.value
-    .properties,
-  apply:
-    paths["/wamn_control/schema/apply"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  createProject:
-    paths["/wamn_control/project/create"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  inviteUser:
-    paths["/wamn_control/user/invite"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  grantMember:
-    paths["/wamn_control/member/grant"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  current:
-    paths["/wamn_control/control/mine"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties,
-  env:
-    paths["/wamn_control/env/list"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties.envs.items.properties,
-  member:
-    paths["/wamn_control/member/list"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties.members.items.properties,
-  operation:
-    paths["/wamn_control/env/operation_status"].get.responses["200"].content["application/json"].schema.items
-      .oneOf[0]!.properties.value!.properties,
-  user: paths["/wamn_control/user/list"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-    .properties.value!.properties.users.items.properties,
-  status:
-    paths["/wamn_control/env/status"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties,
+  deploy: requestFields(paths["/wamn_control/app/deploy"]),
+  stop: requestFields(paths["/wamn_control/app/stop"]),
+  rollback: requestFields(paths["/wamn_control/app/rollback"]),
+  diff: requestFields(paths["/wamn_control/schema/diff"]),
+  apply: requestFields(paths["/wamn_control/schema/apply"]),
+  createProject: requestFields(paths["/wamn_control/project/create"]),
+  inviteUser: requestFields(paths["/wamn_control/user/invite"]),
+  grantMember: requestFields(paths["/wamn_control/member/grant"]),
+  current: resultFields(paths["/wamn_control/control/mine"]),
+  env: resultFields(paths["/wamn_control/env/list"]).envs.items.properties,
+  member: resultFields(paths["/wamn_control/member/list"]).members.items.properties,
+  operation: resultFields(paths["/wamn_control/operation/status"]),
+  user: resultFields(paths["/wamn_control/user/list"]).users.items.properties,
+  status: resultFields(paths["/wamn_control/env/status"]),
 };
 
 export const appRoutes = {
@@ -98,6 +76,35 @@ export const project = {
   list: bind<Api.WamnControlProjectList0100Data, Api.WamnControlProjectList0100Response>("project.list"),
 };
 export type ProjectListResultProjects = OperationResult<typeof project.list>["projects"][number];
+
+export interface AdministeredProjectCursor {
+  readonly operation: "control.mine" | "project.list";
+  readonly value: string;
+}
+
+export async function listAdministeredProjects(
+  transport: Transport,
+  { limit, cursor }: { limit?: number; cursor?: AdministeredProjectCursor } = {},
+) {
+  const page = limit === undefined ? {} : { limit };
+  const input = (operation: AdministeredProjectCursor["operation"]) =>
+    cursor?.operation === operation ? { ...page, cursor: cursor.value } : page;
+  const mine = value(await control.mine(transport, [input("control.mine")]));
+  if (mine.org_admin) {
+    const result = value(await project.list(transport, [input("project.list")]));
+    return {
+      ...result,
+      next_cursor: result.next_cursor ? { operation: "project.list" as const, value: result.next_cursor } : null,
+      restarted: cursor !== undefined && cursor.operation !== "project.list",
+    };
+  }
+  return {
+    ...mine,
+    projects: mine.projects.filter((entry) => entry.project_admin).map((entry) => ({ name: entry.project })),
+    next_cursor: mine.next_cursor ? { operation: "control.mine" as const, value: mine.next_cursor } : null,
+    restarted: cursor !== undefined && cursor.operation !== "control.mine",
+  };
+}
 
 export const projectAdmin = {
   grant: bind<Api.WamnControlProjectAdminGrant0100Data, Api.WamnControlProjectAdminGrant0100Response>(

@@ -215,17 +215,19 @@ pub enum HostHandler {
 }
 
 /// Who may call one host route, beside a valid credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum HostRouteAuthority {
-    /// Every authenticated caller. On the control set, that is a holder of
-    /// `org-admin` in the token's org or of `project-admin` in one of its
-    /// projects, and the handler tests it again.
+    /// Every authenticated caller of the route set.
     Member,
     /// A holder of the application role `admin`.
     Admin,
     /// A holder of `org-admin` in the token's org. The handler tests the
     /// role, again in its write transaction.
     OrgAdmin,
+    /// A holder of `org-admin` in the token's org or of `project-admin` in
+    /// any active project of that org.
+    OrgOrProjectAdmin,
     /// A holder of `org-admin` in the token's org, or of `project-admin` in
     /// the project that the request names. The handler tests the role,
     /// again in its write transaction.
@@ -1205,7 +1207,7 @@ const ROUTES: &[HostRoute] = &[
         set: HostRouteSet::Control,
         operation: "user.list",
         type_: OperationType::Get,
-        authority: HostRouteAuthority::Member,
+        authority: HostRouteAuthority::OrgOrProjectAdmin,
         handler: HostHandler::UserList,
         schemas: Some(schemas::<ControlMineRequest, UserListResult>),
         refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
@@ -1736,7 +1738,7 @@ impl HostRouteSet {
                         outcome("value", output), outcome("error", json!({"oneOf": variants}))
                     ]})))
                 }},
-                "x-wamn-contract": {"errors": errors}
+                "x-wamn-contract": {"authority": route.authority, "errors": errors}
             });
             if read {
                 let properties = input["properties"].as_object().into_iter().flatten();

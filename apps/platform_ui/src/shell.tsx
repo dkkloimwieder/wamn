@@ -1,22 +1,11 @@
 import { createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DashboardPanel, type DashboardShellProps } from "@wfe/components/layout";
-import {
-  appRoutes,
-  control,
-  envRoutes,
-  member,
-  operation,
-  orgAdmin,
-  project,
-  projectAdmin,
-  schema,
-  user,
-  type ControlMineResult,
-} from "./control-client";
+import { control, controlHolds, member, type ControlMineResult } from "./control-client";
 import { createTransport, keepSession, type SessionState, type Transport } from "@wamn/web-runtime";
 import { createAddress, type Address } from "./address";
-import type { Config } from "./config";
+import { orgAudience, type Config } from "./config";
+import { canAdministerControl } from "./host-client";
 import { identityPage, SignInForm } from "./identity";
 import { Landing } from "./landing";
 import { EntryPage, Frame, NotFound, NotFoundBoundary } from "./page";
@@ -59,52 +48,10 @@ interface View {
   readonly controlMine?: Pick<ControlMineResult, "org_admin" | "projects">;
 }
 
-function controlHolds(mine: Pick<ControlMineResult, "org_admin" | "projects">): Holds {
-  const projectOperations = new Set([
-    appRoutes.deploy.route.operation,
-    appRoutes.stop.route.operation,
-    appRoutes.rollback.route.operation,
-    schema.diff.route.operation,
-    schema.apply.route.operation,
-    schema.reset.route.operation,
-    operation.status.route.operation,
-    envRoutes.list.route.operation,
-    envRoutes.status.route.operation,
-    member.list.route.operation,
-    member.grant.route.operation,
-    member.revoke.route.operation,
-    projectAdmin.grant.route.operation,
-    projectAdmin.revoke.route.operation,
-  ]);
-  const orgOperations = new Set([
-    user.list.route.operation,
-    user.invite.route.operation,
-    user.activate.route.operation,
-    user.deactivate.route.operation,
-    orgAdmin.grant.route.operation,
-    orgAdmin.revoke.route.operation,
-    project.list.route.operation,
-    project.create.route.operation,
-    project.activate.route.operation,
-    project.deactivate.route.operation,
-    envRoutes.activate.route.operation,
-    envRoutes.deactivate.route.operation,
-  ]);
-  return (operation, config) => {
-    if (operation === control.mine.route.operation)
-      return mine.org_admin || mine.projects.some((entry) => entry.project_admin);
-    if (orgOperations.has(operation)) return mine.org_admin;
-    return (
-      projectOperations.has(operation) &&
-      (mine.org_admin ||
-        mine.projects.some((entry) => entry.project_admin && (config === undefined || entry.project === config)))
-    );
-  };
-}
-
 async function controlView(transport: Transport, sections: readonly ShellSection[]): Promise<View> {
   const outcome = await control.mine(transport, [{}]);
-  if (outcome.status !== "completed") return { holds: () => false, sections: [] };
+  if (outcome.status !== "completed" || !canAdministerControl(outcome.value))
+    return { holds: () => false, sections: [] };
   const projects = outcome.value.projects.filter((entry) => entry.project_admin).map((entry) => entry.project);
   const holds = controlHolds(outcome.value);
   return {
@@ -131,7 +78,7 @@ async function controlView(transport: Transport, sections: readonly ShellSection
 
 export function Shell(props: ShellProps): JSX.Element {
   const address = createAddress();
-  const control = `urn:wamn:org:${props.org}`;
+  const control = orgAudience(props.org);
   const route = () => {
     const path = address.url().pathname;
     return path === "/" || path.split("/")[1] === control ? control : undefined;

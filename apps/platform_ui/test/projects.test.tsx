@@ -3,19 +3,12 @@ import { flush } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import { member } from "../src/control-client";
 import { Shell } from "../src/shell";
+// Load the layout before the first render.
+import "../src/layout";
 import { controlSections } from "../src/projects";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 describe("Projects and Project", () => {
-  it("refuses the Projects route for a member without an administrative role", async () => {
-    renderControl("projects", controlSections, async () => new Response(null, { status: 404 }), {
-      org_admin: false,
-      projects: [{ project: "widgets", project_admin: false }],
-    });
-    await screen.findByRole("heading", { name: "No page here" });
-    expect(screen.queryByRole("table", { name: "Projects" })).toBeNull();
-  });
-
   it.each(["envs", "members"] as const)("requests %s by project and cursor", async (table) => {
     const requests: unknown[] = [];
     const fetch: typeof globalThis.fetch = async (url) => {

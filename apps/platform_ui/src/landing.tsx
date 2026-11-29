@@ -58,11 +58,7 @@ export function Landing(props: {
     setSaving(true);
     const choice = { project: app.project, app: app.app };
     try {
-      const outcome = await appRoutes.setDefault(
-        props.transport,
-        [{ request_id: crypto.randomUUID(), value: choice }],
-        { signal: controller.signal },
-      );
+      const outcome = await appRoutes.setDefault(props.transport, [choice], { signal: controller.signal });
       if (controller.signal.aborted) return;
       if (outcome.status !== "completed") throw new Error("The default application could not be saved.");
       open({ ...list, default: choice });

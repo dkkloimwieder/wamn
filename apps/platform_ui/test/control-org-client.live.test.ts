@@ -23,9 +23,6 @@ const annId = env("ANN_ID") ?? "";
 const danId = env("DAN_ID") ?? "";
 
 describe.skipIf(baseUrl === undefined)("control requests for org and project routes", () => {
-  let request = 0;
-  const requestId = () => `control-org-client-${(request += 1)}`;
-
   test("admits a project admin to its project only", async () => {
     const recorded = recordTransport(baseUrl ?? "", cat);
     const transport = recorded.transport;
@@ -160,43 +157,37 @@ describe.skipIf(baseUrl === undefined)("control requests for org and project rou
       }
     }
     {
-      const observed = await user.activate(transport, [{ request_id: requestId(), value: { principal_id: annId } }]);
+      const observed = await user.activate(transport, [{ principal_id: annId }]);
       expect(observed).toHaveProperty(["status"], "completed");
       expect(observed).toHaveProperty(["value", "principal_id"], annId);
       expect(observed).toHaveProperty(["value", "status"], "active");
     }
     {
-      const observed = await user.activate(transport, [{ request_id: requestId(), value: { principal_id: danId } }]);
+      const observed = await user.activate(transport, [{ principal_id: danId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "user_not_found");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "principal_id");
     }
     {
-      const observed = await orgAdmin.grant(transport, [{ request_id: requestId(), value: { principal_id: danId } }]);
+      const observed = await orgAdmin.grant(transport, [{ principal_id: danId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "user_not_active");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "principal_id");
     }
     {
-      const observed = await member.grant(transport, [
-        { request_id: requestId(), value: { project: "billing", env: "prod", principal_id: annId } },
-      ]);
+      const observed = await member.grant(transport, [{ project: "billing", env: "prod", principal_id: annId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "env_not_found");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "env");
     }
     {
-      const observed = await projectAdmin.grant(transport, [
-        { request_id: requestId(), value: { project: "nowhere", principal_id: annId } },
-      ]);
+      const observed = await projectAdmin.grant(transport, [{ project: "nowhere", principal_id: annId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "project_not_found");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "project");
     }
     {
-      const observed = await projectAdmin.revoke(transport, [
-        { request_id: requestId(), value: { project: "billing", principal_id: bossId } },
-      ]);
+      const observed = await projectAdmin.revoke(transport, [{ project: "billing", principal_id: bossId }]);
       expect(observed).toHaveProperty(["status"], "refused");
       expect(observed).toHaveProperty(["code"], "admin_covered");
       expect(observed).toHaveProperty(["detail", "detail", "field"], "principal_id");

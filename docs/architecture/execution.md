@@ -203,6 +203,7 @@ Every page repeats authorization. Pages reflect current data, so an email change
 The native HTTP contract is version 0.10.0. `env.status` returns the whole result.
 
 `control.mine` reads `wamn_system` through the `control` login of the org.
+An org member can read this summary. The console shows administrative pages only to org admins and project admins.
 
 The two landing routes are open to org members. App discovery uses current project access in each environment.
 Org administration routes need a current `org-admin` row of the caller in the token's org. They answer 403 `permission-denied` without it.
@@ -1110,7 +1111,7 @@ An `int64` and a `numeric` are strings in TypeScript, because that is what the w
 
 The [web runtime](../../web/runtime/) uses the API URL that the platform UI supplies.
 It builds each request and classifies each reply.
-The OpenAPI extension `x-wamn-contract` lists the operation's declared refusals.
+The OpenAPI extension `x-wamn-contract` states who can call the operation and lists its declared refusals.
 The browser sends the session cookie and can replace it between calls.
 Each read sends a separate GET with `cache: "no-store"` to bypass the browser's HTTP cache.
 The browser trusts the platform to enforce the fields inside a reply.

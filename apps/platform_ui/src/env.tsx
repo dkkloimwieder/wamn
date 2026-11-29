@@ -16,7 +16,7 @@ import {
 import { MissingPage, Page } from "./page";
 import { DashboardPanel } from "@wfe/components/layout";
 import { EnvironmentTiles } from "./status-tiles";
-import { Records } from "./records";
+import { createLoad, Records } from "./records";
 import { value } from "./outcome";
 import type { ScreenProps } from "./shell";
 
@@ -105,7 +105,6 @@ function OperationControls(props: ScreenProps) {
               setTrouble(undefined);
               setObserved(undefined);
               setConfirmation(undefined);
-              const requestId = crypto.randomUUID();
               const options = { signal: controller.signal };
               const target = {
                 ...config,
@@ -115,41 +114,26 @@ function OperationControls(props: ScreenProps) {
               try {
                 const result = value(
                   await (selected === "deploy"
-                    ? appRoutes.deploy(
-                        props.transport,
-                        [{ request_id: requestId, value: { ...target, release: snapshot.release.trim() } }],
-                        options,
-                      )
+                    ? appRoutes.deploy(props.transport, [{ ...target, release: snapshot.release.trim() }], options)
                     : selected === "stop"
-                      ? appRoutes.stop(
-                          props.transport,
-                          [{ request_id: requestId, value: { ...config, app: target.app } }],
-                          options,
-                        )
+                      ? appRoutes.stop(props.transport, [{ ...config, app: target.app }], options)
                       : selected === "rollback"
                         ? appRoutes.rollback(
                             props.transport,
                             [
                               {
-                                request_id: requestId,
-                                value: {
-                                  ...config,
-                                  app: target.app,
-                                  revision: snapshot.revision.trim() ? Number(snapshot.revision) : null,
-                                },
+                                ...config,
+                                app: target.app,
+                                revision: snapshot.revision.trim() ? Number(snapshot.revision) : null,
                               },
                             ],
                             options,
                           )
                         : selected === "diff"
-                          ? schema.diff(props.transport, [{ request_id: requestId, value: target }], options)
+                          ? schema.diff(props.transport, [target], options)
                           : selected === "apply"
-                            ? schema.apply(
-                                props.transport,
-                                [{ request_id: requestId, value: { ...target, release: snapshot.release.trim() } }],
-                                options,
-                              )
-                            : schema.reset(props.transport, [{ request_id: requestId, value: config }], options)),
+                            ? schema.apply(props.transport, [{ ...target, release: snapshot.release.trim() }], options)
+                            : schema.reset(props.transport, [config], options)),
                 );
                 if (controller.signal.aborted) return;
                 setObserved({ job: result.job, state: "pending", log: "" });
@@ -280,48 +264,38 @@ export function Environment(
   const config = untrack(() => ({ project: props.params.project!, env: props.params.env! }));
   const [state, setState] = createSignal<"active" | "inactive">();
   const [status, setStatus] = createSignal<EnvStatusResult>();
-  const [trouble, setTrouble] = createSignal<string>();
+  const { active, trouble, setTrouble, run } = createLoad();
   const [missing, setMissing] = createSignal(false);
   const [pending, setPending] = createSignal(false);
-  let active = true;
-  onCleanup(() => {
-    active = false;
-  });
   const refresh = async () => {
     const [listed, observed] = await Promise.all([
       envRoutes.list(props.transport, [{ project: config.project }]),
       envRoutes.status(props.transport, [config]),
     ]);
     if (observed.status === "refused" && observed.code === "env_not_found") {
-      if (active) setMissing(true);
+      if (active()) setMissing(true);
       return;
     }
     const entry = value(listed).envs.find((entry) => entry.name === config.env);
-    if (active) setMissing(!entry);
+    if (active()) setMissing(!entry);
     if (!entry) return;
-    if (active) setState(entry.state);
+    if (active()) setState(entry.state);
     const next = value(observed);
-    if (!active) return;
+    if (!active()) return;
     setStatus(next);
   };
-  void untrack(refresh).catch((error: unknown) => {
-    if (active) setTrouble(String(error));
-  });
+  run(refresh);
   const toggle = async () => {
     if (pending() || !state()) return;
     setPending(true);
     setTrouble(undefined);
     try {
-      value(
-        await (state() === "active" ? envRoutes.deactivate : envRoutes.activate)(props.transport, [
-          { request_id: crypto.randomUUID(), value: config },
-        ]),
-      );
+      value(await (state() === "active" ? envRoutes.deactivate : envRoutes.activate)(props.transport, [config]));
       await refresh();
     } catch (error) {
-      if (active) setTrouble(String(error));
+      if (active()) setTrouble(String(error));
     } finally {
-      if (active) setPending(false);
+      if (active()) setPending(false);
     }
   };
   return (
