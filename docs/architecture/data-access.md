@@ -374,7 +374,7 @@ A commit whose answer is lost also leaves its outcome unknown.
 
 A refused item leaves no row, so its key is free again, and a later different request under that key does its work.
 A retry that answers a stored result commits nothing, so no event publishes a second time.
-A new id comes from its insert's `RETURNING`, and nothing mints an id before the work.
+When the write-log insert claims a key, it returns the supplied `idempotency_key`. An application row insert returns the new row's ID through `RETURNING`.
 No application table implements or references the claim. The stored result names the rows that the work wrote.
 A retry with a matching request and a stored result returns that result in full.
 The [retention task](#retention-task) deletes claims older than 30 days, using `created_at`.
@@ -395,8 +395,8 @@ The `wamn:postgres@0.4.0` package has no dependency on `wamn:ingress`.
 `begin-operation` takes the opaque caller handle from `authenticate`, the sealed operation id, an idempotency key, and request hash bytes.
 The caller is optional only for an operation that registers no grant in the loaded release.
 An absent caller on a granted operation returns `grant-denied`.
-The host makes sure of the handle, release facts, and caller grant, then mints a delivery id.
-It returns that id as `begun::new(string)` for the application's operation context.
+The host's `begin` function checks the release facts and any caller handle. It creates a delivery UUID before `AuthorizedInvocation::enter` checks the grant.
+The host returns that UUID as `begun::new(string)` only for a new operation.
 The application reads the id and never supplies it.
 The host binds the identity before it inserts the write-log claim in a new transaction for that operation.
 The host stores the hash bytes unchanged and returns stored result text unchanged as `begun::finished` on replay.
@@ -497,7 +497,7 @@ A second caller waits at step 2 for the whole of the first caller's work. A lock
 - Every member executes SQL through its borrowed host transaction.
 - Authorization stays at publish; the only runtime test is the entry's grant, once, at `begin-operation` or at `authenticate`.
 - The composed application's digest depends on its source bytes. The separate route component has its own digest pin.
-- The guest supplies no trust data (ruled 2026-10-20 from the spike, `wamn-cbqzl`). The host mints the delivery id at `begin-operation`. `authenticate` returns an opaque caller handle, and `begin-operation` makes sure of it. The request hash and the result are the application's idempotency data, which the host stores without interpreting.
+- The guest supplies no trust data. The host creates the delivery id at `begin-operation`. `authenticate` returns an opaque caller handle. The host checks the handle at `begin-operation`. The host stores the request hash and the result as the application's idempotency data without interpreting them.
 
 8. Resolved 2026-10-20: under A5 the component handles a batched request. The entry loops over the items and calls `begin-operation` and `commit` per item; the host sees single operations and never knows a batch exists. Per-item claims and transactions stay as today (an item failing does not roll back the others; a retry replays only unfinished keys). Whole-batch atomicity, if an operation wants it, is one begin with one key, declared by that operation's contract. Owner: batch semantics and error handling belong to the application, not the host; the response shapes (per-item errors in a 200, partial completion on a run failure) stay as the entry builds them today, and validate-all-before-run is kept.
 

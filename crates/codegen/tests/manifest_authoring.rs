@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::Value;
-use wamn_codegen::compile_manifest;
+use wamn_codegen::build::prepare_source;
+use wamn_component_policy::PackageManifest;
 
 struct Package(PathBuf);
 
@@ -53,13 +53,14 @@ interface archive {
         &self.0
     }
 
-    fn compile(&self) -> Value {
-        let bytes = compile_manifest(self.root()).expect("compile wamn.k");
-        serde_json::from_slice(&bytes).expect("compiled JSON")
+    fn compile(&self) -> anyhow::Result<PackageManifest> {
+        let source = prepare_source(self.root())?;
+        let bytes = serde_json::to_vec(source.document())?;
+        Ok(PackageManifest::from_authored_slice(&bytes)?)
     }
 
     fn refusal(&self) {
-        compile_manifest(self.root()).expect_err("wamn.k must not compile");
+        self.compile().expect_err("wamn.k must not compile");
     }
 }
 
@@ -109,21 +110,16 @@ manifest.Package {{
 
 #[test]
 fn feed_declarations_round_trip() {
-    let defaults = Package::new(&source("", "")).compile();
-    let parsed =
-        wamn_component_policy::PackageManifest::from_slice(&serde_json::to_vec(&defaults).unwrap())
-            .unwrap();
-    assert!(parsed.models["widget"].feed_enabled());
+    let defaults = Package::new(&source("", "")).compile().unwrap();
+    assert!(defaults.models["widget"].feed_enabled());
 
     let explicit = Package::new(&source(
         "            operations: {query: {feed = False}}",
         "",
     ))
-    .compile();
-    let parsed =
-        wamn_component_policy::PackageManifest::from_slice(&serde_json::to_vec(&explicit).unwrap())
-            .unwrap();
-    assert!(!parsed.models["widget"].feed_enabled());
+    .compile()
+    .unwrap();
+    assert!(!explicit.models["widget"].feed_enabled());
 }
 
 #[test]

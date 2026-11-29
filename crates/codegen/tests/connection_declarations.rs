@@ -121,7 +121,10 @@ manifest.Package {{
             ),
         )
         .unwrap();
-        let compiled = wamn_codegen::compile_manifest(&directory);
+        let compiled = wamn_codegen::build::prepare_source(&directory).and_then(|source| {
+            let bytes = serde_json::to_vec(source.document())?;
+            Ok(PackageManifest::from_authored_slice(&bytes)?)
+        });
         assert_eq!(compiled.is_ok(), valid, "{entry}: {compiled:?}");
     }
     std::fs::remove_dir_all(directory).unwrap();

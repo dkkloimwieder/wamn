@@ -2,7 +2,7 @@
 
 mod plan;
 pub mod upload;
-pub use plan::{Scheme, Sink, client_project, content_type, validate_path};
+pub use plan::{Scheme, Sink, content_type, validate_path};
 
 use anyhow::{Context as _, bail, ensure};
 use std::path::{Path, PathBuf};
@@ -491,21 +491,6 @@ impl WebArtifactReader for RegistryWebArtifacts<'_> {
         platform_ui::read_metadata(&tar)?;
         Ok(tar)
     }
-}
-
-/// Every file under `directory`.
-pub fn collect(directory: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(directory)
-        .with_context(|| format!("read the build directory {}", directory.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect(&path, files)?;
-        } else {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

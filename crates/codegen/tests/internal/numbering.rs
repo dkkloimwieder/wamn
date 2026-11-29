@@ -2,22 +2,16 @@
 //! (docs/architecture/data-access.md#declaration): build refusals and generated
 //! SQL executed in PostgreSQL.
 
+use super::{AuthoredSql, GeneratedPackage};
 use serde_json::{Value, json};
-use wamn_codegen::GeneratedPackage;
 use wamn_identity_protocol::PlatformComponent;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{CatalogIr, Column, Constraint};
 
-#[path = "support/generation.rs"]
-#[expect(
-    dead_code,
-    reason = "the shared support module serves generation.rs too"
-)]
-mod support;
-use support::{
-    QUERY_SOURCES, catalog, manifest, platform_user_key, rebuilt_table, replacing_table, run,
-    run_with_bases, table,
+use super::generation_fixture::{
+    QUERY_SOURCES, catalog, manifest, platform_user_key, projection_operation, rebuilt_table,
+    replacing_table, run, run_with_bases, table,
 };
 
 /// The gadget fixture with a numbered `part_code`, keyed per stock, and a
@@ -129,7 +123,9 @@ fn refusal(catalog: &CatalogIr, manifest: &Value) -> (GenerateErrorType, String)
 fn text(package: &GeneratedPackage, path: &str) -> String {
     String::from_utf8(
         package
-            .file(path)
+            .files()
+            .iter()
+            .find(|file| file.path() == path)
             .unwrap_or_else(|| panic!("{path} was emitted"))
             .bytes()
             .to_vec(),
@@ -153,7 +149,7 @@ fn a_command_that_writes_an_actor_field_is_refused() {
     manifest["models"]["gadget"]["fields"] = json!({"updated_by": {"role": "actor"}});
     manifest["models"]["gadget"]["audit_log"]["columns"] =
         json!(["created_at", "created_by", "updated_at", "updated_by"]);
-    let mut command = support::projection_operation();
+    let mut command = projection_operation();
     command["type"] = json!("command");
     command["permission"] = json!("quality.inspect_gadget");
     command["idempotent_by"] = json!("claim");
@@ -165,7 +161,7 @@ fn a_command_that_writes_an_actor_field_is_refused() {
     command["automatic_retry"] = json!(false);
     manifest["custom_operations"] = json!({"quality.inspect_gadget": command});
     let mut sources = QUERY_SOURCES.to_vec();
-    sources.push(wamn_codegen::AuthoredSql::new(
+    sources.push(AuthoredSql::new(
         "query/quality_gadget_part.sql",
         b"UPDATE gadget SET updated_by = $1 RETURNING id;",
     ));
@@ -474,7 +470,7 @@ fn an_overlay_command_cannot_write_inherited_number_or_actor_fields() {
     let base = stamped_numbered();
     for field in ["part_code", "created_by", "updated_by"] {
         let mut overlay = undeclared_overlay(&base);
-        let mut command = support::projection_operation();
+        let mut command = projection_operation();
         command["type"] = json!("command");
         command["permission"] = json!("quality.inspect_gadget");
         command["idempotent_by"] = json!("claim");
@@ -487,7 +483,7 @@ fn an_overlay_command_cannot_write_inherited_number_or_actor_fields() {
         overlay["custom_operations"] = json!({"quality.inspect_gadget": command});
         let sql = format!("UPDATE gadget SET {field} = $1 RETURNING id;");
         let mut sources = QUERY_SOURCES.to_vec();
-        sources.push(wamn_codegen::AuthoredSql::new(
+        sources.push(AuthoredSql::new(
             "query/quality_gadget_part.sql",
             sql.as_bytes(),
         ));

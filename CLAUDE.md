@@ -101,9 +101,9 @@ Give each part of the code one job and each fact one owner. Derive any other use
 Simplify or remove unnecessary code, even if the change spans many files. Keep checks for developer practices out of the runtime.
 Edit authored sources and regenerate their outputs with the owning tool.
 
-### 4. Findings & Closure
+### 4. Findings
 
-Findings are tracked as beads. There is no findings file in the tree: `docs/archive/findings.md` was deleted with `docs/archive/` at `ff04842e`, and the `wamn-at62` owner ruling of 2026-08-24 records the tracker as its live successor. File findings with `bd`; do not create a findings document.
+Findings are tracked as beads. File findings with `bd`; do not create a findings document.
 
 A finding **closes on a commit that removes or fixes code — never on a decision that plans to.** Decisions change a finding's *priority*; only commits change its *status*. Questions close on **verified evidence, cited to source.** Every closed row carries its commit hash, bead id, or evidence citation.
 
@@ -112,13 +112,14 @@ Close findings in the commit that carries the finding ID (`fix(R13): ...`).
 ### Rust
 Almost all code here is Rust — consult the `rust-guidelines` skill when writing, reviewing, or refactoring it. At public, persisted, and WIT/wire boundaries, repository-defined WIT-shaped error enums and frozen serialized literals are the controlling contract. Inside implementations, use contextual error structs carrying a type, source, and relevant context, then translate exactly once at the owning boundary. Do not create a parallel wire taxonomy or mechanically retrofit unrelated errors; retrofit existing code only when a named boundary leak requires it or when that owner is already being changed. This targeted project convention overrides conflicting skill guidance.
 
-Memory beats CPU on this platform, and a clone is never free (owner rule 2026-11-03, `wamn-inmae`). Borrow or move a value before you clone it. Spell every reference-count increment as `Arc::clone(&x)`.
+Memory beats CPU on this platform, and a clone is never free. Borrow or move a value before you clone it. Spell every reference-count increment as `Arc::clone(&x)`.
 
 ### Words
 Use plain software English in names, comments, commands and documents.
 - `kind` is only the Kubernetes tool, a field of a Kubernetes object, or a name that a dependency defines. For a type, say `type`.
 - Say `user`, never `human` or `person`.
-- Do not use these words as names or jargon: proof, harness, arm, law, receipt, weld, closure, ledger, fence, floor, wall, gate, sweep, spike, wave, rider, mint, shelf, slot, box, cutover. A term of Rust, of PostgreSQL or of a dependency keeps its name, for example a Rust closure or a replication slot.
+- Do not use these words as names or jargon: proof, harness, arm, law, receipt, weld, closure, ledger, fence, floor, wall, gate, sweep, spike, wave, rider, mint, shelf, slot, box, cutover, lane, and inventory. A term of Rust, of PostgreSQL or of a dependency keeps its name, for example a Rust closure or a replication slot.
+- Never use warehouse terms to name platform mechanisms.
 - When you edit a file, replace these words in the names and comments of that file. A stored or wire name changes only when an instruction names it.
 
 ## Repository structure
@@ -137,7 +138,7 @@ Keep shared helpers in `wamn-test-infrastructure`. A helper for a single crate b
 Build debug artifacts by default with `cargo build` or `cargo test`.
 Use `--release` only when the selected test needs release artifacts.
 The deployed host uses the Docker image target `--target host`.
-A journey test drives the product's own deploy path, which is the `wamn` commands and control routes that clients use, and it asserts the end state (owner ruling 2026-11-04).
+A journey test drives the product's own deploy path, which is the `wamn` commands and control routes that clients use, and it asserts the end state.
 Test code that does again what the product does is deleted, not fixed or hardened.
 If the product cannot drive a step that a journey needs, that is a product gap: file it as a bead against the deploy routes (Track 2), and do not compensate in test code.
 
@@ -156,7 +157,7 @@ For a wasmCloud chart update, render the platform and environment charts with th
 
 ### Test rules
 
-Owner ruling 2026-11-04 (`wamn-inmae`). Make sure that every test you write or rewrite follows all five rules before you push, and state in the push report which rules the diff touched. No diff that violates one merges.
+Make sure that every test you write or rewrite follows all five rules before you push, and state in the push report which rules the diff touched. No diff that violates one merges.
 
 1. Test a contract once, at the lowest tier that can observe it; a kind or live test asserts only the state its cluster or server alone shows.
 2. Assert text, a count or a whole document only when that text, count or document is itself the contract. Corollary: derive the asserted set from the artifact under test — never hand-pin a roster of names the artifact can enumerate. A pinned roster is a change detector, and a new member it misses is an unverified consumer.
@@ -166,11 +167,11 @@ Owner ruling 2026-11-04 (`wamn-inmae`). Make sure that every test you write or r
 
 ## Standing repository rules
 
-Epics may run in parallel when they share no files and no migration (owner ruling 2026-10-09). Each running epic is targeted into issues; the epics not yet started in the owning plan are direction, not work, and have no issues. Merges to `main` are serial. Migration numbers are assigned at merge, not in the lane. Before merge, a lane runs every live test target that touches its files. The per-merge live-target list comes from `cargo xtask test-changes` against the branch diff, never from a hand-written list. Exception for a rebase (owner ruling 2026-11-04): if the full selection of a branch ran at one head, every failure has an open bead, and the branch is then rebased with no new commits of its own, the pre-merge run is the delta selection. The delta selection is the test targets of the crates that changed between the old and the new base, plus each target that a conflict resolution touched. It never reruns the full selection. If the branch gains new commits after the run, it selects from its whole diff as usual. The test of the owning plan is that scoping: an epic must be scopable into fully specified issues from the owning plan alone, each issue naming its files, the owning plan’s invariants it makes true and the owning plan’s tests it runs. If it cannot be, the owning plan is insufficient; the gap is reported with the section that fails to answer, and nothing is guessed.
+Epics may run in parallel when they share no files and no migration. Each running epic is targeted into issues; the epics not yet started in the owning plan are direction, not work, and have no issues. Merges to `main` are serial. Migration numbers are assigned at merge, not in the branch. Before merge, a branch runs every live test target that touches its files. The per-merge live-target list comes from `cargo xtask test-changes` against the branch diff, never from a hand-written list. Exception for a rebase: if the full selection of a branch ran at one head, every failure has an open bead, and the branch is then rebased with no new commits of its own, the pre-merge run is the delta selection. The delta selection is the test targets of the crates that changed between the old and the new base, plus each target that a conflict resolution touched. It never reruns the full selection. If the branch gains new commits after the run, it selects from its whole diff as usual. The test of the owning plan is that scoping: an epic must be scopable into fully specified issues from the owning plan alone, each issue naming its files, the owning plan’s invariants it makes true and the owning plan’s tests it runs. If it cannot be, the owning plan is insufficient; the gap is reported with the section that fails to answer, and nothing is guessed.
 
 1. Decide, do not ask. The orchestrator decides any question that does not change a plan invariant, with these defaults: delete over add; one owner per fact; greenfield (refuse old rows, bump formats, no compatibility paths); no new table, column, flag or environment variable unless a rule names it; NULL for dev-only state; literals without a versioned contract change freely. The decision is recorded on the issue. Only a change to an invariant goes to the owner.
-2. Findings first. A lane with open review findings starts nothing else.
+2. Findings first. A branch with open review findings starts nothing else.
 3. Reports are ten lines or fewer. There are no progress reports: a report comes at merge, at epic close, or with an invariant question.
-4. The main checkout is read-only (owner ruling 2026-10-13). Every lane works in its own worktree, which is removed at merge. At every lane start and every merge, `git status --short` on the main checkout is empty; otherwise the orchestrator stops and reports. `git stash` is not used: unfinished work is a WIP commit on the lane branch. A lane starts with `git submodule update --init --recursive` in its worktree, and the lane start does it (owner ruling 2026-10-20).
+4. The main checkout is read-only. Every branch works in its own worktree, which is removed at merge. At every worktree start and every merge, `git status --short` on the main checkout is empty; otherwise the orchestrator stops and reports. `git stash` is not used: unfinished work is a WIP commit on the branch. A branch starts with `git submodule update --init --recursive` in its worktree, and the worktree start does it.
 
 CONCISE OUTPUT ONLY!

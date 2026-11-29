@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sqlx::Row as _;
-use wamn_codegen::build::{BuildRequest, generate_prepared, package_output, prepare_source};
+use wamn_codegen::build::{
+    BuildRequest, DescribeMode, generate_prepared, package_output, prepare_source,
+};
 use wamn_component_policy::PackageManifest;
 
 async fn generate(request: &BuildRequest<'_>) -> anyhow::Result<()> {
@@ -39,8 +41,16 @@ async fn concurrent_builds_initialize_history_on_one_server() -> anyhow::Result<
     let second_package = second_workspace.package();
     let first_output = first_workspace.root.join("target/wamn");
     let second_output = second_workspace.root.join("target/wamn");
-    let first_request = BuildRequest::refresh(&first_package, &first_output, first.as_str());
-    let second_request = BuildRequest::refresh(&second_package, &second_output, second.as_str());
+    let first_request = BuildRequest::new(
+        &first_package,
+        &first_output,
+        DescribeMode::Refresh(first.as_str()),
+    );
+    let second_request = BuildRequest::new(
+        &second_package,
+        &second_output,
+        DescribeMode::Refresh(second.as_str()),
+    );
     let unlock = async {
         let waiting = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -144,7 +154,12 @@ fn copy_source(source: &Path, target: &Path) {
 
 /// Every file below `root`, by its path relative to `root`.
 async fn build(package: &Path, output_root: &Path, database: &str) -> anyhow::Result<Value> {
-    generate(&BuildRequest::refresh(package, output_root, database)).await?;
+    generate(&BuildRequest::new(
+        package,
+        output_root,
+        DescribeMode::Refresh(database),
+    ))
+    .await?;
     let path = package_output(
         output_root,
         &wamn_fixture_package::PACKAGE_ID
@@ -280,7 +295,7 @@ fn authored_feed_workspace(name: &str, definition: &str) -> Workspace {
     workspace
 }
 
-const RECEIPT_FEED_VIEW: &str = "SELECT line.id, line.code, line.edit_version,
+const ORDER_LINE_VIEW: &str = "SELECT line.id, line.code, line.edit_version,
     to_jsonb(line) AS attributes, line.maker_id, line.tag_id
     FROM inventory.widget AS line
     JOIN inventory.widget_maker AS orders ON orders.id = line.maker_id
@@ -288,10 +303,10 @@ const RECEIPT_FEED_VIEW: &str = "SELECT line.id, line.code, line.edit_version,
 
 async fn authored_feed_build(database: &url::Url, workspace: &Workspace) -> anyhow::Result<()> {
     let output_root = workspace.root.join("target/wamn");
-    generate(&BuildRequest::refresh(
+    generate(&BuildRequest::new(
         &workspace.package(),
         &output_root,
-        database.as_str(),
+        DescribeMode::Refresh(database.as_str()),
     ))
     .await?;
     Ok(())
@@ -347,8 +362,7 @@ async fn authored_feed_refuses_statement_tables_and_joins() {
             "SELECT screen.id, screen.code, screen.edit_version, screen.attributes FROM widget_screen AS screen JOIN widget ON widget.id = screen.id",
         ),
     ] {
-        let workspace =
-            authored_feed_workspace(&format!("feed-statement-{name}"), RECEIPT_FEED_VIEW);
+        let workspace = authored_feed_workspace(&format!("feed-statement-{name}"), ORDER_LINE_VIEW);
         fs::write(workspace.package().join("query/widget/list/list.sql"), sql).unwrap();
         authored_feed_build(&database, &workspace)
             .await
@@ -377,8 +391,7 @@ async fn authored_feed_refuses_statement_grouping_windows_and_limits() {
             "SELECT id, code, edit_version, to_jsonb(row_number() OVER ()) AS attributes FROM widget_screen",
         ),
     ] {
-        let workspace =
-            authored_feed_workspace(&format!("feed-statement-{name}"), RECEIPT_FEED_VIEW);
+        let workspace = authored_feed_workspace(&format!("feed-statement-{name}"), ORDER_LINE_VIEW);
         fs::write(workspace.package().join("query/widget/list/list.sql"), sql).unwrap();
         authored_feed_build(&database, &workspace)
             .await
@@ -393,7 +406,7 @@ async fn authored_feed_refuses_a_base_table_without_history() {
         .await
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
-    let workspace = authored_feed_workspace("feed-no-history", RECEIPT_FEED_VIEW);
+    let workspace = authored_feed_workspace("feed-no-history", ORDER_LINE_VIEW);
     let original = r#"widget_tag = manifest.Model("widget_tag", _schema) {
             table = "widget_tag"
             owner = "platform_fixture"
@@ -412,7 +425,7 @@ async fn authored_feed_refuses_a_key_other_than_the_root_id() {
         .await
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
-    let workspace = authored_feed_workspace("feed-wrong-key", RECEIPT_FEED_VIEW);
+    let workspace = authored_feed_workspace("feed-wrong-key", ORDER_LINE_VIEW);
     workspace.edit_manifest(
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"id\"], \"display_field\" = \"code\"}",
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"code\"], \"display_field\" = \"code\"}",
@@ -444,10 +457,10 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
             fs::write(&path, sql.replace('!', "?")).unwrap();
         }
         let output_root = workspace.root.join("target/wamn");
-        generate(&BuildRequest::refresh(
+        generate(&BuildRequest::new(
             &workspace.package(),
             &output_root,
-            database.as_str(),
+            DescribeMode::Refresh(database.as_str()),
         ))
         .await
         .expect("generate the projection over a migrated view");
@@ -497,14 +510,18 @@ async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
     )
     .unwrap();
     let output = workspace.root.join("selected-output");
-    generate(&BuildRequest::refresh(
+    generate(&BuildRequest::new(
         &workspace.package(),
         &output,
-        database.as_str(),
+        DescribeMode::Refresh(database.as_str()),
     ))
     .await
     .unwrap();
-    let request = BuildRequest::refresh(&workspace.overlay(), &output, database.as_str());
+    let request = BuildRequest::new(
+        &workspace.overlay(),
+        &output,
+        DescribeMode::Refresh(database.as_str()),
+    );
     let source = prepare_source(&request.package_root).unwrap();
     let base = source.bases().values().next().expect("fixture base");
     let base = package_output(&output, &base.package).join("wamn.json");
@@ -553,10 +570,10 @@ async fn a_statement_takes_exactly_the_parameters_its_accessor_binds() {
     ] {
         let workspace = Workspace::new(label);
         fs::write(workspace.package().join(path), sql).unwrap();
-        let request = BuildRequest::refresh(
+        let request = BuildRequest::new(
             &workspace.package(),
             &workspace.root.join("output"),
-            database.as_str(),
+            DescribeMode::Refresh(database.as_str()),
         );
         assert!(generate(&request).await.is_err());
     }
@@ -572,7 +589,7 @@ async fn history_changes_append_immutable_versions_and_execute_during_build() ->
     let workspace = Workspace::new("history-versions");
     let package = workspace.package();
     let output = workspace.root.join("target/wamn");
-    let request = BuildRequest::refresh(&package, &output, database.as_str());
+    let request = BuildRequest::new(&package, &output, DescribeMode::Refresh(database.as_str()));
     generate(&request).await?;
     let directory = package_output(
         &output,
