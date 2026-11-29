@@ -81,7 +81,7 @@ pub(crate) fn digest(
         .collect::<Vec<_>>();
     let value = serde_json::json!([
         files,
-        source.document(),
+        source.manifest(),
         base_bytes,
         mode,
         wamn_codegen::build::GENERATOR_ID,

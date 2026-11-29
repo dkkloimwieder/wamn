@@ -122,8 +122,10 @@ manifest.Package {{
         )
         .unwrap();
         let compiled = wamn_codegen::build::prepare_source(&directory).and_then(|source| {
-            let bytes = serde_json::to_vec(source.document())?;
-            Ok(PackageManifest::from_authored_slice(&bytes)?)
+            let manifest = source.describe_manifest(&std::collections::BTreeMap::new())?;
+            manifest.refuse_authored_stamps()?;
+            manifest.validate()?;
+            Ok(manifest)
         });
         assert_eq!(compiled.is_ok(), valid, "{entry}: {compiled:?}");
     }

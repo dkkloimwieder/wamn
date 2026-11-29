@@ -12,9 +12,11 @@
 use wamn_number_pattern::{Key, Pattern, Policy};
 use wamn_scalar::SqlValueType;
 
-use super::{BTreeMap, CatalogIr, Table, column, relation};
+use super::BTreeMap;
+use super::validation::ValidatedModel;
 use crate::key::primary_key;
 use wamn_component_policy::PackageManifest;
+use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{CrudAction, ModelDeclaration};
 use wamn_package::manifest::{FieldRole, Target};
 use wamn_package::manifest::{
@@ -25,7 +27,7 @@ use wamn_package::manifest::{
 ///
 /// Validation of every model ran first, so each model resolves its relation.
 pub(super) fn validate_numbering(
-    catalog: &CatalogIr,
+    models: &BTreeMap<SourceName, ValidatedModel<'_>>,
     manifest: &PackageManifest,
 ) -> Result<(), GenerateError> {
     if !manifest.models.is_empty()
@@ -41,7 +43,7 @@ pub(super) fn validate_numbering(
     }
     let patterns = sequence_patterns(manifest)?;
     for (model_name, model) in &manifest.models {
-        let table = relation(catalog, model).expect("validation resolved every relation");
+        let table = &models[model_name];
         validate_model_fields(manifest, model_name, model, table)?;
         if let Some((field, sequence)) = model.number_field() {
             validate_numbered_field(
@@ -80,7 +82,7 @@ fn validate_model_fields(
     manifest: &PackageManifest,
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    table: &ValidatedModel<'_>,
 ) -> Result<(), GenerateError> {
     let invalid = |detail: String| GenerateError::new(GenerateErrorType::InvalidModel, detail);
     let mut numbered = None;
@@ -90,13 +92,7 @@ fn validate_model_fields(
                 "{model_name}.id is the key and cannot have a server-assigned role"
             )));
         }
-        if column(table, field).is_none() {
-            return Err(GenerateError::for_object(
-                GenerateErrorType::UnknownColumn,
-                format!("{model_name} references unknown field {field}"),
-                field.as_str(),
-            ));
-        }
+        let column = table.column(field)?;
         if declaration.number.is_none() && declaration.role.is_none() {
             continue;
         }
@@ -110,9 +106,7 @@ fn validate_model_fields(
             )));
         }
         if declaration.role == Some(FieldRole::Actor) {
-            let ty = column(table, field)
-                .expect("the field was resolved")
-                .column_type();
+            let ty = column.column_type();
             if !matches!(field.as_str(), "created_by" | "updated_by") || ty != SqlValueType::Uuid {
                 return Err(invalid(format!(
                     "{model_name}.{field} is an actor field, which must be a uuid field named created_by or updated_by"
@@ -145,21 +139,19 @@ fn validate_model_fields(
 fn validate_numbered_field(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    table: &ValidatedModel<'_>,
     field: &str,
     sequence: &str,
     pattern: &Pattern,
 ) -> Result<(), GenerateError> {
     let invalid = |detail: String| GenerateError::new(GenerateErrorType::InvalidModel, detail);
-    let key = primary_key(table);
+    let key = primary_key(table.table);
     if key == Some(field) {
         return Err(invalid(format!(
             "{model_name}.{field} is the key and cannot be numbered"
         )));
     }
-    let ty = column(table, field)
-        .expect("model fields were validated")
-        .column_type();
+    let ty = table.column(field)?.column_type();
     if !matches!(
         ty,
         SqlValueType::Text | SqlValueType::Int32 | SqlValueType::Int64
@@ -192,7 +184,7 @@ fn validate_numbered_field(
     // The generated insert passes the model's fields as the keys, so the
     // model needs a field for each key the pattern names.
     for name in pattern.fields() {
-        let Some(named) = column(table, name) else {
+        let Ok(named) = table.column(name) else {
             return Err(invalid(format!(
                 "{model_name}.{field} numbers from sequence {sequence}, whose pattern names key {name}, but {model_name} has no field {name}: the generated insert passes the model's fields as the keys"
             )));

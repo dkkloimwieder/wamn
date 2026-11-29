@@ -60,16 +60,6 @@ impl FilterMatch {
         matches!(self, Self::Exact | Self::Contains | Self::Prefix)
     }
 
-    /// Frozen wire literal of the value's binding in the published contract.
-    #[must_use]
-    pub const fn binding(self) -> &'static str {
-        match self {
-            Self::Exact | Self::Contains | Self::Prefix => "json_array",
-            Self::Range => "json_range",
-            Self::IsNull => "json_boolean",
-        }
-    }
-
     /// Frozen wire literal.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

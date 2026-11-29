@@ -89,9 +89,9 @@ Every package under `apps/` declares its manifest in `wamn.k`, a KCL file.
 Test fixtures outside `apps/` keep a hand-written `wamn.json`.
 `wamn build` compiles `wamn.k` to `wamn.json` in the package build output. All readers use this file.
 The author states a fact once, in the place that owns it.
-The schema module fills authoring defaults, and generation adds each member that the table below marks derived, so the compiled file states what an authored `wamn.json` states.
+The schema module and generator fill authoring defaults. The generator adds each member that the table below marks as derived.
 The schema module and generation refuse a derived member that `wamn.k` states.
-An optional key that the author does not write stays absent. To leave out a key that has a default, such as `connection`, the author sets it to `None`.
+An optional key without a default stays absent unless the author sets it. Set `connection` to `None` to omit it. The generator fills request bounds even when the author sets them to `None`.
 
 The following map covers the application manifest fields and their nested declarations.
 A schema fact describes the database. A permission or writable-field list selects authority over that database.
@@ -117,7 +117,7 @@ The generator compares those choices with the schema and SQL. It does not replac
 | `internal_relations.*.schema`, `.table`, `.cdc` | Application relation selection and event-publication policy. PostgreSQL owns relation shape. Retain. |
 | Custom operation `type`, `visibility`, `permission`, `connection` | Application operation exposure and authority selection. Retain. |
 | `transaction`, `automatic_retry`, `idempotent_by` | Application transaction and replay choices. `idempotent_by: claim` is the whole declaration of a claim: the engine claims the key in the [write log](#the-write-log). Validation refuses a `claim` object. Retain. |
-| `input.raw_body_maximum`, `.envelope.minimum`, `.maximum` | Application input bounds. A command that claims its key takes the public envelope, and the schema module fills a raw body of at most 1048576 bytes and 1 to 100 inputs. Written only to change. |
+| `input.raw_body_maximum`, `.envelope.minimum`, `.maximum` | Application input bounds. A command that claims its key uses the public envelope. The generator defaults the raw body limit to 1 MiB and accepts 1 to 100 inputs. Set a bound to override its default. |
 | `input.line.minimum`, `.maximum` | Application input bounds. Retain. |
 | Input `item_semantics` and count-bound `invalid` | Fixed per-item outcomes and input refusal. Derive. |
 | Custom input and result types | Write the request and result in WIT. Use enums for closed value lists. Use named aliases for UUIDs, numeric values and timestamps. Keep field labels and other display settings in KCL, keyed by WIT field name. The input policy names the WIT idempotency and request correlation fields where the operation uses them. |

@@ -2,33 +2,101 @@
 
 use super::{
     AuthoredSql, BTreeMap, BTreeSet, CatalogIr, Column, Constraint, ConstraintType,
-    GenerationInput, QUERY_LIMIT, Table, column, contains_schema_qualified_reference,
+    GenerationInput, Table, column, contains_schema_qualified_reference,
     custom_operation_constraint_origin, logged_history_tables, relation, server_owned_fields,
     stamp_principal_key_column,
 };
+use crate::key::KeyType;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::StaticSqlRelationDeclaration;
+use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
     AuthoredSqlDeclaration, CrudAction, CursorDirection, CustomOperationDeclaration, DeleteMode,
-    ModelDeclaration, OperationDeclaration, RecordHistoryColumn, ResultClass, SortDeclaration,
-    TombstoneColumn, rust_identifier,
+    ModelDeclaration, OperationDeclaration, PaginationDeclaration, RecordHistoryColumn,
+    ResultClass, SortDeclaration, TombstoneColumn, rust_identifier,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
+use wamn_package::manifest::{PAGE_LIMIT, StaticSqlRelationDeclaration};
 use wamn_package::record_history::HISTORY_COLUMNS;
 use wamn_package::schema::FilterMatch;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::ViewColumn;
 
-pub(super) fn validate(
-    input: &GenerationInput<'_>,
-    manifest: &PackageManifest,
-) -> Result<(), GenerateError> {
-    for (model_name, model) in &manifest.models {
-        validate_model(input.catalog, manifest, model_name, model)?;
+#[derive(Debug)]
+pub(crate) struct ValidatedModel<'a> {
+    pub name: &'a SourceName,
+    pub table: &'a Table,
+    pub(crate) key: Option<KeyType>,
+    pub revision: Option<&'a Column>,
+    pub tombstoned: bool,
+    pub(crate) operations: BTreeMap<CrudAction, ValidatedAction<'a>>,
+}
+
+impl<'a> ValidatedModel<'a> {
+    pub fn column(&self, name: &str) -> Result<&'a Column, GenerateError> {
+        validate_field(self.table, self.name, name)
     }
-    super::numbering::validate_numbering(input.catalog, manifest)?;
+
+    pub fn key(&self) -> Result<KeyType, GenerateError> {
+        self.key.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidModel,
+                format!("{} has no operation key", self.name),
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ValidatedAction<'a> {
+    pub declaration: &'a OperationDeclaration,
+    pub revision: Option<&'a Column>,
+    pub pagination: Option<&'a PaginationDeclaration>,
+    delete_mode: Option<DeleteMode>,
+}
+
+impl<'a> ValidatedAction<'a> {
+    pub fn revision(&self) -> Result<&'a Column, GenerateError> {
+        self.revision.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidOperation,
+                "mutation requires a revision column",
+            )
+        })
+    }
+
+    pub fn delete_mode(&self) -> Result<DeleteMode, GenerateError> {
+        self.delete_mode.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidOperation,
+                "delete requires a mode",
+            )
+        })
+    }
+
+    pub fn pagination(&self) -> Result<&'a PaginationDeclaration, GenerateError> {
+        self.pagination.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidOperation,
+                "query requires keyset pagination",
+            )
+        })
+    }
+}
+
+pub(super) fn validate<'a>(
+    input: &GenerationInput<'a, '_>,
+    manifest: &'a PackageManifest,
+) -> Result<BTreeMap<SourceName, ValidatedModel<'a>>, GenerateError> {
+    let models = manifest
+        .models
+        .iter()
+        .map(|(name, model)| {
+            validate_model(input.catalog, manifest, name, model).map(|model| (name.clone(), model))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    super::numbering::validate_numbering(&models, manifest)?;
     for (relation_name, relation) in &manifest.internal_relations {
         if !input
             .catalog
@@ -52,15 +120,15 @@ pub(super) fn validate(
     for (operation_name, operation) in &manifest.custom_operations {
         validate_custom_operation_sql(input.catalog, manifest, operation_name, operation)?;
     }
-    Ok(())
+    Ok(models)
 }
 
-fn validate_model(
-    catalog: &CatalogIr,
+fn validate_model<'a>(
+    catalog: &'a CatalogIr,
     manifest: &PackageManifest,
-    model_name: &wamn_package::manifest::source_name::SourceName,
-    model: &ModelDeclaration,
-) -> Result<(), GenerateError> {
+    model_name: &'a SourceName,
+    model: &'a ModelDeclaration,
+) -> Result<ValidatedModel<'a>, GenerateError> {
     if let Some(query) = model.operations.get(&CrudAction::Query)
         && query.feed.unwrap_or(true)
     {
@@ -206,10 +274,36 @@ fn validate_model(
             format!("{model_name} operations name more than one revision field"),
         ));
     }
-    for (action, operation) in &model.operations {
-        validate_operation(model_name, model, table, *action, operation)?;
-    }
-    Ok(())
+    let key = if model.operations.is_empty() {
+        None
+    } else {
+        let id = validate_field(table, model_name, "id")?;
+        let key = crate::key::key_type(table)?;
+        if id.nullable() {
+            return Err(GenerateError::new(
+                GenerateErrorType::InvalidModel,
+                format!("{model_name}.id must be non-null"),
+            ));
+        }
+        Some(key)
+    };
+    let operations = model
+        .operations
+        .iter()
+        .map(|(action, operation)| {
+            validate_operation(model_name, model, table, *action, operation)
+                .map(|operation| (*action, operation))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let revision = operations.values().find_map(|operation| operation.revision);
+    Ok(ValidatedModel {
+        name: model_name,
+        table,
+        key,
+        revision,
+        tombstoned: model.delete_mode == Some(DeleteMode::Tombstone),
+        operations,
+    })
 }
 
 fn validate_definition_owner(
@@ -228,22 +322,14 @@ fn validate_definition_owner(
     }
 }
 
-fn validate_operation(
-    model_name: &wamn_package::manifest::source_name::SourceName,
+fn validate_operation<'a>(
+    model_name: &SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    table: &'a Table,
     action: CrudAction,
-    operation: &OperationDeclaration,
-) -> Result<(), GenerateError> {
+    operation: &'a OperationDeclaration,
+) -> Result<ValidatedAction<'a>, GenerateError> {
     let context = format!("{model_name}.{}", action.as_str());
-    let id = validate_field(table, model_name, "id")?;
-    crate::key::key_type(table)?;
-    if id.nullable() {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidModel,
-            format!("{model_name}.id must be non-null"),
-        ));
-    }
     if let Some(display_field) = &operation.display_field {
         if action != CrudAction::Query {
             return Err(GenerateError::new(
@@ -305,7 +391,7 @@ fn validate_operation(
         }
     }
 
-    if let Some(revision_field) = &operation.revision_field {
+    let revision = if let Some(revision_field) = &operation.revision_field {
         let column = validate_field(table, model_name, revision_field)?;
         // An application integer is int32 by default, and int64 is opt-in, so a
         // revision column carries either width.
@@ -325,8 +411,13 @@ fn validate_operation(
                 format!("{context} revision field cannot be writable"),
             ));
         }
-    }
+        Some(column)
+    } else {
+        None
+    };
 
+    let mut pagination = None;
+    let mut delete_mode = None;
     match action {
         CrudAction::Get => {
             require_result(
@@ -344,7 +435,7 @@ fn validate_operation(
                     format!("{context} query cannot declare mutation fields"),
                 ));
             }
-            validate_query(model, model_name, table, operation)?;
+            pagination = Some(validate_query(model, model_name, table, operation)?);
         }
         CrudAction::Create => {
             require_result(&context, operation.result, &[ResultClass::One])?;
@@ -363,9 +454,20 @@ fn validate_operation(
                 ));
             }
             require_mutation_shape(&context, operation, true)?;
+            delete_mode = Some(model.delete_mode.ok_or_else(|| {
+                GenerateError::new(
+                    GenerateErrorType::InvalidModel,
+                    format!("{context} requires a delete mode"),
+                )
+            })?);
         }
     }
-    Ok(())
+    Ok(ValidatedAction {
+        declaration: operation,
+        revision,
+        pagination,
+        delete_mode,
+    })
 }
 
 fn require_result(
@@ -589,21 +691,16 @@ fn require_stamp_principal_key(
     ))
 }
 
-fn validate_query(
+fn validate_query<'a>(
     model: &ModelDeclaration,
     model_name: &wamn_package::manifest::source_name::SourceName,
     table: &Table,
-    operation: &OperationDeclaration,
-) -> Result<(), GenerateError> {
+    operation: &'a OperationDeclaration,
+) -> Result<&'a PaginationDeclaration, GenerateError> {
     let context = format!("{model_name}.query");
     let mut filter_fields = BTreeSet::new();
     for filter in &operation.filters {
-        validate_field(table, model_name, &filter.field)?;
-        let column = table
-            .columns()
-            .iter()
-            .find(|column| column.name() == filter.field)
-            .expect("the filter field was validated");
+        let column = validate_field(table, model_name, &filter.field)?;
         // A value domain is matched whole, and only text holds a part. A range
         // orders numbers and times, and only a nullable column is ever empty.
         let takes = match filter.match_mode {
@@ -701,10 +798,13 @@ fn validate_query(
             format!("{context} requires an explicit limit contract"),
         )
     })?;
-    if limit.default != QUERY_LIMIT || limit.minimum != 1 || limit.maximum != QUERY_LIMIT {
+    if *limit != PAGE_LIMIT {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
-            format!("{context} limit must default to 100 and accept exactly 1..=100"),
+            format!(
+                "{context} limit must default to {} and accept exactly {}..={}",
+                PAGE_LIMIT.default, PAGE_LIMIT.minimum, PAGE_LIMIT.maximum
+            ),
         ));
     }
     let pagination = operation.pagination.as_ref().ok_or_else(|| {
@@ -748,7 +848,7 @@ fn validate_query(
         })?;
         validate_authored_variants(&context, sort, authored)?;
     }
-    Ok(())
+    Ok(pagination)
 }
 
 fn validate_custom_operation_sql(
