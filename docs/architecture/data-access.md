@@ -787,7 +787,6 @@ The generated functions of a package relation compare each column as text, with 
 `platform.credential_history` keeps credential references and versions with unlimited retention.
 Among the project runtime logins, only the platform login can read it, as with `platform.pat_history`.
 Their images keep the `to_jsonb` spelling, so a `timestamptz` value carries the session offset.
-Earlier entries can hold the canonical spelling, and the [history read](#history-read) canonicalizes both.
 A primary key column of type `timestamptz` keeps the canonical spelling in `row_key`, so every entry of one row has one key.
 Such a change moves the stamps and writes an entry. A true no-op moves no stamp and writes no entry.
 
@@ -826,7 +825,7 @@ It reads none of its columns, constraints, indexes, sequences, triggers, rules, 
 The schema state id therefore stays the same when a relation starts or stops logging.
 
 The generator recognizes the history table of each logged model by its name, and it adds no history table to the catalog.
-It takes the history columns from `HISTORY_COLUMNS` in the [`wamn-record-history`](../../apps/crates/record-history/src/lib.rs) crate.
+It takes the history columns from [`wamn_package::record_history::HISTORY_COLUMNS`](../../crates/package/src/record_history.rs).
 Authored SQL analysis and the required schema contract use that column list.
 A custom operation cannot require or map a constraint of a history table.
 The compiler writes history DDL as immutable files under `history/`.
@@ -888,7 +887,7 @@ An integration composes those operations and keeps domain records in the consume
 The [REST connector](../../apps/rest_connector/README.md) calls the consumer's registered `item.record` command through a pinned workflow dependency.
 
 Its schedule uses the application principal and requires the consumer command permission.
-Its event workflow reads consumer item inserts and records delivery outcomes in the base log.
+Its event workflow reads consumer item inserts and records each delivered item in the base log.
 Only the consumer schema requires CDC capture.
 
 ### Actors
@@ -1163,32 +1162,19 @@ The read is one flat `bounded_list` over the history table of one relation:
 - A row with no retained entries returns an empty page.
 
 An overlay can add columns to a shared relation, and the images of the log carry them.
-A history read on such a relation therefore shows only the columns that it declares:
+A history read on such a relation can limit the current row to the columns that it declares.
 
 - Its SQL builds the current row with `jsonb_build_object` from the declared columns, so the read needs no grant on an overlay column.
 - `wamn_history.timestamptz_image` spells each `timestamptz` column as `wamn_history.row_image` spells it. `record-history.sql` grants `EXECUTE` on it to `wamn_db_owner`, and `record-history-app-grants.sql` grants it to `wamn_app`.
-- The guest keeps only the declared columns of `before`, `after`, and the current row with `retain_columns` from `wamn-record-history`. Each kept member keeps its raw text, except a `timestamptz` column that the generated `TIMESTAMPTZ_COLUMNS` of the model names. That value takes the canonical spelling from either spelling.
 
 An overlay history read uses the same rule with its own columns.
 
 The compiler uses `pg_query` to read PostgreSQL syntax.
 A whole-row reference reads every column of its relation.
 
-The [`wamn-record-history`](../../apps/crates/record-history/src/lib.rs) crate holds the one fold, and both workspaces register it for guests, the client, and tests.
-`state_at` takes every row of every page and returns `Present`, `Absent`, or `Unavailable` at a per-row position.
-It folds backward from the current row, or from the `before` image of a final delete.
-It keeps each column value as raw JSON text and replaces whole values, so numeric scale and every other spelling survive.
-Every position before the oldest retained entry is unavailable.
-The fold refuses rows with different head positions, positions that do not rise, and a read that ends before the head position.
-
-The guarantee is bounded historical state:
-
-- If a complete chain and a starting state remain, the fold reconstructs the state at a retained per-row position.
-- A live row whose insert entry expired still reconstructs across its retained diffs.
-- After the `before` image of a deleted row expires, the contents of that row are unavailable.
-- If the oldest retained entry of a row is its insert, the history of that row is complete. Otherwise, the history of that row is incomplete.
-- No wall-clock "as of" read exists, because transaction timestamps do not order concurrent changes.
-- An intermediate state inside one transaction was never visible to another caller.
+If the oldest retained entry of a row is its insert, its history is complete.
+Concurrent changes can commit in a different order from their transaction timestamps.
+An intermediate state inside one transaction was never visible to another caller.
 
 ### Limits
 
@@ -1220,11 +1206,6 @@ A very large `"P<n>D"` day count stops the retention verb at that relation, and 
 
 The compiler checks statement value shapes against the migrated build database.
 Runtime privileges remain the database's responsibility.
-
-The history read has two more limits:
-
-- The fold does not compare the current row with the newest entry. It cannot see a change that the log did not record, such as a change while the retention was `"none"`.
-- The fold does not follow a column that a migration adds or drops between entries.
 
 ## Event capture
 

@@ -6408,7 +6408,6 @@ dependencies = [
  "wamn-number-pattern",
  "wamn-package",
  "wamn-postgres",
- "wamn-record-history",
  "wamn-role",
  "wamn-routes",
  "wamn-scalar",
@@ -7141,7 +7140,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wamn-digest",
- "wamn-record-history",
  "wamn-role",
  "wamn-scalar",
  "wit-parser 0.254.2",
@@ -7169,6 +7167,7 @@ dependencies = [
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-oci",
+ "wamn-package",
  "wamn-postgres",
  "wamn-principal",
  "wamn-registry",
@@ -7252,13 +7251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wamn-record-history"
-version = "0.1.0"
-dependencies = [
- "wamn-scalar",
-]
-
-[[package]]
 name = "wamn-registry"
 version = "0.1.0"
 dependencies = [
@@ -7299,7 +7291,6 @@ dependencies = [
  "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",
- "wamn-record-history",
  "wamn-registry",
  "wamn-routes",
  "wamn-storage",

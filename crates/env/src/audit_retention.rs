@@ -52,7 +52,7 @@ SELECT log.schema_name, log.relation_name, log.history_name, log.days
           JOIN pg_catalog.pg_namespace AS routine_namespace
             ON routine_namespace.oid = routine.pronamespace
          WHERE NOT trigger.tgisinternal
-           AND trigger.tgname = 'wamn_record_history_log'
+           AND trigger.tgname = $1
            AND trigger.tgnargs = 1
            AND routine_namespace.nspname = 'wamn_history'
        ) AS log

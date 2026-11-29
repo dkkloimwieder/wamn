@@ -9,7 +9,6 @@ The build refuses Solid 1 modules and imports from the old UI packages.
 
 The shell core owns addresses, permission filtering, navigation, and query values.
 Its tests cover the shell, Control screens, and application administration through generated clients.
-The shell passes permitted route actions through `ScreenProps.actions`, with route parameters filled.
 
 Session renewal and the cookie transport retain one owner in `web/runtime`.
 After sign-in, the host root opens the only available app or the saved default.
@@ -22,7 +21,7 @@ DashboardShell and DashboardPanel frame dashboard screens.
 Unknown addresses and missing details show one standalone EntryPanel with a heading, one sentence, and a return link.
 These pages have no dashboard, sidebar, header, breadcrumbs, or form.
 FormView and TableView render forms and record lists through their application-owned bindings.
-Create project, Invite user, and Grant membership appear beside the table controls through `toolbarActions`.
+Create project, Invite user, and Grant membership appear beside the table controls.
 Each action opens its own form screen and returns to the owning table after submission.
 Cancel shares the form action layout and returns to the same table.
 No data entry action opens a modal.

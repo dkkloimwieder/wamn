@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-use wamn_record_history::{
+use crate::record_history::{
     HISTORY_TABLE_SUFFIX, NO_LOG_RETENTION, history_object_names_fit, is_history_table_name,
     is_log_retention,
 };
+use serde::{Deserialize, Serialize};
 
 pub mod deploy;
 mod manifest_error;
@@ -841,7 +841,7 @@ impl<D> PackageManifest<D> {
 ///
 /// This is the shared semantic authority for generation and production grant
 /// reconciliation. The package and local operation identities obey the naming
-/// law, every operation names itself as its permission token, and every
+/// rule, every operation names itself as its permission token, and every
 /// declared operation belongs to exactly one component artifact. A sole
 /// component is the implicit package default; multi-component manifests name
 /// every membership explicitly. Empty, unknown, unused, or requirement-
@@ -1461,7 +1461,7 @@ const EXPECTED_REVISION_FIELD: &str = "expected_row_version";
 /// A command that says nothing reruns its work on a repeat. It then returns
 /// whatever the rows hold at that moment, not what the original call returned.
 ///
-/// Two shapes carry that law for a command with SQL, and a command names the
+/// Two shapes follow that rule for a command with SQL, and a command names the
 /// one it has. The third, `stateless`, is for a command with no SQL at all. Nothing
 /// here is inferred from the operation's other declarations. An inference is
 /// what let a pilot command ship with no idempotence and no test.

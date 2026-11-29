@@ -80,18 +80,6 @@ impl AccessError {
         Self::new(type_, json!({ "field": field }))
     }
 
-    pub(crate) fn range(field: &str, minimum: i64, maximum: i64, observed: i64) -> Self {
-        Self::new(
-            AccessErrorType::InvalidInput,
-            json!({
-                "field": field,
-                "minimum": minimum.to_string(),
-                "maximum": maximum.to_string(),
-                "observed": observed.to_string(),
-            }),
-        )
-    }
-
     pub(crate) fn conflict(expected: i64, observed: i64) -> Self {
         Self::new(
             AccessErrorType::ConcurrencyConflict,

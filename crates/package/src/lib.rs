@@ -12,6 +12,7 @@ mod package;
 pub mod package_schema;
 pub mod package_version;
 mod palette;
+pub mod record_history;
 pub mod registered_operation;
 mod route_identity;
 pub mod row_operation;

@@ -43,7 +43,7 @@ export default function Layout(props: {
         const params = matchPath(route.path, path());
         if (!params || !props.holds(route.operation, params.project)) continue;
         params.aud = props.aud;
-        return { route, home: section.screens[0], params };
+        return { route, params };
       }
     return undefined;
   });
@@ -72,30 +72,15 @@ export default function Layout(props: {
           </NavigationLink>
         </Page>
       );
-    const { route, home, params } = current;
-    const open = (path: string) => props.address.navigate(`${base()}${path}`, false, true);
-    const close = () =>
-      window.history.state?.opened === true
-        ? window.history.back()
-        : props.address.navigate(
-            `${base()}${home && props.holds(home.operation) ? home.path : (props.sections[0]?.screens[0]?.path ?? "")}`,
-            true,
-          );
+    const { route, params } = current;
     return (
       <route.component
-        actions={(route.actions ?? [])
-          .filter((action) => props.holds(action.operation))
-          .map((action) => ({
-            ...action,
-            path: action.path.replace(/:(\w+)/g, (_, name: string) => encodeURIComponent(params[name] ?? "")),
-          }))}
         transport={props.transport}
         holds={(operation, project) => props.holds(operation, project ?? params.project)}
         controlMine={props.controlMine}
         params={params}
         search={queryValues(props.address.url().searchParams)}
-        open={open}
-        close={close}
+        open={(path) => props.address.navigate(`${base()}${path}`)}
       />
     );
   }

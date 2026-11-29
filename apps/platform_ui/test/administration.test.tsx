@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { administrationSections } from "../src/administration";
 import { Shell } from "../src/shell";
 import { AUD, MOUNT, identity, input } from "./fixtures";
@@ -86,7 +86,8 @@ function mount(
     return session.fetch(url, init);
   };
   window.history.pushState({}, "", `/${AUD}/administration/${path}`);
-  render(() => <Shell title="WAMN" org="acme" mount={MOUNT} sections={administrationSections} fetch={fetch} />);
+  vi.stubGlobal("fetch", fetch);
+  render(() => <Shell title="WAMN" org="acme" mount={MOUNT} sections={administrationSections} />);
   return {
     writes,
     calls,
@@ -247,8 +248,8 @@ describe("role users", () => {
     flush();
     expect(screen.queryByRole("table")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Grant to user" }));
-    const person = await screen.findByRole("link", { name: "Alex" });
-    expect(person.getAttribute("href")).toBe(`/${AUD}/administration/users/alex`);
+    const userLink = await screen.findByRole("link", { name: "Alex" });
+    expect(userLink.getAttribute("href")).toBe(`/${AUD}/administration/users/alex`);
     fireEvent.click(screen.getByRole("button", { name: "Revoke reader from Alex" }));
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
     expect(writes).toHaveLength(1);

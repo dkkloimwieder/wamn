@@ -2,7 +2,7 @@
 
 pub(super) mod plan;
 
-use wamn_record_history::{HISTORY_TABLE_SUFFIX, is_history_table_name};
+use wamn_package::record_history::{HISTORY_TABLE_SUFFIX, is_history_table_name};
 
 use super::{
     BTreeMap, BTreeSet, OperationType, PublishManifestError, PublishManifestErrorType,

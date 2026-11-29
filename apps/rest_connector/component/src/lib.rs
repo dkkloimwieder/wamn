@@ -208,8 +208,6 @@ impl pushed::Guest for Component {
                         idempotency_key: format!("{}:{}", context.delivery_id, request.record_id),
                         delivery_id: context.delivery_id.clone(),
                         record_id: request.record_id,
-                        outcome: append::OutcomeValue::Pushed,
-                        detail: None,
                     }),
                 }],
             )

@@ -273,7 +273,6 @@ Exact text remains in the cases below, because the bytes or the literal are the 
 The linked assertions hold the exact vectors. Do not copy those vectors into another fixture.
 Do not use these exceptions for diagnostic wording.
 
-- [Record history projection](../../apps/crates/record-history/tests/fold.rs), `retained_columns_keep_their_raw_spelling_and_order` and `retained_timestamptz_columns_take_one_spelling_from_either_spelling`: retained JSON tokens keep their spelling and order.
 - [Catalog serialization](../../crates/schema/src/ir.rs), `catalog_without_views_keeps_canonical_bytes`: canonical persisted bytes define identity. [Durable JSON identity](../../crates/digest/src/lib.rs) keeps numeric spelling, signed zero and canonical key order.
 - [SHA-256 vectors](../../crates/digest/src/lib.rs) and [HMAC vectors](../../crates/http/src/authentication.rs): independent encoded vectors define the digest or the signature.
 - Frozen serialized variants, refusal codes, media types, SQLSTATEs, token prefixes and protocol identifiers remain literal comparisons. Their owners include [SQL values](../../crates/scalar/src/lib.rs) and [identity protocols](../../crates/identity-protocol/src).
@@ -525,7 +524,7 @@ Use the [development loop](development-loop.md) to publish and deploy an applica
 
 ### Shared Vite tooling and platform UI
 
-`web/shell` keeps the shared Vite helper and the Playwright dependency for browser tests.
+`web/shell` holds the shared Vite configuration.
 The platform UI owns the application shell and its tests.
 Use these commands to lint the helper and the platform UI.
 

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{Column, Table};
 
-use wamn_record_history::history_table_name;
+use wamn_package::record_history::history_table_name;
 
 use wamn_package::manifest::{CursorDirection, OperationDeclaration};
 use wamn_package::manifest::{DeleteMode, FilterMatch, ModelDeclaration};

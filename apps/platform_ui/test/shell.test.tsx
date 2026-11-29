@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { Shell } from "../src/shell";
+// Load the lazy layout before the test starts waiting for its contents.
+import "../src/layout";
 import { AUD, CONTROL, MOUNT, ADMIN, identity, open } from "./fixtures";
 
 describe("the app shell", () => {
@@ -8,9 +10,8 @@ describe("the app shell", () => {
     const { fetch } = identity(true);
     const home = aud === CONTROL ? `/${aud}` : MOUNT;
     window.history.pushState({}, "", home);
-    render(() => (
-      <Shell title="Stub app" org="acme" {...(aud === AUD ? { mount: MOUNT } : {})} sections={[]} fetch={fetch} />
-    ));
+    vi.stubGlobal("fetch", fetch);
+    render(() => <Shell title="Stub app" org="acme" {...(aud === AUD ? { mount: MOUNT } : {})} sections={[]} />);
     expect(await screen.findByText(aud === CONTROL ? "ACME" : "STOCK")).toBeDefined();
     expect(await screen.findByRole("button", { name: "User menu" })).toBeDefined();
     expect(screen.getByRole("link", { name: "Choose an audience" }).getAttribute("href")).toBe("/");
@@ -173,26 +174,6 @@ describe("the app shell", () => {
       expect(observed).toHaveProperty(["0"], "/password/renew");
       expect(observed).toHaveProperty(["1"], `${MOUNT}api/wamn_control/permission/mine`);
     }
-  });
-
-  it("opens a form from an action, and the form returns to the page that opened it", async () => {
-    const { fetch } = identity(true);
-    open(`/${AUD}/pallets/abc`, fetch);
-    fireEvent.click(await screen.findByText("update"));
-    expect(await screen.findByText("update abc with hi")).toBeDefined();
-    await waitFor(() => expect(window.location.pathname).toBe(`/${AUD}/pallets/abc/update`));
-    fireEvent.click(screen.getByText("done"));
-    expect(await screen.findByText("pallet abc record")).toBeDefined();
-    await waitFor(() => expect(window.location.pathname).toBe(`/${AUD}/pallets/abc`));
-  });
-
-  it("returns from a form that no page opened to the first screen of its section", async () => {
-    const { fetch } = identity(true);
-    open(`/${AUD}/pallets/abc/update`, fetch);
-    expect(await screen.findByText("update abc with no note")).toBeDefined();
-    fireEvent.click(screen.getByText("done"));
-    expect(await screen.findByText("pallets screen")).toBeDefined();
-    await waitFor(() => expect(window.location.pathname).toBe(`/${AUD}/pallets`));
   });
 
   it("shows the Administration section only to admin, with the role grid and the user grid", async () => {

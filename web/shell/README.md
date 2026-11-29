@@ -1,6 +1,6 @@
 # Shared web tooling
 
-This directory keeps the Vite application configuration and the Playwright dependency for browser tests.
+This directory keeps the Vite application configuration.
 The package is named `@wamn/vite` and contains no UI components or application shell.
 
 [`vite.ts`](vite.ts) is the package entry `@wamn/vite`, and it holds the Vite policy of every Solid application.
@@ -19,7 +19,6 @@ Each application keeps its entries, port, output directory, public assets and ca
 It builds an application and makes sure that Node parses every emitted script, the worker included.
 
 Each application declares the workspace packages that it imports, and imports each one through its package entry.
-The platform UI browser test uses Playwright from this package. [Browser test](../../apps/platform_ui/test/browser.mjs)
 The [platform UI](../../apps/platform_ui/README.md) owns the shared application shell.
 
 Install dependencies with `pnpm install` at the repository root.

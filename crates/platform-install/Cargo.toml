@@ -23,6 +23,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 tokio = { workspace = true, features = ["time", "fs", "io-util", "macros"] }
 wamn-digest.workspace = true
+wamn-package.workspace = true
 wamn-postgres.workspace = true
 wamn-principal.workspace = true
 wamn-registry.workspace = true

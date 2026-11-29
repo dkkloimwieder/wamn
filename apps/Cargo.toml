@@ -20,7 +20,6 @@ members = [
     "guests/blob-put",
     "guests/jsonata-expression",
     "crates/guest",
-    "crates/record-history",
     "fixtures/guests/connection-http-standard",
 ]
 

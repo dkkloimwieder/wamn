@@ -15,8 +15,6 @@ pub use crate::data::statements::wamn::widget_list::ListRow;
 #[doc(inline)]
 pub use crate::data::statements::wamn::widget_record_batch::FindWidgetRow;
 
-const MAX_BATCH_LINES: usize = 10;
-
 /// One `widget.record_batch` line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Line {
@@ -77,15 +75,6 @@ pub async fn record_batch(
     transaction: &mut Transaction,
     batch: &Batch,
 ) -> Result<FindWidgetRow, AccessError> {
-    let count = batch.line.len();
-    if !(1..=MAX_BATCH_LINES).contains(&count) {
-        return Err(AccessError::range(
-            "value.line[]",
-            1,
-            i64::try_from(MAX_BATCH_LINES).expect("the line maximum fits i64"),
-            i64::try_from(count).unwrap_or(i64::MAX),
-        ));
-    }
     let mut lines = batch
         .line
         .iter()

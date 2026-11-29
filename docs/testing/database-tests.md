@@ -38,7 +38,6 @@ They compare stamp times by order and by equality inside one transaction, not by
 Stamp writes run as the production `wamn_app` guest role where the role is the subject.
 The [stamp rules](../architecture/data-access.md#record-history) define the expected results.
 
-- The [fold tests](../../apps/crates/record-history/tests/fold.rs) reconstruct a complete chain, a truncated chain, a deleted row, a key change, and a row with no retained entries. They keep every value spelling, keep only the retained columns, and refuse rows that do not form one read.
 - The [history retention test](../../crates/env/tests/history_retention_live.rs) checks that history table creation waits for an active prune.
 - The [introspection test](../../crates/codegen/tests/catalog_live.rs) installs a history table and both record history triggers. It makes sure that the schema description bytes do not change.
 - The [platform schema test](../../crates/env/tests/project_schema.rs) tests the platform rows, their pinned ids, and the provisioning stamps. It makes sure that each `platform` relation except `number_counter` logs every row change, including a key change, a cascaded delete, and `api_key.key_hash`. It makes sure that `wamn_history.row_image` spells each `timestamptz` as the platform canonicalizer spells it.

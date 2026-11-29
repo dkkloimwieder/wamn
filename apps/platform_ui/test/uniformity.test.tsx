@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Shell } from "../src/shell";
 import { controlSections } from "../src/projects";
 import { userSections } from "../src/users";
@@ -37,15 +37,8 @@ function mount(path: string, missing = false) {
     return value ? new Response(JSON.stringify([{ value }])) : session.fetch(url, init);
   };
   window.history.pushState({}, "", `/${CONTROL}/${path}`);
-  render(() => (
-    <Shell
-      title="WAMN"
-      org="acme"
-      sections={[]}
-      controlSections={[...controlSections, ...userSections]}
-      fetch={fetch}
-    />
-  ));
+  vi.stubGlobal("fetch", fetch);
+  render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={[...controlSections, ...userSections]} />);
   return calls;
 }
 
