@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use moka::sync::Cache;
-use serde::Deserialize;
 use tokio::sync::Mutex;
+use wamn_identity_protocol::records::AccessTokenClaims;
 
 const CLOCK_TOLERANCE: u64 = 30;
 const FETCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -51,7 +51,7 @@ impl AccessToken {
         &self.issuer
     }
 
-    /// The issuer's opaque, stable subject.
+    /// The issuer's principal UUID in wire form.
     pub fn subject(&self) -> &str {
         &self.subject
     }
@@ -66,18 +66,6 @@ impl AccessToken {
                         && self.issued_at <= now.as_secs().saturating_add(CLOCK_TOLERANCE)
                 })
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct Claims {
-    iss: String,
-    sub: String,
-    #[serde(rename = "aud")]
-    _aud: String,
-    exp: u64,
-    iat: u64,
-    jti: String,
-    client_id: String,
 }
 
 /// Internal verification failure. HTTP callers return an opaque authentication refusal.
@@ -228,12 +216,12 @@ impl AccessTokenVerifier {
         let decoding_key = DecodingKey::from_jwk(key).map_err(|source| {
             AccessTokenErrorStage::Token.caused_by("decode signing key", source)
         })?;
-        let claims = decode::<Claims>(token, &decoding_key, &self.validation)
+        let claims = decode::<AccessTokenClaims>(token, &decoding_key, &self.validation)
             .map_err(|source| {
                 AccessTokenErrorStage::Token.caused_by("verify access token", source)
             })?
             .claims;
-        if claims.sub.is_empty()
+        if claims.iat < 0
             || claims.jti.is_empty()
             || claims.client_id.is_empty()
             || claims.exp <= claims.iat
@@ -242,9 +230,9 @@ impl AccessTokenVerifier {
         }
         let token = AccessToken {
             issuer: claims.iss,
-            subject: claims.sub,
-            expires_at: claims.exp,
-            issued_at: claims.iat,
+            subject: claims.sub.to_string(),
+            expires_at: claims.exp.cast_unsigned(),
+            issued_at: claims.iat.cast_unsigned(),
             keys_fresh_until: keys.fresh_until,
         };
         if !token.is_current() {

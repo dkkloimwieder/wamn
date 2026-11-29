@@ -907,7 +907,7 @@ Administrative SQL and test fixtures also bind `(wamn_authority.current_identity
 `platform."user".type` is `user`, `service`, or `platform`, and it has no default.
 Users have `user` rows, stations and integrations have `service` rows, and platform components have `platform` rows.
 The type does not change how a principal authenticates.
-A `platform` row carries its `wamn:<component>` name in `display_name` and its derived id.
+A `platform` row carries its `wamn:<component>` name in `display_name` and its ID from the project SQL seed row.
 Its email is `<component>@<platform-domain>`.
 The `user_platform_principal_check` constraint pins each name and id pair, and it refuses a `wamn:` name on another type.
 `wamn_app` has only `SELECT` on `platform."user"`.
@@ -1119,7 +1119,8 @@ Initialization creates the `NOLOGIN` owner roles before installing these helpers
 `SYSTEM_SCHEMA_SQL` does not carry `record-history-app-grants.sql`.
 
 `identity.principal.type` is `user` or `platform`.
-A `platform` row carries its `wamn:<component>` name in `subject` and in `display_name`, and its derived id.
+A `platform` row carries its `wamn:<component>` name in `subject` and `display_name`.
+The system SQL seed row defines its ID.
 The `principal_platform_principal_check` constraint pins that subject, display name, and id.
 It also refuses a `wamn:` display name on another type, and the subject pattern of another type refuses a colon.
 The schema seeds `wamn:provisioning`, `wamn:identity-service`, and `wamn:apply-package` under the provisioning principal.

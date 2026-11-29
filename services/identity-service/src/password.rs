@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::PgConnection as Client;
 use wamn_identity::authentication_event::{Event, Outcome};
 use wamn_identity::control_admission::org_audience_org;
@@ -16,7 +16,7 @@ use wamn_identity::password::{
 };
 use wamn_identity::password_requests::{self, Attempt, DeliveryFailure};
 use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction, Session};
-use wamn_identity_protocol::PrincipalId;
+use wamn_identity_protocol::{PrincipalId, wire};
 
 use zeroize::Zeroizing;
 
@@ -78,16 +78,6 @@ struct ResetRequest {
     email: String,
     secret: String,
     password: String,
-}
-
-#[derive(Serialize)]
-struct RenewableResponse<'a> {
-    sub: &'a PrincipalId,
-    access_token: &'a str,
-    token_type: &'static str,
-    expires_at: i64,
-    renewal_token: &'a str,
-    login_expires_at: i64,
 }
 
 pub(super) async fn respond(
@@ -163,7 +153,7 @@ async fn handle(
     };
     let bytes = Zeroizing::new(body.to_bytes().to_vec());
     match parts.uri.path() {
-        "/password/enroll" => {
+        wire::PASSWORD_ENROLL_PATH => {
             let Ok(request) = serde_json::from_slice::<EnrollmentRequest>(&bytes) else {
                 return invalid();
             };
@@ -195,7 +185,7 @@ async fn handle(
                 Err(error) => enrollment_refusal(&mut database, &principal, &error, event).await,
             }
         }
-        "/password/session" => {
+        wire::PASSWORD_SESSION_PATH => {
             let Ok(LoginRequest {
                 email,
                 password,
@@ -247,8 +237,8 @@ async fn handle(
                 Err(error) => exchange_failure(&error, event),
             }
         }
-        "/password/recover" | "/password/reset" => {
-            let resetting = parts.uri.path() == "/password/reset";
+        wire::PASSWORD_RECOVER_PATH | wire::PASSWORD_RESET_PATH => {
+            let resetting = parts.uri.path() == wire::PASSWORD_RESET_PATH;
             let (email, reset) = if resetting {
                 let Ok(request) = serde_json::from_slice::<ResetRequest>(&bytes) else {
                     capture_lossy_email(&bytes, event);
@@ -322,7 +312,7 @@ async fn handle(
                 br#"{"status":"if_eligible_email_will_arrive"}"#.to_vec(),
             )
         }
-        "/password/renew" | "/password/logout" | "/password/logout-all" => {
+        wire::PASSWORD_RENEW_PATH | wire::PASSWORD_LOGOUT_PATH | wire::PASSWORD_LOGOUT_ALL_PATH => {
             let Ok(request) = serde_json::from_slice::<RenewalRequest>(&bytes) else {
                 return invalid();
             };
@@ -336,8 +326,8 @@ async fn handle(
                 envelope: &inner.envelope,
             };
             let action = match parts.uri.path() {
-                "/password/renew" => RenewalAction::Renew,
-                "/password/logout" => RenewalAction::Logout,
+                wire::PASSWORD_RENEW_PATH => RenewalAction::Renew,
+                wire::PASSWORD_LOGOUT_PATH => RenewalAction::Logout,
                 _ => RenewalAction::LogoutAll,
             };
             match session_exchange::renewal(
@@ -390,8 +380,8 @@ fn delivery_failure(
 }
 
 fn renewable_response(Session { token, renewal }: &Session) -> Response<Full<Bytes>> {
-    match serde_json::to_vec(&RenewableResponse {
-        sub: &token.claims().sub,
+    match serde_json::to_vec(&wire::SessionResponse {
+        sub: token.claims().sub,
         access_token: token.token(),
         token_type: "Bearer",
         expires_at: token.claims().exp,

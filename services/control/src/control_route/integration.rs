@@ -175,11 +175,13 @@ impl ControlRoutes<'_> {
                         &mut project,
                         writer,
                         Some(|system, project, name, connection| {
-                            Box::pin(
+                            Box::pin(async move {
                                 wamn_identity::identity::app::service::write_connection_service(
                                     system, project, name, connection,
-                                ),
-                            )
+                                )
+                                .await
+                                .map_err(Into::into)
+                            })
                         }),
                     );
                     Ok::<_, Refusal>(staged.publish(&mut database, env).await?)

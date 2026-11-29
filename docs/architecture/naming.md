@@ -92,11 +92,8 @@ Every environment also holds one `service` user named `workflow`, which runs wor
 Its name is not in the `wamn:` namespace, and the platform grants it no role.
 Admins grant it roles like any user.
 
-The id of a platform row is `uuid5(WAMN_NAMESPACE, "wamn:<component>")`.
-`WAMN_NAMESPACE` is `uuid5(NAMESPACE_DNS, "wamn.dev")`, which is `0df299cf-7085-537d-919b-1145b5ef00f8`.
-Every project and deployment derives the same id, so no configuration carries it.
-The id of the `workflow` user is `uuid5(WAMN_NAMESPACE, "workflow")`.
-[`wamn-principal`](../../crates/principal/src/platform.rs) defines the namespace, the component list, and the derivation.
+The SQL seed rows define the fixed IDs of the platform principals and the `workflow` user.
+[`wamn-principal`](../../crates/principal/src/platform.rs) reads these IDs when Rust compiles the crate.
 
 ## Principal IDs and database logins
 
