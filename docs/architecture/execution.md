@@ -239,7 +239,7 @@ Each start route returns a Kubernetes Job name.
 The service submits Jobs through the shared runner. Control and its workers append lifecycle events to the system database under the same command ID and caller.
 [Deployment routes](../operations/deployment.md#application-and-schema-operations) defines inputs, credential target, deadlines, and result bounds.
 
-The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its org client from the control OpenAPI document.
+The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its request and result types from the control OpenAPI document.
 Both route sets serve `user.list`.
 
 The native control service has no application release or guest connection.

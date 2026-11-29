@@ -1,7 +1,6 @@
 // @vitest-environment node
 /**
- * The org and project routes of the control serving root through their
- * generated client (docs/plan/platform-ui.md §4.4 and §4.5).
+ * The control UI calls the org and project routes with OpenAPI types.
  *
  * `generated_org_client_live` in `services/control/src/host_route/tests.rs`
  * serves the native control routes and supplies the endpoint, session tokens
@@ -23,7 +22,7 @@ const bossId = env("BOSS_ID") ?? "";
 const annId = env("ANN_ID") ?? "";
 const danId = env("DAN_ID") ?? "";
 
-describe.skipIf(baseUrl === undefined)("the generated control org client", () => {
+describe.skipIf(baseUrl === undefined)("control requests for org and project routes", () => {
   let request = 0;
   const requestId = () => `control-org-client-${(request += 1)}`;
 

@@ -10,7 +10,7 @@ export function fetchWithBearer(credential: string | undefined): typeof fetch {
   };
 }
 
-/** Record the real wire response for generated-client field checks. */
+/** Record the HTTP response so tests can compare its fields with the control result. */
 export function recordTransport(baseUrl: string, credential: string | undefined) {
   let body: Array<{ value: Record<string, unknown> }> = [];
   const send = fetchWithBearer(credential);
