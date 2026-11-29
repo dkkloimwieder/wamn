@@ -63,7 +63,8 @@ enum Task {
     /// Install the local kind platform for journey tests and write their outputs file.
     JourneyCluster(journey_cluster::Args),
     /// Print the environment for an isolated checkout.
-    LaneStart {
+    #[command(name = "lane-start")]
+    CheckoutStart {
         #[arg(long)]
         print_env: bool,
         worktree: PathBuf,
@@ -87,10 +88,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Task::KindClusterCreate => kind::create_cluster(&root).await.map(drop),
         Task::Preflight(args) => preflight::run(&root, args).await,
         Task::JourneyCluster(args) => journey_cluster::run(&root, args).await,
-        Task::LaneStart {
+        Task::CheckoutStart {
             print_env,
             worktree,
-        } => tasks::lane(&worktree, print_env).await,
+        } => tasks::start_checkout(&worktree, print_env).await,
     }
 }
 

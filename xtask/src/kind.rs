@@ -7,8 +7,14 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 pub(crate) const CLUSTER: &str = "wamn-local";
-const REGISTRY_PORT: &str = "5001";
+/// The registry address that local tools use.
+pub(crate) const REGISTRY_ADDRESS: &str = "localhost:5001";
 const REGISTRY_NAME: &str = "wamn-registry";
+
+/// The kubeconfig context that kind writes for the local cluster.
+pub(crate) fn context() -> String {
+    format!("kind-{CLUSTER}")
+}
 
 /// The registry address that the kind nodes and pods reach.
 #[derive(Debug)]
@@ -41,7 +47,7 @@ pub async fn create_cluster(root: &Path) -> anyhow::Result<RegistryEndpoint> {
         !nodes.trim().is_empty(),
         "kind cluster {CLUSTER} has no nodes"
     );
-    let directory = format!("/etc/containerd/certs.d/localhost:{REGISTRY_PORT}");
+    let directory = format!("/etc/containerd/certs.d/{REGISTRY_ADDRESS}");
     let endpoint = format!("http://{registry}:5000");
     let hosts = format!(
         "server = \"{endpoint}\"\n[host.\"{endpoint}\"]\n  capabilities = [\"pull\", \"resolve\"]"
@@ -93,6 +99,9 @@ pub async fn create_cluster(root: &Path) -> anyhow::Result<RegistryEndpoint> {
 }
 
 async fn ensure_registry(root: &Path) -> anyhow::Result<String> {
+    let (_, registry_port) = REGISTRY_ADDRESS
+        .rsplit_once(':')
+        .expect("the local registry address has a port");
     let ids = process::output(root, "docker", &["container", "ls", "--all", "--quiet"]).await?;
     if !ids.trim().is_empty() {
         let mut arguments = vec!["container", "inspect"];
@@ -104,7 +113,7 @@ async fn ensure_registry(root: &Path) -> anyhow::Result<String> {
                 .as_array()
                 .is_some_and(|bindings| {
                     bindings.iter().any(|binding| {
-                        binding["HostPort"] == REGISTRY_PORT
+                        binding["HostPort"] == registry_port
                             && matches!(
                                 binding["HostIp"].as_str(),
                                 Some("" | "127.0.0.1" | "0.0.0.0")
@@ -125,7 +134,7 @@ async fn ensure_registry(root: &Path) -> anyhow::Result<String> {
             let image = image.strip_prefix("library/").unwrap_or(image);
             ensure!(
                 image.split([':', '@']).next() == Some("registry"),
-                "localhost:{REGISTRY_PORT} belongs to unrelated container {name}"
+                "{REGISTRY_ADDRESS} belongs to unrelated container {name}"
             );
             if container["State"]["Running"] != true {
                 process::run(root, "docker", &["start", name]).await?;
@@ -149,7 +158,7 @@ async fn ensure_registry(root: &Path) -> anyhow::Result<String> {
             "--network",
             "kind",
             "--publish",
-            &format!("127.0.0.1:{REGISTRY_PORT}:5000"),
+            &format!("127.0.0.1:{registry_port}:5000"),
             "--env",
             "REGISTRY_STORAGE_DELETE_ENABLED=true",
             "registry:2",

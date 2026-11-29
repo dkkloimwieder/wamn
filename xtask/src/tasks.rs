@@ -93,7 +93,14 @@ pub async fn lint(root: &Path, mode: Mode) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn lane(worktree: &Path, print_only: bool) -> anyhow::Result<()> {
+/// Return the cache key for a canonical checkout path.
+pub(crate) fn checkout_key(worktree: &Path) -> String {
+    let mut key = wamn_digest::bytes_sha256(worktree.as_os_str().as_encoded_bytes()).hex();
+    key.truncate(16);
+    key
+}
+
+pub async fn start_checkout(worktree: &Path, print_only: bool) -> anyhow::Result<()> {
     let worktree = worktree.canonicalize()?;
     ensure!(
         Path::new(
@@ -117,9 +124,7 @@ pub async fn lane(worktree: &Path, print_only: bool) -> anyhow::Result<()> {
             .context("initialize submodules")?;
         ensure!(status.success(), "initialize submodules: {status}");
     }
-    let digest = wamn_digest::bytes_sha256(worktree.as_os_str().as_encoded_bytes());
-    let hex = digest.hex();
-    let key = &hex[..16];
+    let key = checkout_key(&worktree);
     let home = std::env::var("HOME")?;
     println!(
         "export CARGO_TARGET_DIR='{}'\nexport WAMN_CHECKOUT_KEY='{key}'",
