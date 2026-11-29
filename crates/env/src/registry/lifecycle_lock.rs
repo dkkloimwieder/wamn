@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
 use wamn_postgres::ENV_LOCK_SQL;
-use wamn_registry::{EnvName, OrgId, Triple};
+use wamn_registry::{EnvName, OrgId};
 
 /// The refusal when another operation holds the lock.
 pub const DEPLOYMENT_IN_PROGRESS: &str = "deployment in progress";
@@ -48,16 +48,6 @@ impl LifecycleLock {
         {
             bail!("{DEPLOYMENT_IN_PROGRESS}: environment {org}/{env}");
         }
-        Ok(lock)
-    }
-
-    /// Wait for active deployments before taking exclusive environment ownership.
-    pub async fn acquire_wait(client: Client, triple: &Triple) -> anyhow::Result<Self> {
-        let lock = Self::start(client).await?;
-        while !lock
-            .try_acquire(ENV_LOCK_SQL, &[triple.org.as_str(), triple.env.as_str()])
-            .await?
-        {}
         Ok(lock)
     }
 

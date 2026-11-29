@@ -565,7 +565,7 @@ async fn mirror_databases(
     let beta = alpha.clone().database("activity_beta");
     for options in [alpha, beta] {
         let mut migration = wamn_postgres::connect(options).await?;
-        wamn_env::platform_migrations::install_project(&mut migration).await?;
+        wamn_env::project_setup::install_project(&mut migration).await?;
         let mut transaction =
             wamn_postgres::provisioning_transaction::provisioning_transaction(&mut migration)
                 .await?;

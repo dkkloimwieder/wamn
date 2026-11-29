@@ -240,7 +240,7 @@ async fn history_table_creation_waits_for_a_running_prune() {
         .await
         .unwrap();
     let migration = postgres.create_project_database("project").await.unwrap();
-    wamn_env::platform_migrations::install_project(&mut connect(migration.as_str()).await)
+    wamn_env::project_setup::install_project(&mut connect(migration.as_str()).await)
         .await
         .unwrap();
     let mut database = url::Url::parse(postgres.admin_url()).unwrap();

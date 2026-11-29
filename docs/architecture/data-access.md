@@ -1067,9 +1067,8 @@ These system database paths pin a backend across statements or transactions.
 
 | File and symbol | Session state |
 | --- | --- |
-| `crates/env/src/registry/lifecycle_lock.rs` — `LifecycleLock::acquire_env`, `acquire_wait`, `start` | Session advisory lock and `idle_session_timeout` across worker lifecycle operations. The worker opens this connection in `crates/env/src/env_sql_effects.rs::lock_env`. |
+| `crates/env/src/registry/lifecycle_lock.rs` — `LifecycleLock::acquire_env`, `start` | Session advisory lock and `idle_session_timeout` across worker lifecycle operations. The worker opens this connection in `crates/env/src/env_sql_effects.rs::lock_env`. |
 | `crates/platform-install/src/platform_database.rs` — `lock_org_login` | The org SQL Job holds a session advisory lock across role changes and Secret writes in `provision_org::provision`. |
-| `crates/postgres/src/migrations.rs` — `apply_target` | The system migration login holds a session advisory lock across migration checks and apply. Entry point `crates/platform-install/src/provision_system.rs::initialize_system`. |
 | `crates/identity/src/identity/session_keys.rs` — `rotate_session_keys` | Direct maintenance session serializes scheduled signing-key rotation with a session advisory lock. |
 | `crates/identity/src/identity/nats_store.rs` — `ensure_env` | E5.7 uses the pinned workload connection for the per-env account advisory lock, including publication after commit. |
 
@@ -1117,7 +1116,6 @@ History keeps the actor, operation, and row changes. A control route binds its s
 
 The `SYSTEM_SCHEMA_SQL` composition in [platform installation](../../crates/platform-install/src/lib.rs) installs `record-history.sql` before [`deploy/sql/system-schema.sql`](../../deploy/sql/system-schema.sql).
 Initialization creates the `NOLOGIN` owner roles before installing these helpers.
-A separate managed migration login inherits the selected owner role and runs the platform migration sequence.
 `SYSTEM_SCHEMA_SQL` does not carry `record-history-app-grants.sql`.
 
 `identity.principal.type` is `user` or `platform`.

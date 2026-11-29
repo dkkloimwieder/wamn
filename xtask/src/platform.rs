@@ -1,6 +1,7 @@
 // BuildKit publication and chart stamping.
 
 use crate::process;
+use crate::tasks::checkout_key;
 use anyhow::{Context as _, ensure};
 use clap::Args as ClapArgs;
 use docker_credential::{CredentialRetrievalError, DockerCredential};
@@ -14,6 +15,8 @@ use wamn_platform_install::release_chart::ImageSet;
 
 pub(crate) const BUILDER: &str = "wamn-platform";
 pub(crate) const IMAGES: [&str; 4] = ["host", "control", "identity", "edge-web"];
+const DOCKER_HUB_INDEX: &str = "index.docker.io";
+const UI_REPOSITORY: &str = "wamn/platform-ui";
 const GUESTS: [(&str, &str, GuestTarget); 2] = [
     ("ingress", "ingress", GuestTarget::WasiP2),
     ("workflow-service", "workflow", GuestTarget::WasiP3),
@@ -130,7 +133,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             )
             .await?;
         }
-        let key = wamn_digest::bytes_sha256(root.as_os_str().as_encoded_bytes());
+        let key = checkout_key(&root);
         let pins: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("mise.toml"))?)?;
         for image in IMAGES {
             let reference = format!("{}/wamn-{image}:{version}", args.registry);
@@ -153,7 +156,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 "--cache-to",
                 &format!("type=registry,ref={cache},mode=max"),
                 "--build-arg",
-                &format!("WAMN_CHECKOUT_KEY={}", &key.hex()[..16]),
+                &format!("WAMN_CHECKOUT_KEY={key}"),
             ]);
             // The version manager and Docker consume the same pinned downloads.
             let pin = &pins["tools"]["http:helm"];
@@ -245,23 +248,24 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         guests.insert(image, pinned);
     }
     let ui_digest = if ui {
+        let registry = args.registry.as_str();
+        let artifact_base = format!("{registry}/{UI_REPOSITORY}");
         if args.stamp_only {
-            Some(
-                inspect(
-                    &root,
-                    &format!("{}/wamn/platform-ui:{version}", args.registry),
-                )
-                .await?,
-            )
+            Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
         } else {
             let packed = wamn_release::web_artifact::platform_ui::pack(
                 &root.join("apps/platform_ui/dist"),
                 &version.parse()?,
             )?;
-            let reference: oci_client::Reference =
-                format!("{}/wamn/platform-ui:{}", args.registry, packed.tag).parse()?;
-            let credentials = match docker_credential::get_credential(reference.resolve_registry())
-            {
+            let (host, path) = registry.split_at(registry.find('/').unwrap_or(registry.len()));
+            // A bare name starts a Docker Hub repository path.
+            let (artifact_base, credential_host) = match host {
+                DOCKER_HUB_INDEX => (format!("docker.io{path}/{UI_REPOSITORY}"), DOCKER_HUB_INDEX),
+                "docker.io" => (artifact_base, DOCKER_HUB_INDEX),
+                host if host == "localhost" || host.contains(['.', ':']) => (artifact_base, host),
+                _ => (format!("docker.io/{artifact_base}"), DOCKER_HUB_INDEX),
+            };
+            let credentials = match docker_credential::get_credential(credential_host) {
                 Ok(DockerCredential::UsernamePassword(user, password)) => Some(
                     wamn_oci::package_artifact::registry_credentials::RegistryCredentials::new(
                         user, password,
@@ -279,7 +283,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             };
             let repository = wamn_oci::package_artifact::Repository::with_credentials(
                 &wamn_oci::package_artifact::PackageRegistry {
-                    artifact_base: format!("{}/{}", reference.registry(), reference.repository()),
+                    artifact_base,
                     credentials: None,
                     registry_auth_file: PathBuf::default(),
                     insecure_registry: wamn_registry::registry_is_loopback(&args.registry),

@@ -30,21 +30,6 @@ async fn login_refusals(system: &System, login: &str, password: &str) -> anyhow:
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn system_migration_login_refusals() -> anyhow::Result<()> {
-    let system = database::system().await?;
-    let login = system.declared_login(wamn_role::SYSTEM_ROLE)?.to_owned();
-    let mut actor = common::log_in(&system.login_url(&login, PASSWORD)?).await?;
-    wamn_postgres::migration_scope::MigrationDatabase::System
-        .require_login(&mut actor)
-        .await?;
-    let checked = login_refusals(&system, &login, PASSWORD).await?;
-    common::assert_mapped_logins_are_platform_components(&mut system.admin().await?).await?;
-    println!("{login}: {checked} refused actions");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
 async fn identity_issuer_login_refusals() -> anyhow::Result<()> {
     let system = database::system().await?;
     let login = system
@@ -165,12 +150,11 @@ async fn pooler_auth_login_refusals() -> anyhow::Result<()> {
     .await?;
     let lookup = "SELECT count(*) FROM wamn_pooler.lookup_login($1, $2)";
     let control = system.control_login.login.as_str();
-    let migration = system.declared_login(wamn_role::SYSTEM_ROLE)?;
     for (candidate, group, found) in [
         (control, wamn_role::CONTROL_ROLE, 1),
         (worker.login.as_str(), wamn_role::APPLY_ROLE, 1),
         (worker.login.as_str(), wamn_role::CONTROL_ROLE, 0),
-        (migration, wamn_role::SYSTEM_ROLE, 0),
+        (worker.login.as_str(), wamn_role::SYSTEM_ROLE, 0),
     ] {
         let rows: i64 = sqlx::query_scalar(lookup)
             .bind(candidate)

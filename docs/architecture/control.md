@@ -56,7 +56,7 @@ Control writes command starts and dispatch refusals or failures to `provisioning
 
 The project chart creates the `<coordinate>-operation` account for application, schema, and capture-gap operations.
 The account stages files from named database Secrets and manages declared application resources.
-Environment apply, project deactivation, and platform schema use `wamn-env`.
+Environment apply and project deactivation use `wamn-env`.
 Deploy, schema apply, schema reset, and capture-gap recovery and close also have a companion Job under `wamn-env` for project and host chart changes.
 The companion holds the environment lifecycle lock through both phases. Each project has a ConfigMap for exchanging requests and replies for the active operation.
 The project Job is the operation ID and reports the outcome after its requested environment steps succeed.
@@ -91,7 +91,6 @@ Deploy, rollback, status, schema, workflow, and integration administration use a
 They require control credentials and have no direct database fallback.
 Build, dev and eject stay local.
 `wamn platform deploy --only` returns in Epic 10 with the `platform` chart.
-Platform schema inspection and apply use `platform.schema` to start a SQL Job and `platform.operation_status` to follow it.
 The service selects the worker image.
 Cloud node pool administration belongs to the platform infrastructure tooling.
 
@@ -101,4 +100,4 @@ Their Jobs call installer-owned role and database interfaces and then the enviro
 The installer runs a separate initial SQL bootstrap only when the baseline is absent and no configuration is recorded.
 Its private worker repeats the baseline refusal before DDL. It cannot update an existing baseline.
 The environment chart removes the initial bootstrap account's access after successful initialization.
-Lifecycle operations and platform SQL use configured restricted connections.
+Lifecycle operations use configured restricted connections.

@@ -2,7 +2,6 @@
 
 use postgres_protocol::escape::escape_identifier;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::migration_scope::MigrationDatabase;
 
 #[derive(Debug)]
 pub struct Fixture {
@@ -28,8 +27,8 @@ pub async fn prepare(url: url::Url, family: WorkloadRoleFamily) -> Fixture {
         wamn_env::project_setup::ensure_project_roles_sql(),
     )
     .await;
-    super::database::platform_migration_input(url.as_str(), MigrationDatabase::Project).await;
-    let owner = MigrationDatabase::Project.login(database);
+    super::database::project_migration_input(url.as_str()).await;
+    let owner = wamn_postgres::database::project_migration_login();
     execute(
         &mut admin,
         &format!("SET ROLE {}", escape_identifier(owner.as_str())),
