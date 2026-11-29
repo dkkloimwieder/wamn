@@ -385,13 +385,7 @@ Superseded generation records remain immutable. Retaining a record does not exte
 
 
 The host bounds each requested node deadline to 1–30,000 milliseconds and continues execution.
-When the host changes a deadline, the delivery report carries the node, `requested-ms`, and `effective-ms`.
-HTTP responses carry this JSON array in the `wamn-deadline-adjustments` header, including execution failures.
-Application response bodies remain unchanged.
-Queued runs store the array in `runs.deadline_adjustments_json` before settlement or retry, under the current lease.
-The column retains the latest attempt that reports a change.
-An absent header or null column means that no change was reported.
-Nested calls still inherit the enclosing deadline. Their remaining time is not a separate node deadline adjustment.
+Nested calls inherit the enclosing deadline.
 
 Caller authority ends immediately. Physical teardown follows native cancellation rules. The engine sets wash-runtime's abandoned-call grace to zero, so a cancelled call's store traps at its next epoch yield and returns its memory.
 Credential tests retain the exact pinned generation rules above.

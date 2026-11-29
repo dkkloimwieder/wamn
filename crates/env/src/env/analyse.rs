@@ -1,8 +1,6 @@
 //! Application selection and workload lookups.
 
 use crate::env_sql_effects::PostgresSession;
-pub(super) mod plan;
-pub(crate) use plan::project_url;
 
 use std::collections::BTreeMap;
 

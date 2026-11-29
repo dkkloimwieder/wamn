@@ -94,7 +94,10 @@ pub fn start(
         .iter()
         .find_map(|component| component.operations.get(&operation))
         .context("device operation is missing")?;
-    wamn_app::native_routes::authorize_released_operation(Some(&caller), fact)?;
+    wamn_app::native_routes::authorize_registered_operation(
+        Some(&caller),
+        fact.registered_operation.as_ref(),
+    )?;
     anyhow::ensure!(
         !route.type_.is_read(),
         "{} is a {:?} route; the device loop calls a route that changes records",

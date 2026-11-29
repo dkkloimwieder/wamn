@@ -81,9 +81,7 @@ fn binding(
         interface: interface.into(),
         integration_type: integration.parse()?,
         runtime_type: wamn_connection_type::RuntimeType::Host,
-        exclusive: false,
         target_type: "cloud".into(),
-        integration: None,
     })
 }
 

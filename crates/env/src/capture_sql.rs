@@ -30,25 +30,13 @@ pub fn create_failover_capture_sql(name: &str) -> String {
 /// decode-time relation classification maps: [`ensure_entity_map_sql`] and
 /// [`ensure_cdc_exclusion_map_sql`].
 ///
-/// It deliberately does NOT grant `SELECT ON ALL TABLES IN SCHEMA`. Logical
-/// *decoding* reads WAL, not tables, and the shipped reader performs no
-/// initial snapshot and no backfill (`StreamingMode::Off` is the pgoutput
-/// in-progress-transaction option, not a snapshot), so the blanket grant bought
-/// nothing and cost a plain-SQL read of every project table to the same
-/// credential — with none of the conditions (the `REPLICATION` attribute, the
-/// walsender protocol, capture ownership) that guard the replication path.
-///
-/// The `REVOKE … ON ALL TABLES` is the **retroactive** half: environments
-/// provisioned before this narrowing already executed the blanket grant, and a
-/// narrower grant does not undo it. It precedes the entity-map grant because it
-/// would otherwise strip it. Idempotent; run connected to the project-env
-/// database AFTER the schema and both classification maps exist.
+/// The reader gets change records from WAL and uses the maps to classify them.
+/// Apply these grants in the project database after creating the schema and both maps.
 pub fn grant_replication_access_sql(database: &str, role: &str, schema: &str) -> String {
     let role = escape_identifier(role);
     format!(
         "GRANT CONNECT ON DATABASE {db} TO {role}; \
          GRANT USAGE ON SCHEMA {schema} TO {role}; \
-         REVOKE SELECT ON ALL TABLES IN SCHEMA {schema} FROM {role}; \
          GRANT SELECT ON {schema}.wamn_entity TO {role}; \
          GRANT SELECT ON {schema}.wamn_cdc_exclusion TO {role};",
         db = escape_identifier(database),

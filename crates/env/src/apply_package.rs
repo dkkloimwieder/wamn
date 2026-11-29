@@ -15,13 +15,8 @@ mod migration;
 mod operation_grants;
 mod package_version;
 
-pub use error::{
-    APPLY_PACKAGE_REFUSAL, ApplyPackageError, ApplyPackageErrorType,
-    PACKAGE_ARTIFACT_REQUIRED_REFUSAL,
-};
-pub use package_version::{
-    LOCK_PACKAGE_SQL, load_applied_package, read_applied_package, read_package_migrations,
-};
+pub use error::{APPLY_PACKAGE_REFUSAL, ApplyPackageError, PACKAGE_ARTIFACT_REQUIRED_REFUSAL};
+pub use package_version::{LOCK_PACKAGE_SQL, load_applied_package, read_package_migrations};
 use wamn_release::package_source::PackageRoot;
 
 pub const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
@@ -53,12 +48,10 @@ async fn prepare_package(
 }
 
 /// Apply an absent package or advance its installed SQL with append-only migrations.
-pub async fn apply_package_from_directory(
-    request: ApplyPackageRequest,
-    directory: PackageDirectory,
-    migration_root: &std::path::Path,
-) -> anyhow::Result<ApplyOutcome> {
-    let package = prepare_package(directory, migration_root).await?;
+pub async fn apply_package(request: ApplyPackageRequest) -> anyhow::Result<()> {
+    let directory = wamn_release::package_source::read_package_root(&request.package)?;
+    let migration_root = wamn_release::package_source::migration_root(&request.package.path);
+    let package = prepare_package(directory, &migration_root).await?;
     if package.directory.artifact_digest.is_none() {
         return Err(ApplyPackageError::artifact_required(&format!(
             "{}@{}",
@@ -88,10 +81,10 @@ async fn apply(
     catalog_input: &str,
     project_env_key: &wamn_registry::ProjectEnvKey,
     package: PreparedPackage,
-) -> anyhow::Result<ApplyOutcome> {
+) -> anyhow::Result<()> {
     let plan = package_metadata::<wamn_component_policy::ComponentDescriptor>(&package.directory)?;
-    let package_id = plan.coordinate.package_id().to_owned();
-    let package_version = plan.coordinate.package_version().to_owned();
+    let package_id = plan.coordinate.package_id();
+    let package_version = plan.coordinate.package_version();
     let coordinate = format!("{package_id}@{package_version}");
     let migration_options = wamn_postgres::connect_options(migration_input).await?;
     let catalog_options = wamn_postgres::connect_options(catalog_input).await?;
@@ -129,7 +122,7 @@ async fn apply(
         &[],
     )
     .await?;
-    let mut tx = migration::begin(client, project_env_key).await?;
+    let mut tx = migration::begin(client).await?;
     let artifact_digest = Some(
         package
             .directory
@@ -137,22 +130,21 @@ async fn apply(
             .as_ref()
             .ok_or_else(|| ApplyPackageError::artifact_required(&coordinate))?,
     );
-    let applied = load_applied_package(&mut tx, &package_id).await?;
+    let applied = load_applied_package(&mut tx, package_id).await?;
     let installed_migrations =
-        read_package_migrations(&mut tx, project_env_key, &package_id).await?;
+        read_package_migrations(&mut tx, project_env_key, package_id).await?;
     validate_append(&package.migrations, &installed_migrations)?;
     tx.rollback().await?;
-    let mut tx = migration::begin(client, project_env_key).await?;
-    let mut changed = false;
+    let mut tx = migration::begin(client).await?;
     if applied.is_none() {
-        changed |= crate::release_requirements::install(&mut tx, &package.manifest).await? != 0;
+        crate::release_requirements::install(&mut tx, &package.manifest).await?;
     }
     sqlx::raw_sql(sqlx::AssertSqlSafe(crate::project_migration::grants_sql(
         &login,
     )))
     .execute(&mut *tx)
     .await?;
-    let table = crate::project_migration::history_table(project_env_key, &package_id);
+    let table = crate::project_migration::history_table(project_env_key, package_id);
     wamn_postgres::migrations::prepare_history(
         &mut tx,
         wamn_postgres::migration_scope::MigrationDatabase::Project,
@@ -162,23 +154,16 @@ async fn apply(
     .await?;
     ensure_model_schemas(&mut tx, &plan, &login).await?;
     tx.commit().await?;
-    let migrations_applied =
-        wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;
-    let mut tx = migration::begin(client, project_env_key).await?;
+    wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;
+    let mut tx = migration::begin(client).await?;
     entity_maps::reconcile_entity_maps(&mut tx, &plan, &package.manifest).await?;
-    changed |=
-        package_version::record_package_schema(&mut tx, &plan.coordinate, artifact_digest).await?;
+    package_version::record_package_schema(&mut tx, &plan.coordinate, artifact_digest).await?;
     if applied.is_none() {
-        changed |= operation_grants::ensure_admin_role(&mut tx, project_env_key).await?;
+        operation_grants::ensure_admin_role(&mut tx, project_env_key).await?;
     }
     tx.commit().await?;
     drop(executor);
-    Ok(ApplyOutcome {
-        package_id,
-        package_version,
-        migrations_applied,
-        changed: changed || migrations_applied != 0,
-    })
+    Ok(())
 }
 
 fn validate_append(
@@ -251,12 +236,6 @@ async fn ensure_model_schemas(
     Ok(())
 }
 
-pub async fn apply_package(request: ApplyPackageRequest) -> anyhow::Result<ApplyOutcome> {
-    let directory = wamn_release::package_source::read_package_root(&request.package)?;
-    let migration_root = wamn_release::package_source::migration_root(&request.package.path);
-    apply_package_from_directory(request, directory, &migration_root).await
-}
-
 /// Inputs of one exact package application.
 #[derive(Debug)]
 pub struct ApplyPackageRequest {
@@ -280,20 +259,4 @@ impl ApplyPackageRequest {
     pub fn project_env_key(&self) -> wamn_registry::ProjectEnvKey {
         wamn_registry::project_env_key(&self.org, &self.project, &self.env)
     }
-}
-
-/// Result of one exact package application.
-#[derive(Debug)]
-pub struct ApplyOutcome {
-    /// Package id of the applied coordinate.
-    pub package_id: wamn_package::PackageName,
-
-    /// Package version of the applied coordinate.
-    pub package_version: wamn_package::package_version::PackageVersion,
-
-    /// Number of pending migrations this application ran.
-    pub migrations_applied: usize,
-
-    /// Whether this application changed the database.
-    pub changed: bool,
 }

@@ -11,11 +11,9 @@ packages:
   - web/wfe/packages/shell
   - web/wfe/packages/sync
 
-# Install scripts that pnpm may run. esbuild places its platform binary for
-# Vite, and @parcel/watcher builds the file watcher of the Tailwind CLI.
+# esbuild installs the platform binary that Vite uses.
 allowBuilds:
   esbuild: true
-  "@parcel/watcher": true
 
 minimumReleaseAgeExclude:
   - solid-js@2.0.0-rc.18

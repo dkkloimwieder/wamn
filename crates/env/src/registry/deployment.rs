@@ -44,25 +44,6 @@ pub async fn drain_bound_seconds(
         .await
 }
 
-/// Read the active projects in an environment, ordered by project name.
-pub async fn projects(
-    connection: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-    env: &wamn_registry::EnvName,
-) -> Result<Vec<wamn_registry::ProjectId>, sqlx::Error> {
-    let projects = sqlx::query_scalar::<_, String>(
-        "SELECT project FROM registry.project_env WHERE org=$1 AND env=$2 AND active ORDER BY project",
-    )
-    .bind(org.as_str())
-    .bind(env.as_str())
-    .fetch_all(&mut *connection)
-    .await?;
-    projects
-        .into_iter()
-        .map(|value| wamn_postgres::decode_text(value, 0))
-        .collect()
-}
-
 /// Read whether the project deployment's environment permits a database reset.
 pub async fn disposable(
     connection: &mut sqlx::PgConnection,

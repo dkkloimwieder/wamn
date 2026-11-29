@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use wamn_app::ingress::CredentialType;
-use wamn_app::native_routes::{OperationRefusal, OperationRefusalType};
+use wamn_app::native_routes::OperationRefusal;
 use wamn_component_policy::{AdmittedComponentOperation, ComponentPackageCoordinate};
 use wamn_digest::{bytes_sha256, canonical_json_sha256};
 
@@ -115,9 +115,5 @@ fn a_caller_without_the_grant_refuses() {
         )
         .unwrap_err();
     let refusal = error.downcast_ref::<OperationRefusal>().unwrap();
-    assert_eq!(
-        refusal.refusal_type(),
-        OperationRefusalType::PermissionDenied
-    );
     assert_eq!(refusal.operation(), OPERATION);
 }

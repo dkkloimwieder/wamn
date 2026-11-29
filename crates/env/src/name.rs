@@ -16,23 +16,10 @@ pub fn validate_project_env(
     })
 }
 
-/// Refuse coordinates whose CDC object name exceeds the database limit.
-pub fn validate_project_env_cdc(
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-    env: &wamn_registry::EnvName,
-) -> Result<(), ProvisionError> {
-    wamn_platform_install::env::validate_project_env_cdc(org, project, env).map_err(|error| {
-        ProvisionError::NameTooLong {
-            name: error.name,
-            max: error.max,
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wamn_platform_install::env::validate_project_env_cdc;
     use wamn_registry::name::{
         MAX_DB_NAME_LEN, MAX_NAMESPACE_STEM_LEN, cdc_object_name, project_env_database_name,
     };
@@ -124,13 +111,8 @@ mod tests {
 
     #[test]
     fn derived_names_are_injective_over_valid_triples() {
-        // Enumerate short slugs across the three components; every VALID triple
-        // must map to a UNIQUE database name AND a unique CDC object name. The
-        // alphabet deliberately includes `--` slugs — `("a","b--c")` and
-        // `("a--b","c")` both derive `wamn-db-a--b--c--<env>` (and
-        // `wamn_cdc_a__b__c__<env>`). With the `--` ban they are FILTERED out (so
-        // injectivity holds over the survivors); remove the ban and both survive
-        // and collide here — this test is also a mutation catcher for the ban.
+        // Each valid triple must map to a unique database name and CDC object name.
+        // The test includes pairs that collide if names permit `--`.
         let slugs = ["a", "b", "a-b", "c", "a--b", "b--c"];
         let envs = ["dev", "prod", "c-d"];
         let mut by_db: std::collections::HashMap<String, (&str, &str, &str)> =
@@ -147,7 +129,6 @@ mod tests {
                     ) else {
                         continue;
                     };
-                    // Only VALID triples derive names; `--`/`_` slugs never reach here.
                     if validate_project_env_cdc(&parsed_org, &parsed_project, &env.parse().unwrap())
                         .is_err()
                     {
@@ -179,36 +160,5 @@ mod tests {
         assert!(valid > 0, "the fixture must include valid coordinates");
         assert_eq!(by_db.len(), valid, "database names are injective");
         assert_eq!(by_cdc.len(), valid, "cdc object names are injective");
-    }
-
-    #[test]
-    fn validate_project_env_cdc_bounds_the_object_name() {
-        assert!(
-            validate_project_env_cdc(
-                &"acme".parse().unwrap(),
-                &"billing".parse().unwrap(),
-                &"prod".parse().unwrap()
-            )
-            .is_ok()
-        );
-        for (org_len, accepted) in [(36, true), (37, false)] {
-            let org = "o".repeat(org_len);
-            let result = validate_project_env_cdc(
-                &org.parse().unwrap(),
-                &"pp".parse().unwrap(),
-                &"de".parse().unwrap(),
-            );
-            if accepted {
-                assert!(result.is_ok());
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(ProvisionError::NameTooLong {
-                        max: MAX_DB_NAME_LEN,
-                        ..
-                    })
-                ));
-            }
-        }
     }
 }

@@ -276,10 +276,8 @@ wamn-test-infrastructure = { path = "test-support/infrastructure", version = "0.
 lto = "thin"
 
 [profile.dev]
-lto=false
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = "line-tables-only"
-split-debuginfo = "unpacked"
