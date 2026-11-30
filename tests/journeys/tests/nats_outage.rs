@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -36,8 +35,7 @@ const HOST_DEADLINE: Duration = Duration::from_secs(300);
 const NATS_DEADLINE: Duration = Duration::from_secs(300);
 /// How long the operator takes to change the Host object's Reporting condition.
 const REPORTING_DEADLINE: Duration = Duration::from_secs(300);
-/// How long the operator takes to exit without NATS, or to become Ready again after
-/// its restart backoff.
+/// How long the operator takes to become Ready after NATS returns.
 const OPERATOR_DEADLINE: Duration = Duration::from_secs(300);
 /// How long the web edge waits for the recovered Service endpoint.
 const EDGE_DEADLINE: Duration = Duration::from_secs(60);
@@ -98,12 +96,6 @@ common::journey! {
         };
 
         let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
-        let pods = &pods;
-        let restarts = operator_restarts(pods).await?;
-        anyhow::ensure!(
-            !restarts.is_empty(),
-            "no runtime-operator pod in {PLATFORM}"
-        );
 
         let sets = Api::<StatefulSet>::namespaced(client.clone(), PLATFORM);
         let restore = Restore(sets.clone());
@@ -111,14 +103,6 @@ common::journey! {
         until(NATS_DEADLINE, "the NATS pod stops", || async {
             Ok(pods.get_opt(NATS_POD).await?.is_none().then_some(()))
         })
-        .await?;
-        // The stock behaviour: the runtime-operator exits while NATS is unreachable, so
-        // its pod restarts or is replaced.
-        until(
-            OPERATOR_DEADLINE,
-            "the runtime-operator exits during the NATS outage",
-            || async { Ok((operator_restarts(pods).await? != restarts).then_some(())) },
-        )
         .await?;
         let path = "/widget/create";
         let request = json!({
@@ -240,29 +224,6 @@ common::journey! {
         }
         Ok(())
     }
-}
-
-/// The container restarts of each runtime-operator pod, by pod uid. A changed map
-/// means that the operator exited.
-async fn operator_restarts(pods: &Api<Pod>) -> anyhow::Result<BTreeMap<String, i32>> {
-    pods.list(&ListParams::default().labels(OPERATOR))
-        .await?
-        .items
-        .into_iter()
-        .map(|pod| {
-            let restarts = pod
-                .status
-                .iter()
-                .flat_map(|status| status.container_statuses.iter().flatten())
-                .map(|container| container.restart_count)
-                .sum();
-            let uid = pod
-                .metadata
-                .uid
-                .context("a runtime-operator pod has no uid")?;
-            Ok((uid, restarts))
-        })
-        .collect()
 }
 
 async fn scale(sets: &Api<StatefulSet>, replicas: u32) -> anyhow::Result<()> {

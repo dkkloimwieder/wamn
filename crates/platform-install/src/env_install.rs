@@ -8,6 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use wamn_identity_protocol::nats::ENV_USERS;
+use wamn_kubernetes::deployment_components::{
+    POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PostgresSettings,
+};
 use wamn_kubernetes::{Target, env_resources, helm, job};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, name};
@@ -183,6 +186,16 @@ pub fn chart_inputs(
         .chain(["cdc"])
         .map(|purpose| name::env_nats_secret(org, env, purpose))
         .collect();
+    let postgres = PostgresSettings {
+        image: field(inputs, "postgresImage")?.to_owned(),
+        backup: inputs
+            .get("postgresBackup")
+            .map(|_| {
+                serde_json::from_str(field(inputs, "postgresBackup")?)
+                    .context("decode platform PostgreSQL backup settings")
+            })
+            .transpose()?,
+    };
     Ok(json!({
         "org": org,
         "namespace": namespace,
@@ -197,7 +210,8 @@ pub fn chart_inputs(
         "sqlAccount": env_sql_account(&namespace),
         "workerSettingsName": name::control_settings(org),
         "workerSettings": configuration,
-        "postgres": {"image": field(inputs, "postgresImage")?},
+        "postgresSettingsName": POSTGRES_SETTINGS_CONFIG_MAP,
+        "postgresSettings": {POSTGRES_SETTINGS_KEY: serde_json::to_string(&postgres)?},
         "poolers": [service_name(apply_host)?, service_name(transaction_host)?],
         "databasePort": database.port,
         "networkPolicy": values["networkPolicy"].take(),

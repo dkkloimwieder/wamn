@@ -9,7 +9,6 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: wamn-platform
+  name: {{ .Values.postgresSettingsName | quote }}
   namespace: {{ .Values.namespace | quote }}
-data:
-  postgres.json: {{ .Values.postgres | toJson | quote }}
+data: {{- toYaml .Values.postgresSettings | nindent 2 }}

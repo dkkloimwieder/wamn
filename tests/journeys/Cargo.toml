@@ -14,11 +14,9 @@ futures-util.workspace = true
 http-body-util.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-sha2.workspace = true
 postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
-tokio-rustls.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 wamn-identity-protocol.workspace = true
 wamn-http-client.workspace = true

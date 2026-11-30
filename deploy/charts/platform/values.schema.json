@@ -316,6 +316,16 @@
           "type": "string",
           "minLength": 1
         },
+        "backup": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["endpoint", "bucket", "secret"],
+          "properties": {
+            "endpoint": {"type": "string", "minLength": 1},
+            "bucket": {"type": "string", "minLength": 1},
+            "secret": {"type": "string", "minLength": 1}
+          }
+        },
         "pooler": {
           "type": "object",
           "additionalProperties": false,
