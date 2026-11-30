@@ -26,6 +26,8 @@ pub struct HostProject {
     port: u16,
     database: String,
     logins: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) binding: tokio::sync::RwLock<()>,
 }
 
 pub(super) struct HostCredentials {
@@ -93,11 +95,11 @@ impl WamnPostgres {
         let Some(credentials) = &self.host_credentials else {
             return Ok(());
         };
-        let _bind = self.host_project_bind.lock().await;
         let config = self
             .host_projects
             .get(project)
             .context("host has no logins for project")?;
+        let binding = config.binding.write().await;
         let mut urls = ClassCredentials::default();
         for class in AuthorityClass::ALL {
             let Some(secret) = config.logins.get(class.as_str()) else {
@@ -153,14 +155,16 @@ impl WamnPostgres {
             statement_timeout_ms: HOST_STATEMENT_TIMEOUT_MS
                 .min(u32::try_from(max_timeout_ms).unwrap_or(u32::MAX)),
         };
-        let changed = credentials
-            .provider
-            .read()
-            .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
-            .project_credentials(project)
-            .is_some_and(|previous| previous != &next.credentials);
-        if changed {
-            let retired: Vec<_> = {
+        let retired: Vec<_> = {
+            let mut provider = credentials
+                .provider
+                .write()
+                .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?;
+            let changed = provider
+                .project_credentials(project)
+                .is_some_and(|previous| previous != &next.credentials);
+            provider.insert(project.clone(), next);
+            if changed {
                 let mut pools = self.pools.write().expect("pools lock poisoned");
                 let keys: Vec<_> = pools
                     .keys()
@@ -170,16 +174,14 @@ impl WamnPostgres {
                 keys.into_iter()
                     .filter_map(|key| pools.remove(&key))
                     .collect()
-            };
-            for pool in retired {
-                pool.pool.close().await;
+            } else {
+                Vec::new()
             }
+        };
+        drop(binding);
+        for pool in retired {
+            pool.pool.close().await;
         }
-        credentials
-            .provider
-            .write()
-            .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
-            .insert(project.clone(), next);
         for class in AuthorityClass::ALL {
             if config.logins.contains_key(class.as_str()) {
                 self.ensure_pool(class, project, Some(key))

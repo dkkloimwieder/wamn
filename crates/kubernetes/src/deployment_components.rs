@@ -1,24 +1,17 @@
 //! Cluster observations and resource mutations for deployment.
 
 use anyhow::{Context as _, ensure};
-use k8s_openapi::{
-    ByteString,
-    api::{
-        apps::v1::Deployment,
-        core::v1::{ConfigMap, Pod, Secret},
-    },
+use k8s_openapi::api::{
+    apps::v1::Deployment,
+    core::v1::{ConfigMap, Pod, Secret},
 };
-use kube::{
-    Api,
-    api::{ListParams, ObjectMeta, Patch, PatchParams},
-};
+use kube::{Api, api::ListParams};
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use wamn_kubernetes_client::client::{
-    APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, delete_named, ready, resource, wait_named,
-    workloads,
+    KubernetesApi, REQUEST_TIMEOUT, delete_named, ready, resource, wait_named, workloads,
 };
 use wamn_registry::{AppName, Triple, name};
 
@@ -247,53 +240,19 @@ impl Target {
         Ok(request(publications.get_opt(database)).await?.is_some())
     }
 
-    pub async fn write_credentials(
-        &self,
-        name: &str,
-        key: &str,
-        bytes: &[u8],
-    ) -> anyhow::Result<()> {
-        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
-        let secret = Secret {
-            metadata: ObjectMeta {
-                name: Some(name.to_owned()),
-                namespace: Some(self.namespace.clone()),
-                ..ObjectMeta::default()
-            },
-            type_: Some("Opaque".into()),
-            data: Some([(key.into(), ByteString(bytes.to_vec()))].into()),
-            ..Secret::default()
-        };
-        request(secrets.patch(
-            name,
-            &PatchParams::apply(APPLY_MANAGER),
-            &Patch::Apply(secret),
-        ))
-        .await?;
-        Ok(())
-    }
-
+    /// Read credentials if the Secret and its data key exist.
+    ///
+    /// # Errors
+    /// Returns the Kubernetes request error or deadline expiry.
     pub async fn read_credentials(&self, name: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
         let Some(secret) = request(secrets.get_opt(name)).await? else {
             return Ok(None);
         };
-        let bytes = secret
+        Ok(secret
             .data
             .and_then(|mut data| data.remove(key))
-            .context("broker Secret is missing its credentials")?;
-        Ok(Some(bytes.0))
-    }
-
-    pub async fn delete_secret(&self, name: &str, deadline: Instant) -> anyhow::Result<bool> {
-        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
-        delete_named(
-            &secrets,
-            name,
-            Some(DELETE_WAIT),
-            deadline - JOB_RESULT_TIME,
-        )
-        .await
+            .map(|bytes| bytes.0))
     }
 
     pub async fn workload_annotations(

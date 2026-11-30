@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use super::oauth_authorization_store as store;
 use crate::connections::project::{ConnectionRow, record_refusal};
 use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
+use wamn_connection::oauth_token::DEFAULT_TOKEN_LIFETIME;
 use wamn_connection::project_connections::{
     ConnectionEvent, EventOutcome, EventType, OAUTH_LEASE_POLL_INTERVAL, OAuthLease,
     lock_active_generation, oauth_token_context,
@@ -287,7 +288,9 @@ impl Authorization {
 
         Ok(CallbackToken {
             encrypted,
-            lifetime: Duration::from_secs(token.expires_in.unwrap_or(3600)),
+            lifetime: token
+                .expires_in
+                .map_or(DEFAULT_TOKEN_LIFETIME, Duration::from_secs),
             received,
         })
     }

@@ -2,7 +2,6 @@
 
 use serde_json::{Value, json};
 use std::time::Duration;
-use wamn_connection::administration::validates;
 use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
 use wamn_identity_protocol::PrincipalId;
 use wamn_routes::host_wire::DeclaredRefusal;
@@ -109,6 +108,11 @@ impl ControlRoutes<'_> {
             transaction.rollback().await.map_err(anyhow::Error::from)?;
             (client, context, facts)
         };
+        if context.integration_type == "http"
+            && let Err(error) = wamn_http::check_health_authentication(&context.auth_type)
+        {
+            return test_outcome(Err(error.to_string()));
+        }
         let pin = facts.required_version;
         let integration = facts.integration.expect("test reads its integration facts");
         let metadata = integration
@@ -184,14 +188,14 @@ impl ControlRoutes<'_> {
         } else {
             request.credential.as_deref()
         };
-        if let Some(value) = credential {
-            let value: Value = serde_json::from_str(value).map_err(|_| invalid("credential"))?;
-            if auth == "none" || !validates(&value, &metadata.credential_schema) {
-                return Err(invalid("credential"));
-            }
-        } else if auth != "none" {
-            return Err(invalid("credential"));
-        }
+        administration::validate_credential(
+            credential,
+            None,
+            (&context.integration_type, auth),
+            &request.parameters,
+            metadata.credential_schema.as_ref(),
+        )
+        .map_err(connection_refusal)?;
         let integration_type = context
             .integration_type
             .parse::<wamn_registry::integration_code::IntegrationCode>()
