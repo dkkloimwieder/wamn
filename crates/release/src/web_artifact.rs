@@ -121,7 +121,7 @@ pub struct PushedWebArtifact {
 /// The package, destination, and completion state of an artifact upload.
 #[derive(Debug)]
 pub struct UploadedClient {
-    pub package: wamn_package::PackageName,
+    pub package: String,
     pub location: String,
     pub written: bool,
 }

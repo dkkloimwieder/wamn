@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 use sqlx::Statement as _;
 use wamn_engine::invocation_scope::InvocationExecution;
-use wamn_event::Causation;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
     ConnectionGuard, Object, SqlError, connection_lost, destroy_connection, map_pg_error,
@@ -28,7 +27,6 @@ pub(crate) struct Transaction {
     pub(super) destroyed: Arc<AtomicU64>,
     pub(super) finish: Mutex<Option<[String; 3]>>,
     xid: String,
-    causation: Option<Causation>,
     statement_timeout_ms: u32,
 }
 
@@ -37,7 +35,6 @@ impl Transaction {
         connection: ConnectionGuard,
         destroyed: Arc<AtomicU64>,
         xid: String,
-        causation: Option<Causation>,
         statement_timeout_ms: u32,
     ) -> Self {
         Self {
@@ -48,7 +45,6 @@ impl Transaction {
             destroyed,
             finish: Mutex::new(None),
             xid,
-            causation,
             statement_timeout_ms,
         }
     }
@@ -193,7 +189,6 @@ impl Transaction {
             connection,
             &self.xid,
             finish.as_ref(),
-            self.causation.as_ref(),
             self.statement_timeout_ms,
             &execution,
         )

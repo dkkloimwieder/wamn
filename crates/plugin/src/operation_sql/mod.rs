@@ -15,7 +15,10 @@ use wamn_event::Causation;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
-pub use native::{administration_transaction, begin_administration, executor_write};
+pub use native::{
+    administration_transaction, executor_write, prepare_administration,
+    run_administration_transaction,
+};
 pub(crate) use transaction::Transaction;
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
@@ -85,18 +88,20 @@ pub(crate) async fn begin(
         .map_err(checkout_pg_error)?;
     let mut connection =
         ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
-    let bound = prepare_identity(
+    let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
         read,
         &identity.into(),
         policy.statement_timeout_ms,
     )?;
+    if let Some(run) = causation {
+        bound.append_statement(identity::causation_sql(&run));
+    }
     let xid = bound.bind(connection.connection()).await?;
     Ok(Arc::new(Transaction::new(
         connection,
         Arc::clone(postgres.destroyed_connections()),
         xid,
-        causation,
         policy.statement_timeout_ms,
     )))
 }

@@ -311,7 +311,8 @@ In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.
 The device and HTTP paths use the same admission, claim, dispatch and completion functions.
-Device completion stores its sample and outcome in one transaction.
+Device completion stores the sample body and records its key as the claim outcome in one transaction.
+A platform acceptance or an operator resolution deletes the device sample and its claim together.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
 An unfinished cloud write-log claim answers `in-progress` for 35 seconds, then `outcome-unknown`.
 This includes the 30-second maximum call duration and five seconds for clock skew.
@@ -451,12 +452,13 @@ Workflow runs have no event ordering guarantee.
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
 Its statements read one snapshot.
-For a new logged update, the host runs `BEGIN`, the identity insert, and the write-log claim before the guest.
+For a new logged update, the host runs `BEGIN` and inserts the identity.
+If the call has causation, the host emits a transactional message before it claims the write-log key.
 A duplicate reads the stored claim and never runs the guest.
 The guest waits for its SQL result before it returns the value that the write log stores.
-The host then runs the write-log finish, the transactional causation message when present, and `COMMIT` in that order.
+The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-SQLx runs each statement on the same connection and waits for its result before it sends the next statement.
+SQLx sends transaction setup and causation in one batch on the operation connection.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 
@@ -574,9 +576,14 @@ The graph, graph hash, execution policy and trigger columns are immutable.
 One version can be enabled for each workflow.
 Enabled Request paths are unique per environment and application.
 For Data change, enable reads the source stream's last sequence before reading the PostgreSQL log sequence number.
-It stores the log sequence number in `enable_lsn` and creates one durable pull consumer filtered to the entry's entity.
-The consumer starts at the next stream sequence. The host attempts to remove a newly created consumer if the database commit fails.
-Disable commits before it removes the consumer. The host retains the project database lock through consumer cleanup.
+Enable stores the log sequence number in `enable_lsn` and commits before it creates the durable pull consumer.
+The consumer starts at the next stream sequence and filters events by entity and operation.
+If consumer creation fails, the host disables the target version in a separate transaction.
+If enable replaced a different version, the host restores that version with its original log position.
+Between enable commit and compensation, the host can admit a run of the new version and refuse a run of the previous version.
+If an enabled Data change version has no consumer, enable reads the stream sequence again and creates the consumer after a new commit.
+Disable opens any required NATS connection before the write transaction and removes the consumer after commit.
+The host retains the environment advisory lock through the broker calls.
 Author, enable and disable take the environment advisory lock in the project database. Apply and project deactivation take this lock after the system database lock.
 
 An invoker Request runs as its caller with their active role.

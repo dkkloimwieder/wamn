@@ -11,7 +11,7 @@ use crate::env_sql::{
     close_capture_gap_sql, insert_capture_gap_sql, lock_newest_capture_gap_sql,
     select_event_reader_origin_sql, upsert_event_reader_sql,
 };
-use crate::registry::lifecycle_lock::LifecycleLock;
+use crate::registry::{configuration::EnvConfiguration, lifecycle_lock::LifecycleLock};
 use anyhow::{Context as _, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -25,8 +25,8 @@ use wamn_postgres::connect;
 use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction as provision_project_env;
 use wamn_registry::{
-    AppName, EnvName, OrgId, ProjectEnvKey, ProjectId, Triple, configuration::EnvConfiguration,
-    instance_suffix::InstanceSuffix, name, platform_domain::PlatformDomain,
+    AppName, EnvName, OrgId, ProjectEnvKey, ProjectId, Triple, instance_suffix::InstanceSuffix,
+    name, platform_domain::PlatformDomain,
 };
 use wamn_workflow_graph::WorkflowGraph;
 
@@ -145,7 +145,7 @@ pub(crate) async fn project_count(
 async fn read_configuration(
     connection: &mut sqlx::PgConnection,
     triple: &Triple,
-) -> Result<Option<wamn_registry::configuration::EnvConfiguration>, sqlx::Error> {
+) -> Result<Option<EnvConfiguration>, sqlx::Error> {
     let principal = wamn_principal::PlatformComponent::Provisioning.principal_id();
     let mut transaction =
         wamn_identity::identity::transaction::read_connection(connection, &principal).await?;

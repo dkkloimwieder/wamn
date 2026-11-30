@@ -1,9 +1,9 @@
 {{- if .Values.control.image }}
 {{- $namespace := .Values.org }}
-{{- $name := printf "c-%s" $namespace }}
+{{- $name := required "Set controlName." .Values.controlName }}
 {{- $host := include "org.controlHost" . }}
 {{- $digest := required "Set control.image to an image pinned by digest when publishing its route." (regexFind "sha256:[a-f0-9]{64}$" .Values.control.image) }}
-{{- $account := printf "wamn-control-%s" $namespace }}
+{{- $account := required "Set controlAccount." .Values.controlAccount }}
 {{- $configuration := .Values.control.configuration }}
 {{- $_ := required "Set control.configuration.identity_issuer to the platform identity issuer." $configuration.identity_issuer }}
 {{- $_ := required "Set control.configuration.nats_url to the platform NATS address." $configuration.nats_url }}

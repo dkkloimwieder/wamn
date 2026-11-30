@@ -1,7 +1,7 @@
 use super::{BTreeMap, Deserialize, EnvApps, Serialize, Triple, ensure};
+use crate::registry::configuration::EnvSettings;
 use anyhow::Context as _;
 use wamn_app::app_config::MAX_GRANT_CACHE_SECONDS;
-use wamn_registry::configuration::EnvSettings;
 
 /// One environment document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,9 +23,8 @@ pub struct EnvDocument {
     pub apps: BTreeMap<wamn_registry::AppName, AppSelection>,
 }
 
-pub use wamn_registry::configuration::{
-    Client, ConnectionReference, Integration, Schema, SchemaMode,
-};
+pub use crate::registry::configuration::{ConnectionReference, Integration, Schema, SchemaMode};
+pub use wamn_registry::configuration::Client;
 
 /// An application's deployment selection and declared membership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -167,7 +166,7 @@ pub(super) fn require_settings(
     );
     for (name, integration) in integrations {
         ensure!(
-            wamn_registry::configuration::valid_connection_name(name) && integration.version > 0,
+            wamn_registry::name::valid_connection_name(name) && integration.version > 0,
             "integration {name} requires a valid connection name and positive version"
         );
     }

@@ -6817,6 +6817,7 @@ dependencies = [
  "wamn-identity-protocol",
  "wamn-key",
  "wamn-kubernetes-client",
+ "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",
  "wamn-plugin",
@@ -7113,6 +7114,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "wamn-registry",
 ]
 
 [[package]]
@@ -7271,10 +7273,8 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
 ]
 
 [[package]]

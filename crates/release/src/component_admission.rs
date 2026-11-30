@@ -1,7 +1,7 @@
 //! Admit exact component bytes, and publish one digest-addressed OCI layer.
 //!
 //! Package admission validates local bytes against their package and declaration.
-//! `push-package` pushes each admitted component with stock `push_component`.
+//! Publication uses stock `push_component` when the registry lacks the component's byte tag.
 
 pub(super) mod plan;
 use plan::{

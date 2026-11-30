@@ -37,6 +37,7 @@ use wamn_engine::engine::{
 use wamn_engine::expected_router::{ExpectedHostRouter, expected_host_router};
 use wamn_engine::ingress::IngressRouting;
 use wamn_identity_client::nats::host_user_credentials;
+use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
 use wamn_plugin::OperationHost;
 use wamn_postgres::WamnPostgres;
 
@@ -120,8 +121,9 @@ pub struct HostArgs {
     ///
     /// Named to match what the chart renders (`hostGroups[].ociCaPaths` →
     /// `--oci-ca-path`, charts/runtime-operator/templates/runtime/deployment.yaml).
-    #[arg(long = "oci-ca-path", env = "WASH_OCI_CA_PATHS", value_delimiter = ',')]
-    pub oci_ca_paths: Vec<PathBuf>,
+    /// If you omit this flag, the host reads `WAMN_OCI_CA_PATHS`.
+    #[arg(long = "oci-ca-path", value_name = "PATH")]
+    oci_ca_paths: Vec<PathBuf>,
 
     /// The directory to use for caching OCI artifacts
     #[arg(long = "oci-cache-dir", default_value = "/oci-cache")]
@@ -466,8 +468,13 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     // workload pulls consult, and it is the call that validates the bundles, so
     // a host pointed at an unreadable or unusable CA refuses here instead of
     // starting and rejecting every pull from the registry it was given.
-    if !args.oci_ca_paths.is_empty() {
-        wash_runtime::oci::set_extra_ca_certificates(&args.oci_ca_paths)
+    let oci_ca_paths = if args.oci_ca_paths.is_empty() {
+        parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref())
+    } else {
+        std::mem::take(&mut args.oci_ca_paths)
+    };
+    if !oci_ca_paths.is_empty() {
+        wash_runtime::oci::set_extra_ca_certificates(&oci_ca_paths)
             .context("trust the configured OCI CA bundles")?;
     }
 
@@ -501,7 +508,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         allow_oci_insecure: settings.insecure_registry,
         oci_pull_timeout: Some(Duration::from_secs(30)),
         oci_cache_dir: args.oci_cache_dir.clone(),
-        oci_ca_paths: args.oci_ca_paths.clone(),
+        oci_ca_paths,
     };
     for plugin in handlers {
         host_builder = host_builder.with_plugin(plugin)?;

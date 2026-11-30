@@ -7,7 +7,9 @@ use anyhow::{Context as _, ensure};
 
 use wamn_component_policy::AdmittedComponentOperation;
 use wamn_edge_document::ServingRelation;
-use wamn_package::{OperationType, PackageCoordinate, ServingAttachment};
+use wamn_package::{
+    OperationType, PackageCoordinate, ServingAttachment, validate_canonical_operation_for_package,
+};
 use wamn_routes::exposure::{
     HttpRoute as AuthoredHttpRoute, canonical_http_route_template, normalize_http_route,
 };
@@ -267,9 +269,16 @@ fn has_base_exports<'a>(
     dependency: &wamn_package::manifest::BaseDependencyRequirement,
     mut operations: impl Iterator<Item = &'a wamn_package::canonical_name::CanonicalName>,
 ) -> bool {
-    let prefix = format!("{}:", dependency.package.as_str().replace('_', "-"));
-    let version = format!("@{}", dependency.version);
-    operations.any(|name| name.as_str().starts_with(&prefix) && name.as_str().ends_with(&version))
+    operations.any(|name| {
+        name.as_str().parse().is_ok_and(|operation| {
+            validate_canonical_operation_for_package(
+                &operation,
+                &dependency.package,
+                &dependency.version,
+            )
+            .is_ok()
+        })
+    })
 }
 
 fn runtime_schema<'a>(

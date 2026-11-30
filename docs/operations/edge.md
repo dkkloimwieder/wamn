@@ -24,7 +24,9 @@ Run this command on the device while the edge runs:
 wamn-edge --config <path> status
 ```
 
-The command reads `status.sock` in the directory of the run-state file. It prints the start time, dropped frames, and failed device calls. It also prints the forward's credential failures and stop status, the pending sample count, and one line per refused sample. If the forward stopped, renew the token file and restart the edge.
+The command reads `status.sock` in the directory of the run-state file. It prints the start time, dropped frames, and failed device calls. It also prints credential failures and whether the forward stopped. It reports the pending sample count and one line per refused sample.
+
+If the forward stops, read the edge log. After a 404 or 405 response, correct the forward URL. After repeated credential failures, renew the token file. Restart the edge to forward the pending samples.
 
 A process on the device can also read the JSON answer. Use this command with the run-state path in `edge.example.toml`.
 
@@ -33,6 +35,12 @@ curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
 ```
 
 ## Resolve refused samples
+
+The edge counts HTTP 5xx, 408, and 429 statuses even if it cannot read the response body.
+It also counts an HTTP 200 response that omits the sample's request element.
+After 20 such responses, the edge refuses the sample and proceeds to the next one.
+Timeouts and connection errors alone update the sample's last error without increasing its attempt count.
+Credential failures and HTTP 404 or 405 also leave the sample's attempt count unchanged.
 
 Stop the edge first, because a running edge holds the run-state file.
 After opening the store, the command waits up to 30 seconds for its SQLite connection to close.
@@ -43,6 +51,7 @@ wamn-edge --config <path> samples resolve <sample_key> <basis>
 ```
 
 `<basis>` is `external-evidence`, `counterparty-confirmation` or `operator-judgment`.
+The resolve command deletes the sample and its claim.
 
 ## Serve the cluster web edge
 

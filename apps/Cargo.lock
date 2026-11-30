@@ -1117,11 +1117,8 @@ dependencies = [
  "hex",
  "schemars",
  "serde",
- "serde_json",
- "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
 ]
 
 [[package]]

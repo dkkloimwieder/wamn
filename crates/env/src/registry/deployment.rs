@@ -1,4 +1,15 @@
-use wamn_registry::{Triple, deployment::Registration, instance_suffix::InstanceSuffix};
+use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
+
+/// Values recorded when provisioning a project deployment.
+#[derive(Debug)]
+pub struct Registration<'a> {
+    pub triple: &'a Triple,
+    pub secret_name: &'a str,
+    pub secret_namespace: Option<&'a str>,
+    pub instance_suffix: &'a InstanceSuffix,
+    pub disposable: Option<bool>,
+    pub target_id: &'a str,
+}
 
 /// Read the stored instance suffix, if the project deployment is active.
 pub async fn instance_suffix(

@@ -18,7 +18,7 @@ pub fn operation_token(
         .expect("a parsed local operation has one separator");
     format!(
         "{}:{}/{}@{version}",
-        package.as_str().replace('_', "-"),
+        package.wit_name(),
         module.replace('_', "-"),
         action.replace('_', "-")
     )

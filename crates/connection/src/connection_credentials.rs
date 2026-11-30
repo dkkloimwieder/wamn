@@ -11,7 +11,8 @@ use uuid::Uuid;
 use wamn_kubernetes_client::kubernetes::KubernetesCredentials;
 use wamn_registry::ProjectEnvKey;
 
-use crate::connection_memory::bounded;
+use crate::connection_memory::{ConnectionFact, bounded};
+use crate::project_connections::store::ConnectionGeneration;
 
 /// Credential material omitted from debug output.
 pub struct Secret(String);
@@ -261,22 +262,9 @@ impl ConnectionCredentials {
         project: &wamn_registry::ProjectId,
         env: &wamn_registry::EnvName,
         id: &uuid::Uuid,
-    ) -> anyhow::Result<Option<crate::connection_memory::ConnectionFact>> {
+    ) -> anyhow::Result<Option<ConnectionFact>> {
         let database = self.project_connections(project, env)?;
-        let row = crate::project_connections::connection_fact(&database, project, id).await?;
-        Ok(row.map(|row| crate::connection_memory::ConnectionFact {
-            active_generation: row.active_generation,
-            status: if row.active {
-                crate::connection_memory::ConnectionStatus::Active
-            } else {
-                crate::connection_memory::ConnectionStatus::Disabled
-            },
-            credential_id: row.credential_id,
-            target_id: row.target_id,
-            resource_key: row.resource_key,
-            authority: row.authority,
-            service_principal_id: row.service_principal_id,
-        }))
+        crate::project_connections::connection_fact(&database, project, id).await
     }
 
     /// One generation of one connection of the environment.
@@ -335,5 +323,3 @@ impl ConnectionCredentials {
         crate::project_connections::env_connections(&database, project).await
     }
 }
-
-pub use wamn_registry::connections::ConnectionGeneration;
