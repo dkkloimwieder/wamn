@@ -22,6 +22,7 @@ use wamn_engine::operation::WamnOperation;
 use wamn_event::Causation;
 use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::OperationHost;
+use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wash_runtime::engine::ctx::{SharedCtx, extract_active_ctx};
 use wash_runtime::engine::dispatch::DispatchTarget;
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
@@ -202,7 +203,7 @@ impl HostPlugin for Workflow {
             let components = components.read().await;
             components
                 .iter()
-                .find(|(_, component)| component.name() == "ingress")
+                .find(|(_, component)| component.name() == INGRESS_COMPONENT)
                 .map(|(route, _)| Box::from(route.as_ref()))
                 .context("workflow workload has no ingress sibling")?
         };
@@ -261,7 +262,7 @@ fn service<T: 'static + Send>(accessor: &Accessor<T, SharedCtx>) -> WasmResult<B
     })
 }
 
-fn storage_error(error: &wamn_plugin::run_store::ProductionLeaseError) -> Refusal {
+fn storage_error(error: &wamn_plugin::run_store::LeaseError) -> Refusal {
     tracing::warn!(%error, "workflow persistence failed");
     Refusal::Unavailable
 }

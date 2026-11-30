@@ -16,9 +16,10 @@
 //!
 //! RULED `wamn-362o.42`: an edge carries the route envelope — an array of
 //! request elements, each `{request_id, value}` or `{request_id, error}` — and the
-//! platform has no fan-out, so this node writes ONE OBJECT PER ITEM VALUE,
-//! resolving `key_field` and `body_field` against each request element's value, and
-//! passes error request elements through untouched. It ENRICHES each value it wrote
+//! platform has no fan-out. This node checks each request value and resolves
+//! `key_field` and `body_field` before it writes any objects.
+//! It writes one object per request value and passes error elements through unchanged.
+//! It enriches each value it wrote
 //! with `stored: {container, key}` rather than replacing the payload, because
 //! the route answers with what the last node emits and a caller is owed the
 //! operation's result, not this node's result alone. A failed write fails
@@ -94,8 +95,7 @@ impl Guest for Component {
         let store_alias = config
             .get("store_alias")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| invalid_config("store_alias parameter must be a string"))?
-            .to_string();
+            .ok_or_else(|| invalid_config("store_alias parameter must be a string"))?;
 
         // WHERE the key and the body live in the payload is the graph's
         // business, not this node's. An edge carries an upstream payload
@@ -114,10 +114,24 @@ impl Guest for Component {
                 "input must be the route envelope: a JSON array of request elements",
             )
         })?;
-        for request_element in request_elements.iter_mut() {
-            let Some(value) = request_element.get_mut("value") else {
-                continue;
+        let mut writes = Vec::new();
+        for (index, request_element) in request_elements.iter().enumerate() {
+            let value = match (request_element.get("value"), request_element.get("error")) {
+                (Some(value), None) => value,
+                (None, Some(error)) if error.is_object() => continue,
+                _ => {
+                    return Err(invalid_input(
+                        "input_not_envelope",
+                        "a request element must contain either a value or an error object",
+                    ));
+                }
             };
+            if !value.is_object() {
+                return Err(invalid_input(
+                    "item_value_not_object",
+                    "a request element's value must be a JSON object",
+                ));
+            }
             // Required, with no default and no generated fallback — see the
             // module docs. This is the whole at-least-once contract in one
             // lookup.
@@ -134,8 +148,7 @@ impl Guest for Component {
                              never generates one"
                         ),
                     )
-                })?
-                .to_string();
+                })?;
             let body = value
                 .pointer(body_field)
                 .and_then(serde_json::Value::as_str)
@@ -146,20 +159,20 @@ impl Guest for Component {
                             "body_field {body_field:?} resolves to no string in a request element's value"
                         ),
                     )
-                })?
-                .as_bytes()
-                .to_vec();
-            let written = write_object(store_alias.clone(), key.clone(), body).await?;
-            let Some(record) = value.as_object_mut() else {
-                return Err(invalid_input(
-                    "item_value_not_object",
-                    "a request element's value must be a JSON object",
-                ));
-            };
-            record.insert(
-                "stored".to_string(),
+                })?;
+            writes.push((index, key, body));
+        }
+        let mut stored = Vec::with_capacity(writes.len());
+        for (index, key, body) in writes {
+            let written =
+                write_object(store_alias, key.to_owned(), body.as_bytes().to_vec()).await?;
+            stored.push((
+                index,
                 serde_json::json!({ "container": written, "key": key }),
-            );
+            ));
+        }
+        for (index, result) in stored {
+            request_elements[index]["value"]["stored"] = result;
         }
         let payload = serde_json::to_string(&envelope)
             .map_err(|_| terminal("result_not_encodable", "result is not encodable"))?;
@@ -172,17 +185,14 @@ impl Guest for Component {
 
 /// Resolve the alias, write the body, and report the container written to.
 #[cfg(not(test))]
-async fn write_object(
-    store_alias: String,
-    key: String,
-    body: Vec<u8>,
-) -> Result<String, NodeError> {
+async fn write_object(store_alias: &str, key: String, body: Vec<u8>) -> Result<String, NodeError> {
     // The generated `wit_stream::new` is the only way a guest mints a
     // component-model stream; the vtable it needs is private to the bindings.
     let (mut writer, reader) = bindings::wit_stream::new::<u8>();
-    let container = bindings::wasmcloud::blobstore::blobstore::get_container(store_alias)
-        .await
-        .map_err(|error| terminal("no_container", format!("{error:?}")))?;
+    let container =
+        bindings::wasmcloud::blobstore::blobstore::get_container(store_alias.to_owned())
+            .await
+            .map_err(|error| terminal("no_container", format!("{error:?}")))?;
     let name = container
         .name()
         .await
@@ -257,12 +267,12 @@ mod tests {
     }
 
     pub(super) async fn write_object(
-        store: String,
+        store: &str,
         key: String,
         body: Vec<u8>,
     ) -> Result<String, NodeError> {
-        WRITES.with_borrow_mut(|writes| writes.push((store.clone(), key, body)));
-        Ok(store)
+        WRITES.with_borrow_mut(|writes| writes.push((store.to_owned(), key, body)));
+        Ok(store.to_owned())
     }
 
     fn context() -> NodeContext {

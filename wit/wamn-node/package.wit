@@ -93,9 +93,9 @@ interface types {
 
   record rate-limit-detail {
     detail: error-detail,
-    /// Source-authoritative delay, e.g. from a `Retry-After` header. This is the
-    /// only thing that distinguishes `rate-limited` from `retryable`: absent, the
-    /// router falls back to its own backoff and the two cases coincide.
+    /// Delay from the upstream system in milliseconds, such as a `Retry-After` value.
+    /// The router limits this delay to the retry policy's `cap-ms`.
+    /// If the delay is absent, the router uses its own backoff.
     retry-after-ms: option<u64>,
   }
 
@@ -106,8 +106,8 @@ interface types {
     /// Transient. The router retries within the delivery's budget, or lets the
     /// delivery redeliver (queue lease expiry, JetStream nack).
     retryable(error-detail),
-    /// The upstream system signalled throttling. Retryable like the above, but
-    /// the router honours the source's own delay instead of its backoff curve.
+    /// The upstream system reports that it limits the request rate.
+    /// The router can retry after the upstream delay, capped at the retry policy's `cap-ms`.
     rate-limited(rate-limit-detail),
     /// Permanent for this input. The router stops retrying and routes down the
     /// graph's error edge.

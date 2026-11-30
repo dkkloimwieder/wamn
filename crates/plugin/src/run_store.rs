@@ -9,17 +9,14 @@ use self::queue::{
     select_exhausted_production_sql, select_production_lease_sql,
     terminalize_exhausted_production_sql,
 };
-use self::transitions::terminalize_sql;
-use crate::admission::{RunAdmission, RunAdmitted};
-use crate::persistence::{LeaseTurn, ProductionLeaseResult, ProductionWorkflow};
-use crate::transitions::TerminalizeResult;
+use self::transitions::{decode_terminalization, terminalize_sql};
 use crate::{FailType, RunStatus};
 use sqlx::postgres::PgRow as Row;
 use sqlx::{Decode, Row as _, Type};
 use std::time::SystemTime;
 pub use types::{
-    ProductionCompletion, ProductionCompletionResult, ProductionLeaseError,
-    ProductionLeaseErrorType, ProductionLeaseRenewal, ProductionReapResult,
+    AdmittedWorkflow, Completion, CompletionResult, LeaseError, LeaseErrorType, LeaseRenewal,
+    LeaseResult, LeaseTurn, ProductionReapResult, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_package::canonical_name::CanonicalName;
 
@@ -65,7 +62,7 @@ impl PostgresRunStore<'_> {
         run: &RunAdmission<'_>,
         runner: &str,
         lease_ttl_ms: i64,
-    ) -> Result<RunAdmitted, ProductionLeaseError> {
+    ) -> Result<RunAdmitted, LeaseError> {
         let connection = &mut *self.connection;
         let input = sqlx::types::Json(run.input);
         let inserted = sqlx::query_as(ADMIT_SQL)
@@ -116,7 +113,7 @@ impl PostgresRunStore<'_> {
     pub async fn history_actor(
         &mut self,
         envelope: &wamn_event::Envelope,
-    ) -> Result<Option<wamn_identity_protocol::PrincipalId>, ProductionLeaseError> {
+    ) -> Result<Option<wamn_identity_protocol::PrincipalId>, LeaseError> {
         let connection = &mut *self.connection;
         let schemas = sqlx::query("SELECT n.nspname::text FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid WHERE c.relname = 'wamn_entity' AND c.relkind = 'r' ORDER BY 1").fetch_all(&mut *connection).await
             .map_err(|error| postgres_error("read entity map schemas", &error))?;
@@ -157,14 +154,14 @@ impl PostgresRunStore<'_> {
             }
             .as_ref()
             .ok_or_else(|| {
-                ProductionLeaseError::new(
-                    ProductionLeaseErrorType::Contract,
+                LeaseError::new(
+                    LeaseErrorType::Contract,
                     "read event row key",
                     "event image is absent",
                 )
             })?;
             let image = serde_json::to_string(image)
-                .map_err(|error| ProductionLeaseError::invalid("encode event row key", error))?;
+                .map_err(|error| LeaseError::invalid("encode event row key", error))?;
             // History stores a full xid8. CDC carries its low 32 bits. Build the
             // primary key from the same columns and timestamp spelling as history.
             let table = format!(
@@ -194,7 +191,7 @@ impl PostgresRunStore<'_> {
         runner: &str,
         lease_generation: i64,
         lease_ttl_ms: i64,
-    ) -> Result<ProductionLeaseRenewal, ProductionLeaseError> {
+    ) -> Result<LeaseRenewal, LeaseError> {
         let connection = &mut *self.connection;
         validate_generation(lease_generation)?;
         validate_duration(lease_ttl_ms)?;
@@ -208,9 +205,9 @@ impl PostgresRunStore<'_> {
             .await
             .map_err(|error| postgres_error("renew production lease", &error))?;
         Ok(if renewed.is_some() {
-            ProductionLeaseRenewal::Renewed
+            LeaseRenewal::Renewed
         } else {
-            ProductionLeaseRenewal::LeaseLost
+            LeaseRenewal::LeaseLost
         })
     }
 
@@ -220,8 +217,8 @@ impl PostgresRunStore<'_> {
         run_id: &str,
         runner: &str,
         lease_generation: i64,
-        completion: &ProductionCompletion,
-    ) -> Result<ProductionCompletionResult, ProductionLeaseError> {
+        completion: &Completion,
+    ) -> Result<CompletionResult, LeaseError> {
         let connection = &mut *self.connection;
         validate_generation(lease_generation)?;
         // D2b: the transitions take their instant from this host, not from the
@@ -242,14 +239,7 @@ impl PostgresRunStore<'_> {
             .fetch_one(&mut *connection)
             .await
             .map_err(|error| postgres_error("terminalize production run", &error))?;
-        match decode_terminalization(&row)? {
-            TerminalizeResult::Terminalized => Ok(ProductionCompletionResult::Terminalized),
-            TerminalizeResult::RunTerminal(status) => {
-                Ok(ProductionCompletionResult::AlreadyTerminal(status))
-            }
-            TerminalizeResult::LeaseLost => Ok(ProductionCompletionResult::LeaseLost),
-            TerminalizeResult::NotFound => Ok(ProductionCompletionResult::NotFound),
-        }
+        decode_terminalization(&row)
     }
 
     /// Lease one run. The caller commits both `Leased` and `GrantRefused` turns.
@@ -259,7 +249,7 @@ impl PostgresRunStore<'_> {
         app: &wamn_registry::AppName,
         env: &wamn_registry::EnvName,
         lease_ttl_ms: i64,
-    ) -> Result<LeaseTurn, ProductionLeaseError> {
+    ) -> Result<LeaseTurn, LeaseError> {
         let connection = &mut *self.connection;
         validate_duration(lease_ttl_ms)?;
         let select_sql = select_production_lease_sql();
@@ -270,7 +260,7 @@ impl PostgresRunStore<'_> {
             .await
             .map_err(|error| postgres_error("select production lease", &error))?
         else {
-            return Ok(LeaseTurn::Leased(ProductionLeaseResult::Empty));
+            return Ok(LeaseTurn::Leased(LeaseResult::Empty));
         };
         let selected = decode_selected_lease(&row)?;
 
@@ -315,14 +305,14 @@ impl PostgresRunStore<'_> {
             }
         };
         let row = granted.ok_or_else(|| {
-            ProductionLeaseError::new(
-                ProductionLeaseErrorType::Contract,
+            LeaseError::new(
+                LeaseErrorType::Contract,
                 "grant production lease",
                 "selected lease disappeared while locked",
             )
         })?;
         let lease_generation = row_value(&row, 0, "lease generation")?;
-        Ok(LeaseTurn::Leased(ProductionLeaseResult::Ready {
+        Ok(LeaseTurn::Leased(LeaseResult::Ready {
             run_id: selected.run_id,
             input_json: selected.input_json,
             checkpoint_json: selected.checkpoint_json,
@@ -339,7 +329,7 @@ impl PostgresRunStore<'_> {
         app: &wamn_registry::AppName,
         env: &wamn_registry::EnvName,
         grace_ms: i64,
-    ) -> Result<ProductionReapResult, ProductionLeaseError> {
+    ) -> Result<ProductionReapResult, LeaseError> {
         let connection = &mut *self.connection;
         if grace_ms < 0 {
             return Err(invalid_parameters("janitor grace must be nonnegative"));
@@ -378,16 +368,16 @@ impl PostgresRunStore<'_> {
             .await
             .map_err(|error| postgres_error("terminalize exhausted run", &error))?
             .ok_or_else(|| {
-                ProductionLeaseError::new(
-                    ProductionLeaseErrorType::Contract,
+                LeaseError::new(
+                    LeaseErrorType::Contract,
                     "terminalize exhausted run",
                     "selected run or queue row disappeared while locked",
                 )
             })?;
         let status: String = row_value(&row, 0, "exhausted terminal status")?;
         if status != RunStatus::InfrastructureFailure.as_sql() {
-            return Err(ProductionLeaseError::new(
-                ProductionLeaseErrorType::Contract,
+            return Err(LeaseError::new(
+                LeaseErrorType::Contract,
                 "terminalize exhausted run",
                 format!("unexpected status {status:?}"),
             ));
@@ -402,7 +392,7 @@ impl PostgresRunStore<'_> {
         runner: &str,
         lease_generation: i64,
         state: &serde_json::Value,
-    ) -> Result<bool, ProductionLeaseError> {
+    ) -> Result<bool, LeaseError> {
         let connection = &mut *self.connection;
         validate_generation(lease_generation)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(transitions::checkpoint_sql()))
@@ -422,7 +412,7 @@ impl PostgresRunStore<'_> {
         run: &str,
         runner: &str,
         generation: i64,
-    ) -> Result<Option<i64>, ProductionLeaseError> {
+    ) -> Result<Option<i64>, LeaseError> {
         let connection = &mut *self.connection;
         sqlx::query_scalar(
             "SELECT floor(extract(epoch FROM (lease_expires_at - clock_timestamp())) * 1000)::bigint
@@ -445,32 +435,18 @@ struct SelectedLease {
     checkpoint_json: Option<String>,
     graph_id: CanonicalName,
     graph_version: i32,
-    workflow: Box<ProductionWorkflow>,
+    workflow: Box<AdmittedWorkflow>,
 }
 
-fn decode_terminalization(row: &Row) -> Result<TerminalizeResult, ProductionLeaseError> {
-    let code: String = row_value(row, 0, "terminalization result")?;
-    let status: Option<String> = row_value(row, 1, "terminalization run status")?;
-    TerminalizeResult::from_parts(&code, status.as_deref().unwrap_or_default()).ok_or_else(|| {
-        ProductionLeaseError::new(
-            ProductionLeaseErrorType::Contract,
-            "decode production terminalization",
-            format!("unknown or incomplete result {code:?}"),
-        )
-    })
-}
-
-fn decode_selected_lease(row: &Row) -> Result<SelectedLease, ProductionLeaseError> {
+fn decode_selected_lease(row: &Row) -> Result<SelectedLease, LeaseError> {
     let graph_id = graph_id_value(row, 2, "graph id")?;
     let graph_version = row_value(row, 3, "graph version")?;
     let run_id: String = row_value(row, 0, "run id")?;
     let graph_hash = row_value::<&str>(row, 4, "graph hash")?
         .parse()
-        .map_err(|error| {
-            ProductionLeaseError::invalid("decode production lease graph hash", error)
-        })?;
+        .map_err(|error| LeaseError::invalid("decode production lease graph hash", error))?;
     let principal = row_value::<sqlx::types::Uuid>(row, 5, "execution principal")?;
-    let mut workflow = ProductionWorkflow {
+    let mut workflow = AdmittedWorkflow {
         graph_hash,
         execution_principal_id: wamn_identity_protocol::PrincipalId::from(principal),
         execution_role: row_value(row, 6, "execution role")?,
@@ -483,7 +459,7 @@ fn decode_selected_lease(row: &Row) -> Result<SelectedLease, ProductionLeaseErro
             run: run_id.clone(),
             root,
             depth: u32::try_from(depth)
-                .map_err(|error| ProductionLeaseError::invalid("decode event depth", error))?,
+                .map_err(|error| LeaseError::invalid("decode event depth", error))?,
         });
     }
     Ok(SelectedLease {
@@ -500,7 +476,7 @@ fn row_value<'value, T>(
     row: &'value Row,
     index: usize,
     field: &'static str,
-) -> Result<T, ProductionLeaseError>
+) -> Result<T, LeaseError>
 where
     T: Decode<'value, sqlx::Postgres> + Type<sqlx::Postgres>,
 {
@@ -512,7 +488,7 @@ fn graph_id_value(
     row: &Row,
     index: usize,
     field: &'static str,
-) -> Result<CanonicalName, ProductionLeaseError> {
+) -> Result<CanonicalName, LeaseError> {
     CanonicalName::try_from(row_value::<String>(row, index, field)?).map_err(|source| {
         decode_row_error(
             field,
@@ -524,9 +500,9 @@ fn graph_id_value(
     })
 }
 
-fn decode_row_error(field: &str, error: &sqlx::Error) -> ProductionLeaseError {
-    ProductionLeaseError::new(
-        ProductionLeaseErrorType::Contract,
+fn decode_row_error(field: &str, error: &sqlx::Error) -> LeaseError {
+    LeaseError::new(
+        LeaseErrorType::Contract,
         "decode production lease row",
         format!("{field}: {error}"),
     )
@@ -534,37 +510,37 @@ fn decode_row_error(field: &str, error: &sqlx::Error) -> ProductionLeaseError {
 
 /// Preserve the database message and constraint, without row-bearing DETAIL or HINT.
 /// Run rows contain application inputs, results, and invocation context.
-pub fn postgres_error(operation: &'static str, error: &sqlx::Error) -> ProductionLeaseError {
-    ProductionLeaseError::new(
-        ProductionLeaseErrorType::Storage,
+pub fn postgres_error(operation: &'static str, error: &sqlx::Error) -> LeaseError {
+    LeaseError::new(
+        LeaseErrorType::Storage,
         operation,
         wamn_postgres::postgres_error_detail(error),
     )
 }
 
-pub(super) fn executor_open_error(error: wamn_postgres::ExecutorOpenError) -> ProductionLeaseError {
+pub(super) fn executor_open_error(error: wamn_postgres::ExecutorOpenError) -> LeaseError {
     let (operation, source) = error.into_parts();
-    ProductionLeaseError::storage(operation, source)
+    LeaseError::storage(operation, source)
 }
 
-pub(super) fn executor_commit_error(error: &sqlx::Error) -> ProductionLeaseError {
+pub(super) fn executor_commit_error(error: &sqlx::Error) -> LeaseError {
     postgres_error("commit executor transaction", error)
 }
 
-fn invalid_parameters(detail: &'static str) -> ProductionLeaseError {
-    ProductionLeaseError::new(
-        ProductionLeaseErrorType::Contract,
+fn invalid_parameters(detail: &'static str) -> LeaseError {
+    LeaseError::new(
+        LeaseErrorType::Contract,
         "validate lease parameters",
         detail,
     )
 }
-fn validate_generation(generation: i64) -> Result<(), ProductionLeaseError> {
+fn validate_generation(generation: i64) -> Result<(), LeaseError> {
     if generation <= 0 {
         return Err(invalid_parameters("lease generation must be positive"));
     }
     Ok(())
 }
-fn validate_duration(duration_ms: i64) -> Result<(), ProductionLeaseError> {
+fn validate_duration(duration_ms: i64) -> Result<(), LeaseError> {
     if duration_ms <= 0 {
         return Err(invalid_parameters("lease duration must be positive"));
     }

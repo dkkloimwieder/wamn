@@ -122,8 +122,9 @@ Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate
 Deactivation refuses new commands and logins for the org. Its workloads keep running.
 Activation restores admission under the existing grants.
 On kind, the command copies the registry entry into the org's `wamn-registry-pull` Secret.
-The command installs the org chart and creates the control Secret.
-Its platform Job writes the control username and password before the invitation Job runs.
+The org chart creates the control Secret.
+Its platform Job writes the control username and password.
+The command upgrades the org release and waits for control to restart before it runs the invitation Job.
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
 
@@ -1053,7 +1054,7 @@ For a password login, the client reads `username` and `password` from that direc
 The client makes sure that the mounted username matches the username that it uses to connect.
 For project logins and platform logins on the system database, SQLx reads `tls.crt` and `tls.key` on each new connection. PostgreSQL matches the certificate's common name to the configured login.
 The namespaced system database issuer signs the platform certificates. The platform SQL Job and org provisioning Jobs mount the `postgres` certificate.
-Project clients use `ca.crt` from the CloudNativePG server CA Secret to verify the server.
+Project clients use `ca.crt` from their login Secret to verify the server.
 Explicit operator connection strings must name a readable CA file through `sslrootcert`.
 The database hostname must match the server certificate.
 The provisioned CNPG clusters accept client connections only over TLS.
@@ -1076,13 +1077,12 @@ The rule excludes the platform's fixed private and special-use ranges. The runti
 The project chart creates an empty `wamn-credential-<org>--<env>--<project>` Secret with one key per credential UUID.
 Control reads and patches that Secret by name in the recorded environment namespace. Each merge patch updates one credential key and the labels control owns.
 Use Helm server-side apply for the project chart so the Secret keeps its credential keys on upgrade.
-Helm retains the Secret during uninstall.
+Helm deletes the Secret when it uninstalls the project release.
 The database stores the Secret name and entry name as a `k8s` reference.
 File-backed credential storage and `WAMN_CREDENTIAL_DIR` are removed.
 Deployed hosts use their in-cluster ServiceAccount to read the Secret by name.
 Each host process shares one reader, which caches successful reads by project coordinate and credential UUID.
 Concurrent misses share one API request. An HTTP API response of 401 or 403 refreshes the credential before one retry.
-Environment teardown deletes the Secret for each project release in that environment.
 Local development hosts have no connection credential store.
 A credential read returns `no credential store in local mode` and logs that reason.
 Local startup still provisions the disposable databases and starts identity, control and web services.

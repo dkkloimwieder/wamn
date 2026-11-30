@@ -1,6 +1,6 @@
 //! Real `wamn:postgres` host plugin (S2).
 //!
-//! Contract source of truth: `wit/wamn-postgres-0.4/package.wit`.
+//! Contract source of truth: `wit/wamn-postgres/package.wit`.
 //! Guest bindgen paths reference that canonical package directly.
 //! SQLx owns connection pooling and the prepared statement cache. The host
 //! binds each caller's identity inside its transaction. Queries stream results
@@ -16,7 +16,6 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::{Component, Linker};
 use wash_runtime::wit::{WitInterface, WitWorld};
 
-pub mod admission;
 pub mod blobstore;
 pub mod bound_http;
 mod file_catalog;
@@ -27,13 +26,11 @@ pub mod number_counter;
 mod operation;
 pub mod operation_sql;
 mod operation_transaction;
-pub mod persistence;
 mod query;
 mod resources;
 pub mod run_store;
 pub mod scope_registry;
 mod status;
-pub mod transitions;
 mod types;
 pub mod workflow;
 pub mod write_log;
@@ -52,9 +49,9 @@ mod bindings {
         path: [
             "../../wit/wamn-connection",
             "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres-0.4",
+            "../../wit/wamn-postgres",
             "../../wit/wamn-node",
-        "../../wit/wamn-operation-0.1",
+            "../../wit/wamn-operation",
             "../../wit/wasmcloud-blobstore",
             "wit",
         ],
@@ -77,9 +74,9 @@ mod bindings {
         path: [
             "../../wit/wamn-connection",
             "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres-0.4",
+            "../../wit/wamn-postgres",
             "../../wit/wamn-node",
-        "../../wit/wamn-operation-0.1",
+            "../../wit/wamn-operation",
             "../../wit/wasmcloud-blobstore",
             "wit",
         ],

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_registry::OrgId;
 
-use crate::provision_org::{CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT};
+use crate::provision_org::OAUTH_ENCRYPTION_INPUT;
 use crate::release_chart::{PodRegistry, pod_registry_reference};
 use crate::{org_install::OrgInstaller, platform_registry::docker_configuration};
 use wamn_postgres::database::ConnectionConfig;
@@ -152,7 +152,7 @@ pub fn org_values(
                     "host": field(inputs, "controlDatabaseHost")?,
                     "port": database.port,
                     "database": database.database,
-                    "credentials": {"namespace": org, "name": CONTROL_SECRET},
+                    "credentials": {"namespace": org},
                     "server_ca": {"namespace": org, "name": SYSTEM_DATABASE_CA},
                 },
                 "identity_issuer": field(inputs, "identityIssuer")?,

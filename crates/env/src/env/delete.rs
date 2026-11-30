@@ -8,7 +8,7 @@
 //! Retire the host when empty and remove the project stream before revoking the project users.
 //! Then remove the replication slot, Publication CR, and Database CR.
 //! With `--data`, remove the instance roles.
-//! Remove the credential store Secret before the final registry transaction.
+//! Wait for Helm to remove the credential store Secret before the final registry transaction.
 //! The final transaction marks the deployment inactive and removes its
 //! app bindings and memberships.
 //! After commit, refresh the retained environment account and publish revocations.
@@ -67,11 +67,11 @@ async fn deactivate_locked(
     let deadline = super::operation::operation_job_deadline(platform).await?;
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
     let release = name::project_env_resource_name(org, project, env);
-    let release_present = data && platform.cluster.project_release_exists(&release).await?;
     let mut lines = Vec::new();
-    let Some((instance, drain_bound_seconds)) =
-        env_sql_effects::deactivation_inputs(system, triple).await?
-    else {
+    let active = env_sql_effects::deactivation_inputs(system, triple).await?;
+    let release_present =
+        (data || active.is_some()) && platform.cluster.project_release_exists(&release).await?;
+    let Some((instance, drain_bound_seconds)) = active else {
         if data {
             lines.extend(
                 remove_release(platform, triple, &release, data, release_present, deadline).await?,
@@ -115,7 +115,7 @@ async fn deactivate_locked(
             )
             .await?,
         );
-        let reader_release = (!data || release_present).then_some(release.as_str());
+        let reader_release = release_present.then_some(release.as_str());
         remove_capture(
             platform,
             triple,
@@ -141,30 +141,8 @@ async fn deactivate_locked(
     if let Some(lock) = project_lock {
         lock.release().await;
     }
-    let uninstall_release = release_present || (!data && cr_present);
-    lines.extend(
-        remove_release(
-            platform,
-            triple,
-            &release,
-            data,
-            uninstall_release,
-            deadline,
-        )
-        .await?,
-    );
-    if data {
-        let logins: Vec<_> = wamn_identity_protocol::workload_role::WorkloadRoleFamily::ALL
-            .into_iter()
-            .map(wamn_identity_protocol::workload_role::WorkloadRoleFamily::login_name)
-            .chain([wamn_role::CDC_LOGIN])
-            .collect();
-        platform
-            .cluster
-            .delete_database_certificate_secrets(&database, &logins, deadline)
-            .await?;
-    }
-
+    lines
+        .extend(remove_release(platform, triple, &release, data, release_present, deadline).await?);
     let remaining = env_sql_effects::project_count(system, org, env)
         .await?
         .saturating_sub(1);
@@ -175,12 +153,10 @@ async fn deactivate_locked(
     super::broker::delete_project_user(platform, triple, deadline).await?;
     // Keep the registry inputs until the credential store is gone.
     let secret = wamn_registry::credential_secret_name(org, project, env);
-    if platform.cluster.delete_secret(&secret, deadline).await? {
-        let namespace = platform.cluster.namespace();
-        lines.push(format!(
-            "secret \"{secret}\" deleted from {namespace} namespace"
-        ));
-    }
+    platform
+        .cluster
+        .wait_secret_deleted(&secret, deadline)
+        .await?;
     lines.extend(env_sql_effects::deactivate_registry_row(system, triple).await?);
     super::broker::after_delete(platform, org, env, remaining, deadline).await?;
     Ok(lines)

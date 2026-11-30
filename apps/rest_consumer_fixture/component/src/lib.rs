@@ -11,7 +11,7 @@ wit_bindgen::generate!({
     world: "rest-consumer-fixture:component/rest-consumer-fixture@0.1.0",
     path: [
         "../../../wit/wamn-node",
-        "../../../wit/wamn-postgres-0.4",
+        "../../../wit/wamn-postgres",
         "../../target/wamn/rest_consumer_fixture/wit",
         "wit/authored.wit",
     ],

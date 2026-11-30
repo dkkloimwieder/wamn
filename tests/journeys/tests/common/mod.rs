@@ -518,6 +518,10 @@ pub async fn observe_project_cluster(
         .as_str()
         .context("the project Cluster has no initdb database")?
         .to_owned();
+    let server_ca_secret = spec["certificates"]["serverCASecret"]
+        .as_str()
+        .context("the project Cluster has no server CA Secret")?
+        .to_owned();
     let mut rules: Vec<String> = serde_json::from_value(spec["postgresql"]["pg_hba"].take())?;
     let outputs = &cluster.outputs;
     let role = &outputs.observer_role;
@@ -614,7 +618,7 @@ pub async fn observe_project_cluster(
         status.await.and_then(|status| status.status).as_deref() == Some("Success"),
         "the project Cluster {name} refused the read-only observer role"
     );
-    let server_ca = secret_key(client, namespace, &format!("{name}-ca"), "ca.crt").await?;
+    let server_ca = secret_key(client, namespace, &server_ca_secret, "ca.crt").await?;
     // CloudNativePG reloads pg_hba after the patch; the first accepted login is the event.
     let deadline = Instant::now() + OBSERVER_DEADLINE;
     loop {

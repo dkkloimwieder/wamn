@@ -33,7 +33,6 @@ pub fn set_operation_values<'a>(
         APPLY_SECRET.into(),
         name::project_login_certificate(database, wamn_role::MIGRATION_ROLE),
         name::project_login_certificate(database, wamn_role::CDC_LOGIN),
-        name::project_server_ca(cluster),
     ];
     values["operations"] = json!({
         "name":name,"cluster":cluster,
@@ -54,7 +53,6 @@ pub fn set_operation_values<'a>(
         "controlNamespace":triple.org,
         "controlAccount":wamn_registry::name::control_service_account(&triple.org),
         "platformLogin":wamn_registry::name::project_login_certificate(database, wamn_role::PLATFORM_LOGIN),
-        "serverCa":wamn_registry::name::project_server_ca_copy(cluster),
     });
     Ok(())
 }

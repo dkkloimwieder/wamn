@@ -2,7 +2,6 @@
 {{- $operations := required "operations is required for the CDC reader" $.Values.operations }}
 {{- $database := required "cdcReader.database is required for the CDC reader" .database }}
 {{- $login := required "Set cdcReader.database.credentials.name" $database.credentials.name }}
-{{- $ca := required "Set cdcReader.database.server_ca.name" $database.server_ca.name }}
 {{- $publication := $.Values.publication }}
 {{- $settings := dict "org" $publication.org "project" $publication.project "env" $publication.env "database" $database "cdc_name" $publication.name "nats_url" (required "cdcReader.natsUrl is required" .natsUrl) "nats_creds" "/etc/wamn/nats/user.creds" | toJson }}
 apiVersion: v1
@@ -78,9 +77,6 @@ spec:
                   items:
                     - {key: tls.crt, path: {{ printf "%s/tls.crt" $login | quote }}}
                     - {key: tls.key, path: {{ printf "%s/tls.key" $login | quote }}}
-              - secret:
-                  name: {{ $ca | quote }}
-                  items:
                     - {key: ca.crt, path: {{ printf "%s/ca.crt" $login | quote }}}
         - name: nats
           secret:

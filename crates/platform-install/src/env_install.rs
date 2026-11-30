@@ -389,7 +389,6 @@ mod tests {
         let env = "dev".parse()?;
         let database = wamn_postgres::database::configuration(
             PLATFORM,
-            "database",
             "database".into(),
             5432,
             "system".into(),

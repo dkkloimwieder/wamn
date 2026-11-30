@@ -36,9 +36,9 @@ wash_runtime::wasmtime::component::bindgen!({
     path: [
         "../../wit/wamn-connection",
         "../../wit/wamn-ingress",
-        "../../wit/wamn-postgres-0.4",
+        "../../wit/wamn-postgres",
         "../../wit/wamn-node",
-        "../../wit/wamn-operation-0.1",
+        "../../wit/wamn-operation",
         "../../wit/wasmcloud-blobstore",
         "wit",
     ],

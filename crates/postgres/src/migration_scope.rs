@@ -12,6 +12,7 @@ pub fn project_configuration(input: &str) -> anyhow::Result<String> {
     config.username = crate::database::project_migration_login();
     config.credentials.name =
         wamn_registry::name::project_login_certificate(&config.database, config.username.as_str());
+    config.server_ca.name.clone_from(&config.credentials.name);
     config.to_json()
 }
 

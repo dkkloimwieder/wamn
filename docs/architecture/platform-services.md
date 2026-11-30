@@ -147,7 +147,7 @@ A dynamic port selector uses the same promised schema for both outputs.
 Both input ports use the same handler and declared input schema.
 Edges into either input port name that port explicitly.
 
-The `http-page` node emits one array on `main` after it collects all pages.
+The `http-page` node collects items from up to 1,000 pages and emits them on `main`.
 Its parameters are `requirement`, `path-and-query`, optional `headers`, `page`, `items`, and optional `carry-input-pointer`.
 The optional `method` defaults to GET and accepts GET, HEAD, POST, PUT, DELETE, OPTIONS, and PATCH, as `http-request` does.
 The optional `body-input-pointer` selects a value from the node input through a JSON pointer, a path into a JSON value.
@@ -166,6 +166,9 @@ False ends the loop after that page, without another request. True continues eve
 A missing or nonboolean value returns an `invalid-page` terminal error.
 Cursor paging uses `{"style":"cursor","pointer":"/next","param":"cursor"}` and stops on an absent, null, or empty cursor.
 Link paging uses `{"style":"link-header"}` and follows relative links with `rel="next"` unchanged.
+If the next path repeats the current path, the node returns `invalid-page`.
+The node returns the same error if page 1,000 requests another page.
+The node checks the invocation deadline around each request and returns `cancelled` if it has passed.
 Absolute next links return a terminal error, because the guest does not see the binding's origin (`wamn-62h0t`).
 A 429 returns `rate-limited` with numeric `Retry-After` seconds converted to milliseconds.
 HTTP 408 and 5xx responses return `retryable`. Other 4xx responses return `terminal`.
