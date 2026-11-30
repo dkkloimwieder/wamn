@@ -36,183 +36,6 @@ async fn request<T>(
         .map_err(|error| kube::Error::Service(error.into()))?
 }
 
-/// Wait for reader pods, including pods left by an interrupted Deployment delete.
-async fn wait_reader_stopped(target: &Target, triple: &Triple) -> anyhow::Result<()> {
-    let project_env_key = name::project_env_key(&triple.org, &triple.project, &triple.env);
-    let selector = format!(
-        "app.kubernetes.io/name=wamn-cdc-reader,app.kubernetes.io/instance={project_env_key}"
-    );
-    let pods = Api::<Pod>::namespaced(target.client.client(), &target.namespace);
-    let params = ListParams::default().labels(&selector);
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            if pods.list(&params).await?.items.is_empty() {
-                break Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .context("wait for the old CDC reader to stop")??;
-    Ok(())
-}
-
-async fn wait_reader_ready(target: &Target, triple: &Triple) -> anyhow::Result<()> {
-    let name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
-    let deployments = Api::<Deployment>::namespaced(target.client.client(), &target.namespace);
-    wait_named(&deployments, &name, Duration::from_secs(120), |object| {
-        Ok(object
-            .filter(|deployment| {
-                let Some(status) = &deployment.status else {
-                    return false;
-                };
-                let desired = deployment
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.replicas)
-                    .unwrap_or(1);
-                let updated = status.updated_replicas.unwrap_or(0);
-                deployment
-                    .metadata
-                    .generation
-                    .zip(status.observed_generation)
-                    .is_some_and(|(generation, observed)| generation <= observed)
-                    && updated >= desired
-                    && status.replicas.unwrap_or(0) <= updated
-                    && status.available_replicas.unwrap_or(0) >= updated
-            })
-            .map(drop))
-    })
-    .await
-}
-
-/// Refuse foreign resources before the first destructive operation.
-async fn require_ownership(target: &Target, triple: &Triple, database: &str) -> anyhow::Result<()> {
-    let reader = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
-    let deployments = Api::<Deployment>::namespaced(target.client.client(), &target.namespace);
-    if let Some(object) = request(deployments.get_opt(&reader)).await? {
-        let coordinate = triple.to_string();
-        anyhow::ensure!(
-            object
-                .metadata
-                .annotations
-                .and_then(|mut values| values.remove("wamn.env"))
-                .as_deref()
-                == Some(coordinate.as_str()),
-            "refused: Deployment {reader} does not belong to {triple}"
-        );
-    }
-    let publications = resource(
-        target.client.client(),
-        &target.namespace,
-        "postgresql.cnpg.io",
-        "v1",
-        "Publication",
-        "publications",
-    );
-    if let Some(object) = request(publications.get_opt(database)).await? {
-        let labels = object.metadata.labels.as_ref();
-        let label = |key| {
-            labels
-                .and_then(|values| values.get(key))
-                .map(String::as_str)
-        };
-        anyhow::ensure!(
-            label("wamn.org") == Some(triple.org.as_str())
-                && label("wamn.project") == Some(triple.project.as_str())
-                && label("wamn.env") == Some(triple.env.as_str())
-                && object.data["spec"]["dbname"] == database,
-            "refused: Publication {database} does not belong to {triple}"
-        );
-    }
-    Ok(())
-}
-
-/// Remove chart resources left by uninstalled project generations.
-async fn delete_kept_project_resources(
-    target: &Target,
-    triple: &Triple,
-    release: &str,
-    deadline: Instant,
-) -> anyhow::Result<Vec<String>> {
-    let namespace = &target.namespace;
-    let coordinate = name::project_env_key(&triple.org, &triple.project, &triple.env);
-    let mut lines = Vec::new();
-    let stores = resource(
-        target.client.client(),
-        namespace,
-        "barmancloud.cnpg.io",
-        "v1",
-        "ObjectStore",
-        "objectstores",
-    );
-    for (group, type_, plural, is_cluster) in [
-        ("postgresql.cnpg.io", "Cluster", "clusters", true),
-        ("cert-manager.io", "Certificate", "certificates", false),
-        ("cert-manager.io", "Issuer", "issuers", false),
-        (
-            "networking.k8s.io",
-            "NetworkPolicy",
-            "networkpolicies",
-            false,
-        ),
-    ] {
-        let objects = resource(
-            target.client.client(),
-            namespace,
-            group,
-            "v1",
-            type_,
-            plural,
-        );
-        let label = format!("{}.{group}", type_.to_ascii_lowercase());
-        let list = request(objects.list(&ListParams::default()))
-            .await
-            .with_context(|| format!("list {label} in {namespace}"))?;
-        for object in list
-            .items
-            .iter()
-            .filter(|object| kept_by_release(object, release))
-        {
-            let name = object
-                .metadata
-                .name
-                .as_deref()
-                .with_context(|| format!("kept {label} has no name"))?;
-            if is_cluster {
-                let project = object.data["spec"]["bootstrap"]["initdb"]["database"]
-                    .as_str()
-                    .and_then(name::project_database_key);
-                if project.as_ref() != Some(&coordinate) {
-                    continue;
-                }
-                // Remove the store first so a retry can still find it by the Cluster name.
-                let store = format!("{name}-store");
-                if let Some(object) = request(stores.get_opt(&store)).await?
-                    && kept_by_release(&object, release)
-                    && delete_named(&stores, &store, None, deadline)
-                        .await
-                        .with_context(|| {
-                            format!("delete kept objectstore.barmancloud.cnpg.io/{store}")
-                        })?
-                {
-                    lines.push(format!("deleted objectstore.barmancloud.cnpg.io/{store}"));
-                }
-            }
-            if delete_named(&objects, name, Some(DELETE_WAIT), deadline)
-                .await
-                .with_context(|| format!("delete kept {label}/{name}"))?
-            {
-                lines.push(format!("deleted {label}/{name}"));
-            }
-        }
-    }
-    if lines.is_empty() {
-        lines.push(format!("no kept project resources found for {triple}"));
-    }
-    Ok(lines)
-}
-
 fn kept_by_release(object: &kube::api::DynamicObject, release: &str) -> bool {
     object
         .metadata
@@ -288,67 +111,6 @@ fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>>
     Ok(expected)
 }
 
-async fn postgres_settings(target: &Target) -> anyhow::Result<serde_json::Value> {
-    let maps = Api::<ConfigMap>::namespaced(target.client.client(), &target.namespace);
-    let configuration = request(maps.get_opt("wamn-platform"))
-        .await?
-        .context("installation configuration is absent")?;
-    let postgres = configuration
-        .data
-        .as_ref()
-        .and_then(|data| data.get("postgres.json"))
-        .context("installation PostgreSQL settings are absent")?;
-    serde_json::from_str(postgres).context("decode installation PostgreSQL settings")
-}
-
-async fn apps(target: &Target, triple: &Triple) -> anyhow::Result<Vec<AppName>> {
-    let mut apps = Vec::new();
-    let coordinate = triple.to_string();
-    let workloads = workloads(target.client.client(), &target.namespace);
-    for item in request(workloads.list(&ListParams::default())).await?.items {
-        let annotations = item.metadata.annotations.as_ref();
-        let annotation = |key| {
-            annotations
-                .and_then(|values| values.get(key))
-                .map(String::as_str)
-        };
-        if annotation("wamn.env") == Some(coordinate.as_str()) {
-            apps.push(
-                annotation("wamn.app")
-                    .context("workload has no application annotation")?
-                    .parse()?,
-            );
-        }
-    }
-    Ok(apps)
-}
-
-/// List the host Pods for the specified host group.
-async fn host_pods(target: &Target, release_name: &str) -> anyhow::Result<Value> {
-    let selector = wamn_registry::name::host_selector(release_name);
-    let pods = Api::<Pod>::namespaced(target.client.client(), &target.namespace);
-    let objects = request(pods.list(&ListParams::default().labels(&selector)))
-        .await
-        .with_context(|| format!("list host Pods for {release_name}"))?;
-    serde_json::to_value(objects).context("encode the pod list")
-}
-
-async fn workload_annotations(
-    target: &Target,
-    triple: &Triple,
-    app: &AppName,
-) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-    let release = wamn_registry::resource_names::app_release_name(
-        &triple.org,
-        &triple.project,
-        &triple.env,
-        app,
-    );
-    let workloads = workloads(target.client.client(), &target.namespace);
-    let workload = request(workloads.get_opt(&format!("{release}-http"))).await?;
-    Ok(workload.map(|item| item.metadata.annotations.unwrap_or_default()))
-}
-
 impl Target {
     pub async fn wait_database_cluster(&self, cluster: &str) -> anyhow::Result<()> {
         let clusters = resource(
@@ -392,65 +154,78 @@ impl Target {
         tokio::try_join!(wait_certificate(owner), wait_certificate(capture),)?;
         Ok(())
     }
-}
 
-async fn write_credentials(
-    target: &Target,
-    name: &str,
-    key: &str,
-    bytes: &[u8],
-) -> anyhow::Result<()> {
-    let secrets = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
-    let secret = Secret {
-        metadata: ObjectMeta {
-            name: Some(name.to_owned()),
-            namespace: Some(target.namespace.clone()),
-            ..ObjectMeta::default()
-        },
-        type_: Some("Opaque".into()),
-        data: Some([(key.into(), ByteString(bytes.to_vec()))].into()),
-        ..Secret::default()
-    };
-    request(secrets.patch(
-        name,
-        &PatchParams::apply(APPLY_MANAGER),
-        &Patch::Apply(secret),
-    ))
-    .await?;
-    Ok(())
-}
-
-async fn read_credentials(
-    target: &Target,
-    name: &str,
-    key: &str,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    let secrets = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
-    let Some(secret) = request(secrets.get_opt(name)).await? else {
-        return Ok(None);
-    };
-    let bytes = secret
-        .data
-        .and_then(|mut data| data.remove(key))
-        .context("broker Secret is missing its credentials")?;
-    Ok(Some(bytes.0))
-}
-
-impl Target {
-    pub async fn host_pods(&self, name: &str) -> anyhow::Result<Value> {
-        host_pods(self, name).await
+    /// List the host Pods for the specified host group.
+    pub async fn host_pods(&self, release_name: &str) -> anyhow::Result<Value> {
+        let selector = wamn_registry::name::host_selector(release_name);
+        let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
+        let objects = request(pods.list(&ListParams::default().labels(&selector)))
+            .await
+            .with_context(|| format!("list host Pods for {release_name}"))?;
+        serde_json::to_value(objects).context("encode the pod list")
     }
 
-    pub async fn postgres_settings(&self) -> anyhow::Result<Value> {
-        postgres_settings(self).await
+    pub async fn postgres_settings(&self) -> anyhow::Result<serde_json::Value> {
+        let maps = Api::<ConfigMap>::namespaced(self.client.client(), &self.namespace);
+        let configuration = request(maps.get_opt("wamn-platform"))
+            .await?
+            .context("installation configuration is absent")?;
+        let postgres = configuration
+            .data
+            .as_ref()
+            .and_then(|data| data.get("postgres.json"))
+            .context("installation PostgreSQL settings are absent")?;
+        serde_json::from_str(postgres).context("decode installation PostgreSQL settings")
     }
 
+    /// Wait for reader pods, including pods left by an interrupted Deployment delete.
     pub async fn wait_reader_stopped(&self, triple: &Triple) -> anyhow::Result<()> {
-        wait_reader_stopped(self, triple).await
+        let project_env_key = name::project_env_key(&triple.org, &triple.project, &triple.env);
+        let selector = format!(
+            "app.kubernetes.io/name=wamn-cdc-reader,app.kubernetes.io/instance={project_env_key}"
+        );
+        let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
+        let params = ListParams::default().labels(&selector);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                if pods.list(&params).await?.items.is_empty() {
+                    break Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("wait for the old CDC reader to stop")??;
+        Ok(())
     }
 
     pub async fn wait_reader_ready(&self, triple: &Triple) -> anyhow::Result<()> {
-        wait_reader_ready(self, triple).await
+        let name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+        let deployments = Api::<Deployment>::namespaced(self.client.client(), &self.namespace);
+        wait_named(&deployments, &name, Duration::from_secs(120), |object| {
+            Ok(object
+                .filter(|deployment| {
+                    let Some(status) = &deployment.status else {
+                        return false;
+                    };
+                    let desired = deployment
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.replicas)
+                        .unwrap_or(1);
+                    let updated = status.updated_replicas.unwrap_or(0);
+                    deployment
+                        .metadata
+                        .generation
+                        .zip(status.observed_generation)
+                        .is_some_and(|(generation, observed)| generation <= observed)
+                        && updated >= desired
+                        && status.replicas.unwrap_or(0) <= updated
+                        && status.available_replicas.unwrap_or(0) >= updated
+                })
+                .map(drop))
+        })
+        .await
     }
 
     pub async fn reader_exists(&self, triple: &Triple) -> anyhow::Result<bool> {
@@ -478,11 +253,36 @@ impl Target {
         key: &str,
         bytes: &[u8],
     ) -> anyhow::Result<()> {
-        write_credentials(self, name, key, bytes).await
+        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                namespace: Some(self.namespace.clone()),
+                ..ObjectMeta::default()
+            },
+            type_: Some("Opaque".into()),
+            data: Some([(key.into(), ByteString(bytes.to_vec()))].into()),
+            ..Secret::default()
+        };
+        request(secrets.patch(
+            name,
+            &PatchParams::apply(APPLY_MANAGER),
+            &Patch::Apply(secret),
+        ))
+        .await?;
+        Ok(())
     }
 
     pub async fn read_credentials(&self, name: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        read_credentials(self, name, key).await
+        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
+        let Some(secret) = request(secrets.get_opt(name)).await? else {
+            return Ok(None);
+        };
+        let bytes = secret
+            .data
+            .and_then(|mut data| data.remove(key))
+            .context("broker Secret is missing its credentials")?;
+        Ok(Some(bytes.0))
     }
 
     pub async fn delete_secret(&self, name: &str, deadline: Instant) -> anyhow::Result<bool> {
@@ -513,11 +313,37 @@ impl Target {
         triple: &Triple,
         app: &AppName,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-        workload_annotations(self, triple, app).await
+        let release = wamn_registry::resource_names::app_release_name(
+            &triple.org,
+            &triple.project,
+            &triple.env,
+            app,
+        );
+        let workloads = workloads(self.client.client(), &self.namespace);
+        let workload = request(workloads.get_opt(&format!("{release}-http"))).await?;
+        Ok(workload.map(|item| item.metadata.annotations.unwrap_or_default()))
     }
 
     pub async fn apps(&self, triple: &Triple) -> anyhow::Result<Vec<AppName>> {
-        apps(self, triple).await
+        let mut apps = Vec::new();
+        let coordinate = triple.to_string();
+        let workloads = workloads(self.client.client(), &self.namespace);
+        for item in request(workloads.list(&ListParams::default())).await?.items {
+            let annotations = item.metadata.annotations.as_ref();
+            let annotation = |key| {
+                annotations
+                    .and_then(|values| values.get(key))
+                    .map(String::as_str)
+            };
+            if annotation("wamn.env") == Some(coordinate.as_str()) {
+                apps.push(
+                    annotation("wamn.app")
+                        .context("workload has no application annotation")?
+                        .parse()?,
+                );
+            }
+        }
+        Ok(apps)
     }
 
     pub async fn current_job(&self) -> anyhow::Result<Value> {
@@ -573,21 +399,129 @@ impl Target {
         helm::uninstall(self, &namespace, release, helm::Wait::Watcher).await
     }
 
+    /// Refuse foreign resources before the first destructive operation.
     pub async fn require_ownership(&self, triple: &Triple, database: &str) -> anyhow::Result<()> {
-        require_ownership(self, triple, database).await
+        let reader = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+        let deployments = Api::<Deployment>::namespaced(self.client.client(), &self.namespace);
+        if let Some(object) = request(deployments.get_opt(&reader)).await? {
+            let coordinate = triple.to_string();
+            anyhow::ensure!(
+                object
+                    .metadata
+                    .annotations
+                    .and_then(|mut values| values.remove("wamn.env"))
+                    .as_deref()
+                    == Some(coordinate.as_str()),
+                "refused: Deployment {reader} does not belong to {triple}"
+            );
+        }
+        let publications = resource(
+            self.client.client(),
+            &self.namespace,
+            "postgresql.cnpg.io",
+            "v1",
+            "Publication",
+            "publications",
+        );
+        if let Some(object) = request(publications.get_opt(database)).await? {
+            let labels = object.metadata.labels.as_ref();
+            let label = |key| {
+                labels
+                    .and_then(|values| values.get(key))
+                    .map(String::as_str)
+            };
+            anyhow::ensure!(
+                label("wamn.org") == Some(triple.org.as_str())
+                    && label("wamn.project") == Some(triple.project.as_str())
+                    && label("wamn.env") == Some(triple.env.as_str())
+                    && object.data["spec"]["dbname"] == database,
+                "refused: Publication {database} does not belong to {triple}"
+            );
+        }
+        Ok(())
     }
 
     pub async fn project_release_exists(&self, release: &str) -> anyhow::Result<bool> {
         helm::project_release_exists(self, release).await
     }
 
+    /// Remove chart resources left by uninstalled project generations.
     pub async fn delete_kept_project_resources(
         &self,
         triple: &Triple,
         release: &str,
         deadline: Instant,
     ) -> anyhow::Result<Vec<String>> {
-        delete_kept_project_resources(self, triple, release, deadline - JOB_RESULT_TIME).await
+        let deadline = deadline - JOB_RESULT_TIME;
+        let namespace = &self.namespace;
+        let coordinate = name::project_env_key(&triple.org, &triple.project, &triple.env);
+        let mut lines = Vec::new();
+        let stores = resource(
+            self.client.client(),
+            namespace,
+            "barmancloud.cnpg.io",
+            "v1",
+            "ObjectStore",
+            "objectstores",
+        );
+        for (group, type_, plural, is_cluster) in [
+            ("postgresql.cnpg.io", "Cluster", "clusters", true),
+            ("cert-manager.io", "Certificate", "certificates", false),
+            ("cert-manager.io", "Issuer", "issuers", false),
+            (
+                "networking.k8s.io",
+                "NetworkPolicy",
+                "networkpolicies",
+                false,
+            ),
+        ] {
+            let objects = resource(self.client.client(), namespace, group, "v1", type_, plural);
+            let label = format!("{}.{group}", type_.to_ascii_lowercase());
+            let list = request(objects.list(&ListParams::default()))
+                .await
+                .with_context(|| format!("list {label} in {namespace}"))?;
+            for object in list
+                .items
+                .iter()
+                .filter(|object| kept_by_release(object, release))
+            {
+                let name = object
+                    .metadata
+                    .name
+                    .as_deref()
+                    .with_context(|| format!("kept {label} has no name"))?;
+                if is_cluster {
+                    let project = object.data["spec"]["bootstrap"]["initdb"]["database"]
+                        .as_str()
+                        .and_then(name::project_database_key);
+                    if project.as_ref() != Some(&coordinate) {
+                        continue;
+                    }
+                    // Remove the store first so a retry can still find it by the Cluster name.
+                    let store = format!("{name}-store");
+                    if let Some(object) = request(stores.get_opt(&store)).await?
+                        && kept_by_release(&object, release)
+                        && delete_named(&stores, &store, None, deadline)
+                            .await
+                            .with_context(|| {
+                                format!("delete kept objectstore.barmancloud.cnpg.io/{store}")
+                            })?
+                    {
+                        lines.push(format!("deleted objectstore.barmancloud.cnpg.io/{store}"));
+                    }
+                }
+                if delete_named(&objects, name, Some(DELETE_WAIT), deadline)
+                    .await
+                    .with_context(|| format!("delete kept {label}/{name}"))?
+                {
+                    lines.push(format!("deleted {label}/{name}"));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(format!("no kept project resources found for {triple}"));
+        }
+        Ok(lines)
     }
 
     pub async fn database_exists(&self, database: &str) -> anyhow::Result<bool> {

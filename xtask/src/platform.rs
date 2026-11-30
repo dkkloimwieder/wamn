@@ -54,7 +54,7 @@ pub(crate) fn write_ui_openapi(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run(args: Args) -> anyhow::Result<()> {
+pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let root = args.repository.canonicalize()?;
     ensure!(
         !args.out.exists(),
@@ -336,8 +336,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if wamn_registry::registry_is_loopback(&args.registry) {
         push.push("--plain-http");
     }
-    let registry_auth = std::env::var("WAMN_REGISTRY_AUTH_FILE").ok();
-    if let Some(configuration) = &registry_auth {
+    if let Some(configuration) = registry_auth_file.and_then(Path::to_str) {
         push.extend(["--registry-config", configuration]);
     }
     process::run(&root, "helm", &push).await?;

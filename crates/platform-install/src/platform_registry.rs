@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::{Context as _, ensure};
 
 use wamn_oci::package_artifact::{
-    image_digest, image_has_tag, registry_credentials::project_registry_credentials,
+    REGISTRY_AUTH_FILE_ENV, image_digest, image_has_tag,
+    registry_credentials::project_registry_credentials,
 };
 
 pub(crate) fn docker_configuration(
@@ -13,7 +14,9 @@ pub(crate) fn docker_configuration(
     registry: &str,
     pod_registry: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let path = path.context("registry-credentials-file-required: set WAMN_REGISTRY_AUTH_FILE")?;
+    let path = path.with_context(|| {
+        format!("registry-credentials-file-required: set {REGISTRY_AUTH_FILE_ENV}")
+    })?;
     registry_configuration(path, registry, pod_registry)
 }
 

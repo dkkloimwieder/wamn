@@ -143,7 +143,7 @@ common::journey! {
                 "--kube-context".as_ref(),
                 outputs.context.as_ref(),
                 "--namespace".as_ref(),
-                OsStr::new(helm_namespace.as_ref()),
+                OsStr::new(&helm_namespace),
                 "--output".as_ref(),
                 "json".as_ref(),
             ]),

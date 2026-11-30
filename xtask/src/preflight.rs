@@ -126,7 +126,7 @@ impl Tally {
     }
 }
 
-pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
+pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let directory = root.join("target/preflight");
     std::fs::create_dir_all(directory.join("render"))?;
     let bundle = if let Some(chart) = args.chart {
@@ -136,13 +136,16 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
         }
-        crate::platform::run(crate::platform::Args {
-            registry: REGISTRY_ADDRESS.into(),
-            out: out.clone(),
-            repository: root.to_owned(),
-            stamp_only: false,
-            cluster: None,
-        })
+        crate::platform::run(
+            crate::platform::Args {
+                registry: REGISTRY_ADDRESS.into(),
+                out: out.clone(),
+                repository: root.to_owned(),
+                stamp_only: false,
+                cluster: None,
+            },
+            registry_auth_file,
+        )
         .await?;
         out
     };
@@ -168,11 +171,9 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     };
     let api_server = org_install::api_destinations(api_addresses)?;
 
-    let registry_auth_file = std::env::var_os("WAMN_REGISTRY_AUTH_FILE")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+    let registry_auth_file = registry_auth_file.filter(|path| !path.as_os_str().is_empty());
     let oci_ca_paths = parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref());
-    let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths, None).await?;
+    let chart = bundle::select(&bundle, registry_auth_file, &oci_ca_paths, None).await?;
     let mut tally = Tally::default();
     let (rendered, deploy_bases, pod_registry) =
         render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;
@@ -267,7 +268,7 @@ async fn render(
     let provider = Provider::from_inputs(inputs)?;
     let org_values =
         wamn_platform_install::org::org_values(inputs, provider, &database, &org, api_server)?;
-    let helm_namespace = wamn_kubernetes::helm::org_release_namespace(ORG).into_owned();
+    let helm_namespace = wamn_kubernetes::helm::org_release_namespace(ORG);
     let org_file = write_json(directory, "org-values.json", &org_values)?;
     let org_chart = template(
         directory,

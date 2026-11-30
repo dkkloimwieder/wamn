@@ -5,7 +5,6 @@ use k8s_openapi::jiff::Timestamp;
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::{
-    borrow::Cow,
     error::Error,
     ffi::OsStr,
     fmt,
@@ -29,8 +28,8 @@ const PROCESS_GRACE: Duration = Duration::from_secs(5);
 const HISTORY_RESERVE: Duration = Duration::from_secs(10);
 
 /// The Helm storage namespace for releases owned by an org or env namespace.
-pub fn org_release_namespace(org_namespace: &str) -> Cow<'_, str> {
-    Cow::Owned(format!("wamn-helm-{org_namespace}"))
+pub fn org_release_namespace(org_namespace: &str) -> String {
+    format!("wamn-helm-{org_namespace}")
 }
 
 pub async fn run(arguments: &[&OsStr]) -> anyhow::Result<Vec<u8>> {

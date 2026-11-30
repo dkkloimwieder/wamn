@@ -30,7 +30,7 @@ pub struct DevCommandArgs {
 
 /// Run the same source deployment as `wamn deploy` on each watch pass.
 /// A deployed release stays available after this command exits.
-pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
+pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     crate::operation_verbs::ControlHost::from_env(None)?;
     let build = SourceBuilder {
         describe: args.describe.mode(false),
@@ -46,7 +46,7 @@ pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
     } else {
         None
     };
-    let (registry, component_base) = crate::package_verbs::package_registry()?;
+    let (registry, component_base) = crate::package_verbs::package_registry(registry_auth_file)?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let publisher = crate::package_verbs::package_publisher();
     let mut first = Some(first);
@@ -66,13 +66,16 @@ pub async fn run(args: DevCommandArgs) -> anyhow::Result<()> {
             let (app, release) =
                 publish_development(&build, &publisher, &registry, &component_base, app, sources)
                     .await?;
-            crate::app_verbs::deploy(crate::app_verbs::DeployArgs {
-                package: None,
-                release: Some(release),
-                app,
-                env: args.env.clone(),
-                describe: RefreshDescribeArgs::default(),
-            })
+            crate::app_verbs::deploy(
+                crate::app_verbs::DeployArgs {
+                    package: None,
+                    release: Some(release),
+                    app,
+                    env: args.env.clone(),
+                    describe: RefreshDescribeArgs::default(),
+                },
+                None,
+            )
             .await
         }
         .await;
