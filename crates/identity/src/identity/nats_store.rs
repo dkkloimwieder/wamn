@@ -149,9 +149,16 @@ const ENV_LIMITS: &str = "nats_connections AS connections, nats_consumers AS con
     nats_subscriptions AS subscriptions, nats_payload_bytes AS payload_bytes,
     nats_streams_per_project AS streams_per_project, nats_disk_bytes_per_project AS disk_bytes_per_project";
 
+const USER_NEEDS_REVOCATION: &str = "u.revoked_at IS NULL AND (NOT e.active OR EXISTS (
+    SELECT FROM registry.project_env d JOIN registry.project p ON p.org = d.org AND p.id = d.project
+    WHERE (d.org, d.env, d.project) = (u.org, u.env, u.project)
+      AND (NOT d.active OR NOT p.active OR d.instance_suffix <> u.instance_suffix)
+))";
+
 pub(super) async fn accounts_to_refresh(
     client: &mut PgConnection,
     issuer: &str,
+    scope: Option<(&OrgId, &EnvName)>,
 ) -> Result<Vec<(String, String)>, Error> {
     #[derive(sqlx::FromRow)]
     struct Candidate {
@@ -166,19 +173,21 @@ pub(super) async fn accounts_to_refresh(
         desired: EnvLimits,
     }
 
+    let (org, env) = scope.unzip();
     let rows = sqlx::query_as::<_, Candidate>(sqlx::AssertSqlSafe(format!(
         "SELECT e.org, e.env, k.project_count, k.claim_limits, k.published, e.active, {ENV_LIMITS},
                 EXISTS (
-                    SELECT FROM identity.nats_user u JOIN registry.project_env d USING (org, env, project)
-                    JOIN registry.project p ON p.org = u.org AND p.id = u.project
+                    SELECT FROM identity.nats_user u
                     WHERE u.issuer = k.issuer AND u.org = k.org AND u.env = k.env
-                      AND u.revoked_at IS NULL
-                      AND (NOT d.active OR NOT p.active OR d.instance_suffix <> u.instance_suffix)
+                      AND {USER_NEEDS_REVOCATION}
                 ) AS needs_revocation
          FROM registry.env e JOIN identity.nats_key k USING (org, env)
-         WHERE k.issuer = $1 AND k.key_type = 'env'"
+         WHERE k.issuer = $1 AND k.key_type = 'env'
+           AND ($2::text IS NULL OR (k.org, k.env) = ($2, $3))"
     )))
     .bind(issuer)
+    .bind(org.map(OrgId::as_str))
+    .bind(env.map(EnvName::as_str))
     .fetch_all(client)
     .await
     .map_err(database_error)?;
@@ -483,14 +492,13 @@ pub(super) async fn stage_revocations(
     env: &EnvName,
 ) -> Result<(), Error> {
     let mut tx = client.begin().await.map_err(database_error)?;
-    let updated = sqlx::query(
+    let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE identity.nats_user u SET revoked_at = u.issued_at
-         FROM registry.project_env d JOIN registry.project p ON p.org = d.org AND p.id = d.project
-         WHERE (u.org, u.env, u.project) = (d.org, d.env, d.project)
+         FROM registry.env e
+         WHERE (u.org, u.env) = (e.org, e.env)
            AND u.issuer = $1 AND u.org = $2 AND u.env = $3
-           AND u.revoked_at IS NULL
-           AND (NOT p.active OR NOT d.active OR d.instance_suffix <> u.instance_suffix)",
-    )
+           AND {USER_NEEDS_REVOCATION}"
+    )))
     .bind(issuer)
     .bind(org.as_str())
     .bind(env.as_str())
@@ -536,25 +544,28 @@ async fn revoked_users(
 pub(super) async fn record_user(
     client: &mut PgConnection,
     issuer: &str,
-    (org, env, project): (&OrgId, &EnvName, &ProjectId),
+    (org, env, project): (&OrgId, &EnvName, Option<&ProjectId>),
     public_key: &str,
     issued_at: i64,
 ) -> Result<bool, Error> {
     let updated = sqlx::query(
         "INSERT INTO identity.nats_user (issuer, org, env, project, public_key, instance_suffix, issued_at)
          SELECT $1, $2, $3, $4, $5, d.instance_suffix, $6
-         FROM registry.project_env d JOIN registry.project p ON p.org = d.org AND p.id = d.project
-         JOIN registry.env e ON e.org = d.org AND e.env = d.env JOIN registry.org o ON o.id = d.org
-         WHERE (d.org, d.env, d.project) = ($2, $3, $4) AND d.active AND p.active AND e.active AND o.active
+         FROM registry.env e JOIN registry.org o ON o.id = e.org
+         LEFT JOIN registry.project_env d ON (d.org, d.env, d.project) = (e.org, e.env, $4)
+         LEFT JOIN registry.project p ON p.org = d.org AND p.id = d.project
+         WHERE (e.org, e.env) = ($2, $3) AND e.active AND o.active
+           AND ($4 IS NULL OR (d.active AND p.active))
          ON CONFLICT (issuer, org, env, public_key) DO UPDATE
            SET issued_at = GREATEST(identity.nats_user.issued_at, EXCLUDED.issued_at)
-           WHERE identity.nats_user.project = EXCLUDED.project AND identity.nats_user.revoked_at IS NULL
-                 AND identity.nats_user.instance_suffix = EXCLUDED.instance_suffix",
+           WHERE identity.nats_user.project IS NOT DISTINCT FROM EXCLUDED.project
+             AND identity.nats_user.instance_suffix IS NOT DISTINCT FROM EXCLUDED.instance_suffix
+             AND identity.nats_user.revoked_at IS NULL",
     )
     .bind(issuer)
     .bind(org.as_str())
     .bind(env.as_str())
-    .bind(project.as_str())
+    .bind(project.map(ProjectId::as_str))
     .bind(public_key)
     .bind(issued_at)
     .execute(client)

@@ -5,7 +5,7 @@ use wamn_registry::{EnvName, OrgId, ProjectId};
 
 /// Account provisioning and resolver publication route.
 pub const ENSURE_ACCOUNT_PATH: &str = "/nats/accounts";
-/// Control requests publication of an environment's committed project revocations.
+/// Control requests publication of committed NATS revocations for an environment.
 pub const REFRESH_ACCOUNT_PATH: &str = "/nats/accounts/refresh";
 /// User JWT signing route.
 pub const SIGN_USER_PATH: &str = "/nats/users";
@@ -22,7 +22,7 @@ pub struct EnsureAccount {
     pub project_count: u32,
 }
 
-/// Refresh committed project revocations for an environment of the authenticated org.
+/// Publish committed revocations of recorded NATS user keys for an environment and its projects.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshAccount {

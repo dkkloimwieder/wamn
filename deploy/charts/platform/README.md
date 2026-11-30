@@ -25,7 +25,7 @@ If the value is absent, PostgreSQL supplies the default of 100 millicores. An ex
 
 Identity serves the fixed `global.identityIssuer` address and uses the system PostgreSQL login in `platform`. The edge sends password requests to the same hostname at `identity.passwordPort`. Only the edge can reach that port. Identity uses the socket IP for requests on the issuer port.
 The chart mounts the `identity-settings` ConfigMap as a JSON file.
-The readiness probe checks the database and active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 Both identity replicas share a wrapping key. With local encryption, each environment has its own OAuth wrapping key.
 
 The infrastructure chart denies ingress in `platform` by default. The platform chart allows traffic to its shared services.

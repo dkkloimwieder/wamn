@@ -118,6 +118,12 @@ async fn provision(
         &login.password,
     )
     .await
+    .with_context(|| {
+        format!(
+            "The Secret update failed. The org control login is unusable until the provisioning Job succeeds. \
+             Run `wamn org create {org} --owner <email>` again with the same owner email."
+        )
+    })
 }
 
 /// An org control login and its password.

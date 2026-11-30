@@ -144,6 +144,9 @@ The command upgrades the org release and waits for control to restart before it 
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
 
+If the Job fails to update the Secret, the control login stays unusable until the Job succeeds.
+To run the Job again, repeat `wamn org create <org> --owner <email>` with the same owner email.
+
 If the owner email belongs to another org, control refuses the invitation with HTTP 409.
 The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. The invitation Job's log shows the HTTP 409.
 
@@ -190,8 +193,8 @@ For each new environment on kind, the chart sets the default container CPU reque
 If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
 Control reads the environment OAuth key for authorize and callback.
-A retry publishes the worker’s new password.
-If provisioning fails, retry with the original `prod` value in the environment file.
+If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
+If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
 If Helm reports a pending boundary release, make sure that no installer is active.
 Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
 If the first install stopped, use `helm uninstall` on that release.
@@ -1045,7 +1048,7 @@ Control membership routes project committed authority into affected application 
 
 The identity Deployment in `platform` reads its database connection from the mounted settings file at startup.
 The chart rolls the Deployment when the settings file changes.
-The readiness probe checks that the database answers and that the issuer has an active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 
 ## Platform database initialization
 
@@ -1058,8 +1061,8 @@ Environment provisioning installs the catalog and project schemas in each new pr
 ## Rollback and maintenance
 
 Use `wamn rollback APP --revision N --env env.yaml` to restore the content of revision N.
-Without `--revision`, the worker finds the newest earlier deploy. It skips revisions that record a rollback.
-If no older deploy exists, the command reports the current content revision and refuses.
+Without `--revision`, the worker selects the revision before the latest one in Helm history.
+If that revision is absent, the command fails.
 The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
 It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
 Before reporting success, the worker checks the current replica set annotations against the saved manifest.
@@ -1067,8 +1070,9 @@ The annotation check uses the remaining rollback time. The Helm process deadline
 Rollback keeps installed SQL migrations.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
-Helm restores the saved manifest when it creates a rollback revision. After a rollback to N, status still reports N.
-Use the same revision numbers with `--revision`.
+Helm restores the saved manifest when it creates a rollback revision.
+Status reports the content revision from the restored annotation.
+If revision 3 restored revision 1, a rollback to revision 3 makes status report revision 1.
 
 Retention runs through its owning library interfaces.
 For backup and recovery, use CloudNativePG backup and recovery on the cluster.

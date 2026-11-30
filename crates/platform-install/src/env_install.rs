@@ -344,7 +344,11 @@ async fn publish_worker(
         worker.login.as_str(),
         &worker.password,
     )
-    .await?;
+    .await
+    .context(
+        "The Secret update failed. The environment worker login is unusable until the provisioning Job succeeds. \
+         Run `wamn env create --env <file>` again with the same environment file.",
+    )?;
     Ok((worker.login, worker.settings))
 }
 
