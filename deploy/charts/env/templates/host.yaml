@@ -34,16 +34,14 @@
 {{- range $project, $database := .Values.projects }}
 {{- $_ := set $projects $project (pick $database "host" "port" "database" "logins") }}
 {{- $streams = append $streams $database.stream }}
-{{- $caItems := list }}
 {{- range $login := $database.logins }}
 {{- $items := list
     (dict "key" "tls.crt" "path" (printf "%s/tls.crt" $login))
     (dict "key" "tls.key" "path" (printf "%s/tls.key" $login))
+    (dict "key" "ca.crt" "path" (printf "%s/ca.crt" $login))
 }}
 {{- $sources = append $sources (dict "secret" (dict "name" $login "items" $items)) }}
-{{- $caItems = append $caItems (dict "key" "ca.crt" "path" (printf "%s/ca.crt" $login)) }}
 {{- end }}
-{{- $sources = append $sources (dict "secret" (dict "name" $database.serverCa "items" $caItems)) }}
 {{- end }}
 {{- $volumes = append $volumes (dict "name" "project-database" "projected" (dict "defaultMode" 256 "sources" $sources)) }}
 {{- $mounts = append $mounts (dict "name" "project-database" "mountPath" "/etc/wamn/db" "readOnly" true) }}

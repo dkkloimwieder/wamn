@@ -7,10 +7,11 @@
 {{- $configuration := .Values.control.configuration }}
 {{- $_ := required "Set control.configuration.identity_issuer to the platform identity issuer." $configuration.identity_issuer }}
 {{- $_ := required "Set control.configuration.nats_url to the platform NATS address." $configuration.nats_url }}
-{{- $settings := merge (dict "public_origin" (printf "https://%s" $host)) $configuration | toJson }}
 {{- $database := $configuration.database }}
-{{- $login := required "Set control.configuration.database.credentials.name." $database.credentials.name }}
+{{- $login := include "org.controlLoginSecret" . }}
+{{- $_ := set $database.credentials "name" $login }}
 {{- $ca := required "Set control.configuration.database.server_ca.name." $database.server_ca.name }}
+{{- $settings := merge (dict "public_origin" (printf "https://%s" $host)) $configuration | toJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,6 +41,9 @@ spec:
       labels: {app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/component: wamn-control}
       annotations:
         checksum/settings: {{ $settings | sha256sum | quote }}
+        {{- with .Values.control.credentialJobUid }}
+        wamn.dev/control-credential-job: {{ . | quote }}
+        {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true

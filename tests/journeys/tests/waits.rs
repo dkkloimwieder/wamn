@@ -179,7 +179,6 @@ struct Watches {
     clusters: Watch,
     databases: Watch,
     certificates: Watch,
-    maps: Watch,
     deployments: Watch,
     workloads: Watch,
     replicas: Watch,
@@ -195,11 +194,10 @@ impl Watches {
             );
             Api::namespaced_with(client.clone(), namespace, &resource)
         };
-        let (clusters, databases, certificates, maps, deployments, workloads, replicas) = tokio::try_join!(
+        let (clusters, databases, certificates, deployments, workloads, replicas) = tokio::try_join!(
             Watch::start(api("postgresql.cnpg.io", "v1", "Cluster", "clusters")),
             Watch::start(api("postgresql.cnpg.io", "v1", "Database", "databases")),
             Watch::start(api("cert-manager.io", "v1", "Certificate", "certificates")),
-            Watch::start(api("", "v1", "ConfigMap", "configmaps")),
             Watch::start(api("apps", "v1", "Deployment", "deployments")),
             Watch::start(host::runtime(
                 client,
@@ -218,7 +216,6 @@ impl Watches {
             clusters,
             databases,
             certificates,
-            maps,
             deployments,
             workloads,
             replicas,
@@ -243,7 +240,6 @@ impl Watches {
             &mut self.clusters,
             &mut self.databases,
             &mut self.certificates,
-            &mut self.maps,
             &mut self.deployments,
             &mut self.workloads,
             &mut self.replicas,
@@ -257,31 +253,11 @@ impl Watches {
         let database_name = cluster.data["spec"]["bootstrap"]["initdb"]["database"]
             .as_str()
             .context("the project Cluster does not name its database")?;
-        let ca_name = name::project_server_ca_copy(&cluster_name);
         let host_name = name::host_deployment_name(&name::env_host_name(&triple.org, &triple.env));
-        let (database, ca, host) = tokio::try_join!(
+        let (database, host) = tokio::try_join!(
             self.databases.get(database_name),
-            self.maps.get(&ca_name),
             self.deployments.get(&host_name),
         )?;
-        let owns_ca = |copy: &DynamicObject| {
-            copy.metadata
-                .owner_references
-                .iter()
-                .flatten()
-                .any(|owner| {
-                    owner.api_version == "postgresql.cnpg.io/v1"
-                        && owner.name == cluster_name
-                        && cluster.metadata.uid.as_deref() == Some(&owner.uid)
-                })
-        };
-        ensure!(
-            owns_ca(&ca)
-                && ca.data["data"]["ca.crt"]
-                    .as_str()
-                    .is_some_and(|pem| !pem.is_empty()),
-            "{ca_name} must hold ca.crt and belong to {cluster_name}"
-        );
 
         let fresh = stage == Stage::Apply;
         self.clusters.check(&cluster, returned, fresh, ready)?;
@@ -290,30 +266,6 @@ impl Watches {
                 database.data["status"]["applied"] == true && observed_generation(database)
             })?;
         self.deployments.check(&host, returned, fresh, host_ready)?;
-        if fresh {
-            let ready_change = self
-                .clusters
-                .history
-                .iter()
-                .find(|change| {
-                    change.matches(&cluster, returned)
-                        && change.action != Action::Deleted
-                        && ready(&change.object)
-                })
-                .context("missing the project Cluster Ready watch event")?;
-            let created = self.maps.added(&ca, returned)?;
-            ensure!(
-                owns_ca(&created.object),
-                "the CA copy initially had a different owner"
-            );
-            // The local cluster uses one etcd. Its revisions order writes across both watches.
-            let ready_revision = ready_change.revision()?;
-            let copy_revision = created.revision()?;
-            ensure!(
-                ready_revision < copy_revision,
-                "{cluster_name} became Ready at revision {ready_revision}, CA copy {ca_name} was created at {copy_revision}"
-            );
-        }
 
         let migration = database.data["spec"]["owner"]
             .as_str()
@@ -457,14 +409,6 @@ impl Change {
 
     fn matches(&self, object: &DynamicObject, returned: Instant) -> bool {
         self.time <= returned && self.object.metadata.uid == object.metadata.uid
-    }
-
-    fn revision(&self) -> anyhow::Result<u64> {
-        self.object
-            .resource_version()
-            .context("watch event resource version")?
-            .parse()
-            .context("local cluster resource version is not an etcd revision")
     }
 }
 

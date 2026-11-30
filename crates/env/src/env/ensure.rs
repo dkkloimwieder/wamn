@@ -35,6 +35,7 @@ pub(super) async fn suspend_project(
     .await?;
     upgrade_host(platform, &triple.org, &triple.env, &values).await?;
     let connection = env_sql_effects::connection(system, triple).await?;
+    let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs(120);
     let mut next_check = started;
@@ -63,7 +64,7 @@ pub(super) async fn suspend_project(
                                 .as_array()
                                 .into_iter()
                                 .flatten()
-                                .any(|source| source["secret"]["name"] == connection.server_ca.name)
+                                .any(|source| source["secret"]["name"] == login)
                     })
             })
             .map(|pod| {
@@ -169,7 +170,6 @@ pub fn host_project_values(
         "database":connection.database,
         "cluster":name::project_cluster(&connection.database),
         "logins":logins,
-        "serverCa":connection.server_ca.name,
         "credentialSecret":name::credential_secret_name(org, project, env),
         "stream":name::stream_name(org, project, env),
     }))
