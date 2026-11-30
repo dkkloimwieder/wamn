@@ -75,7 +75,7 @@ impl ControlRoutes<'_> {
             let login = self.login(&project, &env).await?;
             let mut client = wamn_postgres::connect(login).await?;
             let mut facts = administration::read_system_facts(
-                &mut writer,
+                &mut *writer,
                 &mut client,
                 *caller,
                 self.org,

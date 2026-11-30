@@ -32,7 +32,11 @@ impl Writer {
     }
 
     pub(crate) async fn lock(&self) -> anyhow::Result<MappedMutexGuard<'_, PgConnection>> {
-        let mut guard = self.connection.lock().await;
+        let mut guard = timeout(CONNECTION_TIMEOUT, self.connection.lock())
+            .await
+            .map_err(|source| ReconnectError {
+                source: source.into(),
+            })?;
         if let Some(mut connection) = guard.take()
             && matches!(
                 timeout(CONNECTION_TIMEOUT, connection.ping()).await,

@@ -226,6 +226,7 @@ The provisional period is 60 seconds. An unavailable database does not stop the 
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
 Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.
 A deactivation commits the project database writes first. An activation commits the system row first.
+If control admits a connection administration request before a grant revoke or project deactivation commits, the request can finish.
 Data, membership and role rows do not change with the status, and CDC stays attached.
 Control calls identity over HTTPS with a projected service account token for the `wamn-identity` audience.
 `user.create` and `user.invite` call `POST /users` before writing the membership.
@@ -450,12 +451,13 @@ Workflow runs have no event ordering guarantee.
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
 Its statements read one snapshot.
-For a new logged update, the host runs `BEGIN`, the identity insert, and the write-log claim before the guest.
+For a new logged update, the host runs `BEGIN` and inserts the identity.
+If the call has causation, the host emits a transactional message before it claims the write-log key.
 A duplicate reads the stored claim and never runs the guest.
 The guest waits for its SQL result before it returns the value that the write log stores.
-The host then runs the write-log finish, the transactional causation message when present, and `COMMIT` in that order.
+The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-SQLx runs each statement on the same connection and waits for its result before it sends the next statement.
+SQLx sends transaction setup and causation in one batch on the operation connection.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 
@@ -742,6 +744,7 @@ The host resolves metadata without creating a connection and rolls back its read
 
 HTTP opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
+An S3 probe uses HTTPS and tries only the addresses that it checked. It refuses endpoints whose DNS answers include a blocked address.
 Wasm and native health use the digest cache and a fresh store with candidate values.
 The route returns no credential and writes no generation or credential row.
 

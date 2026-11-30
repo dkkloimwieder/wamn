@@ -25,7 +25,9 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use host_route::{HostRouteDelivery, HostRouteHandlers};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
@@ -36,6 +38,9 @@ use wamn_postgres::database::{ConnectionConfig, SecretRef, credential_directory}
 use writer::Writer;
 
 const HTTP_PORT: u16 = 8080;
+const MAX_CONNECTIONS: usize = 256;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const REGISTRY_AUTH_FILE: &str = "/credentials/registry/config.json";
 /// Path to the mounted control configuration.
@@ -286,6 +291,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         }
     });
     let mut connections = tokio::task::JoinSet::new();
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let shutdown = shutdown();
     tokio::pin!(shutdown);
     loop {
@@ -294,12 +300,24 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result { tracing::warn!(%error, "control connection failed"); }
             }
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+            (accepted, permit) = async {
+                let permit = Arc::clone(&permits).acquire_owned().await
+                    .expect("the connection limit stays open while the server runs");
+                (listener.accept().await, permit)
+            } => {
+                let (stream, _) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not accept control connection");
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                };
                 let handlers = Arc::clone(&handlers);
                 let oauth = oauth.as_ref().map(Arc::clone);
                 let logins = Arc::clone(&logins);
                 connections.spawn(async move {
+                    let _permit = permit;
                     let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                         let handlers = Arc::clone(&handlers);
                         let oauth = oauth.as_ref().map(Arc::clone);
@@ -312,8 +330,11 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
                             Ok::<_, std::convert::Infallible>(response)
                         }
                     });
-                    if let Err(error) = hyper::server::conn::http1::Builder::new().keep_alive(false)
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service).await {
+                    if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .serve_connection(TokioIo::new(stream), service).await {
                         tracing::debug!(%error, "control HTTP connection ended");
                     }
                 });

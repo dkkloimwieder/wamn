@@ -32,7 +32,15 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 
 Control listens on port 8080. The org Service forwards port 80 to the named `http` port on the control pod.
 Control derives the JWKS URL and org audience and verifies EdDSA signatures.
+Control authenticates native JSON requests before it reads their bodies. It allows 30 seconds to read the headers and 30 seconds to read the body.
 The registry provides the environment namespace for Job submission.
+
+Control commits grant changes before it copies authority to project databases.
+The copy holds the system membership row lock across project database writes. This keeps those writes in order with grant changes.
+
+Control admits integration administration based on current system grants and project status.
+An active project can accept these requests in an inactive environment.
+An org administrator can use these routes before control copies the grant to the project database.
 
 `GET /wamn_control/app/mine` lists browser apps the caller can open in active environments.
 Each entry has `env`, `prod`, `project`, `app`, and the public `url`.

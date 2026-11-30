@@ -1,5 +1,7 @@
 //! HTTP request handling for the native host route sets.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited, combinators::UnsyncBoxBody};
 use hyper::{Request, Response};
@@ -12,7 +14,11 @@ use wamn_app::native_routes::{
 use wamn_package::canonical_name::CanonicalName;
 use wamn_routes::{HOST_ROUTE_BODY_LIMIT, HostAttachment, HostRouteSet, read_query};
 
+/// Time allowed to read a control request body after authentication.
+pub const CONTROL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Admit and deliver one native JSON route request.
+/// Control authenticates headers before it reads the body. App authentication can use the body.
 pub async fn respond<E, D: TryInto<Value>>(
     routes: HostRouteSet,
     request: Request<UnsyncBoxBody<Bytes, E>>,
@@ -49,15 +55,20 @@ where
             })
         })
         .collect();
+    let (caller, authenticate_body, timeout) = match routes {
+        HostRouteSet::Control => match authenticate(id, attachment, &headers, &[]).await {
+            Ok(caller) => (caller, None, CONTROL_BODY_READ_TIMEOUT),
+            Err(error) => return error_response(error.status, &error.code),
+        },
+        HostRouteSet::App => (None, Some(authenticate), wamn_app::MAX_HOST_CALL_DURATION),
+    };
     let read = Limited::new(body, HOST_ROUTE_BODY_LIMIT).collect();
-    let body = if routes == HostRouteSet::App {
-        let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        match tokio::time::timeout_at(deadline, read).await {
-            Ok(body) => body,
-            Err(_) => return error_response(504, "deadline-elapsed"),
+    let body = match tokio::time::timeout(timeout, read).await {
+        Ok(body) => body,
+        Err(_) if routes == HostRouteSet::Control => {
+            return error_response(408, "deadline-elapsed");
         }
-    } else {
-        read.await
+        Err(_) => return error_response(504, "deadline-elapsed"),
     };
     let bytes = match body {
         Ok(body) => body.to_bytes(),
@@ -66,9 +77,12 @@ where
         }
         Err(_) => return error_response(400, "invalid-body"),
     };
-    let caller = match authenticate(id, attachment, &headers, &bytes).await {
-        Ok(caller) => caller,
-        Err(error) => return error_response(error.status, &error.code),
+    let caller = match authenticate_body {
+        Some(authenticate) => match authenticate(id, attachment, &headers, &bytes).await {
+            Ok(caller) => caller,
+            Err(error) => return error_response(error.status, &error.code),
+        },
+        None => caller,
     };
     let authorized = resolve_authorized_host_route(routes, id, caller.as_ref());
     // File routes refuse missing callers before they decode the request.

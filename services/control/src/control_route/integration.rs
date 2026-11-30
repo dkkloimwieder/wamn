@@ -54,21 +54,10 @@ impl ControlRoutes<'_> {
         payload: Value,
     ) -> Result<Value, Refusal> {
         let mut writer = self.writer.lock().await?;
-        self.integration_administration_in(&mut writer, attachment, caller, payload)
-            .await
-    }
-
-    async fn integration_administration_in(
-        &self,
-        writer: &mut sqlx::PgConnection,
-        attachment: &HostAttachment,
-        caller: &PrincipalId,
-        payload: Value,
-    ) -> Result<Value, Refusal> {
         let operation = attachment.route.operation;
         let target = administration::request_target(operation, payload)?;
         let mut authorized = self
-            .begin_in(writer, attachment, caller, Some(&target.project))
+            .begin_in(&mut writer, attachment, caller, Some(&target.project))
             .await?;
         if operation == HostOperation::IntegrationTypeList {
             let result = configure_integration_type(
@@ -80,6 +69,7 @@ impl ControlRoutes<'_> {
             .await
             .map_err(anyhow::Error::from)?;
             authorized.commit().await.map_err(anyhow::Error::from)?;
+            drop(writer);
             let result: IntegrationTypeListResult =
                 serde_json::from_value(result).map_err(anyhow::Error::from)?;
             return Ok(routes::INTEGRATION_TYPE_LIST
@@ -105,6 +95,7 @@ impl ControlRoutes<'_> {
             }
         }
         authorized.commit().await.map_err(anyhow::Error::from)?;
+        drop(writer);
         let source = if operation == HostOperation::ConnectionCopy {
             let source_env = target.source_env.as_ref().expect("validated source env");
             let login = self.login(&target.project, source_env).await?;
@@ -128,7 +119,7 @@ impl ControlRoutes<'_> {
         let mut event = None;
         let result = async {
             let facts = administration::read_system_facts(
-                writer, &mut client, *caller, self.org, env, operation, target.write.lookup(target.name.as_deref()),
+                self.control, &mut client, *caller, self.org, env, operation, target.write.lookup(target.name.as_deref()),
             ).await;
             let mut project = client.begin().await.map_err(anyhow::Error::from)?;
             bind_actor(&mut project, attachment, caller).await?;

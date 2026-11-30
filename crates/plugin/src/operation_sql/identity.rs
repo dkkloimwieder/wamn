@@ -7,12 +7,12 @@ use sqlx::{Connection as _, Statement as _};
 use wamn_event::Causation;
 use wamn_postgres::ConnectionGuard;
 
-pub(super) fn causation_sql(run: &Causation) -> String {
+pub(super) fn causation_sql(run: &Causation) -> sqlx::AssertSqlSafe<String> {
     let json = serde_json::to_string(run).expect("Causation serializes to JSON");
-    format!(
-        "SELECT pg_logical_emit_message(true, 'wamn.causation', {}::text);",
+    sqlx::AssertSqlSafe(format!(
+        "SELECT pg_catalog.pg_logical_emit_message(true, 'wamn.causation', {}::text)",
         escape::escape_literal(&json)
-    )
+    ))
 }
 
 pub(super) async fn finish_transaction(
