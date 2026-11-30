@@ -75,6 +75,7 @@ pub async fn create(
         registry_ca_paths,
         None,
     )
+    .await
     .context("load the platform's pinned chart bundle")?;
     let chart = bundle.directory().join("platform/env-boundary");
     let image = control_image(inputs)?;
@@ -97,7 +98,7 @@ pub async fn create(
             &chart,
             &release,
             &[values_file.path()],
-            helm::Wait::None,
+            helm::Wait::Provision,
             helm::Install::ExistingNamespace,
         )
         .await?;

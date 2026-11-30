@@ -25,6 +25,7 @@ use crate::registry::lifecycle_lock::LifecycleLock;
 use std::collections::BTreeMap;
 
 use anyhow::bail;
+use tokio::time::Instant;
 use wamn_identity_protocol::nats::{UserPurpose, UserRefusal};
 
 use wamn_postgres::database::ConnectionConfig;
@@ -63,6 +64,7 @@ async fn deactivate_locked(
     data: bool,
     system: &LifecycleLock,
 ) -> anyhow::Result<Vec<String>> {
+    let deadline = super::operation::operation_job_deadline(platform).await?;
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
     let release = name::project_env_resource_name(org, project, env);
     let release_present = data && platform.cluster.project_release_exists(&release).await?;
@@ -71,12 +73,14 @@ async fn deactivate_locked(
         env_sql_effects::deactivation_inputs(system, triple).await?
     else {
         if data {
-            lines.extend(remove_release(platform, triple, &release, data, release_present).await?);
+            lines.extend(
+                remove_release(platform, triple, &release, data, release_present, deadline).await?,
+            );
         } else {
             lines.push(format!("{triple} has no active deployment"));
         }
         let remaining = env_sql_effects::project_count(system, org, env).await?;
-        super::broker::after_delete(platform, org, env, remaining).await?;
+        super::broker::after_delete(platform, org, env, remaining, deadline).await?;
         return Ok(lines);
     };
     let database = project_env_database_name(org, project, env, &instance);
@@ -138,7 +142,17 @@ async fn deactivate_locked(
         lock.release().await;
     }
     let uninstall_release = release_present || (!data && cr_present);
-    lines.extend(remove_release(platform, triple, &release, data, uninstall_release).await?);
+    lines.extend(
+        remove_release(
+            platform,
+            triple,
+            &release,
+            data,
+            uninstall_release,
+            deadline,
+        )
+        .await?,
+    );
     if data {
         let logins: Vec<_> = wamn_identity_protocol::workload_role::WorkloadRoleFamily::ALL
             .into_iter()
@@ -147,7 +161,7 @@ async fn deactivate_locked(
             .collect();
         platform
             .cluster
-            .delete_database_certificate_secrets(&database, &logins)
+            .delete_database_certificate_secrets(&database, &logins, deadline)
             .await?;
     }
 
@@ -158,17 +172,17 @@ async fn deactivate_locked(
         let host = name::env_host_name(org, env);
         platform.cluster.uninstall(&host).await?;
     }
-    super::broker::delete_project_user(platform, triple).await?;
+    super::broker::delete_project_user(platform, triple, deadline).await?;
     // Keep the registry inputs until the credential store is gone.
     let secret = wamn_registry::credential_secret_name(org, project, env);
-    if platform.cluster.delete_secret(&secret).await? {
+    if platform.cluster.delete_secret(&secret, deadline).await? {
         let namespace = platform.cluster.namespace();
         lines.push(format!(
             "secret \"{secret}\" deleted from {namespace} namespace"
         ));
     }
     lines.extend(env_sql_effects::deactivate_registry_row(system, triple).await?);
-    super::broker::after_delete(platform, org, env, remaining).await?;
+    super::broker::after_delete(platform, org, env, remaining, deadline).await?;
     Ok(lines)
 }
 
@@ -326,6 +340,7 @@ async fn remove_release(
     release: &str,
     data: bool,
     release_present: bool,
+    deadline: Instant,
 ) -> anyhow::Result<Vec<String>> {
     let mut lines = Vec::new();
     if release_present {
@@ -336,7 +351,7 @@ async fn remove_release(
         lines.extend(
             platform
                 .cluster
-                .delete_kept_project_resources(triple, release)
+                .delete_kept_project_resources(triple, release, deadline)
                 .await?,
         );
     }

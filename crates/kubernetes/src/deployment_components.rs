@@ -15,7 +15,7 @@ use kube::{
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use wamn_kubernetes_client::client::{
     APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, delete_named, ready, resource, wait_named,
     workloads,
@@ -23,7 +23,18 @@ use wamn_kubernetes_client::client::{
 use wamn_registry::{AppName, Triple, name};
 
 use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
-use crate::{Target, helm};
+use crate::{Target, helm, job::JOB_RESULT_TIME};
+
+/// Allow finalizers to finish within the 15-minute operation Job.
+const DELETE_WAIT: Duration = Duration::from_mins(2);
+
+async fn request<T>(
+    request: impl Future<Output = Result<T, kube::Error>>,
+) -> Result<T, kube::Error> {
+    timeout(REQUEST_TIMEOUT, request)
+        .await
+        .map_err(|error| kube::Error::Service(error.into()))?
+}
 
 /// Wait for reader pods, including pods left by an interrupted Deployment delete.
 async fn wait_reader_stopped(target: &Target, triple: &Triple) -> anyhow::Result<()> {
@@ -79,7 +90,7 @@ async fn wait_reader_ready(target: &Target, triple: &Triple) -> anyhow::Result<(
 async fn require_ownership(target: &Target, triple: &Triple, database: &str) -> anyhow::Result<()> {
     let reader = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
     let deployments = Api::<Deployment>::namespaced(target.client.client(), &target.namespace);
-    if let Some(object) = deployments.get_opt(&reader).await? {
+    if let Some(object) = request(deployments.get_opt(&reader)).await? {
         let coordinate = triple.to_string();
         anyhow::ensure!(
             object
@@ -99,7 +110,7 @@ async fn require_ownership(target: &Target, triple: &Triple, database: &str) -> 
         "Publication",
         "publications",
     );
-    if let Some(object) = publications.get_opt(database).await? {
+    if let Some(object) = request(publications.get_opt(database)).await? {
         let labels = object.metadata.labels.as_ref();
         let label = |key| {
             labels
@@ -122,6 +133,7 @@ async fn delete_kept_project_resources(
     target: &Target,
     triple: &Triple,
     release: &str,
+    deadline: Instant,
 ) -> anyhow::Result<Vec<String>> {
     let namespace = &target.namespace;
     let coordinate = name::project_env_key(&triple.org, &triple.project, &triple.env);
@@ -154,8 +166,7 @@ async fn delete_kept_project_resources(
             plural,
         );
         let label = format!("{}.{group}", type_.to_ascii_lowercase());
-        let list = objects
-            .list(&ListParams::default())
+        let list = request(objects.list(&ListParams::default()))
             .await
             .with_context(|| format!("list {label} in {namespace}"))?;
         for object in list
@@ -177,9 +188,9 @@ async fn delete_kept_project_resources(
                 }
                 // Remove the store first so a retry can still find it by the Cluster name.
                 let store = format!("{name}-store");
-                if let Some(object) = stores.get_opt(&store).await?
+                if let Some(object) = request(stores.get_opt(&store)).await?
                     && kept_by_release(&object, release)
-                    && delete_named(&stores, &store, false)
+                    && delete_named(&stores, &store, None, deadline)
                         .await
                         .with_context(|| {
                             format!("delete kept objectstore.barmancloud.cnpg.io/{store}")
@@ -188,7 +199,7 @@ async fn delete_kept_project_resources(
                     lines.push(format!("deleted objectstore.barmancloud.cnpg.io/{store}"));
                 }
             }
-            if delete_named(&objects, name, true)
+            if delete_named(&objects, name, Some(DELETE_WAIT), deadline)
                 .await
                 .with_context(|| format!("delete kept {label}/{name}"))?
             {
@@ -218,6 +229,7 @@ async fn delete_database_certificate_secrets(
     target: &Target,
     database: &str,
     logins: &[&str],
+    deadline: Instant,
 ) -> anyhow::Result<()> {
     // Also remove older Secrets that lack cert-manager's Certificate owner reference.
     let cluster = name::project_cluster(database);
@@ -231,7 +243,7 @@ async fn delete_database_certificate_secrets(
         "certificates",
     );
     anyhow::ensure!(
-        certificates.get_opt(&root).await?.is_none(),
+        request(certificates.get_opt(&root)).await?.is_none(),
         "cannot remove database certificate Secrets while Certificate {root} exists"
     );
     let secrets: Vec<_> = logins
@@ -242,7 +254,7 @@ async fn delete_database_certificate_secrets(
         .collect();
     let api = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
     for name in secrets {
-        delete_named(&api, &name, true).await?;
+        delete_named(&api, &name, Some(DELETE_WAIT), deadline).await?;
     }
     Ok(())
 }
@@ -312,8 +324,7 @@ fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>>
 
 async fn postgres_settings(target: &Target) -> anyhow::Result<serde_json::Value> {
     let maps = Api::<ConfigMap>::namespaced(target.client.client(), &target.namespace);
-    let configuration = maps
-        .get_opt("wamn-platform")
+    let configuration = request(maps.get_opt("wamn-platform"))
         .await?
         .context("installation configuration is absent")?;
     let postgres = configuration
@@ -328,7 +339,7 @@ async fn apps(target: &Target, triple: &Triple) -> anyhow::Result<Vec<AppName>> 
     let mut apps = Vec::new();
     let coordinate = triple.to_string();
     let workloads = workloads(target.client.client(), &target.namespace);
-    for item in workloads.list(&ListParams::default()).await?.items {
+    for item in request(workloads.list(&ListParams::default())).await?.items {
         let annotations = item.metadata.annotations.as_ref();
         let annotation = |key| {
             annotations
@@ -350,7 +361,9 @@ async fn apps(target: &Target, triple: &Triple) -> anyhow::Result<Vec<AppName>> 
 async fn host_pods(target: &Target, release_name: &str) -> anyhow::Result<Value> {
     let selector = wamn_registry::name::host_selector(release_name);
     let pods = Api::<Pod>::namespaced(target.client.client(), &target.namespace);
-    let objects = pods.list(&ListParams::default().labels(&selector)).await?;
+    let objects = request(pods.list(&ListParams::default().labels(&selector)))
+        .await
+        .with_context(|| format!("list host Pods for {release_name}"))?;
     serde_json::to_value(objects).context("encode the pod list")
 }
 
@@ -366,11 +379,7 @@ async fn workload_annotations(
         app,
     );
     let workloads = workloads(target.client.client(), &target.namespace);
-    let workload = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        workloads.get_opt(&format!("{release}-http")),
-    )
-    .await??;
+    let workload = request(workloads.get_opt(&format!("{release}-http"))).await?;
     Ok(workload.map(|item| item.metadata.annotations.unwrap_or_default()))
 }
 
@@ -385,8 +394,7 @@ pub async fn copy_server_ca(
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 
     let secrets = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
-    let pem = secrets
-        .get(source)
+    let pem = request(secrets.get(source))
         .await
         .with_context(|| format!("read Secret {source}"))?
         .data
@@ -409,14 +417,14 @@ pub async fn copy_server_ca(
         data: Some([("ca.crt".into(), String::from_utf8(pem.0)?)].into()),
         ..ConfigMap::default()
     };
-    Api::<ConfigMap>::namespaced(target.client.client(), &target.namespace)
-        .patch(
-            &name,
-            &PatchParams::apply(APPLY_MANAGER),
-            &Patch::Apply(copy),
-        )
-        .await
-        .with_context(|| format!("apply ConfigMap {name}"))?;
+    let maps = Api::<ConfigMap>::namespaced(target.client.client(), &target.namespace);
+    request(maps.patch(
+        &name,
+        &PatchParams::apply(APPLY_MANAGER),
+        &Patch::Apply(copy),
+    ))
+    .await
+    .with_context(|| format!("apply ConfigMap {name}"))?;
     Ok(())
 }
 
@@ -440,7 +448,7 @@ impl Target {
     pub async fn has_reader_deployment(&self, triple: &Triple) -> Result<bool, kube::Error> {
         let name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
         let deployments = Api::<Deployment>::namespaced(self.client.client(), &self.namespace);
-        Ok(deployments.get_opt(&name).await?.is_some())
+        Ok(request(deployments.get_opt(&name)).await?.is_some())
     }
 
     pub async fn wait_database_certificates(
@@ -483,13 +491,12 @@ async fn write_credentials(
         data: Some([(key.into(), ByteString(bytes.to_vec()))].into()),
         ..Secret::default()
     };
-    secrets
-        .patch(
-            name,
-            &PatchParams::apply(APPLY_MANAGER),
-            &Patch::Apply(secret),
-        )
-        .await?;
+    request(secrets.patch(
+        name,
+        &PatchParams::apply(APPLY_MANAGER),
+        &Patch::Apply(secret),
+    ))
+    .await?;
     Ok(())
 }
 
@@ -499,7 +506,7 @@ async fn read_credentials(
     key: &str,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let secrets = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
-    let Some(secret) = secrets.get_opt(name).await? else {
+    let Some(secret) = request(secrets.get_opt(name)).await? else {
         return Ok(None);
     };
     let bytes = secret
@@ -538,17 +545,15 @@ impl Target {
     }
 
     pub async fn publication_exists(&self, database: &str) -> anyhow::Result<bool> {
-        Ok(resource(
+        let publications = resource(
             self.client.client(),
             &self.namespace,
             "postgresql.cnpg.io",
             "v1",
             "Publication",
             "publications",
-        )
-        .get_opt(database)
-        .await?
-        .is_some())
+        );
+        Ok(request(publications.get_opt(database)).await?.is_some())
     }
 
     pub async fn write_credentials(
@@ -564,9 +569,15 @@ impl Target {
         read_credentials(self, name, key).await
     }
 
-    pub async fn delete_secret(&self, name: &str) -> anyhow::Result<bool> {
+    pub async fn delete_secret(&self, name: &str, deadline: Instant) -> anyhow::Result<bool> {
         let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
-        delete_named(&secrets, name, true).await
+        delete_named(
+            &secrets,
+            name,
+            Some(DELETE_WAIT),
+            deadline - JOB_RESULT_TIME,
+        )
+        .await
     }
 
     pub async fn workload_annotations(
@@ -646,43 +657,42 @@ impl Target {
         &self,
         triple: &Triple,
         release: &str,
+        deadline: Instant,
     ) -> anyhow::Result<Vec<String>> {
-        delete_kept_project_resources(self, triple, release).await
+        delete_kept_project_resources(self, triple, release, deadline - JOB_RESULT_TIME).await
     }
 
     pub async fn delete_database_certificate_secrets(
         &self,
         database: &str,
         logins: &[&str],
+        deadline: Instant,
     ) -> anyhow::Result<()> {
-        delete_database_certificate_secrets(self, database, logins).await
+        delete_database_certificate_secrets(self, database, logins, deadline - JOB_RESULT_TIME)
+            .await
     }
 
     pub async fn database_exists(&self, database: &str) -> anyhow::Result<bool> {
-        Ok(resource(
+        let databases = resource(
             self.client.client(),
             &self.namespace,
             "postgresql.cnpg.io",
             "v1",
             "Database",
             "databases",
-        )
-        .get_opt(database)
-        .await?
-        .is_some())
+        );
+        Ok(request(databases.get_opt(database)).await?.is_some())
     }
 
     pub async fn database_cluster_exists(&self, name: &str) -> anyhow::Result<bool> {
-        Ok(resource(
+        let clusters = resource(
             self.client.client(),
             &self.namespace,
             "postgresql.cnpg.io",
             "v1",
             "Cluster",
             "clusters",
-        )
-        .get_opt(name)
-        .await?
-        .is_some())
+        );
+        Ok(request(clusters.get_opt(name)).await?.is_some())
     }
 }

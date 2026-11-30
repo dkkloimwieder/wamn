@@ -75,7 +75,7 @@ impl OrgInstaller {
 
         let storage = helm::org_release_namespace(org.as_str());
         if org_resources::namespace_exists(target, &storage).await? {
-            helm::recover_pending(target, &storage, "wamn-org", helm::Wait::None).await?;
+            helm::recover_pending(target, &storage, "wamn-org", helm::Wait::Provision).await?;
         }
         helm::upgrade(
             target,
@@ -83,7 +83,7 @@ impl OrgInstaller {
             &self.chart,
             "wamn-org",
             &[values_file.path()],
-            helm::Wait::None,
+            helm::Wait::Provision,
             helm::Install::CreateNamespace,
         )
         .await

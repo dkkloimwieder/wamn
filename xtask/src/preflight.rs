@@ -172,7 +172,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     let oci_ca_paths = parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref());
-    let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths, None)?;
+    let chart = bundle::select(&bundle, registry_auth_file.as_deref(), &oci_ca_paths, None).await?;
     let mut tally = Tally::default();
     let (rendered, deploy_bases, pod_registry) =
         render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;

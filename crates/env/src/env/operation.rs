@@ -135,11 +135,11 @@ impl Packages {
     }
 }
 
-async fn operation_job_deadline(platform: &Platform) -> anyhow::Result<Instant> {
+pub(super) async fn operation_job_deadline(platform: &Platform) -> anyhow::Result<Instant> {
     let job = platform.cluster.current_job().await?;
     let start = job["status"]["startTime"]
         .as_str()
-        .context("application operation Job start time is absent")?;
+        .context("operation Job start time is absent")?;
     let start =
         chrono::DateTime::parse_from_rfc3339(start).context("invalid operation Job start time")?;
     let budget = job["spec"]["activeDeadlineSeconds"]

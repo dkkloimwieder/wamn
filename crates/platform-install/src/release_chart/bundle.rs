@@ -61,7 +61,7 @@ impl SelectedChart {
 ///
 /// # Errors
 /// Returns an error for missing payload files, invalid metadata, or unpinned images.
-pub fn select(
+pub async fn select(
     chart: &Path,
     registry_auth_file: Option<&Path>,
     oci_ca_paths: &[PathBuf],
@@ -99,7 +99,8 @@ pub fn select(
             plain_http,
             registry_auth_file,
             ca_file.as_ref().map(tempfile::NamedTempFile::path),
-        )?;
+        )
+        .await?;
         Some(directory)
     } else {
         None
@@ -299,10 +300,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selection_accepts_independent_registries_and_tags() {
+    #[tokio::test]
+    async fn selection_accepts_independent_registries_and_tags() {
         let chart = prepared_chart();
-        let selected = select(&chart.path().join("platform/.."), None, &[], None).unwrap();
+        let selected = select(&chart.path().join("platform/.."), None, &[], None)
+            .await
+            .unwrap();
         assert_eq!(selected.directory(), chart.path().canonicalize().unwrap());
         assert_eq!(
             selected.version,
@@ -324,10 +327,10 @@ mod tests {
         assert!(selected.image("unknown").is_err());
     }
 
-    #[test]
-    fn selection_requires_each_selected_core_image() {
+    #[tokio::test]
+    async fn selection_requires_each_selected_core_image() {
         let chart = prepared_chart();
-        let mut values = select(chart.path(), None, &[], None).unwrap().values;
+        let mut values = select(chart.path(), None, &[], None).await.unwrap().values;
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         for pointer in pointers {
@@ -335,23 +338,26 @@ mod tests {
             for missing in [Value::Null, json!("")] {
                 *values.pointer_mut(&pointer).unwrap() = missing;
                 write_values(&chart, &values);
-                assert!(select(chart.path(), None, &[], None).is_err(), "{pointer}");
+                assert!(
+                    select(chart.path(), None, &[], None).await.is_err(),
+                    "{pointer}"
+                );
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }
     }
 
-    #[test]
-    fn selection_validates_all_selected_images_recursively() {
+    #[tokio::test]
+    async fn selection_validates_all_selected_images_recursively() {
         let chart = prepared_chart();
-        let mut values = select(chart.path(), None, &[], None).unwrap().values;
+        let mut values = select(chart.path(), None, &[], None).await.unwrap().values;
         let digest = "a".repeat(64);
         values["platform"]["extra"] =
             json!({"nested": [{"image": format!("extra.example/optional@sha256:{digest}")}]});
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         write_values(&chart, &values);
-        assert!(select(chart.path(), None, &[], None).is_ok());
+        assert!(select(chart.path(), None, &[], None).await.is_ok());
         for pointer in pointers {
             let original = values.pointer_mut(&pointer).unwrap().take();
             let image = original.as_str().unwrap();
@@ -364,7 +370,10 @@ mod tests {
             ] {
                 *values.pointer_mut(&pointer).unwrap() = invalid;
                 write_values(&chart, &values);
-                assert!(select(chart.path(), None, &[], None).is_err(), "{pointer}");
+                assert!(
+                    select(chart.path(), None, &[], None).await.is_err(),
+                    "{pointer}"
+                );
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }

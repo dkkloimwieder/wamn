@@ -27,6 +27,9 @@ use crate::Target;
 // Bound execution even if the caller exits. Kubernetes never retries these Jobs.
 const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
 
+/// Leave time for the worker to report its result before the Job stops.
+pub(crate) const JOB_RESULT_TIME: Duration = Duration::from_secs(5);
+
 /// Annotation that names the operation Job command.
 pub const OPERATION_ANNOTATION: &str = "wamn.dev/operation";
 /// Annotation that binds an operation Job to its project and environment.

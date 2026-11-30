@@ -7,8 +7,8 @@ use wamn_platform_install::release_chart::{self, ImageSet, bundle};
 
 use super::{Binding, EnvDocument, release_values, workload_images};
 
-#[test]
-fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
+#[tokio::test]
+async fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let org_origin = "org.example/artifacts";
     let platform_origin = "platform.example/shared";
     let (_, app_repository) = wamn_registry::org_artifact_bases(org_origin);
@@ -32,7 +32,7 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let chart = scratch.path().join("chart");
     release_chart::stamp(&repository.join("deploy/charts/app"), &image_set, &chart)?;
     bundle::prepare_payload(&repository, &chart)?;
-    let chart = bundle::select(&chart, None, &[], None)?;
+    let chart = bundle::select(&chart, None, &[], None).await?;
 
     let document = EnvDocument::from_json(
         br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",

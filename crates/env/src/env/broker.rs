@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::Context as _;
+use tokio::time::Instant;
 use wamn_broker::nats::{CREDENTIALS_KEY, credentials_inbox};
 use wamn_identity_client::{TOKEN_PATH, nats::NatsClient};
 use wamn_identity_protocol::issuer::IDENTITY_CA_PATH;
@@ -88,8 +89,14 @@ pub(super) async fn configure_project(
 pub(super) async fn delete_project_user(
     platform: &Platform,
     triple: &Triple,
+    deadline: Instant,
 ) -> anyhow::Result<()> {
-    delete_secret(platform, &name::project_nats_secret(triple, "cdc")).await
+    delete_secret(
+        platform,
+        &name::project_nats_secret(triple, "cdc"),
+        deadline,
+    )
+    .await
 }
 
 pub(super) async fn after_delete(
@@ -97,11 +104,17 @@ pub(super) async fn after_delete(
     org: &OrgId,
     env: &EnvName,
     remaining: u32,
+    deadline: Instant,
 ) -> anyhow::Result<()> {
     let identity = identity_client(&platform.identity_issuer)?;
     if remaining == 0 {
         for (purpose_name, _) in env_users() {
-            delete_secret(platform, &name::env_nats_secret(org, env, purpose_name)).await?;
+            delete_secret(
+                platform,
+                &name::env_nats_secret(org, env, purpose_name),
+                deadline,
+            )
+            .await?;
         }
     }
     set_limit(&identity, org, env, remaining).await
@@ -175,8 +188,12 @@ async fn read_user(platform: &Platform, name: &str) -> anyhow::Result<Option<Zer
     Ok(Some(Zeroizing::new(credentials.to_owned())))
 }
 
-async fn delete_secret(platform: &Platform, name: &str) -> anyhow::Result<()> {
-    platform.cluster.delete_secret(name).await.map(drop)
+async fn delete_secret(platform: &Platform, name: &str, deadline: Instant) -> anyhow::Result<()> {
+    platform
+        .cluster
+        .delete_secret(name, deadline)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn workflow_inbox(

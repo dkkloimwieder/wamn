@@ -16,9 +16,17 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     Target,
+    job::JOB_RESULT_TIME,
     web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION},
 };
 use plan::{Recovery, recovery};
+
+/// Bound chart pulls, release reads, and renders that have no Helm timeout.
+const COMMAND_TIMEOUT: Duration = Duration::from_mins(2);
+/// Give Helm time to start and return its result outside its own wait.
+const PROCESS_GRACE: Duration = Duration::from_secs(5);
+/// Leave time to read the release history if the upgrade process times out.
+const HISTORY_RESERVE: Duration = Duration::from_secs(10);
 
 /// The Helm storage namespace for releases owned by an org or env namespace.
 pub fn org_release_namespace(org_namespace: &str) -> Cow<'_, str> {
@@ -57,42 +65,53 @@ fn target_arguments<'a>(
 
 /// Run Helm and retain its exit status for an inspection caller.
 pub async fn output(arguments: &[&OsStr]) -> anyhow::Result<std::process::Output> {
-    tokio::process::Command::new("helm")
+    command_output(arguments, Some(Instant::now() + COMMAND_TIMEOUT)).await
+}
+
+async fn command_output(arguments: &[&OsStr], deadline: Option<Instant>) -> anyhow::Result<Output> {
+    let command = tokio::process::Command::new("helm")
         .args(arguments)
         .stdin(Stdio::null())
         .kill_on_drop(true)
-        .output()
-        .await
-        .context("start helm")
+        .output();
+    let output = if let Some(deadline) = deadline {
+        timeout_at(deadline, command)
+            .await
+            .context("Helm process deadline elapsed")?
+    } else {
+        command.await
+    };
+    output.context("start helm")
 }
 
 /// Pull and unpack a chart at the selected registry reference.
-pub fn pull_chart(
+pub async fn pull_chart(
     reference: &str,
     directory: &std::path::Path,
     plain_http: bool,
     registry_auth_file: Option<&std::path::Path>,
     ca_file: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let mut command = std::process::Command::new("helm");
-    command
-        .args(["pull", reference, "--untar", "--untardir"])
-        .arg(directory);
+    let mut arguments = vec![
+        "pull".as_ref(),
+        reference.as_ref(),
+        "--untar".as_ref(),
+        "--untardir".as_ref(),
+        directory.as_os_str(),
+    ];
     if plain_http {
-        command.arg("--plain-http");
+        arguments.push("--plain-http".as_ref());
     }
     if let Some(configuration) = registry_auth_file {
-        command.arg("--registry-config").arg(configuration);
+        arguments.extend(["--registry-config".as_ref(), configuration.as_os_str()]);
     }
     if let Some(ca_file) = ca_file {
-        command.arg("--ca-file").arg(ca_file);
+        arguments.extend(["--ca-file".as_ref(), ca_file.as_os_str()]);
     }
-    let output = command.output().context("fetch the selected chart")?;
-    ensure!(
-        output.status.success(),
-        "fetch chart: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = output(&arguments)
+        .await
+        .context("fetch the selected chart")?;
+    stdout(output, "fetch chart")?;
     Ok(())
 }
 
@@ -101,6 +120,8 @@ pub fn pull_chart(
 pub enum Wait {
     None,
     Watcher,
+    /// Use Helm's default wait strategy for org and environment provisioning.
+    Provision,
     Platform {
         timeout: Duration,
         jobs: bool,
@@ -118,19 +139,20 @@ fn timeout_seconds(operation: &str, wait: Wait, now: Instant) -> anyhow::Result<
     let seconds = match wait {
         Wait::WatcherUntil { deadline, .. } => {
             let remaining = deadline.saturating_duration_since(now).as_secs();
+            let wait_budget = remaining.saturating_sub((PROCESS_GRACE + JOB_RESULT_TIME).as_secs());
             let budget = if operation == "upgrade" {
                 ensure!(
                     remaining >= MINIMUM_UPGRADE_BUDGET_SECONDS,
                     "at least {MINIMUM_UPGRADE_BUDGET_SECONDS}s must remain for Helm upgrade and rollback ({remaining}s left)"
                 );
                 // Helm gives its rollback or failed-install cleanup this same timeout.
-                remaining / 2
+                wait_budget.saturating_sub(HISTORY_RESERVE.as_secs()) / 2
             } else {
-                remaining
+                wait_budget
             };
             budget.min(DEFAULT_TIMEOUT_SECONDS)
         }
-        Wait::None | Wait::Watcher => DEFAULT_TIMEOUT_SECONDS,
+        Wait::None | Wait::Watcher | Wait::Provision => DEFAULT_TIMEOUT_SECONDS,
         Wait::Platform { timeout, .. } => timeout.as_secs(),
     };
     ensure!(seconds > 0, "no time left for Helm {operation}");
@@ -143,7 +165,7 @@ fn mutation_arguments<'a>(
     wait: Wait,
     timeout: &'a str,
 ) -> Vec<&'a OsStr> {
-    if !matches!(wait, Wait::None) {
+    if !matches!(wait, Wait::None | Wait::Provision) {
         args.push(OsStr::new("--wait=watcher"));
     }
     if operation == "upgrade" {
@@ -176,7 +198,21 @@ async fn mutation_output(
         .with_context(|| format!("prepare Helm {operation} for {namespace}/{name}"))?;
     let timeout = format!("{seconds}s");
     let args = mutation_arguments(args, operation, wait, &timeout);
-    Ok((output(&args).await?, start + Duration::from_secs(seconds)))
+    let phase = Duration::from_secs(seconds);
+    let process_budget = match wait {
+        // Helm owns the timeouts for provisioning outside the environment lifecycle lock.
+        Wait::Provision | Wait::Platform { .. } => None,
+        Wait::WatcherUntil { .. } if operation == "upgrade" => {
+            // Helm gives the rollback its own wait after the upgrade fails.
+            Some(phase * 2)
+        }
+        _ => Some(phase),
+    };
+    let process_deadline = process_budget.map(|budget| start + budget + PROCESS_GRACE);
+    let output = command_output(&args, process_deadline)
+        .await
+        .with_context(|| format!("run Helm {operation} for {namespace}/{name}"))?;
+    Ok((output, start + phase))
 }
 
 /// Prerequisites for the install path of an upgrade.
@@ -317,15 +353,18 @@ pub async fn upgrade(
         arguments.extend([OsStr::new("--output"), OsStr::new("json")]);
     }
     let started = Timestamp::now();
-    let (output, phase_end) =
-        mutation_output(target, namespace, name, "upgrade", &arguments, wait).await?;
-    let output = match stdout(output, "helm") {
+    let result = match mutation_output(target, namespace, name, "upgrade", &arguments, wait).await {
+        Ok((output, phase_end)) => stdout(output, "helm").map(|output| (output, phase_end)),
+        Err(error) if error.is::<tokio::time::error::Elapsed>() => Err(error),
+        Err(error) => return Err(error),
+    };
+    let (output, phase_end) = match result {
         Ok(output) => output,
         Err(source) => {
             let attempt = started..=Timestamp::now();
             if let Wait::WatcherUntil { deadline, .. } = wait
                 && let Ok(Ok(history)) = timeout_at(
-                    deadline - Duration::from_secs(1),
+                    deadline - JOB_RESULT_TIME,
                     release_history(target, namespace, name),
                 )
                 .await
@@ -506,14 +545,14 @@ pub async fn run_text(arguments: &[&std::ffi::OsStr]) -> anyhow::Result<String> 
 
 pub(crate) async fn get(
     target: &Target,
-    kind: &str,
+    section: &str,
     release: &str,
     revision: u32,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let namespace = org_release_namespace(&target.namespace);
     let revision = revision.to_string();
-    let mut arguments = vec!["get", kind, release, "--revision", &revision];
-    if kind == "values" {
+    let mut arguments = vec!["get", section, release, "--revision", &revision];
+    if section == "values" {
         arguments.extend(["-o", "json"]);
     }
     let mut args = target_arguments(target, &namespace, &[]);
@@ -606,11 +645,11 @@ mod tests {
             timeout_seconds(operation, wait, now)
         };
         assert!(timeout("upgrade", 119).is_err());
-        assert_eq!(timeout("upgrade", 120).unwrap(), 60);
-        assert_eq!(timeout("upgrade", 123).unwrap(), 61);
+        assert_eq!(timeout("upgrade", 120).unwrap(), 50);
+        assert_eq!(timeout("upgrade", 123).unwrap(), 51);
         assert_eq!(timeout("upgrade", 1800).unwrap(), 600);
-        assert_eq!(timeout("rollback", 119).unwrap(), 119);
-        assert_eq!(timeout("uninstall", 119).unwrap(), 119);
+        assert_eq!(timeout("rollback", 119).unwrap(), 109);
+        assert_eq!(timeout("uninstall", 119).unwrap(), 109);
     }
 
     #[test]

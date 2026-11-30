@@ -472,7 +472,10 @@ It uninstalls an interrupted first install. If an upgrade or rollback is pending
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.
 It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
-The worker starts the Helm upgrade only if at least 120 seconds remain in the Job. The Helm command and the worker's annotation check share at most half the remaining time. Helm uses the same timeout for rollback.
+The worker starts the Helm upgrade only if at least 120 seconds remain in the Job.
+The upgrade and annotation check share at most half of the remaining time. Helm uses the same timeout for rollback.
+The worker sets a separate process deadline that allows time for Helm to start, upgrade, roll back, and exit.
+If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
 If Helm reports success, the worker checks each current replica set for the selected package digest and content revision. If an annotation differs, the worker reports a deployment failure.
 Committed migrations remain installed. Application developers choose schema compatibility and migrate forward if the restored code cannot use the migrated schema. See [Application schema changes](../application-schema-changes.md).
 Environment apply refuses unfinished runs in the selected application.
@@ -480,6 +483,9 @@ When the env file omits an app, `wamn env apply` stops its release and marks the
 The app keeps its data. Add it back to the file and apply again to reactivate it.
 Run `wamn deploy` to serve the app again.
 Project deactivation checks all apps in the project env unless you pass `--data`.
+When the worker deletes a Kubernetes object directly, the request has a 10-second deadline.
+If the worker waits for the object to disappear, it waits up to two minutes.
+Both steps end early if the Job needs time to report its result.
 If the lifecycle lock session fails, the operation stops and returns an error.
 
 ### Select SQL independently
@@ -1003,7 +1009,8 @@ Without `--revision`, the worker finds the newest earlier deploy. It skips revis
 If no older deploy exists, the command reports the current content revision and refuses.
 The worker refuses revisions whose application Service lacks the route annotation.
 It reads the target package digest from Helm, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
-Before reporting success, the worker checks the current replica set annotations against the saved manifest. The Helm command and the check share the rollback phase budget within the Job deadline.
+Before reporting success, the worker checks the current replica set annotations against the saved manifest.
+The annotation check uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
