@@ -9,6 +9,7 @@ use sqlx::Row as _;
 use wamn_http_client::HttpClient;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_test_infrastructure::database::PASSWORD;
+use wamn_test_infrastructure::identity::transaction;
 
 pub const CALLER: &str = "a0000000-0000-4000-8000-0000000000c4";
 pub const CONNECTION: &str = "a0000000-0000-4000-8000-000000000041";
@@ -30,18 +31,6 @@ pub async fn connect(url: &str) -> anyhow::Result<Client> {
     let client = wamn_postgres::connect(url).await?;
 
     Ok(client)
-}
-
-/// Begin a fixture write under its principal and operation.
-pub async fn transaction<'connection>(
-    connection: &'connection mut Client,
-    principal: &wamn_identity_protocol::PrincipalId,
-    operation: &str,
-) -> Result<sqlx::Transaction<'connection, sqlx::Postgres>, sqlx::Error> {
-    let mut transaction = sqlx::Connection::begin(connection).await?;
-    sqlx::query("INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES($1,'','fixture',$2)")
-        .bind(uuid::Uuid::from(*principal)).bind(operation).execute(&mut *transaction).await?;
-    Ok(transaction)
 }
 
 /// Install schema as bootstrap, then use targeted logins for every fixture write.
@@ -91,23 +80,14 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
             "targeted fixture login"
         );
     }
-    sqlx::raw_sql("BEGIN")
-        .execute(&mut writer)
-        .await
-        .expect("begin fixture transaction");
-    sqlx::query(
-        "INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES($1::text::uuid,'','fixture','admin:file-fixture')",
-    )
-    .bind(CALLER)
-    .execute(&mut writer)
-    .await
-    .map(|result| result.rows_affected())?;
+    let mut transaction =
+        transaction(&mut writer, &CALLER.parse().unwrap(), "admin:file-fixture").await?;
     sqlx::query(
         "INSERT INTO platform.\"user\" (id,issuer,sub,type,email) \
          VALUES ($1::text::uuid,'https://fixture.example',$1,'user','file@example.test')",
     )
     .bind(CALLER)
-    .execute(&mut writer)
+    .execute(&mut *transaction)
     .await?;
     sqlx::query(
         "WITH connection AS (INSERT INTO platform.connection \
@@ -119,13 +99,10 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
     )
     .bind(CONNECTION)
     .bind(CALLER)
-    .execute(&mut writer)
+    .execute(&mut *transaction)
     .await
     .map(|result| result.rows_affected())?;
-    sqlx::raw_sql("COMMIT")
-        .execute(&mut writer)
-        .await
-        .expect("commit fixture transaction");
+    transaction.commit().await?;
     Ok(Fixture {
         observer,
         writer,
@@ -252,13 +229,11 @@ impl Minio {
         {
             // ListBucket lets a missing public key return origin 404. GetObject
             // stays confined to public copies beneath the binding's prefix.
-            // Keep the old prefix for the explicit legacy-key compatibility case.
             let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Principal":"*","Action":["s3:ListBucket","s3:GetBucketLocation"],
                     "Resource":[format!("arn:aws:s3:::{file_bucket}")]},
                 {"Effect":"Allow","Principal":"*","Action":["s3:GetObject"],
-                    "Resource":[format!("arn:aws:s3:::{file_bucket}/{file_prefix}/public/*"),
-                        format!("arn:aws:s3:::{file_bucket}/{file_prefix}/dev/public/*")]}
+                    "Resource":[format!("arn:aws:s3:::{file_bucket}/{file_prefix}/dev/public/*")]}
             ]});
             fixture
                 .mc(
@@ -351,15 +326,20 @@ pub async fn age_metadata(fixture: &mut Fixture) -> anyhow::Result<()> {
         "fixture import uses no superuser"
     );
 
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        ("BEGIN; INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('a0000000-0000-4000-8000-0000000000c4','','fixture','admin:file-fixture'); ALTER TABLE platform.file DISABLE TRIGGER wamn_record_history_stamp; \
+    let mut transaction = transaction(
+        &mut importer,
+        &CALLER.parse().unwrap(),
+        "admin:file-fixture",
+    )
+    .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE platform.file DISABLE TRIGGER wamn_record_history_stamp; \
          UPDATE platform.file SET created_at=now()-interval '31 days'; \
-         ALTER TABLE platform.file ENABLE TRIGGER wamn_record_history_stamp; COMMIT")
-            .to_string(),
-    ))
-    .execute(&mut importer)
-    .await
-    .map(drop)?;
+         ALTER TABLE platform.file ENABLE TRIGGER wamn_record_history_stamp;",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
     let enabled: bool = sqlx::query(
         "SELECT tgenabled='O' FROM pg_trigger WHERE tgrelid='platform.file'::regclass \
          AND tgname='wamn_record_history_stamp'",

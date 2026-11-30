@@ -121,7 +121,7 @@ impl OperationHost {
             .collect::<anyhow::Result<_>>()?;
         self.operation_workloads
             .write()
-            .expect("operation workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 component.to_owned(),
                 Arc::new(OperationWorkload {
@@ -691,7 +691,7 @@ fn authorize_entry(
     let facts = postgres
         .operation_workloads
         .read()
-        .expect("operation workloads lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(workload)
         .cloned()
         .ok_or(Refusal::UnknownOperation)?;
@@ -1094,7 +1094,7 @@ impl OperationHost {
     pub fn workflow_app(&self, route: &str) -> Option<Arc<AppConfig>> {
         self.operation_workloads
             .read()
-            .expect("operation workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(route)
             .map(|workload| Arc::clone(&workload.app))
     }
@@ -1102,7 +1102,7 @@ impl OperationHost {
     fn sibling_workload(&self, ingress: &str) -> anyhow::Result<Arc<OperationWorkload>> {
         self.operation_workloads
             .read()
-            .expect("operation workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(ingress)
             .map(Arc::clone)
             .context("ingress has no SQL authority")

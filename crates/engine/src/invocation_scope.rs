@@ -102,7 +102,7 @@ impl InvocationScopes {
         let records = self
             .records
             .read()
-            .expect("invocation scopes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(read(
             records
                 .get(scope)?
@@ -121,7 +121,7 @@ impl InvocationScopes {
         let mut records = self
             .records
             .write()
-            .expect("invocation scopes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = records.entry(scope.to_owned()).or_insert_with(|| Record {
             workload: None,
             trace: InvocationTrace::capture(),
@@ -146,7 +146,7 @@ impl InvocationScopes {
         let mut records = self
             .records
             .write()
-            .expect("invocation scopes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(update(
             records
                 .get_mut(scope)?
@@ -166,7 +166,7 @@ impl InvocationScopes {
         let mut records = self
             .records
             .write()
-            .expect("invocation scopes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         anyhow::ensure!(
             !records.contains_key(&scope),
             "invocation scope is already bound"
@@ -207,7 +207,7 @@ impl InvocationScopes {
         if let Some(record) = self
             .records
             .write()
-            .expect("invocation scopes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(scope)
         {
             record.workload = Some(workload.into());
@@ -228,7 +228,7 @@ impl InvocationScopes {
     pub fn trace(&self, scope: &str) -> Option<InvocationTrace> {
         self.records
             .read()
-            .expect("invocation scopes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(scope)
             .map(|record| record.trace.clone())
     }
@@ -236,7 +236,7 @@ impl InvocationScopes {
     pub fn execution(&self, scope: &str) -> Option<InvocationExecution> {
         self.records
             .read()
-            .expect("invocation scopes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(scope)
             .map(|record| record.execution.clone())
     }
@@ -250,7 +250,7 @@ impl InvocationScopes {
         let mut records = self
             .records
             .write()
-            .expect("invocation scopes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = records
             .get_mut(scope)
             .ok_or_else(|| anyhow::anyhow!("invocation scope was revoked"))?;
@@ -261,19 +261,31 @@ impl InvocationScopes {
     }
 
     pub fn revoke(&self, scope: &str) {
-        self.records
-            .write()
-            .expect("invocation scopes lock poisoned")
-            .remove(scope);
+        let removed = {
+            let mut records = self
+                .records
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = records.remove(scope);
+            if let Some(record) = &removed {
+                record.execution.cancel();
+            }
+            removed
+        };
+        drop(removed);
     }
 
     pub fn revoke_workload(&self, workload: &str) {
-        self.records
+        let removed: Vec<_> = self
+            .records
             .write()
-            .expect("invocation scopes lock poisoned")
-            .retain(|scope, record| {
-                record.workload.as_deref() != Some(workload) && !scope.starts_with(workload)
-            });
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extract_if(|scope, record| {
+                record.workload.as_deref() == Some(workload) || scope.starts_with(workload)
+            })
+            .inspect(|(_, record)| record.execution.cancel())
+            .collect();
+        drop(removed);
     }
 }
 

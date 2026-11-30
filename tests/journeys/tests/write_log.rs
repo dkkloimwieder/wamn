@@ -10,8 +10,10 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use common::host::{FIXTURE, fixture};
 use common::request::{self, until, until_with_interval};
-use common::{App, Observed};
+use common::{App, Observed, fixture_operation_tokens};
 use serde_json::{Value, json};
+use wamn_package::registered_operation::RegisteredOperation;
+use wamn_package::sealed_operation_reference;
 
 /// How long an observed session state takes to appear. The fixture's `widget.hold`
 /// statement keeps its transaction open for 4 seconds, under the host's 5 second
@@ -23,7 +25,6 @@ const OPEN_HOLD: &str = "SELECT EXISTS (SELECT FROM pg_stat_activity \
 /// A session that waits for another transaction's ID: a competing claim insert.
 const WAITING_CLAIM: &str =
     "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted)";
-const HOLD_OPERATION: &str = "platform-fixture:widget/hold";
 
 /// Poll a boolean observation until it holds, or fail at the deadline.
 async fn observe_until(
@@ -43,13 +44,13 @@ async fn observe_until(
 /// The result texts of the write log rows of one key.
 async fn logged(
     database: &mut Observed,
-    operation: &str,
+    operation: &RegisteredOperation,
     key: &str,
 ) -> anyhow::Result<Vec<Option<String>>> {
     Ok(sqlx::query_scalar(
         "SELECT result FROM platform.write_log WHERE operation = $1 AND idempotency_key = $2",
     )
-    .bind(operation)
+    .bind(sealed_operation_reference(operation.as_str()))
     .bind(key)
     .fetch_all(&mut database.connection)
     .await?)
@@ -63,7 +64,9 @@ common::journey! {
     /// A commit logs one row whose result is the reply. A refused call leaves no row. A
     /// generated delete answers its known result.
     async fn a_claim_commits_with_its_work_or_not_at_all() -> anyhow::Result<()> {
-        let app = App::prepare(&fixture(), FIXTURE).await?;
+        let source = fixture();
+        let app = App::prepare(&source, FIXTURE).await?;
+        let operation_token = fixture_operation_tokens(&source)?;
         let routes = &app.routes;
         let mut database = app.env.observe().await?;
 
@@ -73,7 +76,7 @@ common::journey! {
             created.get("value").is_some(),
             "the create commits: {created}"
         );
-        let rows = logged(&mut database, "platform-fixture:widget/create", "commit").await?;
+        let rows = logged(&mut database, &operation_token("widget.create")?, "commit").await?;
         let [Some(result)] = rows.as_slice() else {
             anyhow::bail!("one committed row holds the result, not {rows:?}");
         };
@@ -93,7 +96,7 @@ common::journey! {
             stale.get("error").is_some(),
             "a stale edit version is refused: {stale}"
         );
-        let rows = logged(&mut database, "platform-fixture:widget/update", "stale").await?;
+        let rows = logged(&mut database, &operation_token("widget.update")?, "stale").await?;
         ensure!(rows.is_empty(), "a refused call leaves no row: {rows:?}");
 
         let deleted = routes
@@ -106,7 +109,7 @@ common::journey! {
             deleted["value"]["outcome"] == "deleted",
             "a delete answers deleted: {deleted}"
         );
-        let rows = logged(&mut database, "platform-fixture:widget/delete", "delete").await?;
+        let rows = logged(&mut database, &operation_token("widget.delete")?, "delete").await?;
         let [Some(result)] = rows.as_slice() else {
             anyhow::bail!("the delete logs its known result, not {rows:?}");
         };
@@ -122,7 +125,9 @@ common::journey! {
     /// A second call with the same key waits for the first claim's transaction, then
     /// answers the same result, and the key logs one row.
     async fn a_competing_claim_waits_for_the_first() -> anyhow::Result<()> {
-        let app = App::prepare(&fixture(), FIXTURE).await?;
+        let source = fixture();
+        let app = App::prepare(&source, FIXTURE).await?;
+        let operation = fixture_operation_tokens(&source)?("widget.hold")?;
         let routes = &app.routes;
         let mut database = app.env.observe().await?;
 
@@ -144,7 +149,7 @@ common::journey! {
             first == second,
             "both calls answer one result: {first} / {second}"
         );
-        let rows = logged(&mut database, HOLD_OPERATION, "compete").await?;
+        let rows = logged(&mut database, &operation, "compete").await?;
         ensure!(rows.len() == 1, "one key logs one row: {rows:?}");
         Ok(())
     }
@@ -154,7 +159,9 @@ common::journey! {
     /// A host that dies inside an open claim refuses its caller, and its transaction rolls
     /// back, so the same key later answers as a new request.
     async fn a_lost_session_refuses_and_frees_its_key() -> anyhow::Result<()> {
-        let app = App::prepare(&fixture(), FIXTURE).await?;
+        let source = fixture();
+        let app = App::prepare(&source, FIXTURE).await?;
+        let operation = fixture_operation_tokens(&source)?("widget.hold")?;
         let routes = &app.routes;
         let env = &app.env;
         let client = &env.org.cluster.client;
@@ -195,7 +202,7 @@ common::journey! {
              WHERE operation = $2 AND idempotency_key = 'lost'",
         )
         .bind(&killed)
-        .bind(HOLD_OPERATION)
+        .bind(sealed_operation_reference(operation.as_str()))
         .fetch_one(&mut database.connection)
         .await
         .context("the retry logs the key")?;

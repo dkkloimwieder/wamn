@@ -15,7 +15,7 @@ use common::host::{
     FIXTURE, app_objects, condition, declare, fixture, host_object, ready, ready_host_pod, reapply,
 };
 use common::request::until;
-use common::{App, PortForward, Routes};
+use common::{App, PLATFORM, PortForward, Routes};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -24,7 +24,6 @@ use kube::api::{ListParams, Patch, PatchParams};
 use serde::Deserialize as _;
 use serde_json::json;
 
-const PLATFORM: &str = "platform";
 const NATS: &str = "wamn-nats";
 const NATS_POD: &str = "wamn-nats-0";
 /// The pod label of the stock runtime-operator Deployment.

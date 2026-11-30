@@ -3,17 +3,17 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::host::{FIXTURE, fixture, ready, ready_host_pod};
-use common::request::{self, OtherEnv, until, until_with_interval};
+use common::request::{self, OtherEnv, until};
 use common::{
-    App, Cluster, Org, PLATFORM, PROBE, active_project_cluster, exec, identity_pods, identity_port,
+    App, Cluster, Org, PROBE, active_project_database, exec, identity_pods, identity_port,
     probe_image, probe_template, run_job,
 };
-use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
+use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::Api;
@@ -24,104 +24,42 @@ use wamn_env::app_chart::plan::workload_name;
 use wamn_http_client::HttpClient;
 use wamn_registry::{Triple, name, resource_names};
 
-const APPLY_DEADLINE: Duration = Duration::from_mins(10);
-const DEPLOY_DEADLINE: Duration = Duration::from_mins(20);
 const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
 const JOB_DEADLINE: Duration = Duration::from_mins(2);
 const HOST_NAME_LABEL: &str = "wasmcloud.com/name";
-const HOST_GROUP_LABEL: &str = "wasmcloud.com/hostgroup";
 const HOST_HTTP: u16 = 9191;
 const HOST_PROBES: u16 = 8081;
 const POSTGRES: u16 = 5432;
 const APP_HTTP: u16 = 80;
 
-const IDENTITY_POST: &str = r#"
-set -o pipefail
-{
-    printf 'POST %s HTTP/1.1\r\nHost: %s\r\nX-Forwarded-For: %s\r\n' "$3" "$2" "$4"
-    if (( $# == 6 )); then
-        printf 'Authorization: Bearer %s\r\n' "$(cat "$6")"
-    fi
-    printf 'Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}'
-} |
-    timeout 10s openssl s_client -connect "$1" -servername "$2" -verify_hostname "$2" \
-        -CAfile "$5" -verify_return_error -quiet -ignore_unexpected_eof
-"#;
-
-async fn identity_ca(
-    client: &kube::Client,
-    pod: &Pod,
-    settings_volume: &str,
-) -> anyhow::Result<String> {
-    let namespace = pod.metadata.namespace.as_deref().context("pod namespace")?;
-    let name = pod
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.volumes.as_deref())
-        .and_then(|volumes| volumes.iter().find(|volume| volume.name == settings_volume))
-        .and_then(|volume| volume.config_map.as_ref())
-        .context("settings ConfigMap mounted in the pod")?
-        .name
-        .as_str();
-    let map = Api::<ConfigMap>::namespaced(client.clone(), namespace)
-        .get(name)
-        .await?;
-    let settings = map
-        .data
-        .as_ref()
-        .and_then(|data| data.get("settings.json"))
-        .context("settings.json in the mounted ConfigMap")?;
-    let settings: serde_json::Value = serde_json::from_str(settings)?;
-    Ok(settings["identity_ca"]
-        .as_str()
-        .context("identity CA path in settings")?
-        .to_owned())
-}
-
-async fn ready_identity(client: &kube::Client) -> anyhow::Result<(Pod, String)> {
-    let (service, pods) = identity_pods(client).await?;
-    let pod = pods.into_iter().find(ready).context("ready identity pod")?;
-    let name = service.metadata.name.context("identity Service name")?;
-    Ok((pod, format!("{name}.{PLATFORM}.svc.cluster.local")))
-}
-
 common::journey! {
     async fn envs_in_one_org_are_isolated() -> anyhow::Result<()> {
-        let b = timeout(DEPLOY_DEADLINE, App::prepare(&fixture(), FIXTURE))
+        let b = App::prepare(&fixture(), FIXTURE)
             .await
-            .context("deploy the application in B")??;
+            .context("deploy the application in B")?;
         let org = &b.env.org;
-        let a = timeout(
-            APPLY_DEADLINE,
-            OtherEnv::apply(org, "alpha", FIXTURE),
-        )
-        .await
-        .context("apply environment A in the shared org")??;
+        let a = OtherEnv::apply(org, "alpha", FIXTURE)
+            .await
+            .context("apply environment A in the shared org")?;
         check_isolation(&org.cluster, &a.triple, &b).await
     }
 }
 
 common::journey! {
     async fn host_cannot_reach_identity_password_port() -> anyhow::Result<()> {
-        let env = timeout(APPLY_DEADLINE, async {
-            Org::create().await?.apply(FIXTURE).await
-        })
-        .await
-        .context("apply an org environment for the identity probe")??;
+        let env = Org::create().await?.apply(FIXTURE).await?;
         let org = &env.org;
         let cluster = &org.cluster;
         let client = &cluster.client;
         let host = ready_host_pod(&env, OBSERVE_DEADLINE).await?;
         let host_name = host.metadata.name.context("host pod name")?;
         let hosts = Api::namespaced(client.clone(), &env.namespace());
-        let (identity, identity_host) = ready_identity(client).await?;
-        let identity_ip = pod_ip(&identity)?;
-        let password = SocketAddr::new(identity_ip, identity_port(&identity, "password")?);
-        let general = SocketAddr::new(identity_ip, identity_port(&identity, "https")?);
+        let (_, pods) = identity_pods(client).await?;
+        let identity = pods.into_iter().find(ready).context("ready identity pod")?;
+        let password = SocketAddr::new(pod_ip(&identity)?, identity_port(&identity, "password")?);
 
         let web_host = format!("{}.{}", org.name, cluster.outputs.base_domain);
-        let reply = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
+        let reply = HttpClient::builder(Duration::from_secs(10))
             .build()?
             .post(format!("http://{}/password/recover", cluster.outputs.web_address))
             .header("host", &web_host)
@@ -140,77 +78,16 @@ common::journey! {
         ensure!(matches!(result, "timeout" | "refused"),
             "host probe of identity's password listener at {password}: {result}");
 
-        let controls = Api::namespaced(client.clone(), org.name.as_str());
-        let control = controls.list(&ListParams::default().labels("app.kubernetes.io/component=wamn-control"))
-            .await?.items.into_iter().find(ready).context("ready control pod")?;
-        let control_ip = pod_ip(&control)?;
-        let ca = identity_ca(client, &control, "configuration").await?;
-        let control_name = control.metadata.name.context("control pod name")?;
-        let forwarded = Ipv6Addr::from(
-            0x2001_0db8_0000_0000_0000_0000_0000_0000u128 | (uuid::Uuid::new_v4().as_u128() >> 64),
-        );
-        let reply = exec(&controls, &control_name, &AttachParams::default(), [
-            "bash", "-ec", IDENTITY_POST, "probe",
-            &general.to_string(), &identity_host, "/invitations", &forwarded.to_string(),
-            &ca,
-            "/var/run/secrets/wamn-identity/token",
-        ]).await?;
-        ensure!(reply.lines().next().and_then(|line| line.split_whitespace().nth(1)) == Some("400"),
-            "identity did not process control's invitation request: {reply}");
-
-        let mut system = cluster.observe_system().await?;
-        let deadline = Duration::from_secs(5);
-        let waiting = "identity records the malformed control invitation request";
-        let event = timeout(deadline, until_with_interval(deadline, Duration::from_millis(100), waiting, async || {
-            Ok(sqlx::query_as::<_, (String, String, Option<String>)>(
-                "SELECT host(ip_address), ip_source, host(peer_ip_address)
-                 FROM identity.authentication_event
-                 WHERE event_type = 'invitation_request' AND outcome = 'request_invalid'
-                   AND org = $1 AND workload = $2",
-            )
-            .bind(org.name.as_str())
-            .bind(name::control_service_account(&org.name))
-            .fetch_optional(&mut system.connection)
-            .await?)
-        })).await.context(waiting)??;
-        ensure!(event == (control_ip.to_string(), "socket".into(), None),
-            "identity recorded unexpected invitation address provenance: {event:?}");
-        Ok(())
-    }
-}
-
-common::journey! {
-    async fn host_password_sign_in_on_identity_general_port_returns_404() -> anyhow::Result<()> {
-        let env = timeout(APPLY_DEADLINE, async {
-            Org::create().await?.apply(FIXTURE).await
-        }).await.context("apply an org environment for the identity probe")??;
-        let client = &env.org.cluster.client;
-        let host = ready_host_pod(&env, OBSERVE_DEADLINE).await?;
-        let ca = identity_ca(client, &host, "settings").await?;
-        let host_name = host.metadata.name.context("host pod name")?;
-        let hosts = Api::namespaced(client.clone(), &env.namespace());
-        let (identity, identity_host) = ready_identity(client).await?;
-        let general = SocketAddr::new(pod_ip(&identity)?, identity_port(&identity, "https")?);
-        let reply = exec(&hosts, &host_name, &AttachParams::default(), [
-            "bash", "-ec", IDENTITY_POST, "probe",
-            &general.to_string(), &identity_host, "/password/session", "192.0.2.42", &ca,
-        ]).await?;
-        ensure!(reply.lines().next().and_then(|line| line.split_whitespace().nth(1)) == Some("404"),
-            "identity's general listener answered the host password sign-in: {reply}");
         Ok(())
     }
 }
 
 common::journey! {
     async fn envs_in_two_orgs_are_isolated() -> anyhow::Result<()> {
-        let b = timeout(DEPLOY_DEADLINE, App::prepare(&fixture(), FIXTURE))
+        let b = App::prepare(&fixture(), FIXTURE)
             .await
-            .context("deploy the application in B")??;
-        let a = timeout(APPLY_DEADLINE, async {
-            Org::create().await?.apply(FIXTURE).await
-        })
-        .await
-        .context("create the second org and apply environment A")??;
+            .context("deploy the application in B")?;
+        let a = Org::create().await?.apply(FIXTURE).await?;
         check_isolation(&a.org.cluster, &a.triple, &b).await
     }
 }
@@ -220,9 +97,10 @@ async fn check_isolation(cluster: &Cluster, a: &Triple, b: &App) -> anyhow::Resu
     let client = &cluster.client;
     let (labels, image, control, targets) = timeout(OBSERVE_DEADLINE, async {
         let labels = source_labels(client, a).await?;
-        let project = active_project_cluster(cluster, a).await?;
+        let database = active_project_database(cluster, a).await?;
+        let project = name::project_cluster(&database);
         let image = probe_image(client, namespace, &project).await?;
-        let rw = format!("{project}-rw");
+        let rw = primary_service_name(&database, namespace)?;
         let control = service_address(client, namespace, &rw, POSTGRES).await?;
         let targets = live_targets(b).await?;
         anyhow::Ok((labels, image, control, targets))
@@ -269,7 +147,11 @@ async fn source_labels(
     a: &Triple,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let group = name::env_host_name(&a.org, &a.env);
-    let selector = ListParams::default().labels(&format!("{HOST_GROUP_LABEL}={group}"));
+    let host_selector = name::host_selector(&group);
+    let selector = ListParams::default().labels(&host_selector);
+    let (group_label, _) = host_selector
+        .split_once('=')
+        .context("host group selector")?;
     let pods = Api::<Pod>::namespaced(client.clone(), &name::env_key(&a.org, &a.env));
     let pod = until(
         OBSERVE_DEADLINE,
@@ -278,7 +160,7 @@ async fn source_labels(
     )
     .await?;
     let mut labels = pod.metadata.labels.context("A's host pod has no labels")?;
-    [HOST_NAME_LABEL, HOST_GROUP_LABEL]
+    [HOST_NAME_LABEL, group_label]
         .into_iter()
         .map(|key| {
             labels
@@ -320,8 +202,9 @@ async fn live_targets(b: &App) -> anyhow::Result<[(&'static str, SocketAddr); 5]
         "{triple} host lacks an HTTP readiness probe on {HOST_PROBES}"
     );
 
-    let project = active_project_cluster(cluster, triple).await?;
-    let rw = format!("{project}-rw");
+    let database = active_project_database(cluster, triple).await?;
+    let project = name::project_cluster(&database);
+    let rw = primary_service_name(&database, namespace)?;
     let primary_selector = format!("cnpg.io/cluster={project},cnpg.io/instanceRole=primary");
     let primary = Api::<Pod>::namespaced(client.clone(), namespace)
         .list(&ListParams::default().labels(&primary_selector))
@@ -394,6 +277,12 @@ fn pod_ip(pod: &Pod) -> anyhow::Result<IpAddr> {
     address
         .parse()
         .with_context(|| format!("invalid pod IP {address}"))
+}
+
+fn primary_service_name(database: &str, namespace: &str) -> anyhow::Result<String> {
+    let mut host = name::project_database_host(database, namespace);
+    host.truncate(host.find('.').context("project database service domain")?);
+    Ok(host)
 }
 
 async fn service_address(

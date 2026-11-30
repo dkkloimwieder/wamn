@@ -624,10 +624,16 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
+        let client = HttpClient::builder(Duration::from_secs(5)).build().unwrap();
+        let reply = client
+            .post(format!("http://{address}/password/session"))
+            .header("x-forwarded-for", "192.0.2.42")
+            .json(&json!({}))
+            .send()
+            .await
             .unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        response_body(reply).await;
         sqlx::query(
             "INSERT INTO identity.password_attempt (bucket, started_at, attempts) VALUES
              ('global', clock_timestamp(), 120), ($1, clock_timestamp(), 20),
@@ -799,8 +805,7 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
+        let client = HttpClient::builder(Duration::from_secs(10))
             .build()
             .unwrap();
         let reply = client

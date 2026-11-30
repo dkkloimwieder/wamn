@@ -28,13 +28,19 @@ impl Files {
     }
 
     pub(super) fn register(&self, workload: &str, app: Arc<AppConfig>) {
-        let mut apps = self.apps.write().expect("file applications lock poisoned");
+        let mut apps = self
+            .apps
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.postgres.register_file_routes(workload, app);
         apps.insert(workload.to_owned(), Arc::new(AppFiles::new()));
     }
 
     pub(super) fn unregister(&self, workload: &str) {
-        let mut apps = self.apps.write().expect("file applications lock poisoned");
+        let mut apps = self
+            .apps
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.postgres.unregister_file_routes(workload);
         apps.remove(workload);
     }
@@ -43,7 +49,7 @@ impl Files {
         let state = self
             .apps
             .read()
-            .expect("file applications lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(workload)
             .map(Arc::clone)
             .context("application file routes are unbound")?;

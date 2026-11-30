@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use wamn_app::InvocationLifetime;
 use wamn_authority::connection::ConnectionError;
 use wamn_authority::connection_authority::HostPolicy;
@@ -35,7 +36,7 @@ pub struct Request {
     pub method: String,
     pub path_and_query: String,
     pub headers: Vec<Header>,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     pub idempotency_key: Option<String>,
 }
 

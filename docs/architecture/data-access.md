@@ -939,7 +939,7 @@ The system registry stores placement as separate `org`, `env`, and `project` col
 The `env` column in `catalog.workflow` and `wamn_run.run` stores the short name, such as `dev`.
 Target JSON, catalog identities, run keys, and manifest targets use `project_env_key`.
 Event fields and workload identity use `project_env_key`. Credential hashes frame that name.
-The management variable is `WAMN_MANAGEMENT_PROJECT_ENV_KEY`. The `ingress` component's workload configuration carries `wamn.project_env_key`.
+The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
 `wamn_app` holds `USAGE` on `platform`, `SELECT` on `user`, `role`, `user_role`, `permission`, `env` and the platform configuration tables, `EXECUTE` on `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter`, and the write log grants. It holds nothing else in `platform`: no grant on `api_key` or on a history table.

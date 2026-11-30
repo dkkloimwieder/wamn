@@ -14,6 +14,7 @@ wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+bytes.workspace = true
 moka = { workspace = true, features = ["sync"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

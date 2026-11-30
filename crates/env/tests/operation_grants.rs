@@ -11,14 +11,13 @@ use wamn_release::package_source::PackageRoot;
 #[ignore = "requires: docker, bin:helm"]
 async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let migration =
-        wamn_test_infrastructure::database::bootstrap_project(&postgres, "project").await?;
-    wamn_env::project_setup::install_project(
-        &mut wamn_postgres::connect(migration.as_str()).await?,
-    )
-    .await?;
-    let mut database = url::Url::parse(postgres.admin_url())?;
-    database.set_path("project");
+    let name = "project";
+    let database = wamn_test_infrastructure::identity::project(&postgres, name).await;
+    let migration = postgres.database_url(
+        name,
+        wamn_identity_protocol::workload_role::WorkloadRoleFamily::Migration.login_name(),
+        wamn_test_infrastructure::database::PASSWORD,
+    )?;
     let mut connection = wamn_postgres::connect(database.as_str()).await?;
 
     let scratch = tempfile::tempdir()?;

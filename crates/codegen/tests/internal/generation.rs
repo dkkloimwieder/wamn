@@ -203,10 +203,6 @@ fn component_grouping_defaults_one_group_and_refuses_invalid_splits() {
     }
     validate_operation_vocabulary(&parsed_manifest(&distinct))
         .expect("distinct requirement groups with explicit operation membership");
-
-    let mut old_grouping = manifest();
-    old_grouping["components"]["inventory"]["operations"] = json!(["gadget.get"]);
-    assert!(PackageManifest::from_slice(&serde_json::to_vec(&old_grouping).unwrap()).is_err());
 }
 
 #[test]

@@ -177,7 +177,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
     let mut tally = Tally::default();
     let (rendered, deploy_bases, pod_registry) =
         render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;
-    images(&rendered, &deploy_bases, &pod_registry, &mut tally).await?;
+    images(root, &rendered, &deploy_bases, &pod_registry, &mut tally).await?;
     arguments(&rendered, &pod_registry, &mut tally).await?;
     match client {
         Some(client) => cluster(&client, &rendered, &mut tally).await?,
@@ -739,6 +739,7 @@ fn normalize_file_modes(value: &mut Value, in_file_volume: bool) {
 
 /// Check every image reference by the exit code of imagetools inspect.
 async fn images(
+    root: &Path,
     rendered: &[Rendered],
     deploy_bases: &[String],
     pod_registry: &PodRegistry,
@@ -773,25 +774,31 @@ async fn images(
             continue;
         }
         let local = local_reference(&reference, pod_registry);
-        let status = tokio::process::Command::new("docker")
-            .args([
+        let status = crate::process::status(
+            root,
+            "docker",
+            &[
                 "buildx",
                 "--builder",
                 crate::platform::BUILDER,
                 "imagetools",
                 "inspect",
                 &local,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await?;
+            ],
+        )
+        .await;
         let shown = if local == reference {
             reference
         } else {
             format!("{reference} as {local}")
         };
-        tally.check("images", status.success(), format!("{shown} ({users})"));
+        match status {
+            Ok(status) => tally.check("images", status.success(), format!("{shown} ({users})")),
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {
+                tally.check("images", false, format!("{shown} ({users}): {error}"));
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }

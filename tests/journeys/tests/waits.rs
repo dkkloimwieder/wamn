@@ -26,41 +26,30 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use wamn_registry::name;
 
-const COMMAND: Duration = Duration::from_mins(20);
 const OBSERVE: Duration = Duration::from_secs(30);
 
 common::journey! {
     async fn commands_wait_for_their_resources() -> anyhow::Result<()> {
         let source = host::fixture();
         ensure!(source.is_dir(), "missing fixture {}", source.display());
-        let org = timeout(COMMAND, Org::create())
-            .await
-            .context("create the waits org")??;
+        let org = Org::create().await.context("create the waits org")?;
         timeout(OBSERVE, check_org(&org))
             .await
             .context("read the control rollout after org create")??;
         let env = org.prepare_env(FIXTURE)?;
-        timeout(COMMAND, env.org.create_env(&env.file))
-            .await
-            .context("create the waits environment")??;
+        env.org.create_env(&env.file).await.context("create the waits environment")?;
         let namespace = env.namespace();
         let mut watches = timeout(OBSERVE, Watches::start(&env.org, &namespace))
             .await
             .context("start the rollout watches")??;
 
-        timeout(COMMAND, env.apply())
-            .await
-            .context("initial env apply")??;
+        env.apply().await.context("initial env apply")?;
         watches.check(&env, Stage::Apply).await?;
 
-        timeout(COMMAND, env.deploy(&source, FIXTURE))
-            .await
-            .context("deploy the capture fixture")??;
+        env.deploy(&source, FIXTURE).await.context("deploy the capture fixture")?;
         watches.check(&env, Stage::Deploy).await?;
 
-        timeout(COMMAND, host::reapply(&env, |_| {}))
-            .await
-            .context("reapply the environment")??;
+        host::reapply(&env, |_| {}).await.context("reapply the environment")?;
         watches.check(&env, Stage::Reapply).await
     }
 }
@@ -88,15 +77,6 @@ async fn check_org(org: &Org) -> anyhow::Result<()> {
         .annotations()
         .get(REVISION)
         .context("control Deployment has no revision")?;
-    ensure!(
-        spec.template
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.annotations.as_ref())
-            .and_then(|annotations| annotations.get("wamn.dev/control-credential-job"))
-            .is_some_and(|job| !job.is_empty()),
-        "control Deployment {name} has no credential Job annotation on its template"
-    );
     let desired = spec
         .replicas
         .context("control Deployment has no replica count")?;

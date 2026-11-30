@@ -158,16 +158,21 @@ async fn seed(admin: &mut Client, table: &str, statement: &str, age_days: i32) -
     .await
     .expect("read the last history position")
     .get(0);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        format!(
-            "BEGIN; \
-             INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{FIXTURE_PRINCIPAL}'::text::uuid,'','fixture','admin:seed-retention-fixture'); \
-             {statement}; \
-             COMMIT;"
-        ),
-    ))
-    .execute(&mut *admin)
-    .await.map_or_else(|error| panic!("write {statement}: {error}"), drop);
+    let mut transaction = wamn_test_infrastructure::identity::transaction(
+        admin,
+        &FIXTURE_PRINCIPAL.parse().unwrap(),
+        "admin:seed-retention-fixture",
+    )
+    .await
+    .expect("bind the retention fixture principal");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        .execute(&mut *transaction)
+        .await
+        .map_or_else(|error| panic!("write {statement}: {error}"), drop);
+    transaction
+        .commit()
+        .await
+        .expect("commit the retention fixture");
     let mut positions = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {history} SET changed_at = now() - make_interval(days => $1) \
                   WHERE position > $2 RETURNING position"

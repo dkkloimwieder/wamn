@@ -194,6 +194,7 @@ pub(super) fn headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use serde_json::json;
 
     fn headers(
@@ -213,7 +214,7 @@ mod tests {
             method: "POST".into(),
             path_and_query: "/notify".into(),
             headers: Vec::new(),
-            body: Some(b"message".to_vec()),
+            body: Some(Bytes::from_static(b"message")),
             idempotency_key: None,
         }
     }
@@ -334,7 +335,7 @@ mod tests {
     fn hmac_signs_exact_body_bytes_with_rfc_4231_vector() {
         let sign = |body: Option<&[u8]>| {
             let mut request = request();
-            request.body = body.map(<[u8]>::to_vec);
+            request.body = body.map(Bytes::copy_from_slice);
             headers(
                 "hmac",
                 &json!({"algorithm":"sha256","header":"x-signature"}),
@@ -358,7 +359,7 @@ mod tests {
         );
         assert_eq!(sign(None), sign(Some(b"")));
         let mut request = request();
-        request.body = Some(body.to_vec());
+        request.body = Some(Bytes::from_static(body));
         let result = outbound_headers(&request, signed).unwrap();
         assert!(result.contains_key("x-signature"));
         assert!(request.headers.is_empty());

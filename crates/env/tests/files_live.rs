@@ -71,7 +71,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
     .execute(&mut fixture.guest)
     .await
     .map(|result| result.rows_affected())?;
-    let mut writer = files::transaction(
+    let mut writer = wamn_test_infrastructure::identity::transaction(
         &mut fixture.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()
@@ -93,7 +93,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
     .await?;
     assert!(!row.get::<bool, _>(0));
     assert_eq!(row.get::<String, _>(1), files::CONNECTION);
-    let mut writer = files::transaction(
+    let mut writer = wamn_test_infrastructure::identity::transaction(
         &mut fixture.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()
@@ -126,7 +126,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
             .get::<i64, _>(0),
         1
     );
-    let mut writer = files::transaction(
+    let mut writer = wamn_test_infrastructure::identity::transaction(
         &mut fixture.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()
@@ -205,7 +205,7 @@ async fn aged_staging_expires_while_unlinked_metadata_and_aged_live_bytes_stay()
             String::from_utf8_lossy(response.body())
         );
     }
-    let mut transaction = files::transaction(
+    let mut transaction = wamn_test_infrastructure::identity::transaction(
         &mut metadata.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()

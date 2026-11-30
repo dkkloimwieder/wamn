@@ -335,7 +335,7 @@ Build workflows after the cloud and production work and the inventory app. Do no
 
 ### W9. Data change conditions and input
 
-- A condition that reads an [unavailable column](../architecture/platform-services.md#events) counts as passed, and the run is admitted. Today an absent column reads as null and the condition turns false without notice (`crates/event/src/matching.rs::event_context`).
+- A condition that reads an [unavailable column](../architecture/platform-services.md#events) counts as passed, and the run is admitted. Today an absent column reads as null and the condition turns false without notice (`crates/event/src/matching.rs::EventContext`).
 - Workflow input gains the unavailable column list and the change's source identity: `identity`, `txid`, `commit_ts` and `entity`. `identity` is unique per change. `txid` alone is not.
 - This forces a host image rebuild.
 
@@ -390,7 +390,7 @@ Run as `cargo test -p wamn-journey-tests --test <target> <name> -- --ignored --e
 
 - `app_routes_kind::a_command_numbers_without_a_record_and_with_a_key_map` and `an_overlay_insert_inherits_numbering_and_actor_stamps`: deployment creates the number sequence rows. Fixture setup must not insert them.
 - `write_log::a_claim_commits_with_its_work_or_not_at_all`: the delete response and stored result.
-- `host_contracts::a_revoked_grant_is_refused_within_the_revocation_lifetime`: the cache lifetime and revocation.
+- `host_contracts::a_revoked_grant_is_refused_on_the_next_call` checks that the host refuses access immediately after revocation.
 - `host_contracts::app_stop_leaves_its_host` and `env_apply_stops_an_unlisted_app_and_keeps_its_data`.
 - `nats_outage::the_host_serves_through_a_nats_outage_and_recovers`: run alone, because it stops the shared NATS. During the outage it calls the host pod through a port-forward and logs the web edge status. After NATS returns it waits for the operator, a newer `lastSeen`, the first application's workloads Ready, a call through the web edge, and a second application Ready. The `lastSeen` sample is still taken before NATS stops (F), so a heartbeat in that gap passes that one check. Take the sample just before NATS restarts, and require a strictly newer value after it returns. The later checks already need a reconnected host (I).
 

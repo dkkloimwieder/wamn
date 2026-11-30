@@ -193,7 +193,7 @@ impl Transaction {
         let finish = self
             .finish
             .lock()
-            .expect("request element finish lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         super::write_log::commit_transaction(
             connection,
