@@ -10,7 +10,7 @@ fn run(config: &Value, pages: Vec<Response>) -> (Result<Vec<Value>, NodeError>, 
     let mut paths = Vec::new();
     let mut pages = pages.into_iter();
     let result = {
-        let future = collect_pages(config, &Value::Null, Vec::new(), |request| {
+        let future = collect_pages(config, &Value::Null, Vec::new(), None, |request| {
             assert!(request.body.is_none());
             paths.push(request.path_and_query);
             core::future::ready(Ok(pages.next().expect("unexpected page request")))
@@ -137,6 +137,7 @@ fn run_with_input(
             config,
             input,
             configured_headers(config).unwrap(),
+            None,
             |request| {
                 requests.push(request);
                 core::future::ready(Ok(pages.next().expect("unexpected page request")))
