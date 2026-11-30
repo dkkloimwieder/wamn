@@ -350,7 +350,7 @@ To refresh the evidence during a source deploy, pass `--refresh-describe` with `
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
 Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry auth file you created for `wamn org create`.
-`WAMN_OCI_CA_PATHS` supplies optional registry certificates as colon-separated PEM file paths.
+The CLI and host read `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
 `wamn publish` uses the existing build output and starts no Job.

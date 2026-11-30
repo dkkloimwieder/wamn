@@ -1043,7 +1043,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
 dependencies = [
  "js-sys",
- "serde_core",
  "wasm-bindgen",
 ]
 
@@ -1102,25 +1101,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "wamn-principal"
-version = "0.1.0"
-dependencies = [
- "serde",
- "uuid",
-]
-
-[[package]]
 name = "wamn-registry"
 version = "0.1.0"
 dependencies = [
  "hex",
  "schemars",
  "serde",
- "serde_json",
- "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
 ]
 
 [[package]]

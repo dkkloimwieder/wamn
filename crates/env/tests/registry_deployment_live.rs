@@ -1,9 +1,9 @@
-use wamn_env::registry::deployment;
+use wamn_env::registry::deployment::{self, Registration};
 use wamn_platform_install::{
     provision_org::create_env_worker_login, provision_system::install_control_store,
 };
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
-use wamn_registry::{Triple, deployment::Registration};
+use wamn_registry::Triple;
 use wamn_test_infrastructure::database::System;
 
 async fn provision_fixture_env(

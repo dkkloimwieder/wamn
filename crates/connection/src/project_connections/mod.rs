@@ -2,25 +2,23 @@
 
 mod event;
 mod oauth;
-mod store;
+pub mod store;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::connection_memory::ConnectionFact;
 use crate::oauth_token::{Available, Error, Fetch, Refresh};
 use anyhow::Context as _;
 use sqlx::{Connection as _, Postgres, Transaction};
 use uuid::Uuid;
 use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::AuthorityClass;
-use wamn_registry::{
-    ProjectId,
-    connections::{ConnectionFact, ConnectionGeneration, CredentialReference},
-};
+use wamn_registry::ProjectId;
 
 use wamn_postgres::{ConnectionGuard, ExecutorOpenError, WamnPostgres, open_executor_read};
 
-use self::store::ConnectionStore;
+use self::store::{ConnectionGeneration, ConnectionStore, CredentialReference};
 
 pub use event::{ConnectionEvent, EventOutcome, EventType};
 pub use oauth::{

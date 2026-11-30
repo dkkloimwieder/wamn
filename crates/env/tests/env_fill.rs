@@ -7,7 +7,6 @@ use wamn_authentication::administration::{
 use wamn_env::env_fill::fill;
 use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
-use wamn_registry::EnvStatus;
 
 use wamn_test_infrastructure::identity as common;
 
@@ -63,7 +62,7 @@ async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     let project = common::project(&postgres, "fixture_inactive").await;
     let mut client = wamn_postgres::connect(project.as_str()).await?;
     let mut mirror = common::transaction(&mut client, &provisioner, "admin:env-fill").await?;
-    write_env_status(&mut mirror, EnvStatus::Inactive).await?;
+    write_env_status(&mut mirror, false).await?;
     mirror.commit().await?;
     fill(
         &mut authority_connection,

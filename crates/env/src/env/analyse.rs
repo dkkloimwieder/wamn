@@ -30,7 +30,7 @@ pub fn select_app(
         drain_bound_seconds: document.drain_bound_seconds,
         revocation_seconds: document.revocation_seconds,
         apps: BTreeMap::from([(name.to_owned(), selection.clone())]),
-        settings: wamn_registry::configuration::EnvSettings {
+        settings: crate::registry::configuration::EnvSettings {
             org: document.settings.org.clone(),
             project: document.settings.project.clone(),
             env: document.settings.env.clone(),

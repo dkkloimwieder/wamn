@@ -7,11 +7,10 @@ use sqlx::postgres::PgRow;
 use sqlx::{Connection as _, PgConnection, Postgres, Row as _, Transaction};
 use uuid::Uuid;
 use wamn_connection::administration::{ConnectionError, refuse};
+use wamn_connection::project_connections::store::CredentialReference;
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{
-    EnvName, OrgId, connections::CredentialReference, platform_domain::PlatformDomain,
-};
+use wamn_registry::{EnvName, OrgId, platform_domain::PlatformDomain};
 
 use crate::connections::administration::StoredCredential;
 

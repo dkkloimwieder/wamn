@@ -5,8 +5,9 @@ use std::fmt;
 use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection, Postgres};
 use uuid::Uuid;
+use wamn_connection::project_connections::store::CredentialReference;
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{EnvName, OrgId, ProjectId, connections::CredentialReference};
+use wamn_registry::{EnvName, OrgId, ProjectId};
 use wamn_routes::host_wire::ConnectionTestRequest;
 use wamn_routes::{HostOperation, host_operations as routes};
 
@@ -165,7 +166,7 @@ pub(crate) fn request_target(
     };
     if name
         .as_deref()
-        .is_some_and(|name| !wamn_registry::configuration::valid_connection_name(name))
+        .is_some_and(|name| !wamn_registry::name::valid_connection_name(name))
     {
         return Err(invalid_input("name"));
     }
@@ -184,7 +185,7 @@ pub(crate) fn validate_test_request(request: &ConnectionTestRequest) -> Result<(
     if request.version.is_some_and(|version| version <= 0) {
         return Err(invalid_input("version"));
     }
-    if !wamn_registry::configuration::valid_connection_name(&request.name) {
+    if !wamn_registry::name::valid_connection_name(&request.name) {
         return Err(invalid_input("name"));
     }
     if !request.parameters.is_object() {

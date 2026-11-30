@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 
-use crate::connection_credentials::{ConnectionCredentials, ConnectionGeneration, Secret};
+use crate::connection_credentials::{ConnectionCredentials, Secret};
 use crate::connection_memory::{ConnectionFact, EnvConnections};
+use crate::project_connections::store::ConnectionGeneration;
 use wamn_authority::connection_authority::{
     AuthorityError, HttpConnectionAuthority, parse_http_definition,
 };

@@ -5,11 +5,11 @@ use std::{
     path::Path,
 };
 
+use crate::registry::configuration::EnvSettings;
 use anyhow::{Context as _, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use wamn_registry::AppName;
-use wamn_registry::configuration::EnvSettings;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple};
 
 use super::plan::{default_drain_bound_seconds, default_readiness_budget_seconds};

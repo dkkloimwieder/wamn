@@ -5,7 +5,7 @@ use std::{net::IpAddr, num::NonZeroU16, path::Path};
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wamn_registry::OrgId;
+use wamn_registry::{OrgId, name};
 
 use crate::provision_org::OAUTH_ENCRYPTION_INPUT;
 use crate::release_chart::{PodRegistry, pod_registry_reference};
@@ -143,6 +143,8 @@ pub fn org_values(
     Ok(json!({
         "org": org, "base": field(inputs, "base")?, "registry": internal_registry,
         "provider": provider,
+        "controlName": name::control_resource(org),
+        "controlAccount": name::control_service_account(org),
         "networkPolicy": {"apiServer": api_server, "registry": registry_egress},
         "control": {
             "image": image,
