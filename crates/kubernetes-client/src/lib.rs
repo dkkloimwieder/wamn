@@ -2,9 +2,6 @@
 
 pub mod client;
 pub mod kubernetes;
-pub mod kubernetes_api {
-    pub use crate::client::KubernetesApi;
-}
 
 use std::error::Error as StdError;
 use std::fmt;

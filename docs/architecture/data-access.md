@@ -1002,7 +1002,8 @@ The collector matches connection identities to the same physical store before re
 Each storage request uses the client timeout. The scan has no overall deadline.
 The bucket lifecycle rule aborts incomplete multipart uploads after one day.
 Unlinked metadata and live objects never expire by age alone.
-Raw blobstore writes, deletes, and clears refuse file-managed keys and their public copies.
+Raw blobstore operations reserve the `_wamn_files` path segment anywhere in the bucket.
+List and clear apply only to author objects.
 
 The app HTTP Service carries file transfers.
 Web translates `/<project>/<app>/api/files` and its child paths to the host path `/api/<app>/files`.

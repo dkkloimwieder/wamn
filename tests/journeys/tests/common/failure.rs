@@ -140,7 +140,7 @@ impl Capture {
         let mut release_namespaces: BTreeSet<_> = self
             .orgs
             .iter()
-            .map(|org| org_release_namespace(org).into_owned())
+            .map(|org| org_release_namespace(org))
             .collect();
         let env_releases: BTreeSet<_> = self
             .envs

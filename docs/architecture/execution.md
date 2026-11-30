@@ -226,6 +226,7 @@ The provisional period is 60 seconds. An unavailable database does not stop the 
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
 Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.
 A deactivation commits the project database writes first. An activation commits the system row first.
+If control admits a connection administration request before a grant revoke or project deactivation commits, the request can finish.
 Data, membership and role rows do not change with the status, and CDC stays attached.
 Control calls identity over HTTPS with a projected service account token for the `wamn-identity` audience.
 `user.create` and `user.invite` call `POST /users` before writing the membership.
@@ -743,6 +744,7 @@ The host resolves metadata without creating a connection and rolls back its read
 
 HTTP opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
+An S3 probe uses HTTPS and tries only the addresses that it checked. It refuses endpoints whose DNS answers include a blocked address.
 Wasm and native health use the digest cache and a fresh store with candidate values.
 The route returns no credential and writes no generation or credential row.
 

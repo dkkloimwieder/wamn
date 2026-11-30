@@ -1,5 +1,7 @@
 //! Build, push, and upload web clients (docs/operations/web-upload.md).
 
+use std::path::PathBuf;
+
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use wamn_release::web_artifact;
@@ -58,7 +60,7 @@ pub struct UploadArgs {
     pub platform_ui: Option<wamn_digest::Digest>,
 }
 
-pub async fn run(args: WebArgs) -> anyhow::Result<()> {
+pub async fn run(args: WebArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     match args.command {
         WebCommand::Build(args) => {
             let output =
@@ -70,19 +72,20 @@ pub async fn run(args: WebArgs) -> anyhow::Result<()> {
         WebCommand::Push(args) => {
             let root = web_artifact::artifact_output(&args.package);
             let packed = web_artifact::pack_web_artifact(&root)?;
-            let (registry, _) = package_registry()?;
+            let (registry, _) = package_registry(registry_auth_file)?;
             let pushed = web_artifact::push_web_artifact(&packed, &registry).await?;
             println!("{} {} {:?}", pushed.tag, pushed.digest, pushed.disposition);
             Ok(())
         }
-        WebCommand::Upload(args) => upload(args).await,
+        WebCommand::Upload(args) => upload(args, registry_auth_file).await,
     }
 }
 
-async fn upload(args: UploadArgs) -> anyhow::Result<()> {
+async fn upload(args: UploadArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     let uploaded = if let Some(digest) = args.platform_ui {
-        let registry =
-            artifact_registry(|origin| web_artifact::platform_ui::registry_location(origin).0)?;
+        let registry = artifact_registry(registry_auth_file, |origin| {
+            web_artifact::platform_ui::registry_location(origin).0
+        })?;
         upload_platform_ui(
             &registry,
             &digest,
@@ -90,7 +93,7 @@ async fn upload(args: UploadArgs) -> anyhow::Result<()> {
         )
         .await?
     } else {
-        let (registry, _) = package_registry()?;
+        let (registry, _) = package_registry(registry_auth_file)?;
         upload_web_artifact(
             &registry,
             args.web.as_ref().context("upload requires --web")?,

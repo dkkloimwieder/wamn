@@ -87,14 +87,14 @@ pub async fn revoke_pat(args: RevokePat) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run(command: Command) -> anyhow::Result<()> {
+pub async fn run(command: Command, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let (operation, triple, value) = match command {
         Command::Create { coordinate, prod } => {
             return wamn_platform_install::env_install::create(
                 &coordinate.org,
                 &coordinate.env,
                 prod,
-                crate::package_verbs::registry_auth_file().as_deref(),
+                registry_auth_file,
                 &crate::package_verbs::registry_ca_paths(),
             )
             .await;

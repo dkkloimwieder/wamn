@@ -3,7 +3,7 @@
 use std::fmt;
 
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Acquire, PgConnection, Postgres};
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId, connections::CredentialReference};
@@ -54,6 +54,7 @@ struct CreationFields {
     external_system: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ConnectionLookup<'a> {
     pub(crate) name: Option<&'a str>,
     pub(crate) creation_types: Option<(&'a str, &'a str)>,
@@ -193,75 +194,85 @@ pub(crate) fn validate_test_request(request: &ConnectionTestRequest) -> Result<(
 }
 
 /// Read the system data needed by a connection operation before its project transaction.
-pub(crate) async fn read_system_facts(
-    system: &mut PgConnection,
-    project: &mut PgConnection,
+pub(crate) fn read_system_facts<'a, 'connection>(
+    system: impl Acquire<'connection, Database = Postgres> + Send + 'a,
+    project: &'a mut PgConnection,
     caller: PrincipalId,
-    org: &OrgId,
-    env: &EnvName,
+    org: &'a OrgId,
+    env: &'a EnvName,
     operation: HostOperation,
-    lookup: ConnectionLookup<'_>,
-) -> Result<SystemFacts, ConnectionError> {
-    let mut facts = SystemFacts::default();
-    if operation == HostOperation::ConnectionList {
-        facts.read_versions(system, None).await?;
-        return Ok(facts);
-    }
-    if !matches!(
-        operation,
-        HostOperation::ConnectionWrite
+    lookup: ConnectionLookup<'a>,
+) -> impl Future<Output = Result<SystemFacts, ConnectionError>> + Send + 'a {
+    let ConnectionLookup {
+        name,
+        creation_types,
+    } = lookup;
+    async move {
+        let mut facts = SystemFacts::default();
+        let connection = match operation {
+            HostOperation::ConnectionWrite
             | HostOperation::ConnectionGet
             | HostOperation::ConnectionCopy
             | HostOperation::ConnectionActivate
             | HostOperation::ConnectionSetCredential
-            | HostOperation::ConnectionTest
-    ) {
-        return Ok(facts);
+            | HostOperation::ConnectionTest => {
+                let name = name.expect("validated name");
+                Some((name, connection_types(project, name, &caller).await?))
+            }
+            HostOperation::ConnectionList => None,
+            _ => return Ok(facts),
+        };
+        let mut system = system.acquire().await.map_err(|source| {
+            ConnectionError::with_source("database_error", "connection", source.into())
+        })?;
+        let system = &mut *system;
+        let Some((name, existing)) = connection else {
+            facts.read_versions(system, None).await?;
+            return Ok(facts);
+        };
+        let new = existing.is_none();
+        let (integration, auth) = match (existing, creation_types) {
+            (Some(types), _) => types,
+            (None, Some((integration, auth))) => (integration.to_owned(), auth.to_owned()),
+            (None, None) => return Err(refuse("not_found", "connection")),
+        };
+        if operation == HostOperation::ConnectionGet {
+            facts.read_versions(system, Some(&integration)).await?;
+            return Ok(facts);
+        }
+        let testing = operation == HostOperation::ConnectionTest;
+        let metadata = integration_metadata(system, &integration, &auth, operation.name()).await?;
+        if new && let Some(metadata) = &metadata {
+            facts.target = Some(
+                target(
+                    system,
+                    caller,
+                    operation.name(),
+                    org,
+                    Some(env.as_str()),
+                    metadata.exclusive,
+                )
+                .await,
+            );
+            facts.platform_domain =
+                Some(wamn_identity::identity::app::service::platform_domain(system).await);
+        }
+        if !testing {
+            facts.required_version =
+                required_version(system, caller, operation.name(), org, env, name).await?;
+        }
+        let versions = versions(system, &integration).await?;
+        if !testing && operation != HostOperation::ConnectionActivate {
+            facts.read_versions(system, Some(&integration)).await?;
+        }
+        facts.integration = Some(IntegrationFacts {
+            integration,
+            auth,
+            metadata,
+            versions,
+        });
+        Ok(facts)
     }
-    let name = lookup.name.expect("validated name");
-    let existing = connection_types(project, name, &caller).await?;
-    let new = existing.is_none();
-    let (integration, auth) = match (existing, lookup.creation_types) {
-        (Some(types), _) => types,
-        (None, Some((integration, auth))) => (integration.to_owned(), auth.to_owned()),
-        (None, None) => return Err(refuse("not_found", "connection")),
-    };
-    if operation == HostOperation::ConnectionGet {
-        facts.read_versions(system, Some(&integration)).await?;
-        return Ok(facts);
-    }
-    let testing = operation == HostOperation::ConnectionTest;
-    let metadata = integration_metadata(system, &integration, &auth, operation.name()).await?;
-    if new && let Some(metadata) = &metadata {
-        facts.target = Some(
-            target(
-                system,
-                caller,
-                operation.name(),
-                org,
-                Some(env.as_str()),
-                metadata.exclusive,
-            )
-            .await,
-        );
-        facts.platform_domain =
-            Some(wamn_identity::identity::app::service::platform_domain(system).await);
-    }
-    if !testing {
-        facts.required_version =
-            required_version(system, caller, operation.name(), org, env, name).await?;
-    }
-    let versions = versions(system, &integration).await?;
-    if !testing && operation != HostOperation::ConnectionActivate {
-        facts.read_versions(system, Some(&integration)).await?;
-    }
-    facts.integration = Some(IntegrationFacts {
-        integration,
-        auth,
-        metadata,
-        versions,
-    });
-    Ok(facts)
 }
 
 /// Project row and registry version data for a connection response.

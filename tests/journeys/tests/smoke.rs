@@ -154,8 +154,8 @@ common::journey! {
             let namespace = env.namespace();
             [
                 env.org.name.to_string(),
-                org_release_namespace(env.org.name.as_str()).into_owned(),
-                org_release_namespace(&namespace).into_owned(),
+                org_release_namespace(env.org.name.as_str()),
+                org_release_namespace(&namespace),
                 namespace,
             ]
         };

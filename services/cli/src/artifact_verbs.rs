@@ -7,7 +7,7 @@
 //! through `wamn-oci`, so each layer is validated against its
 //! digest. No prefix is resolved and no database is read.
 
-use std::{fmt, fmt::Write as _, str::FromStr};
+use std::{fmt, fmt::Write as _, path::PathBuf, str::FromStr};
 
 use anyhow::{Context as _, ensure};
 use clap::Args;
@@ -67,8 +67,8 @@ impl fmt::Display for PackageReference {
 /// # Errors
 ///
 /// When the artifact does not exist or cannot be pulled.
-pub async fn inspect(args: InspectArgs) -> anyhow::Result<()> {
-    let (registry, _) = package_registry()?;
+pub async fn inspect(args: InspectArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+    let (registry, _) = package_registry(registry_auth_file)?;
     let manifest = layer_zero(&registry, &args.reference).await?;
     println!(
         "{}",
@@ -83,8 +83,8 @@ pub async fn inspect(args: InspectArgs) -> anyhow::Result<()> {
 ///
 /// When an artifact does not exist, cannot be pulled, or its layer 0 is not
 /// JSON.
-pub async fn diff(args: DiffArgs) -> anyhow::Result<()> {
-    let (registry, _) = package_registry()?;
+pub async fn diff(args: DiffArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+    let (registry, _) = package_registry(registry_auth_file)?;
     let mut documents = Vec::new();
     for package in [&args.from, &args.to] {
         let bytes = layer_zero(&registry, package).await?;

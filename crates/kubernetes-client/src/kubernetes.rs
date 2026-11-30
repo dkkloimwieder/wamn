@@ -164,9 +164,7 @@ impl KubernetesCredentials {
                     tracing::warn!("{reason}");
                     anyhow::bail!(reason);
                 }
-                Ok::<_, anyhow::Error>(CredentialSecrets {
-                    secrets: KubernetesApi::host_credential_secrets()?,
-                })
+                Ok::<_, anyhow::Error>(CredentialSecrets::new(KubernetesApi::in_cluster()?))
             })
             .await?;
         Ok(store.get(reference, version).await?)
