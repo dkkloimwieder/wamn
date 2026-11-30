@@ -60,7 +60,7 @@ impl OperationHost {
         self.scopes.revoke_workload(workload_id);
         self.operation_workloads
             .write()
-            .expect("operation workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|scope, entry| {
                 entry.workload.as_ref() != workload_id && !scope.starts_with(workload_id)
             });

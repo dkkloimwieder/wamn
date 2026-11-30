@@ -30,6 +30,7 @@ use tokio::time::timeout;
 use wamn_env::app_chart::plan::workload_name;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::name;
+use wamn_routes::HostOperation;
 
 common::journey! {
     /// Serve the prod and preview app mounts and org control over trusted HTTPS.
@@ -71,7 +72,8 @@ common::journey! {
         let mut tls_address = outputs.web_address;
         tls_address.set_port(443);
         let client = common::https_client(&ca, tls_address)?;
-        let control_path = "/wamn_control/control/mine";
+        let control_path = host::control_route(HostOperation::ControlMine.name())?
+            .path().context("control mine path")?;
         for (host, path, token) in [
             (&prod_host, prod_path.as_str(), &prod_token),
             (&preview_host, preview_path.as_str(), &preview_token),
@@ -111,8 +113,10 @@ common::journey! {
             ensure!(status == hyper::StatusCode::NOT_FOUND, "{host}{path} answered {status}");
         }
         let choice = json!({"project": env.triple.project, "app": FIXTURE});
+        let default_path = host::control_route(HostOperation::AppDefault.name())?
+            .path().context("app default path")?;
         let request = common::json_request(
-            Request::put(format!("https://{prod_host}/wamn_control/app/default"))
+            Request::put(format!("https://{prod_host}{default_path}"))
                 .header(AUTHORIZATION, format!("Bearer {}", org.token)),
             &json!([{"request_id": "save-default", "value": choice}]),
         )?;
@@ -121,7 +125,9 @@ common::journey! {
         let [saved]: [Value; 1] = serde_json::from_slice(&saved.body().await?)?;
         ensure!(saved["value"].is_object(), "save default refused: {saved}");
 
-        let request = Request::get(format!("https://{prod_host}/wamn_control/app/mine"))
+        let apps_path = host::control_route(HostOperation::AppMine.name())?
+            .path().context("app mine path")?;
+        let request = Request::get(format!("https://{prod_host}{apps_path}"))
             .header(AUTHORIZATION, format!("Bearer {}", org.token))
             .body(Bytes::new())?;
         let listed = client.send(request).await?;
@@ -142,13 +148,8 @@ common::journey! {
 
 common::journey! {
     async fn org_service_accounts_cannot_act_in_another_org() -> anyhow::Result<()> {
-        let (a, b) = timeout(Duration::from_mins(20), async {
-            let a = Org::create().await?.apply(FIXTURE).await?;
-            let b = Org::create().await?.apply(FIXTURE).await?;
-            anyhow::Ok((a, b))
-        })
-        .await
-        .context("apply the org environments for the authorization check")??;
+        let a = Org::create().await?.apply(FIXTURE).await?;
+        let b = Org::create().await?.apply(FIXTURE).await?;
         let client = &a.org.cluster.client;
         let namespaces = |env: &common::Env| {
             let namespace = env.namespace();

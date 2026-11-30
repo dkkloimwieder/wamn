@@ -3,7 +3,7 @@ use std::path::Path;
 use futures_util::TryStreamExt as _;
 use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
-use wamn_release::web_artifact::upload::upload_platform_ui_to_store;
+use wamn_release::web_artifact::upload::{upload_platform_ui_to_store, upload_web_to_store};
 use wamn_release::web_artifact::{pack_web_artifact, platform_ui::pack};
 use wamn_test_infrastructure::publish::{Server, artifact_fixture, fixture_registry};
 
@@ -137,7 +137,7 @@ async fn upload_refuses_digest_mismatches_and_non_web_artifacts_before_any_write
     ] {
         let server = Server::start(responses).await;
         let store = InMemory::new();
-        let _error = wamn_release::web_artifact::upload::upload_web_to_store(
+        let _error = upload_web_to_store(
             &fixture_registry(scratch.path(), &server),
             &digest,
             "",
@@ -154,5 +154,27 @@ async fn upload_refuses_digest_mismatches_and_non_web_artifacts_before_any_write
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[tokio::test]
+async fn the_same_web_digest_reuses_a_completed_upload() {
+    let scratch = tempfile::tempdir().unwrap();
+    artifact_fixture(scratch.path(), false);
+    let packed = pack_web_artifact(scratch.path()).unwrap();
+    let server = Server::start(vec![
+        (200, packed.manifest.clone()),
+        (200, packed.tar.clone()),
+        (200, packed.manifest),
+        (200, packed.tar),
+    ])
+    .await;
+    let registry = fixture_registry(scratch.path(), &server);
+    let store = InMemory::new();
+    for expected in [true, false] {
+        let (_, _, written) = upload_web_to_store(&registry, &packed.digest, "prefix", &store)
+            .await
+            .unwrap();
+        assert_eq!(written, expected);
     }
 }

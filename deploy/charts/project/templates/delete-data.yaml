@@ -1,0 +1,31 @@
+{{- with .Values.deleteData }}
+{{- $release := $.Release }}
+{{- $namespace := include "project.namespace" $ }}
+{{- $cluster := .cluster }}
+{{- $database := .database }}
+{{- $root := printf "%s-login-ca" $cluster }}
+{{- $targets := list
+  (list "postgresql.cnpg.io/v1" "Cluster" $cluster)
+  (list "cert-manager.io/v1" "Issuer" (printf "%s-self-signed" $cluster))
+  (list "cert-manager.io/v1" "Issuer" $root)
+  (list "networking.k8s.io/v1" "NetworkPolicy" (include "project.operatorPolicy" $cluster)) }}
+{{- if $.Capabilities.APIVersions.Has "barmancloud.cnpg.io/v1/ObjectStore" }}
+  {{- $targets = append $targets (list "barmancloud.cnpg.io/v1" "ObjectStore" (printf "%s-store" $cluster)) }}
+{{- end }}
+{{- range $targets }}
+  {{- $object := include "project.lookup" (list $ (index . 0) (index . 1) $namespace (index . 2)) | fromJson }}
+  {{- with $object }}
+    {{- include "project.retainedObject" (dict "object" . "release" $release "database" $database) }}
+  {{- end }}
+{{- end }}
+{{- $certificates := include "project.lookup" (list $ "cert-manager.io/v1" "Certificate" $namespace "") | fromJson }}
+{{- range ($certificates.items | default (list)) }}
+  {{- $issued := and
+    (eq (dig "spec" "issuerRef" "name" "" .) $root)
+    (eq (dig "spec" "issuerRef" "kind" "" .) "Issuer")
+    (eq (dig "annotations" "meta.helm.sh/release-name" "" .metadata) $release.Name) }}
+  {{- if or (eq .metadata.name $root) $issued }}
+    {{- include "project.retainedObject" (dict "object" . "release" $release) }}
+  {{- end }}
+{{- end }}
+{{- end }}

@@ -12,10 +12,12 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 /// Maximum elapsed time for one test selection or required test command.
 pub const TEST_RUN_TIMEOUT: Duration = Duration::from_mins(30);
+
+const COMMAND_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Debug, Args)]
 pub struct TestArgs {
@@ -66,22 +68,25 @@ pub async fn run(root: &Path, program: &str, args: &[&str]) -> anyhow::Result<()
 }
 
 pub async fn status(root: &Path, program: &str, args: &[&str]) -> anyhow::Result<ExitStatus> {
-    Command::new(program)
+    let mut command = Command::new(program);
+    command
         .current_dir(root)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .kill_on_drop(true);
+    timeout(COMMAND_TIMEOUT, command.status())
         .await
+        .with_context(|| format!("timed out running {program} {args:?}"))?
         .with_context(|| format!("run {program} {args:?}"))
 }
 
 pub async fn output(root: &Path, program: &str, args: &[&str]) -> anyhow::Result<String> {
-    let output = Command::new(program)
-        .current_dir(root)
-        .args(args)
-        .output()
+    let mut command = Command::new(program);
+    command.current_dir(root).args(args).kill_on_drop(true);
+    let output = timeout(COMMAND_TIMEOUT, command.output())
         .await
+        .with_context(|| format!("timed out running {program} {args:?}"))?
         .with_context(|| format!("run {program} {args:?}"))?;
     ensure!(
         output.status.success(),
@@ -174,8 +179,7 @@ async fn reap_descendants() -> anyhow::Result<()> {
 
 async fn read(
     mut pipe: impl AsyncRead + Unpin,
-    stderr: bool,
-    sender: tokio::sync::mpsc::Sender<(bool, Vec<u8>)>,
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) -> std::io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
@@ -183,11 +187,7 @@ async fn read(
         if count == 0 {
             return Ok(());
         }
-        if sender
-            .send((stderr, buffer[..count].to_vec()))
-            .await
-            .is_err()
-        {
+        if sender.send(buffer[..count].to_vec()).await.is_err() {
             return Ok(());
         }
     }
@@ -212,7 +212,7 @@ async fn execute_checked(
     command: &mut Command,
     deadline: Option<Instant>,
 ) -> anyhow::Result<String> {
-    let output = execute_inner(command, deadline, true).await?;
+    let output = execute_inner(command, deadline).await?;
     ensure!(
         output.status.success(),
         "command: task child exited {}\n{}",
@@ -225,22 +225,16 @@ async fn execute_checked(
 async fn execute_inner(
     command: &mut Command,
     deadline: Option<Instant>,
-    combined: bool,
 ) -> anyhow::Result<Captured> {
     ensure!(
         deadline.is_none_or(|deadline| Instant::now() < deadline),
         "run deadline exceeded"
     );
-    // Existing build and operator commands keep their silence budget.
-    // Test selection and result validation supply a deadline and use two minutes.
-    let default_silence = if deadline.is_some() { 120.0 } else { 1800.0 };
-    let seconds = std::env::var("WAMN_TEST_SILENCE_SECONDS")
-        .map_or(Ok(default_silence), |value| value.parse::<f64>())?;
-    ensure!(
-        seconds.is_finite() && seconds > 0.0,
-        "WAMN_TEST_SILENCE_SECONDS must be finite and positive"
-    );
-    let bound = Duration::try_from_secs_f64(seconds)?;
+    let bound = if deadline.is_some() {
+        Duration::from_mins(2)
+    } else {
+        Duration::from_mins(30)
+    };
     let label = crate::tasks::describe(command);
     let original = command.as_std();
     // The selection rebuilds xtask while it runs, which replaces the file
@@ -269,26 +263,12 @@ async fn execute_inner(
         .process_group(0);
     let mut child = supervisor.spawn().context("start task supervisor")?;
     let mut captured = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut record = |error: bool, bytes: Vec<u8>| {
-        // Cargo artifacts are stdout only; diagnostics stay separate from its JSON.
-        if combined || !error {
-            captured.extend(bytes);
-        } else {
-            diagnostics.extend(bytes);
-        }
-    };
     let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
     let stdout = tokio::spawn(read(
         child.stdout.take().context("child stdout")?,
-        false,
         sender.clone(),
     ));
-    let stderr = tokio::spawn(read(
-        child.stderr.take().context("child stderr")?,
-        true,
-        sender,
-    ));
+    let stderr = tokio::spawn(read(child.stderr.take().context("child stderr")?, sender));
     let result: anyhow::Result<ExitStatus> = async {
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
@@ -301,10 +281,10 @@ async fn execute_inner(
                 signal = tokio::signal::ctrl_c() => { signal?; anyhow::bail!("task interrupted"); }
                 _ = terminate.recv() => anyhow::bail!("task terminated"),
             };
-            let Some((error, bytes)) = item else {
+            let Some(bytes) = item else {
                 break;
             };
-            record(error, bytes);
+            captured.extend(bytes);
         }
         let status = tokio::time::timeout_at(deadline.map_or(Instant::now() + bound, |deadline| deadline.min(Instant::now() + bound)), child.wait())
             .await
@@ -315,8 +295,8 @@ async fn execute_inner(
     // The supervisor returns only after every descendant exits and is reaped.
     // Dropping this future also closes the input; Tokio reaps the supervisor on exit.
     // Keep reading during cleanup so the failure also carries shutdown diagnostics.
-    while let Some((error, bytes)) = receiver.recv().await {
-        record(error, bytes);
+    while let Some(bytes) = receiver.recv().await {
+        captured.extend(bytes);
     }
     let reaped = child.wait().await.context("reap task supervisor");
     let streams = async {
@@ -326,13 +306,11 @@ async fn execute_inner(
     }
     .await;
     let text = String::from_utf8_lossy(&captured).into_owned();
-    let diagnostics = String::from_utf8_lossy(&diagnostics).into_owned();
-    let displayed: &str = if combined { &text } else { &diagnostics };
-    if !displayed.is_empty() {
+    if !text.is_empty() {
         let mut output = std::io::stdout().lock();
-        writeln!(output, "--- {label} ---\n{displayed}\n--- end {label} ---")?;
+        writeln!(output, "--- {label} ---\n{text}\n--- end {label} ---")?;
     }
-    let status = result.with_context(|| format!("{label}\n{text}{diagnostics}"))?;
+    let status = result.with_context(|| format!("{label}\n{text}"))?;
     reaped?;
     streams?;
     Ok(Captured { text, status })

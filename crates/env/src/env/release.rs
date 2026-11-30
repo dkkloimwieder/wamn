@@ -1,7 +1,7 @@
 //! Apply and observe the environment releases in Kubernetes.
 
 use anyhow::Context as _;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{path::Path, pin::Pin, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use wamn_kubernetes::{
@@ -83,14 +83,24 @@ pub(super) async fn apply_project(
     name: &str,
     values: &Value,
 ) -> anyhow::Result<()> {
+    let namespace = helm::org_release_namespace(&target.namespace);
+    helm::recover_pending(target, &namespace, name, Wait::None).await?;
+    submit_project(target, chart, &namespace, name, values).await
+}
+
+pub(super) async fn submit_project(
+    target: &Target,
+    chart: &Path,
+    namespace: &str,
+    name: &str,
+    values: &Value,
+) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("values.yaml");
     std::fs::write(&path, serde_json::to_vec(values)?)?;
-    let namespace = helm::org_release_namespace(&target.namespace);
-    helm::recover_pending(target, &namespace, name, Wait::None).await?;
     helm::upgrade(
         target,
-        &namespace,
+        namespace,
         &chart.join("platform/project"),
         name,
         &[&path],
@@ -121,20 +131,6 @@ pub(super) async fn update_project(
         &path,
     )
     .await
-}
-
-/// Uninstall the project release. Storage and its ObjectStore are kept by default.
-pub(super) async fn remove_database(
-    target: &Target,
-    chart: &Path,
-    name: &str,
-    data: bool,
-) -> anyhow::Result<()> {
-    if data {
-        update_project(target, chart, name, json!({"deleteData":true})).await?;
-    }
-    let namespace = helm::org_release_namespace(&target.namespace);
-    helm::uninstall(target, &namespace, name, Wait::None).await
 }
 
 /// The pending host upgrade after preparation completes.

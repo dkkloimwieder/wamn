@@ -198,7 +198,7 @@ impl Transaction {
         *self
             .finish
             .lock()
-            .expect("request element finish lock poisoned") =
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some([log_operation(operation).to_owned(), key.to_owned(), result]);
     }
 

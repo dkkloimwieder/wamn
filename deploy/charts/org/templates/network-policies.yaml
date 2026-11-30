@@ -49,6 +49,22 @@ spec:
           podSelector:
             matchLabels: {{ $identity | toJson }}
       ports: [{port: 8443, protocol: TCP}]
+{{- if .Values.control.image }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-control-to-public-https, namespace: {{ $org | quote }}}
+spec:
+  podSelector:
+    matchLabels: {{ $control | toJson }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: {{ dig "workload_network" "excludedIpv4Ranges" nil .Values.control.configuration | default nil | required "Set control.configuration.workload_network.excludedIpv4Ranges." | toJson }}
+      ports: [{port: 443, protocol: TCP}]
+{{- end }}
 {{- $database := .Values.control.configuration -}}
 {{- with $database.database }}
 {{- if .host }}

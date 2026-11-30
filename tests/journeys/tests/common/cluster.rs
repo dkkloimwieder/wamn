@@ -1,6 +1,7 @@
 //! Cluster access and command helpers for journey tests.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use k8s_openapi::api::core::v1::Pod;
@@ -10,14 +11,18 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::AsyncReadExt as _;
+use tokio::time::timeout;
 use wamn_registry::OrgId;
 
+pub(crate) use super::cluster_support::{OUTPUTS, SYSTEM_DATABASE};
 use super::cluster_support::{
-    OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE, secret_key,
-    system_primary_pod,
+    Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, secret_key, system_primary_pod,
 };
 
 pub(crate) mod pooler;
+
+const COMMAND_DEADLINE: Duration = Duration::from_mins(20);
+pub(super) const EXEC_DEADLINE: Duration = Duration::from_mins(2);
 
 /// The installed kind platform and a Kubernetes client on its recorded context.
 pub(crate) struct Cluster {
@@ -180,28 +185,50 @@ pub(crate) async fn exec<const N: usize>(
     params: &AttachParams,
     command: [&str; N],
 ) -> anyhow::Result<String> {
-    let mut process = pods.exec(pod, command, params).await?;
-    let mut stdout = process.stdout().context("command output")?;
-    let mut stderr = process.stderr().context("command diagnostics")?;
-    let status = process.take_status().context("command status")?;
-    let (mut output, mut diagnostics) = (String::new(), String::new());
-    tokio::try_join!(
-        stdout.read_to_string(&mut output),
-        stderr.read_to_string(&mut diagnostics),
-    )?;
-    process.join().await?;
-    let status = status.await.context("the command has no exit status")?;
-    ensure!(
-        status.status.as_deref() == Some("Success"),
-        "{command:?} in {pod} failed: {} {diagnostics}",
-        status.message.unwrap_or_default()
-    );
-    Ok(output)
+    timeout(EXEC_DEADLINE, async {
+        let mut process = pods.exec(pod, command, params).await?;
+        let mut stdout = process.stdout().context("command output")?;
+        let mut stderr = process.stderr().context("command diagnostics")?;
+        let status = process.take_status().context("command status")?;
+        let (mut output, mut diagnostics) = (String::new(), String::new());
+        tokio::try_join!(
+            stdout.read_to_string(&mut output),
+            stderr.read_to_string(&mut diagnostics),
+        )?;
+        process.join().await?;
+        let status = status.await.context("the command has no exit status")?;
+        ensure!(
+            status.status.as_deref() == Some("Success"),
+            "{command:?} in {pod} failed: {} {diagnostics}",
+            status.message.unwrap_or_default()
+        );
+        Ok(output)
+    })
+    .await
+    .with_context(|| {
+        let program = command.first().copied().unwrap_or_default();
+        format!("{program} in {pod} exceeded {EXEC_DEADLINE:?}")
+    })?
 }
 
 pub(crate) async fn run(command: std::process::Command) -> anyhow::Result<String> {
     let mut command = tokio::process::Command::from(command);
-    let output = command.kill_on_drop(true).output().await?;
+    let output = timeout(COMMAND_DEADLINE, command.kill_on_drop(true).output())
+        .await
+        .with_context(|| {
+            let command = command.as_std();
+            let program = command.get_program().to_string_lossy();
+            let mut args = command.get_args();
+            let action = args.next().unwrap_or_default().to_string_lossy();
+            let action = if matches!(action.as_ref(), "env" | "org" | "workflow")
+                && let Some(subcommand) = args.next()
+            {
+                format!("{action} {}", subcommand.to_string_lossy()).into()
+            } else {
+                action
+            };
+            format!("{program} {action} exceeded {COMMAND_DEADLINE:?}")
+        })??;
     ensure!(
         output.status.success(),
         "{:?} failed: {}{}",

@@ -4,9 +4,10 @@ mod common;
 
 use anyhow::Context as _;
 use common::host::{FIXTURE, FIXTURE_PACKAGE};
-use common::{App, Routes};
+use common::{App, Routes, fixture_operation_tokens};
 use serde_json::{Value, json};
 use sqlx::Row as _;
+use wamn_package::sealed_operation_reference;
 
 common::journey! {
     /// An identical retry of `widget.record_batch` answers the recorded result. A retry
@@ -14,7 +15,10 @@ common::journey! {
     /// idempotency conflict, because the hash keeps the supplied spelling and line order
     /// (`docs/architecture/data-access.md`).
     async fn a_retry_with_reordered_lines_is_an_idempotency_conflict() -> anyhow::Result<()> {
-        let app = fixture(FIXTURE_PACKAGE, FIXTURE).await?;
+        let source = common::request::fixture(FIXTURE_PACKAGE);
+        let app = App::prepare(&source, FIXTURE).await?;
+        let operation = fixture_operation_tokens(&source)?("widget.record_batch")?;
+        let reference = sealed_operation_reference(operation.as_str());
         let routes = &app.routes;
         let mut database = app.env.observe().await?;
 
@@ -56,9 +60,10 @@ common::journey! {
         );
         let logged: i64 = sqlx::query(
             "SELECT count(*) FROM platform.write_log \
-                  WHERE operation = 'platform-fixture:widget/record-batch' \
+                  WHERE operation = $1 \
                     AND idempotency_key = 'k-batch'",
         )
+        .bind(reference)
         .fetch_one(&mut database.connection)
         .await?
         .get(0);
@@ -101,10 +106,11 @@ common::journey! {
         assert_eq!(answer[1]["error"]["code"], "invalid_input");
         let committed: Vec<String> = sqlx::query(
             "SELECT idempotency_key FROM platform.write_log
-             WHERE operation = 'platform-fixture:widget/record-batch'
+             WHERE operation = $1
              AND idempotency_key IN ('sibling-before', 'refused-element', 'sibling-after')
              ORDER BY idempotency_key",
         )
+        .bind(reference)
         .fetch_all(&mut database.connection)
         .await?
         .into_iter()

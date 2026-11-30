@@ -167,60 +167,6 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
     Ok(())
 }
 
-/// A project save uses the applied environment timings without replacing them.
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()> {
-    use wamn_env::{env::document::EnvDocument, registry::configuration};
-
-    let system = wamn_test_infrastructure::database::system().await?;
-    let document = EnvDocument::from_json(
-        br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
-             "readiness_budget_seconds":123,"drain_bound_seconds":234,"revocation_seconds":45,
-             "apps":{}}"#,
-    )?;
-    let triple = document.triple();
-    let mut client = connect_env_worker(&system, &triple).await?;
-    let mut transaction = provisioning_transaction(&mut client).await?;
-    wamn_env::env_registry::record_project_env(
-        &mut transaction,
-        &triple,
-        &document.settings.target,
-        "fixture-secret",
-        &"abcd1234".parse()?,
-        false,
-        false,
-    )
-    .await?;
-    let stored = (321, 432, 30);
-    sqlx::query(
-        "UPDATE registry.env
-         SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5
-         WHERE org=$1 AND env=$2",
-    )
-    .bind(triple.org.as_str())
-    .bind(triple.env.as_str())
-    .bind(stored.0)
-    .bind(stored.1)
-    .bind(stored.2)
-    .execute(&mut *transaction)
-    .await?;
-    assert!(configuration::write(&mut transaction, &document.configuration()).await?);
-    let applied = configuration::read(&mut transaction, &triple)
-        .await?
-        .expect("the project was configured");
-    assert_eq!(
-        (
-            applied.readiness_budget_seconds,
-            applied.drain_bound_seconds,
-            i32::try_from(applied.revocation_seconds)?,
-        ),
-        stored
-    );
-    transaction.commit().await?;
-    Ok(())
-}
-
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Result<()> {

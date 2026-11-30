@@ -1,9 +1,72 @@
 //! PostgreSQL operations used by the control service.
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
+use wamn_routes::host_wire::{
+    EnvListResultEnvState, UserAccessEnv, UserAccessProject, UserAccessRequest,
+};
+
+use crate::paging::ListPage;
+
+#[derive(sqlx::FromRow)]
+struct UserAccessRow {
+    project: String,
+    active: bool,
+    project_admin: bool,
+    envs: Json<Vec<UserAccessEnv>>,
+}
+
+/// Read the projects the caller can administer and the addressed user's access.
+pub(crate) async fn user_access_projects(
+    connection: &mut PgConnection,
+    org: &OrgId,
+    caller: &PrincipalId,
+    request: &UserAccessRequest,
+    org_admin: bool,
+    page: &ListPage,
+) -> Result<Vec<UserAccessProject>, sqlx::Error> {
+    let projects = sqlx::query_as::<_, UserAccessRow>(
+        "WITH projects AS (
+             SELECT p.id, p.active FROM registry.project p
+             WHERE p.org = $1 AND ($4::text IS NULL OR p.id = $4)
+               AND ($3 OR identity.is_project_admin($2, p.org, p.id))
+               AND ($5::text IS NULL OR p.id > $5)
+             ORDER BY p.id LIMIT $6
+         )
+         SELECT p.id AS project, p.active, identity.is_project_admin($7, $1, p.id) AS project_admin,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                    'name', d.env, 'state', CASE WHEN e.active THEN 'active' ELSE 'inactive' END,
+                    'member', identity.has_project_access($7, d.org, d.env, d.project)
+                ) ORDER BY d.env)
+                FROM registry.project_env d JOIN registry.env e USING (org, env)
+                WHERE d.org = $1 AND d.project = p.id AND d.active AND p.active), '[]'::jsonb) AS envs
+         FROM projects p ORDER BY p.id",
+    )
+    .bind(org.as_str())
+    .bind(Uuid::from(*caller))
+    .bind(org_admin)
+    .bind(request.project.as_ref().map(ProjectId::as_str))
+    .bind(page.after(0))
+    .bind(page.read_limit())
+    .bind(Uuid::from(request.principal_id))
+    .fetch_all(connection)
+    .await?;
+    Ok(projects
+        .into_iter()
+        .map(|row| UserAccessProject {
+            project: row.project,
+            state: if row.active {
+                EnvListResultEnvState::Active
+            } else {
+                EnvListResultEnvState::Inactive
+            },
+            project_admin: row.project_admin,
+            envs: row.envs.0,
+        })
+        .collect())
+}
 
 /// The admission value a status command writes to one project database.
 #[derive(Debug)]

@@ -21,7 +21,6 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, timeout_at};
 use tower::{BoxError, Service, layer::layer_fn};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -335,64 +334,6 @@ pub fn ready(object: &DynamicObject) -> bool {
                 .iter()
                 .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
         })
-}
-
-/// Delete a resource by name and wait for its UID to disappear if a timeout is supplied.
-/// Both steps share the absolute deadline.
-///
-/// # Errors
-/// Returns an error if the request fails or either deadline expires.
-pub async fn delete_named<K>(
-    api: &Api<K>,
-    name: &str,
-    wait: Option<Duration>,
-    deadline: Instant,
-) -> anyhow::Result<bool>
-where
-    K: Clone + std::fmt::Debug + DeserializeOwned + Resource,
-{
-    use kube::api::{DeleteParams, PropagationPolicy};
-
-    let path = api.resource_url();
-    anyhow::ensure!(
-        Instant::now() < deadline,
-        "no time left to delete {path}/{name}"
-    );
-    timeout_at(deadline, async {
-        let params = DeleteParams {
-            propagation_policy: Some(PropagationPolicy::Background),
-            ..DeleteParams::default()
-        };
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, api.delete(name, &params))
-            .await
-            .with_context(|| format!("delete request timed out for {path}/{name}"))?;
-        let uid = match response {
-            Ok(reply) => reply.either(
-                |mut object| object.meta_mut().uid.take(),
-                |status| {
-                    status
-                        .details
-                        .map(|details| details.uid)
-                        .filter(|uid| !uid.is_empty())
-                },
-            ),
-            Err(error) if status_matches(&error, 404, "NotFound") => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(timeout) = wait {
-            wait_named(api, name, timeout, |object| {
-                let absent = object.is_none_or(|object| {
-                    uid.as_ref()
-                        .is_some_and(|uid| object.meta().uid.as_ref() != Some(uid))
-                });
-                Ok(absent.then_some(()))
-            })
-            .await?;
-        }
-        Ok(true)
-    })
-    .await
-    .with_context(|| format!("deadline elapsed deleting {path}/{name}"))?
 }
 
 pub const APPLY_MANAGER: &str = "wamn";

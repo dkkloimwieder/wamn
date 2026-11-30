@@ -328,7 +328,7 @@ impl HttpsKeySource {
         let configure = |source| {
             AccessTokenErrorStage::Configuration.caused_by("configure JWKS client", source)
         };
-        let client = HttpClient::builder()
+        let client = HttpClient::builder(FETCH_TIMEOUT)
             .roots(&pem)
             .map_err(|source| {
                 if source.is::<EmptyTrustBundle>() {
@@ -340,7 +340,6 @@ impl HttpsKeySource {
                 }
             })?
             .https_only(true)
-            .timeout(FETCH_TIMEOUT)
             .build()
             .map_err(configure)?;
         Ok(Self { endpoint, client })

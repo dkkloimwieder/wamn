@@ -377,3 +377,68 @@ pub async fn retain_integrations(
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{read, write, write_env};
+    use crate::env::document::EnvDocument;
+    use wamn_platform_install::provision_org::create_env_worker_login;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()> {
+        let system = wamn_test_infrastructure::database::system().await?;
+        let document = EnvDocument::from_json(
+            br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
+                 "readiness_budget_seconds":123,"drain_bound_seconds":234,"revocation_seconds":45,
+                 "apps":{}}"#,
+        )?;
+        let triple = document.triple();
+        let worker = create_env_worker_login(
+            &mut system.admin().await?,
+            &triple.org,
+            &triple.env,
+            false,
+            None,
+        )
+        .await?;
+        let url = system.login_url(worker.login.as_str(), &worker.password)?;
+        let mut client = wamn_postgres::connect(url.as_str()).await?;
+        let mut transaction = provisioning_transaction(&mut client).await?;
+        crate::env_registry::record_project_env(
+            &mut transaction,
+            &triple,
+            &document.settings.target,
+            "fixture-secret",
+            &"abcd1234".parse()?,
+            false,
+            false,
+        )
+        .await?;
+        let stored = (321, 432, 30);
+        write_env(
+            &mut transaction,
+            &triple.org,
+            &triple.env,
+            stored.0,
+            stored.1,
+            stored.2,
+        )
+        .await?;
+        assert!(write(&mut transaction, &document.configuration()).await?);
+        let applied = read(&mut transaction, &triple)
+            .await?
+            .expect("the project was configured");
+        assert_eq!(
+            (
+                applied.readiness_budget_seconds,
+                applied.drain_bound_seconds,
+                applied.revocation_seconds,
+            ),
+            stored
+        );
+        transaction.commit().await?;
+        Ok(())
+    }
+}

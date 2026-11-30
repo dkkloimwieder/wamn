@@ -23,9 +23,10 @@ use crate::registry::lifecycle_lock::LifecycleLock;
 
 use std::collections::BTreeMap;
 
-use anyhow::bail;
-use tokio::time::Instant;
+use anyhow::{Context as _, bail};
+use tokio::time::{Instant, timeout_at};
 use wamn_identity_protocol::nats::{UserPurpose, UserRefusal};
+use wamn_kubernetes::helm::{self, Wait};
 
 use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::name::{cdc_object_name, project_env_database_name};
@@ -73,7 +74,16 @@ async fn deactivate_locked(
     let Some((instance, drain_bound_seconds)) = active else {
         if data {
             lines.extend(
-                remove_release(platform, triple, &release, data, release_present, deadline).await?,
+                remove_release(
+                    platform,
+                    triple,
+                    &release,
+                    data,
+                    release_present,
+                    deadline,
+                    None,
+                )
+                .await?,
             );
         } else {
             lines.push(format!("{triple} has no active deployment"));
@@ -137,8 +147,18 @@ async fn deactivate_locked(
     if let Some(lock) = project_lock {
         lock.release().await;
     }
-    lines
-        .extend(remove_release(platform, triple, &release, data, release_present, deadline).await?);
+    lines.extend(
+        remove_release(
+            platform,
+            triple,
+            &release,
+            data,
+            release_present,
+            deadline,
+            Some(&database),
+        )
+        .await?,
+    );
     let remaining = env_sql_effects::project_count(system, org, env)
         .await?
         .saturating_sub(1);
@@ -309,19 +329,53 @@ async fn remove_release(
     data: bool,
     release_present: bool,
     deadline: Instant,
+    active_database: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
-    let mut lines = Vec::new();
-    if release_present {
-        super::release::remove_database(&platform.cluster, &platform.chart, release, data).await?;
-        lines.push("uninstalled the project release".into());
-    }
+    let target = &platform.cluster;
+    let namespace = helm::org_release_namespace(&target.namespace);
+    let wait = if data {
+        Wait::DeleteUntil(deadline)
+    } else {
+        Wait::None
+    };
+    let remove = async {
+        let mut lines = Vec::new();
+        if release_present {
+            helm::uninstall(target, &namespace, release, wait).await?;
+            lines.push("uninstalled the project release".into());
+        }
+        if data {
+            let mut pairs = target.kept_project_clusters(triple, release).await?;
+            if let Some(database) = active_database {
+                let pair = (name::project_cluster(database), database.to_owned());
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+            for (cluster, database) in pairs {
+                let values = serde_json::json!({
+                    "namespace": target.namespace,
+                    "deleteData": {"database": database, "cluster": cluster},
+                });
+                super::release::submit_project(
+                    target,
+                    &platform.chart,
+                    &namespace,
+                    release,
+                    &values,
+                )
+                .await?;
+                helm::uninstall(target, &namespace, release, wait).await?;
+            }
+            lines.push(format!("removed retained project resources for {triple}"));
+        }
+        Ok(lines)
+    };
     if data {
-        lines.extend(
-            platform
-                .cluster
-                .delete_kept_project_resources(triple, release, deadline)
-                .await?,
-        );
+        timeout_at(deadline, remove)
+            .await
+            .context("operation Job deadline reached removing project data")?
+    } else {
+        remove.await
     }
-    Ok(lines)
 }

@@ -11,15 +11,12 @@ use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use wamn_kubernetes_client::client::{
-    KubernetesApi, REQUEST_TIMEOUT, delete_named, ready, resource, wait_named, workloads,
+    KubernetesApi, REQUEST_TIMEOUT, ready, resource, wait_named, workloads,
 };
 use wamn_registry::{AppName, Triple, name};
 
 use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
-use crate::{Target, helm, job::JOB_RESULT_TIME};
-
-/// Allow finalizers to finish within the 15-minute operation Job.
-const DELETE_WAIT: Duration = Duration::from_mins(2);
+use crate::{Target, helm};
 
 async fn request<T>(
     request: impl Future<Output = Result<T, kube::Error>>,
@@ -386,83 +383,44 @@ impl Target {
         helm::project_release_exists(self, release).await
     }
 
-    /// Remove chart resources left by uninstalled project generations.
-    pub async fn delete_kept_project_resources(
+    /// List the Cluster and database names kept by this project release.
+    ///
+    /// # Errors
+    /// Returns an error if the Cluster list fails or a matching Cluster has no name.
+    pub async fn kept_project_clusters(
         &self,
         triple: &Triple,
         release: &str,
-        deadline: Instant,
-    ) -> anyhow::Result<Vec<String>> {
-        let deadline = deadline - JOB_RESULT_TIME;
-        let namespace = &self.namespace;
-        let coordinate = name::project_env_key(&triple.org, &triple.project, &triple.env);
-        let mut lines = Vec::new();
-        let stores = resource(
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let clusters = resource(
             self.client.client(),
-            namespace,
-            "barmancloud.cnpg.io",
+            &self.namespace,
+            "postgresql.cnpg.io",
             "v1",
-            "ObjectStore",
-            "objectstores",
+            "Cluster",
+            "clusters",
         );
-        for (group, type_, plural, is_cluster) in [
-            ("postgresql.cnpg.io", "Cluster", "clusters", true),
-            ("cert-manager.io", "Certificate", "certificates", false),
-            ("cert-manager.io", "Issuer", "issuers", false),
-            (
-                "networking.k8s.io",
-                "NetworkPolicy",
-                "networkpolicies",
-                false,
-            ),
-        ] {
-            let objects = resource(self.client.client(), namespace, group, "v1", type_, plural);
-            let label = format!("{}.{group}", type_.to_ascii_lowercase());
-            let list = request(objects.list(&ListParams::default()))
-                .await
-                .with_context(|| format!("list {label} in {namespace}"))?;
-            for object in list
-                .items
-                .iter()
-                .filter(|object| kept_by_release(object, release))
-            {
-                let name = object
-                    .metadata
-                    .name
-                    .as_deref()
-                    .with_context(|| format!("kept {label} has no name"))?;
-                if is_cluster {
-                    let project = object.data["spec"]["bootstrap"]["initdb"]["database"]
-                        .as_str()
-                        .and_then(name::project_database_key);
-                    if project.as_ref() != Some(&coordinate) {
-                        continue;
-                    }
-                    // Remove the store first so a retry can still find it by the Cluster name.
-                    let store = format!("{name}-store");
-                    if let Some(object) = request(stores.get_opt(&store)).await?
-                        && kept_by_release(&object, release)
-                        && delete_named(&stores, &store, None, deadline)
-                            .await
-                            .with_context(|| {
-                                format!("delete kept objectstore.barmancloud.cnpg.io/{store}")
-                            })?
-                    {
-                        lines.push(format!("deleted objectstore.barmancloud.cnpg.io/{store}"));
-                    }
-                }
-                if delete_named(&objects, name, Some(DELETE_WAIT), deadline)
-                    .await
-                    .with_context(|| format!("delete kept {label}/{name}"))?
-                {
-                    lines.push(format!("deleted {label}/{name}"));
-                }
+        let coordinate = name::project_env_key(&triple.org, &triple.project, &triple.env);
+        let list = request(clusters.list(&ListParams::default()))
+            .await
+            .with_context(|| format!("list Clusters in {}", self.namespace))?;
+        let mut pairs = Vec::new();
+        for object in list.items {
+            if !kept_by_release(&object, release) {
+                continue;
+            }
+            let Some(database) = object.data["spec"]["bootstrap"]["initdb"]["database"].as_str()
+            else {
+                continue;
+            };
+            if name::project_database_key(database).as_ref() == Some(&coordinate) {
+                pairs.push((
+                    object.metadata.name.context("kept Cluster has no name")?,
+                    database.to_owned(),
+                ));
             }
         }
-        if lines.is_empty() {
-            lines.push(format!("no kept project resources found for {triple}"));
-        }
-        Ok(lines)
+        Ok(pairs)
     }
 
     pub async fn database_exists(&self, database: &str) -> anyhow::Result<bool> {

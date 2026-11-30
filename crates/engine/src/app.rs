@@ -15,7 +15,7 @@ use wash_runtime::engine::workload::WorkloadItem;
 #[derive(Default)]
 struct BoundApp(Option<Arc<AppConfig>>);
 
-/// Decode the application once, on the first bind that needs its configuration.
+/// Decode the application outside the registry lock and retain it for later binds.
 pub fn bind_app_config(
     scopes: &InvocationScopes,
     item: &WorkloadItem<'_>,
@@ -23,24 +23,27 @@ pub fn bind_app_config(
     let Some(document) = item.local_resources().config.get(APP_CONFIG) else {
         return Ok(None);
     };
-    let app = scopes.update::<BoundApp, _>(item.id(), |bound| {
-        if let Some(app) = &bound.0 {
-            return Ok(Arc::clone(app));
-        }
-        let app = Arc::new(serde_json::from_str(document)?);
-        bound.0 = Some(Arc::clone(&app));
-        Ok::<_, serde_json::Error>(app)
-    });
-    match app {
-        Ok(app) => {
-            scopes.bind_workload(item.id(), item.workload_id());
-            Ok(Some(app))
-        }
-        Err(error) => {
-            scopes.revoke(item.id());
-            Err(error.into())
-        }
-    }
+    let app = if let Some(app) = bound_app_config(scopes, item.id()) {
+        app
+    } else {
+        let app = match serde_json::from_str(document) {
+            Ok(app) => Arc::new(app),
+            Err(error) => {
+                scopes.revoke(item.id());
+                return Err(error.into());
+            }
+        };
+        let existing = scopes.update::<BoundApp, _>(item.id(), |bound| {
+            if let Some(existing) = &bound.0 {
+                return Some(Arc::clone(existing));
+            }
+            bound.0 = Some(Arc::clone(&app));
+            None
+        });
+        existing.unwrap_or(app)
+    };
+    scopes.bind_workload(item.id(), item.workload_id());
+    Ok(Some(app))
 }
 
 /// Read the configuration retained during component binding.

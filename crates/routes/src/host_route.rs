@@ -28,11 +28,11 @@ use crate::host_wire::{
     ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
     ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult,
     RoleDeactivateResult, RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest,
-    ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserActivateResult,
-    UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult, UserListResult,
-    UserRoleGrantRequest, UserRoleGrantResult, UserRoleRevokeResult, WorkflowAuthorRequest,
-    WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult, schema,
-    schemas,
+    ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserAccessRequest,
+    UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest,
+    UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
+    UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest,
+    WorkflowRunRequest, WorkflowRunResult, schema, schemas,
 };
 use crate::host_wire::{ConnectionEventsRequest, ConnectionEventsResult};
 use crate::{route_attachment_id, route_path};
@@ -641,6 +641,9 @@ host_routes! {
         LIST_REFUSALS;
     UserList(USER_LIST, ControlMineRequest, UserListResult):
         Control, "user.list", Get, "GET", OrgOrProjectAdmin,
+        LIST_REFUSALS;
+    UserAccess(USER_ACCESS, UserAccessRequest, UserAccessResult):
+        Control, "user.access", Get, "GET", OrgOrProjectAdmin,
         LIST_REFUSALS;
     UserCreate(USER_CREATE, UserCreateRequest, UserCreateResult):
         Control, "user.create", Command, "POST", OrgAdmin,

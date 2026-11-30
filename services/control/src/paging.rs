@@ -123,6 +123,14 @@ impl ListPage {
         })
     }
 
+    /// Start the first page with a new binding and keep the validated limit.
+    pub(crate) fn restart(mut self, binding: Value) -> Self {
+        self.cursor.binding = binding;
+        self.cursor.key = Value::Null;
+        self.after_principal = None;
+        self
+    }
+
     /// The extra row establishes whether another page exists. Null means all rows.
     pub fn read_limit(&self) -> Option<i64> {
         self.limit
