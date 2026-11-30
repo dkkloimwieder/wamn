@@ -300,19 +300,6 @@ impl<'a, 'session> Administration<'a, 'session> {
         })
     }
 
-    pub(crate) async fn resource_value(
-        &mut self,
-        parameters: &Value,
-        field: &str,
-    ) -> Result<Option<String>, ConnectionError> {
-        sqlx::query_scalar("SELECT $1::jsonb ->> $2::text")
-            .bind(parameters)
-            .bind(field)
-            .fetch_one(&mut **self.project)
-            .await
-            .map_err(database_error)
-    }
-
     pub(crate) async fn insert_connection(
         &mut self,
         row: &ConnectionInsert,

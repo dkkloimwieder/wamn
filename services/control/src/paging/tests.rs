@@ -18,7 +18,7 @@ fn control_lists_first_next_last_and_unpaged() {
     let control = HostRouteSet::Control;
     let openapi = control.openapi();
     let routes = control.attachments().filter_map(|(_, attachment)| {
-        let path = attachment.definition["route"]["path"].as_str()?;
+        let path = attachment.path()?;
         let method = attachment.method().to_ascii_lowercase();
         let parameters = openapi["paths"][path][method]["parameters"].as_array()?;
         parameters

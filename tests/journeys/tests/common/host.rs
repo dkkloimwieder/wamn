@@ -204,9 +204,7 @@ pub async fn control_response(
         .attachments()
         .find(|(_, attachment)| attachment.route.operation.name() == operation)
         .with_context(|| format!("no control route {operation}"))?;
-    let path = attachment.definition["route"]["path"]
-        .as_str()
-        .context("control route path")?;
+    let path = attachment.path().context("control route path")?;
     let outputs = &org.cluster.outputs;
     let client = web()?;
     let mut url = format!("http://{}{path}", outputs.web_address);
@@ -244,9 +242,7 @@ pub async fn app_get(
         .attachments()
         .find(|(_, attachment)| attachment.route.operation.name() == operation)
         .with_context(|| format!("no application route {operation}"))?;
-    let path = attachment.definition["route"]["path"]
-        .as_str()
-        .context("application route path")?;
+    let path = attachment.path().context("application route path")?;
     let org = &env.org;
     let outputs = &org.cluster.outputs;
     let host = env.public_host()?;

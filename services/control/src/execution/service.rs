@@ -1,7 +1,6 @@
 //! Service administration selects one project database through its platform login.
 
 use anyhow::Context as _;
-use serde::Deserialize as _;
 use serde_json::Value;
 use sqlx::Connection as _;
 use std::time::Duration;
@@ -10,11 +9,10 @@ use wamn_identity::identity::app::service;
 use wamn_identity_protocol::wire::PatResponse;
 use wamn_identity_protocol::{PrincipalId, pat_prefix::PatPrefix};
 use wamn_registry::{EnvName, ProjectId, Triple};
-use wamn_role::RoleName;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
     ApiServiceCreateRequest, ApiServiceCreateResult, PatIssueRequest, PatListRequest,
-    PatListResult, PatRevokeRequest, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
+    PatListResult, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
     ServicePrincipalDisableResult, UserRoleRevokeResult,
 };
 
@@ -26,7 +24,11 @@ pub(super) enum Request {
     DisablePrincipal(PatListRequest),
     IssuePat(PatIssueRequest),
     ListPats(PatListRequest),
-    RevokePat(PatRevokeRequest),
+    RevokePat {
+        project: String,
+        env: String,
+        prefix: PatPrefix,
+    },
 }
 
 impl Request {
@@ -38,7 +40,7 @@ impl Request {
                 (&request.project, &request.env)
             }
             Self::IssuePat(request) => (&request.project, &request.env),
-            Self::RevokePat(request) => (&request.project, &request.env),
+            Self::RevokePat { project, env, .. } => (project, env),
         }
     }
 }
@@ -92,11 +94,6 @@ impl Execution<'_> {
         }
         let result = match request {
             Request::CreateApiService(request) => {
-                let roles: Vec<RoleName> = request
-                    .roles
-                    .into_iter()
-                    .map(|role| RoleName::deserialize(Value::String(role)))
-                    .collect::<Result<_, _>>()?;
                 let domain = domain.as_ref().expect("service creation read the domain");
                 let key = wamn_registry::project_env_key(
                     &self.handlers.org,
@@ -112,7 +109,7 @@ impl Execution<'_> {
                         project: &triple.project,
                         name: &request.name,
                         display_name: &request.display_name,
-                        roles: &roles,
+                        roles: &request.roles,
                         lifetime: Duration::from_secs(request.lifetime_seconds),
                     },
                 )
@@ -133,32 +130,29 @@ impl Execution<'_> {
                 })?
             }
             Request::DisablePrincipal(request) => {
-                let principal: PrincipalId = request.principal_id.parse()?;
+                let principal = request.principal_id;
                 service::disable(&mut transaction, &principal).await?;
                 routes::SERVICE_PRINCIPAL_DISABLE.answer(ServicePrincipalDisableResult {
                     principal_id: principal.to_string(),
                     status: "disabled".into(),
                 })?
             }
-            Request::ListPats(request) => {
-                let principal: PrincipalId = request.principal_id.parse()?;
-                routes::PAT_LIST.answer(PatListResult {
-                    pats: serde_json::to_value(service::list(&mut transaction, &principal).await?)?,
-                })?
-            }
+            Request::ListPats(request) => routes::PAT_LIST.answer(PatListResult {
+                pats: serde_json::to_value(
+                    service::list(&mut transaction, &request.principal_id).await?,
+                )?,
+            })?,
             Request::IssuePat(request) => {
-                let principal: PrincipalId = request.principal_id.parse()?;
                 let token = service::issue(
                     &mut transaction,
-                    &principal,
+                    &request.principal_id,
                     &request.label,
                     Duration::from_secs(request.lifetime_seconds),
                 )
                 .await?;
                 routes::PAT_ISSUE.answer(token_result(token))?
             }
-            Request::RevokePat(request) => {
-                let prefix: PatPrefix = request.token_prefix.parse()?;
+            Request::RevokePat { prefix, .. } => {
                 service::revoke(&mut transaction, &prefix).await?;
                 routes::PAT_REVOKE.answer(UserRoleRevokeResult { revoked: true })?
             }

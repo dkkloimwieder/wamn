@@ -164,10 +164,13 @@ impl ControlRoutes<'_> {
             None => match context.credential() {
                 Some((reference, version)) => {
                     let namespace = self.logins.namespace(&env).await?;
-                    let bytes = KubernetesStore::in_namespace(&namespace)
-                        .read(reference, version)
-                        .await
-                        .map_err(|_| invalid("credential"))?;
+                    let bytes = KubernetesStore::in_namespace(
+                        &self.execution.handlers.kubernetes,
+                        &namespace,
+                    )
+                    .read(reference, version)
+                    .await
+                    .map_err(|_| invalid("credential"))?;
                     Some(String::from_utf8(bytes).map_err(|_| invalid("credential"))?)
                 }
                 None => None,

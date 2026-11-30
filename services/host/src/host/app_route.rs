@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection as Client;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{DeliveryError, Refusal, parse_route};
+use wamn_app::native_routes::{Refusal, parse_route};
 use wamn_authentication::administration::{
     AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
     app_users, create_role, deactivate_role, mutate_grant, permission_is_grantable,
@@ -248,18 +248,13 @@ impl AppRoutes<'_> {
             }
             HostOperation::UserRoleGrant => {
                 let request = parse_route(&routes::USER_ROLE_GRANT, payload)?;
-                let user: PrincipalId = request
-                    .user_id
-                    .parse()
-                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?;
-                let user_id = &user;
                 self.run(attachment, principal, true, async |client| {
                     let granted = mutate_grant(
                         client,
                         project_env_key,
                         GrantAuthority::User(principal),
                         GrantChange::UserRole {
-                            user_id,
+                            user_id: &request.user_id,
                             role: &request.role,
                             grant: true,
                         },
@@ -276,18 +271,13 @@ impl AppRoutes<'_> {
             }
             HostOperation::UserRoleRevoke => {
                 let request = parse_route(&routes::USER_ROLE_REVOKE, payload)?;
-                let user: PrincipalId = request
-                    .user_id
-                    .parse()
-                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?;
-                let user_id = &user;
                 self.run(attachment, principal, true, async |client| {
                     let revoked = mutate_grant(
                         client,
                         project_env_key,
                         GrantAuthority::User(principal),
                         GrantChange::UserRole {
-                            user_id,
+                            user_id: &request.user_id,
                             role: &request.role,
                             grant: false,
                         },

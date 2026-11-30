@@ -84,9 +84,11 @@ pub fn runtime_status<'a>(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|row| EnvStatusResultWorkloadCondition {
-                    r#type: row["type"].clone(),
-                    status: row["status"].clone(),
+                .filter_map(|row| {
+                    Some(EnvStatusResultWorkloadCondition {
+                        r#type: row["type"].as_str()?.to_owned(),
+                        status: row["status"].as_str()?.to_owned(),
+                    })
                 })
                 .collect::<Vec<_>>();
             Ok(EnvStatusResultWorkload {

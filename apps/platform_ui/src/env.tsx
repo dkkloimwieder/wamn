@@ -403,7 +403,7 @@ export function Environment(
                 id="conditions"
                 title={`Conditions for ${cell.row.name}`}
                 rows={cell.row.conditions}
-                rowKey={(entry) => entry.type as string}
+                rowKey={(entry) => entry.type}
                 columns={[
                   { id: "type", header: workloadFields.conditions.items.properties.type.title, accessorKey: "type" },
                   {

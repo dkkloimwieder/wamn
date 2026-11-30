@@ -33,7 +33,7 @@ pub(crate) async fn respond(
         return StatusCode::UNAUTHORIZED;
     };
     match handlers
-        .operation_jobs
+        .kubernetes
         .review_service_account_token(token, CONTROL_AUDIENCE)
         .await
     {
