@@ -16,7 +16,8 @@ use crate::{
 
 pub(crate) const PLATFORM: &str = "platform";
 const ORG_INPUTS: &str = "wamn-org-inputs";
-const ORG_RELEASE: &str = "wamn-org";
+/// The release that owns the org namespace.
+pub const ORG_RELEASE: &str = "wamn-org";
 const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
 pub(crate) const PROVISION_JOB: &str = "wamn-provision-org";
 /// Path to the mounted system database configuration.
@@ -86,14 +87,6 @@ impl OrgInstaller {
             helm::Install::CreateNamespace,
         )
         .await
-    }
-
-    pub(crate) async fn write_registry_credentials(
-        &self,
-        org: &OrgId,
-        credentials: &[u8],
-    ) -> anyhow::Result<()> {
-        org_resources::write_registry_credentials(&self.target, org, credentials).await
     }
 
     pub(crate) async fn provision_logins(

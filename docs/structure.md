@@ -163,7 +163,8 @@ Helm creates the initial platform and org release namespaces. The infrastructure
 The platform chart supplies identity's envelope encryption settings.
 
 Every Kubernetes object comes from a chart. Rust creates only Jobs and their input ConfigMaps.
-Rulings remain open for registry pull, OAuth key, database login, NATS operator, and NATS user changes, plus retained project resource deletion.
+On kind, the operator supplies the registry pull Secret and the OAuth key Secret.
+Rulings remain open for database login, NATS operator, and NATS user changes, plus retained project resource deletion.
 
 Use the CLI, control service, and one operation per deployment verb. Control authorizes the deployer for the project. The worker checks the target and package. The worker consumes its input from a Job-owned ConfigMap mount. Do not run a nested Job. Bound the CLI poll.
 Each chart owns its persistent resources and uses one upgrade per operation. Org creation uses a second upgrade after the SQL Job publishes the login. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.
@@ -171,7 +172,7 @@ Use stock `push_component` for components. A package carries two layers, `wamn.j
 Open installed package manifests by their recorded digest during deploy, environment apply, and schema reset. Use version tags for explicit inspection. The recorded digest identifies the package that migrated the database. Helm records the serving release.
 Keep an org's package and component paths under the same registry origin. Publication, control, and the worker use the same path builder. Mirror pinned shared artifacts during package publication.
 Apply SQL before code and never reset the database during deploy. Mark the WorkloadDeployment with the package digest and content revision. Helm revisions identify cluster releases.
-Use `wamn rollback` to roll back an application. The worker holds the environment lifecycle lock and checks enabled workflows before it runs Helm rollback. It reads the selected revision's manifest and values. When a rollback omits a revision, the worker selects the newest earlier deploy revision.
+Use `wamn rollback` to roll back an application. The worker holds the environment lifecycle lock and checks enabled workflows before it runs Helm rollback. It reads the package digest and application configuration from the WorkloadDeployment in the saved manifest. When a rollback omits a revision, the worker selects the newest earlier deploy revision.
 Use `helm upgrade --rollback-on-failure` for a failed rollout. Allow the upgrade at most half the remaining Job time. Use Helm rollback for interrupted upgrades and rollbacks. Uninstall interrupted first installs.
 Rollback restores code on the migrated schema. The application developer owns schema compatibility and migrates forward if the old code cannot use that schema.
 Use bounded named waits for org and project charts. Use the kstatus watcher for the environment and application charts. Wait for the database before SQL. After a successful application upgrade or explicit rollback, check that the current replica set annotations match the selected content.

@@ -8,7 +8,7 @@ use wamn_package::manifest::{
 use wamn_package::record_history::history_table_name;
 
 use crate::generate::validation::ValidatedModel;
-use crate::key::{KeyType, key_type};
+use crate::key::{ID_FIELD, KeyType, key_type};
 
 use wamn_package::manifest::{CursorDirection, OperationDeclaration};
 use wamn_package::manifest::{DeleteMode, ModelDeclaration};
@@ -237,10 +237,10 @@ pub(crate) fn query(
         CursorDirection::Descending => "<",
     };
     predicates.push(format!(
-        "    (${cursor_value_bind}::{sort_type} IS NULL OR (model.{sort_field}, model.id) {comparison} (${cursor_value_bind}::{sort_type}, ${cursor_id_bind}::{key_cast}))"
+        "    (${cursor_value_bind}::{sort_type} IS NULL OR (model.{sort_field}, model.{ID_FIELD}) {comparison} (${cursor_value_bind}::{sort_type}, ${cursor_id_bind}::{key_cast}))"
     ));
     let page = format!(
-        "{}\nORDER BY model.{sort_field} {direction}, model.id {direction}\nLIMIT ${limit_bind}::int8",
+        "{}\nORDER BY model.{sort_field} {direction}, model.{ID_FIELD} {direction}\nLIMIT ${limit_bind}::int8",
         query_select(table, &predicates),
         direction = sql_direction(direction),
     );
@@ -252,7 +252,7 @@ pub(crate) fn query(
     // carries it when the page has no rows
     // (docs/architecture/execution.md#change-feed).
     Ok(format!(
-        "SELECT\n    bound.feed_cursor,\n    {}\nFROM (SELECT {SNAPSHOT_XMIN} AS feed_cursor) AS bound\nLEFT JOIN LATERAL (\n{}\n) AS page ON true\nORDER BY page.{sort_field} {direction}, page.id {direction};\n",
+        "SELECT\n    bound.feed_cursor,\n    {}\nFROM (SELECT {SNAPSHOT_XMIN} AS feed_cursor) AS bound\nLEFT JOIN LATERAL (\n{}\n) AS page ON true\nORDER BY page.{sort_field} {direction}, page.{ID_FIELD} {direction};\n",
         aliased_columns(table, "page"),
         indent(&page),
         direction = sql_direction(direction),

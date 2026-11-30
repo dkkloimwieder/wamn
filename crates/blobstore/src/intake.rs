@@ -33,7 +33,7 @@
 /// deliberate change, which is why it is a named constant and not a literal.
 pub const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Why a body was refused before it reached the store.
+/// Why the host refused an object body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntakeError {
     /// The body exceeded [`MAX_OBJECT_BYTES`]. Carries both the limit and what
@@ -41,7 +41,7 @@ pub enum IntakeError {
     TooLarge {
         /// The ceiling in force.
         limit: usize,
-        /// Bytes observed before intake stopped. At least `limit + 1`.
+        /// Lower bound on the body size, in bytes.
         observed: usize,
     },
     /// The stream ended without signalling clean completion. The body is

@@ -67,6 +67,7 @@ TLS for browser traffic terminates at ingress.
 wamn-web --settings <path>
 ```
 
-Web watches Service and Namespace metadata and keeps its route table in memory.
+Web watches Services with the `wamn.dev/web-release=true` label and Namespaces with the `wamn.dev/org-name` label.
+It keeps its route table in memory.
 It serves HTTP 503 for routes until both initial lists finish. The `/healthz` endpoint stays available.
 If a watch ends, web keeps its routes while it requests a fresh list.

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use object_store::aws::AmazonS3Builder;
-use object_store::client::{ClientConfigKey, HttpClient, HttpConnector};
+use object_store::client::{ClientConfigKey, DnsFuture, DnsResolver, HttpClient, HttpConnector};
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::{ClientOptions, RetryConfig};
 use url::{Host, Url};
@@ -23,16 +23,19 @@ pub struct StoreClient {
 /// Open an S3 bucket with credentials from the connection.
 ///
 /// Use the timeout for requests and for the retry window.
+/// The caller supplies the address policy.
 ///
 /// # Errors
-/// Returns an error if the credentials or client configuration are invalid.
+/// Returns an error for invalid credentials or configuration, or a refused address.
 pub fn s3(
-    endpoint: &str,
+    endpoint: &Url,
     container: &str,
     secret: &str,
     timeout: Duration,
+    permits_address: fn(IpAddr) -> bool,
 ) -> anyhow::Result<StoreClient> {
-    let client = Arc::new(s3_builder(endpoint, container, secret, timeout)?.build()?);
+    let client =
+        Arc::new(s3_builder(endpoint, container, secret, timeout, permits_address)?.build()?);
     let store = Arc::clone(&client);
     Ok(StoreClient {
         store: Objects::new(store),
@@ -57,21 +60,32 @@ pub fn gcs(container: &str, timeout: Duration) -> anyhow::Result<StoreClient> {
 
 /// Pass the credential directly to the S3 signer.
 fn s3_builder(
-    endpoint: &str,
+    endpoint: &Url,
     container: &str,
     secret: &str,
     timeout: Duration,
+    permits_address: fn(IpAddr) -> bool,
 ) -> anyhow::Result<AmazonS3Builder> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Credential {
         #[serde(rename = "ACCESS_KEY_ID")]
         access_key: String,
         #[serde(rename = "ACCESS_SECRET_KEY")]
         secret_key: String,
     }
-    let credential: Credential = serde_json::from_str(secret)?;
+
+    match endpoint.host() {
+        Some(Host::Domain(_)) => {}
+        Some(Host::Ipv4(address)) if permits_address(address.into()) => {}
+        Some(Host::Ipv6(address)) if permits_address(address.into()) => {}
+        _ => anyhow::bail!("S3 endpoint address refused"),
+    }
+    let credential: Credential = serde_json::from_str(secret).map_err(|_| {
+        anyhow::anyhow!("S3 credential must hold ACCESS_KEY_ID and ACCESS_SECRET_KEY strings")
+    })?;
     Ok(AmazonS3Builder::new()
-        .with_endpoint(endpoint)
+        .with_endpoint(endpoint.as_str())
         .with_bucket_name(container)
         .with_access_key_id(credential.access_key)
         .with_secret_access_key(credential.secret_key)
@@ -79,13 +93,37 @@ fn s3_builder(
         .with_virtual_hosted_style_request(false)
         .with_client_options(
             ClientOptions::new()
-                .with_allow_http(endpoint.starts_with("http://"))
+                .with_allow_http(endpoint.scheme() == "http")
+                .with_dns_resolver(Arc::new(S3Dns { permits_address }))
                 .with_timeout(timeout),
         )
         .with_retry(RetryConfig {
             retry_timeout: timeout,
             ..Default::default()
         }))
+}
+
+#[derive(Debug)]
+struct S3Dns {
+    permits_address: fn(IpAddr) -> bool,
+}
+
+impl DnsResolver for S3Dns {
+    fn resolve(&self, host: &str) -> DnsFuture {
+        let host = host.to_owned();
+        let permits_address = self.permits_address;
+        Box::pin(async move {
+            let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .map(|address| address.ip())
+                .filter(|address| permits_address(*address))
+                .collect();
+            if addresses.is_empty() {
+                return Err("S3 endpoint has no allowed address".into());
+            }
+            Ok(addresses)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -172,15 +210,7 @@ pub async fn health(
         BlobstoreProvider::S3 { endpoint } => {
             let credential =
                 credential.ok_or_else(|| anyhow::anyhow!("storage credential unavailable"))?;
-            let endpoint = Url::parse(endpoint)?;
-            anyhow::ensure!(
-                endpoint.scheme() == "https"
-                    && endpoint.username().is_empty()
-                    && endpoint.password().is_none()
-                    && endpoint.query().is_none()
-                    && endpoint.fragment().is_none(),
-                "invalid S3 probe endpoint"
-            );
+            anyhow::ensure!(endpoint.scheme() == "https", "S3 probes require HTTPS");
             let resolution = match endpoint.host() {
                 Some(Host::Domain(host)) => {
                     let port = endpoint.port().unwrap_or(443);
@@ -202,9 +232,15 @@ pub async fn health(
                 _ => anyhow::bail!("S3 probe address refused"),
             };
             Arc::new(
-                s3_builder(endpoint.as_str(), &bound.container, credential, timeout)?
-                    .with_http_connector(ProbeConnector { resolution })
-                    .build()?,
+                s3_builder(
+                    endpoint,
+                    &bound.container,
+                    credential,
+                    timeout,
+                    permits_address,
+                )?
+                .with_http_connector(ProbeConnector { resolution })
+                .build()?,
             )
         }
     };

@@ -217,11 +217,13 @@ A refusal is a declared error of its route, with the input member it names in `f
 A write that changes administrative authority or membership also changes the application rows of each environment it covers, one transaction per environment, with the project's administration login.
 Native control reads a public connection file per `<env>--<project>` at each write. The login directory holds `tls.crt`, `tls.key`, and the server's `ca.crt`.
 Every authority mutation commits its system rows before application projection.
-Projection locks `identity.org_membership` for the principal and org, then reads current authority.
+Route projection locks `identity.org_membership` for the principal and org, then reads current authority.
 It commits the application write before releasing that system lock.
 If an environment fails, the route answers `app_write_incomplete` with that environment and the environments that completed.
 The system mutation remains committed.
 Control's maintenance loop also reconciles each recorded project environment from current system authority.
+It reads authority under the org membership locks and commits before it starts the project transaction.
+The next reconciliation picks up grant changes that follow the system reads.
 The provisional period is 60 seconds. An unavailable database does not stop the other copies.
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
 Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.
@@ -777,7 +779,8 @@ The authorization URL preserves existing query parameters and adds the state, ca
 The callback and token refresh share a lease in the project's OAuth token row.
 The callback opens its own connection through the control login.
 A short transaction locks the connection before the pending state and claims the lease.
-The callback closes the database connection before it decrypts the verifier, reads the Secret, exchanges the code, and encrypts the token.
+The callback reads the encrypted credential after it commits the lease. It then closes the database connection.
+It decrypts the verifier and credential before it exchanges the code and encrypts the token.
 A second transaction checks the generation and lease and commits the token, state deletion, and success event together.
 A refused callback leaves the pending state in place.
 Expired or stale states remain until a generation write or deactivation removes them.

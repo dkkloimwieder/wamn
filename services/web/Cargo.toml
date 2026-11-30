@@ -36,8 +36,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 kube = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 wamn-digest.workspace = true
-wamn-engine.workspace = true
-wash-runtime.workspace = true
 
 [lints]
 workspace = true

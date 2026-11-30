@@ -158,6 +158,7 @@ impl ObjectStorage {
                         &bound.container,
                         secret.expose(),
                         MAX_HOST_CALL_DURATION,
+                        wamn_http::permits_cloud_address,
                     )
                     .map(Arc::new)
                 })

@@ -319,10 +319,16 @@ It uses the bundle that `--chart <bundle>` names, or builds one under `target/jo
 It runs `wamn platform deploy` if the bundle changes or the admission binding needs `Deny` for the refusal journey.
 It records container restarts, and fails only on a platform pod that never becomes ready.
 Then it creates the read-only observer login on the system database.
-It writes `target/journey/kubeconfig` and `target/journey/cluster.json`.
-The tests read `cluster.json`. A missing file or entry fails the test.
+It replaces the `kubeconfig` and `observer-password` files for `wamn-local` with mode `0600` files.
+The files go in the mode `0700` folder `$XDG_RUNTIME_DIR/wamn-journey`.
+If `XDG_RUNTIME_DIR` is absent, it uses `~/.local/state/wamn-journey`.
+It records the paths in `target/journey/cluster.json`.
+A missing file or entry fails the test.
 
-Each test creates its own org with `wamn org create` and a unique owner email, and opens the owner session.
+Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace and its pull Secret.
+It creates its own org with `wamn org create` and a unique owner email, then opens the owner session.
+The test calls `journey-inputs` again to prepare the environment namespace, pull Secret, and OAuth key.
+The pull Secrets contain empty entries for the publishing and pod addresses.
 Then it provisions the environment with `wamn env create` and applies it with `wamn env apply`.
 At most 4 tests hold an org at one time.
 At the end of a test, `wamn env deactivate-project` tears down its project deployment and retains its data for recovery.

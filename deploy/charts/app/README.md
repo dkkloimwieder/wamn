@@ -13,7 +13,8 @@ When Helm rolls back to revision N, it restores N's saved manifest and annotatio
 Status reports N after that rollback. Use the same number with `wamn rollback --revision N`.
 
 Without an explicit revision, the worker selects the newest earlier revision whose manifest contains its own revision number.
-The worker reads `route.config` from the target revision's saved values to check enabled workflows before it runs Helm rollback.
+The worker reads the package digest and `wamn.app` configuration from the WorkloadDeployment in the saved manifest.
+It uses that configuration to check enabled workflows before it runs Helm rollback.
 Application upgrades and rollbacks use `--wait=watcher`. The environment worker Role grants `list` and `watch` on the non-Secret resources the watcher observes.
 Application upgrades also use `--rollback-on-failure`. Automatic and manual rollback both keep committed SQL migrations.
 A revision selected for explicit rollback must include a mounted app route on its HTTP Service.

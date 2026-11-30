@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_codegen::build::prepare_source;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::CrudAction;
 
 struct Package(PathBuf);
 
@@ -119,18 +118,12 @@ fn feed_declarations_round_trip() {
     assert!(defaults.models["widget"].feed_enabled());
 
     let explicit = Package::new(&source(
-        r#"            operations: {query: {feed = False, pagination = {tie_breaker = {field = "id"}}}}"#,
+        "            operations: {query: {feed = False}}",
         "",
     ))
     .compile()
     .unwrap();
-    let model = &explicit.models["widget"];
-    assert!(!model.feed_enabled());
-    let pagination = model.operations[&CrudAction::Query]
-        .pagination
-        .as_ref()
-        .unwrap();
-    assert_eq!(pagination.tie_breaker.field, "id");
+    assert!(!explicit.models["widget"].feed_enabled());
 }
 
 #[test]

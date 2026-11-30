@@ -277,6 +277,7 @@ Raw-socket admission owns a separate, stricter address policy.
 
 The current contract is `wasmcloud:blobstore@0.1.0`, implemented through `object_store`.
 The environment owns endpoint, container, and prefix.
+An S3 endpoint must be an HTTP or HTTPS origin. The host filters private and special addresses for that endpoint.
 The guest supplies a key relative to that prefix.
 Path confinement refuses a `..` segment without refusing a harmless substring.
 Key construction does not double a separator.
@@ -297,7 +298,7 @@ A storage handle retains its connection generation.
 Each operation reads the connection status before calling storage. It refuses an inactive connection or a changed generation.
 The blobstore plugin shares storage clients by connection and generation in a bounded cache.
 Each project retains one plugin for guest access and file routes across resident releases.
-Range reads fetch only the requested bytes.
+The host limits each guest read range to the object size and refuses ranges above 64 MiB.
 A partial stream, over-limit body, or cancellation cannot publish a partial object.
 The contract's own error variants carry backend failures.
 

@@ -7,17 +7,19 @@ use super::validation::{ValidatedAction, ValidatedModel};
 use super::wit::emit_model_wit;
 use super::{
     BTreeMap, CHANGES_STATEMENT, CREATE_STATEMENT, CURSOR_VERSION, CatalogIr, ConstraintType,
-    GenerationContext, StatementContract, StatementValueContract, Table, WamnApi,
+    GenerationContext, PAGE_LIMIT, StatementContract, StatementValueContract, Table, WamnApi,
     constraint_error_code, constraint_field, custom_operation_constraint_origin,
     operation_constraints, operation_exclusions, query_variants, server_owned_fields, sql,
     writable_path,
 };
+use crate::key::ID_FIELD;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{
     ContractFieldDeclaration, CrudAction, CustomOperationDeclaration,
     CustomOperationResultDeclaration, DeleteMode, FieldText, IDEMPOTENCY_KEY_FIELD,
-    ModelDeclaration, OperationErrorDetailDeclaration, OperationVisibility, PAGE_LIMIT,
-    ResultClass, canonical_operation_identity, custom_artifact_stem, rust_type_identifier,
+    ModelDeclaration, OperationErrorDetailDeclaration, OperationVisibility, ResultClass,
+    TieBreakerDeclaration, canonical_operation_identity, custom_artifact_stem,
+    rust_type_identifier,
 };
 use wamn_package::manifest::{
     FieldReference, OperationErrorDetailKey, StaticSqlRelationDeclaration, TombstoneColumn,
@@ -378,7 +380,7 @@ fn describe_custom_operation(
             },
             invalid: None,
         });
-        input.feed = Some(feed_contract(&PAGE_LIMIT));
+        input.feed = Some(feed_contract());
     }
 
     Ok(super::OperationDescription {
@@ -732,7 +734,9 @@ fn describe_model_operation<'a>(
         operation: operation_id,
     };
     let (mut input, input_fields) = input_contract(manifest, model, shape, action, facts)?;
-    input.feed = feed_input_contract(model, action, operation);
+    // A list read with a change feed takes the feed cursor and page limit.
+    // See docs/architecture/execution.md#change-feed.
+    input.feed = (action == CrudAction::Query && model.feed_enabled()).then(feed_contract);
     let result = crud_result_contract(
         manifest,
         model,
@@ -812,20 +816,6 @@ fn record_contract(
     Ok(wamn_package::RecordContract {
         revision_field: revision.map(|column| column.name().parse()).transpose()?,
     })
-}
-
-fn feed_input_contract(
-    model: &ModelDeclaration,
-    action: CrudAction,
-    operation: &super::OperationDeclaration,
-) -> Option<FeedInput> {
-    // A list read with a change feed takes the feed cursor and page limit.
-    // See docs/architecture/execution.md#change-feed.
-    if action == CrudAction::Query && model.feed_enabled() {
-        operation.limit.as_ref().map(feed_contract)
-    } else {
-        None
-    }
 }
 
 fn guarded_fields(
@@ -987,7 +977,13 @@ fn input_contract(
     match action {
         CrudAction::Get => {}
         CrudAction::Query => {
-            query_contract(&mut input, &mut input_fields, model, shape.model, facts)?;
+            query_contract(
+                &mut input,
+                &mut input_fields,
+                model,
+                shape.model,
+                facts.declaration,
+            )?;
         }
         CrudAction::Create => create_contract(&mut input, shape.generated_id),
         CrudAction::Update | CrudAction::Delete => mutation_contract(&mut input, facts)?,
@@ -1048,9 +1044,8 @@ fn query_contract(
     input_fields: &mut Vec<FieldIr>,
     model: &ModelDeclaration,
     validated: &ValidatedModel<'_>,
-    facts: &ValidatedAction<'_>,
+    operation: &super::OperationDeclaration,
 ) -> Result<(), GenerateError> {
-    let operation = facts.declaration;
     let mut filters = Vec::new();
     let mut group = client_fields::filter_group();
     for filter in &operation.filters {
@@ -1092,7 +1087,6 @@ fn query_contract(
                 })
             }),
     );
-    let pagination = facts.pagination()?;
     input.pagination = Some(PaginationInput {
         type_: "keyset".to_owned(),
         cursor: PageCursorInput {
@@ -1103,9 +1097,11 @@ fn query_contract(
             invalid: "invalid_input".to_owned(),
         },
         default_sort: model.default_sort.clone(),
-        tie_breaker: pagination.tie_breaker.clone(),
+        tie_breaker: TieBreakerDeclaration {
+            field: ID_FIELD.to_owned(),
+        },
     });
-    input.limit = operation.limit.as_ref().map(page_limit_contract);
+    input.limit = Some(page_limit_contract());
     input.validation_order = Some(["cursor", "limit", "sql"].map(str::to_owned));
     input.invalid_cursor = Some("invalid_input".to_owned());
     input.invalid_limit = Some("invalid_input".to_owned());
@@ -1155,7 +1151,7 @@ fn required_scalar(ty: &str) -> ScalarInput {
     }
 }
 
-fn feed_contract(limit: &wamn_package::manifest::LimitDeclaration) -> FeedInput {
+fn feed_contract() -> FeedInput {
     FeedInput {
         cursor: FeedCursorInput {
             encoding: "base64url_unpadded".to_owned(),
@@ -1163,15 +1159,15 @@ fn feed_contract(limit: &wamn_package::manifest::LimitDeclaration) -> FeedInput 
             invalid: "invalid_input".to_owned(),
             expired: "cursor_expired".to_owned(),
         },
-        limit: page_limit_contract(limit),
+        limit: page_limit_contract(),
     }
 }
 
-fn page_limit_contract(limit: &wamn_package::manifest::LimitDeclaration) -> PageLimitInput {
+fn page_limit_contract() -> PageLimitInput {
     PageLimitInput {
-        default: limit.default,
-        minimum: limit.minimum,
-        maximum: limit.maximum,
+        default: PAGE_LIMIT.default,
+        minimum: PAGE_LIMIT.minimum,
+        maximum: PAGE_LIMIT.maximum,
         invalid: "invalid_input".to_owned(),
     }
 }

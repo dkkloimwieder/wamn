@@ -217,14 +217,6 @@ pub(super) fn manifest() -> Value {
                             "fields": ["part_code", "status", "created_at"],
                             "directions": ["ascending", "descending"]
                         },
-                        "pagination": {
-                            "tie_breaker": {"field": "id"}
-                        },
-                        "limit": {
-                            "default": 100,
-                            "minimum": 1,
-                            "maximum": 100
-                        },
                         "result": "page"
                     },
                     "update": {

@@ -377,9 +377,8 @@ where
 
 /// Which of the five outcomes one store effect reached.
 ///
-/// A confinement refusal, a refused verb and an intake refusal are all decided
-/// on this host before any store call, so they are refused before dispatch. A
-/// missing object is the store answering, not the platform declining. A body
+/// The host records confinement and intake errors and unsupported operations
+/// as refusals before dispatch. A missing object counts as a store response. A body
 /// that stopped arriving after the object was found is response-lost, the same
 /// shape the HTTP surface names at its own body read.
 ///
@@ -484,10 +483,17 @@ where
             let observation = store_outcome(outcome.as_ref().err());
             observed.settle(observation);
             if let Err(error) = &outcome {
+                use std::error::Error as _;
+
+                let source = match error {
+                    StoreError::Backend(error) => error.source(),
+                    _ => error.source(),
+                };
                 tracing::warn!(
                     effect.operation = operation,
                     effect.outcome = observation.label(),
                     error = %error,
+                    error.source = source.map(tracing::field::display),
                     "blobstore effect failed"
                 );
             }

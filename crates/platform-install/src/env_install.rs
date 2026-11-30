@@ -1,14 +1,13 @@
 //! Provision an environment on kind with the platform operator's kubeconfig.
 
 use anyhow::{Context as _, bail, ensure};
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-use wamn_kubernetes::{Target, env_resources, helm, job, org_resources};
+use wamn_kubernetes::{Target, env_resources, helm, job};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, name};
 
@@ -19,12 +18,11 @@ use crate::{
         env_sql_account, provisioning_inputs,
     },
     platform_database::lock_env_login,
-    platform_registry::docker_configuration,
     provision_org::{
         APPLY_SECRET, OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, create_env_worker_login, record_env,
     },
     provision_system::connect_system_database,
-    release_chart::{bundle, pod_registry_reference},
+    release_chart::bundle,
 };
 
 /// The ServiceAccount used for environment-wide Jobs.
@@ -60,13 +58,22 @@ pub async fn create(
     );
     let encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
-    let registry = field(inputs, "registry")?;
-    let pod_registry = provider.pod_registry(inputs)?;
-    let credentials = docker_configuration(
-        registry_auth_file,
-        registry,
-        &pod_registry_reference(registry, pod_registry.as_ref()),
-    )?;
+    let namespace = name::env_key(org, env);
+    if encryption["provider"] == "local" {
+        let mut api = target.client.clone();
+        api.namespace.clone_from(&namespace);
+        let secret = api
+            .secret(OAUTH_SECRET)
+            .await
+            .with_context(|| format!("read operator OAuth Secret {namespace}/{OAUTH_SECRET}"))?;
+        ensure!(
+            secret
+                .data
+                .and_then(|mut data| data.remove("key"))
+                .is_some_and(|key| key.0.len() == 32),
+            "operator OAuth Secret {namespace}/{OAUTH_SECRET} needs a 32-byte key"
+        );
+    }
     let mut values = chart_inputs(org, env, inputs, &database, &api_server)?;
     let chart_reference = field(inputs, "appChart")?;
     let bundle = bundle::select(
@@ -79,7 +86,6 @@ pub async fn create(
     .context("load the platform's pinned chart bundle")?;
     let chart = bundle.directory().join("platform/env-boundary");
     let image = control_image(inputs)?;
-    let namespace = name::env_key(org, env);
     let sql_job = env_provision_job(org, env, prod, image, &database, EnvSqlStep::Record);
     let (committed, login) = run_sql_job(&target, &sql_job)
         .await
@@ -112,14 +118,6 @@ pub async fn create(
             EnvSqlStep::PublishWorker,
         );
         run_sql_job(&target, &worker_job).await?;
-        org_resources::write_registry_credentials_in(&target, namespace, &credentials).await?;
-        if encryption["provider"] == "local" {
-            let mut key = [0_u8; 32];
-            SystemRandom::new().fill(&mut key).map_err(|_| {
-                anyhow::anyhow!("generate the OAuth encryption key for {org}/{env}")
-            })?;
-            env_resources::ensure_oauth_key(&target, namespace, OAUTH_SECRET, &key).await?;
-        }
         crate::org_install::wait_for_trust(&target, namespace).await
     }
     .await

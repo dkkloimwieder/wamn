@@ -196,12 +196,8 @@ fn query_request_fields(
         request.push(Field::new("sort-field", Type::option(Type::String)));
         request.push(Field::new("sort-direction", Type::option(Type::String)));
     }
-    if operation.pagination.is_some() {
-        request.push(Field::new("cursor", Type::option(Type::String)));
-    }
-    if operation.limit.is_some() {
-        request.push(Field::new("limit", Type::option(Type::U32)));
-    }
+    request.push(Field::new("cursor", Type::option(Type::String)));
+    request.push(Field::new("limit", Type::option(Type::U32)));
     if feed {
         let mut query_feed = TypeDef::record(
             "query-feed",

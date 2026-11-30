@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     Target,
     job::JOB_RESULT_TIME,
-    web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION},
+    web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION, WEB_RELEASE_LABEL},
 };
 use plan::{Recovery, recovery};
 
@@ -298,6 +298,7 @@ pub fn require_app_service_route(
         if object["kind"] == "Service"
             && object["metadata"]["name"] == service
             && object["metadata"]["namespace"] == namespace
+            && object["metadata"]["labels"][WEB_RELEASE_LABEL].as_str() == Some("true")
             && object["metadata"]["annotations"][WEB_RELEASE_ANNOTATION]
                 .as_str()
                 .and_then(|value| serde_json::from_str::<ReleaseAnnotation>(value).ok())
@@ -314,7 +315,7 @@ async fn app_revision_manifest(
     name: &str,
     revision: u32,
 ) -> anyhow::Result<Vec<u8>> {
-    let manifest = get(target, "manifest", name, revision)
+    let manifest = get(target, name, revision)
         .await?
         .with_context(|| format!("Helm release manifest for revision {revision} is absent"))?;
     require_app_service_route(&manifest, &target.namespace, name)
@@ -544,16 +545,12 @@ pub async fn run_text(arguments: &[&std::ffi::OsStr]) -> anyhow::Result<String> 
 
 pub(crate) async fn get(
     target: &Target,
-    section: &str,
     release: &str,
     revision: u32,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let namespace = org_release_namespace(&target.namespace);
     let revision = revision.to_string();
-    let mut arguments = vec!["get", section, release, "--revision", &revision];
-    if section == "values" {
-        arguments.extend(["-o", "json"]);
-    }
+    let arguments = ["get", "manifest", release, "--revision", &revision];
     let mut args = target_arguments(target, &namespace, &[]);
     args.extend(arguments.iter().map(OsStr::new));
     let output = output(&args).await?;
@@ -597,7 +594,7 @@ mod tests {
         let old = b"kind: Service\nmetadata: {name: app-http, namespace: acme--dev}";
         let service = |annotation: &Value| {
             format!(
-                "kind: Service\nmetadata:\n  name: app-http\n  namespace: acme--dev\n  annotations:\n    {WEB_RELEASE_ANNOTATION}: '{annotation}'"
+                "kind: Service\nmetadata:\n  name: app-http\n  namespace: acme--dev\n  labels:\n    {WEB_RELEASE_LABEL}: 'true'\n  annotations:\n    {WEB_RELEASE_ANNOTATION}: '{annotation}'"
             )
         };
         let digest = wamn_digest::bytes_sha256(b"release");
