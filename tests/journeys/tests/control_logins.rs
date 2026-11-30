@@ -20,17 +20,21 @@ common::journey! {
         let org = &env.org;
         let mut system = org.cluster.observe_system().await?;
         let source = fixture();
-        let input = || json!({
+        let candidate = || json!({
             "project": env.triple.project,
             "env": env.triple.env,
             "name": "upstream",
-            "integration_type": "http",
-            "auth_type": "none",
             "parameters": {
-                "primary-authority": "api.example.invalid",
+                "primary-authority": "https://example.com/",
                 "tls-verification": "verify-authority"
             }
         });
+        let input = || {
+            let mut input = candidate();
+            input["integration_type"] = json!("http");
+            input["auth_type"] = json!("none");
+            input
+        };
         let (deployment, refused) = tokio::join!(env.deploy(&source, FIXTURE), async {
             wait_for_worker_lock(&mut system, &env.triple, true).await?;
             control_reply(org, "connection.write", input()).await
@@ -43,6 +47,8 @@ common::journey! {
 
         let retried = control_reply(org, "connection.write", input()).await?;
         assert_ne!(retried["error"]["code"], "deployment_in_progress", "{retried}");
+        let result = control(org, "connection.test", candidate()).await?;
+        assert_eq!(result["ok"], true, "{result}");
         Ok(())
     }
 }
