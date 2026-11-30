@@ -7382,7 +7382,6 @@ dependencies = [
  "tokio",
  "url",
  "wamn-build-output",
- "wamn-codegen",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-env",

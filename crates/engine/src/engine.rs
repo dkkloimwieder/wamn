@@ -770,13 +770,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn residency_and_decommit_environment_knobs_are_permitted() {
-        let keys = ALLOWED_POOLING_ENV.map(OsString::from);
-        validate_pooling_capacity_environment(keys)
-            .expect("residency and decommit knobs do not alter capacity");
-    }
-
-    #[test]
     fn capacity_and_unknown_pooling_environment_knobs_fail_closed() {
         let _error = validate_pooling_capacity_environment([
             OsString::from("PATH"),

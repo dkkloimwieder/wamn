@@ -179,23 +179,6 @@ cargo test -p <package> --test <target> <test> -- --ignored --exact
 For a test in a library target, use `--lib` in place of `--test <target>`.
 An exact filter that matches no test still passes. Make sure that the result names one executed test.
 
-### Generated exclusion test
-
-The platform fixture test `data::tests::generated_update_exclusion_from_postgres` needs `env:WAMN_EXCLUSION_DIAGNOSTICS`.
-Run it through its example:
-
-```bash
-cargo build --locked --offline -p xtask
-cargo run --locked --offline -p wamn-test-infrastructure --example exclusion_diagnostics
-```
-
-The example copies the tracked application sources into a temporary directory.
-It adds an exclusion constraint on `widget` to the copied migration.
-The package build uses PostgreSQL to generate fixture code from that migration.
-The example applies the same migration to a separate database and captures the diagnostics of a refused update.
-Then it runs the ignored test with the diagnostics, through `cargo xtask require-test-result`.
-The checkout does not change.
-
 ## Test helpers
 
 Shared test helpers live in `wamn-test-infrastructure`, at `test-support/infrastructure/`.
