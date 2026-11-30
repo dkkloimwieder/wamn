@@ -213,7 +213,7 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
         project: wamn_registry::DEFAULT_PROJECT.to_owned(),
         env: "dev".parse().unwrap(),
         app: "shop".parse().unwrap(),
-        grant_cache_seconds: 3600,
+        grant_cache_seconds: 60,
         components: Vec::new(),
     };
     let mut provider = StaticCredentialProvider::default();

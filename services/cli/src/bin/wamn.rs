@@ -1,7 +1,10 @@
 //! Product command-line client for the local development loop.
 
+use std::path::PathBuf;
+
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
+use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
 
 #[derive(Debug, Parser)]
 #[command(name = "wamn", version, about)]
@@ -95,8 +98,14 @@ async fn main() -> anyhow::Result<()> {
             .log_internal_errors(false)
             .init();
     }
-    match Cli::parse().command {
-        Command::Env(command) => wamn_cli::env_requests::run(command).await,
+    let command = Cli::parse().command;
+    let registry_auth_file = std::env::var_os(REGISTRY_AUTH_FILE_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    match command {
+        Command::Env(command) => {
+            wamn_cli::env_requests::run(command, registry_auth_file.as_deref()).await
+        }
         Command::RevokePat(args) => wamn_cli::env_requests::revoke_pat(args).await,
         Command::RecoverCaptureGap(args) => {
             wamn_cli::provisioning_verbs::recover_capture_gap(args).await
@@ -114,11 +123,13 @@ async fn main() -> anyhow::Result<()> {
         Command::ExternalSystem(args) => wamn_cli::component_verbs::external_system(args).await,
         Command::IntegrationType(args) => wamn_cli::component_verbs::integration_type(args).await,
         Command::Workflow(command) => wamn_cli::workflow_verbs::run(command).await,
-        Command::Deploy(args) => wamn_cli::app_verbs::deploy(args).await,
+        Command::Deploy(args) => wamn_cli::app_verbs::deploy(args, registry_auth_file).await,
         Command::Rollback(args) => wamn_cli::app_verbs::rollback(args).await,
         Command::Status(args) => wamn_cli::app_verbs::status(args).await,
         Command::Schema(command) => wamn_cli::schema_verbs::run(command).await,
-        Command::Platform(command) => wamn_cli::platform_verbs::run_product(command).await,
+        Command::Platform(command) => {
+            wamn_cli::platform_verbs::run_product(command, registry_auth_file.as_deref()).await
+        }
         Command::Org(OrgCommand::Deactivate { org }) => {
             use wamn_platform_install::{org_install::OrgInstaller, provision_org::OrgActivity};
             OrgInstaller::set_activity(&org, OrgActivity::Inactive).await
@@ -129,7 +140,6 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Org(OrgCommand::Create { org, owner }) => {
             let installer = wamn_platform_install::org_install::OrgInstaller::developer().await?;
-            let registry_auth_file = wamn_cli::package_verbs::registry_auth_file();
             wamn_platform_install::org::create(
                 &org,
                 &owner,
@@ -140,14 +150,16 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Eject(args) => wamn_cli::build_verbs::eject(args),
         Command::Build(args) => wamn_cli::build_verbs::run(args).await,
-        Command::Publish(args) => wamn_cli::package_verbs::publish(args).await,
-        Command::Integration(args) => wamn_cli::integration_verbs::run(args).await,
+        Command::Publish(args) => wamn_cli::package_verbs::publish(args, registry_auth_file).await,
+        Command::Integration(args) => {
+            wamn_cli::integration_verbs::run(args, registry_auth_file).await
+        }
         #[cfg(target_os = "linux")]
-        Command::Web(args) => wamn_cli::web::run(args).await,
-        Command::Inspect(args) => wamn_cli::artifact_verbs::inspect(args).await,
-        Command::Diff(args) => wamn_cli::artifact_verbs::diff(args).await,
+        Command::Web(args) => wamn_cli::web::run(args, registry_auth_file).await,
+        Command::Inspect(args) => wamn_cli::artifact_verbs::inspect(args, registry_auth_file).await,
+        Command::Diff(args) => wamn_cli::artifact_verbs::diff(args, registry_auth_file).await,
         #[cfg(target_os = "linux")]
-        Command::Dev(args) => wamn_cli::dev::command::run(args).await,
+        Command::Dev(args) => wamn_cli::dev::command::run(args, registry_auth_file).await,
     }
 }
 

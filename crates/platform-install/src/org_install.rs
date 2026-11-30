@@ -162,13 +162,15 @@ impl OrgInstaller {
         image: &str,
         owner: &str,
     ) -> anyhow::Result<()> {
-        org_resources::run_job(
+        job::run(
             &self.target,
-            org,
+            org.as_str(),
             &invitation_job(org, image, owner),
-            DEADLINE,
+            DEADLINE + Duration::from_secs(30),
+            || format!("start invitation Job in {org}"),
         )
-        .await
+        .await?;
+        Ok(())
     }
 }
 
@@ -323,26 +325,16 @@ pub fn invitation_job(org: &OrgId, image: &str, owner: &str) -> Value {
 }
 
 fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
-    json!({
-        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"generateName": format!("{account}-")},
-        "spec": {
-            "activeDeadlineSeconds": DEADLINE.as_secs(), "ttlSecondsAfterFinished": job::JOB_TTL,
-            "backoffLimit": 0,
-            "template": {
-                "metadata": {"labels": {"app.kubernetes.io/component": account}},
-                "spec": {
-                    "serviceAccountName": account, "automountServiceAccountToken": false,
-                    "restartPolicy": "Never",
-                    "securityContext": job::pod_security_context(),
-                    "containers": [{
-                        "name": account, "image": image, "args": args,
-                        "securityContext": job::container_security_context(),
-                        "resources": job::container_resources(),
-                    }],
-                },
-            },
-        },
-    })
+    let mut manifest = job::manifest(account, image, &[], args);
+    manifest["metadata"] = json!({"generateName": format!("{account}-")});
+    manifest["spec"]["suspend"] = false.into();
+    manifest["spec"]["activeDeadlineSeconds"] = DEADLINE.as_secs().into();
+    manifest["spec"]["ttlSecondsAfterFinished"] = job::JOB_TTL.into();
+    let template = &mut manifest["spec"]["template"];
+    template["metadata"]["labels"]["app.kubernetes.io/component"] = account.into();
+    template["spec"]["serviceAccountName"] = account.into();
+    job::container(&mut manifest)["name"] = account.into();
+    manifest
 }
 
 #[cfg(test)]
@@ -363,21 +355,24 @@ mod tests {
             "postgres".parse()?,
             "database-login".into(),
         );
+        let operation_job = job::manifest("op-example", image, &[], &[]);
+        let operation_pod = &operation_job["spec"]["template"]["spec"];
+        let operation_container = &operation_pod["containers"][0];
 
         for manifest in [
             provision_job(&org, image, &database),
             invitation_job(&org, image, "owner@example.com"),
         ] {
             let pod = &manifest["spec"]["template"]["spec"];
-            assert_eq!(pod["securityContext"], job::pod_security_context());
+            assert_eq!(pod["securityContext"], operation_pod["securityContext"]);
             let containers = pod["containers"].as_array().expect("Job containers");
             assert!(!containers.is_empty());
             for container in containers {
                 assert_eq!(
                     container["securityContext"],
-                    job::container_security_context()
+                    operation_container["securityContext"]
                 );
-                assert_eq!(container["resources"], job::container_resources());
+                assert_eq!(container["resources"], operation_container["resources"]);
             }
         }
         Ok(())

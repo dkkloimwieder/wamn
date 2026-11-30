@@ -375,8 +375,8 @@ If you provision the environment with `--prod`, web serves that app on `<org>.<d
 Otherwise, web uses `<env>.<org>.<domain>`.
 The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` value supplies the domain.
 An application connection alias names a connection from the shared `connections` map.
-Set `revocation_seconds` to an integer from 0 to 3600 for the environment.
-Deploy takes this applied value from the registry and sets the project fact cache lifetime on each application workload. Zero disables the cache. Each call reads role activity from the database.
+Set `revocation_seconds` to an integer from 0 to 60 for the environment.
+Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
 The optional `readiness_budget_seconds` field caps the replica set annotation check after Helm returns. The check uses the time left in the Helm phase.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
@@ -584,25 +584,15 @@ Run `wamn external-system write --file /private/external-system.json`.
 To remove that external system, run `wamn external-system delete --file /private/external-system.json`.
 Control refuses deletion while another record references the external system.
 
-Create an integration request in `/private/integration.json`:
-
-```json
-{"project":"fixture","name":"orders-api","integration_type":"http","auth_type":"api_key"}
-```
-
-Write the integration:
-
-```bash
-wamn integration write --file /private/integration.json
-```
-
-Create its environment request in `/private/connection.json`:
+Create the connection request in `/private/connection.json`:
 
 ```json
 {
   "project":"fixture",
   "env":"dev",
   "name":"orders-api",
+  "integration_type":"http",
+  "auth_type":"api_key",
   "parameters":{
     "primary-authority":"https://upstream.example",
     "tls-verification":"verify-authority",
@@ -623,10 +613,17 @@ Restrict access to the credential file:
 chmod 600 /private/credential.json
 ```
 
-For authentication types other than `oauth2_authorization_code`, test the candidate before the first write:
+Write the connection with its first credential:
 
 ```bash
-wamn connection test --file /private/connection.json --credential-file /private/credential.json
+wamn connection write --file /private/connection.json --credential-file /private/credential.json
+```
+
+For authentication types other than `oauth2_authorization_code`, test the connection after the first write.
+Copy the project, environment, name, and parameters into `/private/connection-test.json`.
+
+```bash
+wamn connection test --file /private/connection-test.json
 ```
 
 The command uses project administrator authority and answers `{"ok":true}` or `{"ok":false,"error":"..."}`.
@@ -644,13 +641,7 @@ The control host needs its existing component registry configuration for wasm an
 Registry, GCS and KMS share the pod metadata token service.
 The service refreshes tokens thirty seconds before expiry. It reads no local Google credential file.
 
-Write the connection with its first credential:
-
-```bash
-wamn connection write --file /private/connection.json --credential-file /private/credential.json
-```
-
-For later credential changes, create `/private/target.json` with the project, `env`, and integration name:
+For later credential changes, create `/private/target.json` with the project, `env`, and connection name:
 
 ```json
 {"project":"fixture","env":"dev","name":"orders-api"}
@@ -696,10 +687,10 @@ Connection responses and CLI output include credential creation metadata.
 The baseline schema owns fresh installations.
 
 The control routes use project administrator authority.
-The `external_system.*`, `integration.*`, and `connection.*` routes manage their respective identities.
+The `external_system.*` and `connection.*` routes manage those records.
 The CLI sends each request to control with the session token.
 Each verb reads its JSON request from `--file`.
-The request names the project. External system and connection requests also name the environment in `env`.
+The request names the project and environment.
 The first connection write reads the credential value from `--credential-file`, except for authentication type `none`.
 `connection set-credential` reads later values from that flag too.
 `wamn connection deactivate --file /private/target.json` refuses new calls, removes the connection's OAuth records, and erases its credential keys from the shared project Secret.

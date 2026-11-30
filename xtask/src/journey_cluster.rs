@@ -20,6 +20,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
 
 /// The namespaces that the infrastructure and platform charts fill.
 const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, "hosts", "cert-manager"];
@@ -40,7 +41,7 @@ pub struct Args {
 }
 
 /// Create or reuse the cluster and platform, then write the outputs file.
-pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
+pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let endpoint = kind::create_cluster(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
@@ -79,13 +80,16 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
         }
-        platform::run(platform::Args {
-            registry: REGISTRY_ADDRESS.to_owned(),
-            out: out.clone(),
-            repository: root.to_owned(),
-            stamp_only: false,
-            cluster: None,
-        })
+        platform::run(
+            platform::Args {
+                registry: REGISTRY_ADDRESS.to_owned(),
+                out: out.clone(),
+                repository: root.to_owned(),
+                stamp_only: false,
+                cluster: None,
+            },
+            registry_auth_file,
+        )
         .await?;
         out
     };
@@ -133,7 +137,7 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
                 .arg(&bundle)
                 .args(["--only", chart])
                 .env("KUBECONFIG", &kubeconfig)
-                .env("WAMN_REGISTRY_AUTH_FILE", &registry_auth_file);
+                .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
             command
         };
         process::execute(&mut deploy("infrastructure")).await?;

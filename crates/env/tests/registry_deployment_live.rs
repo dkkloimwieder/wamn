@@ -258,7 +258,7 @@ async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()>
         None,
     )
     .await?;
-    let stored = (321, 432, 75);
+    let stored = (321, 432, 30);
     sqlx::query(
         "UPDATE registry.env
          SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5

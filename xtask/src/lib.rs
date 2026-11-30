@@ -32,7 +32,7 @@ enum Task {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// Run the two NetSuite operator workflows with private credentials.
+    /// Call two NetSuite component operations with private credentials.
     NetsuiteLive(netsuite::Args),
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,
@@ -71,13 +71,13 @@ enum Task {
 }
 
 /// Execute one repository task.
-pub async fn run(args: Args) -> anyhow::Result<()> {
+pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let root = root();
     match args.command {
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
         Task::PrepareTests => prepare_tests::run(&root).await,
-        Task::BuildPlatform(args) => platform::run(args).await,
+        Task::BuildPlatform(args) => platform::run(args, registry_auth_file).await,
         Task::PlatformUiOpenapi => platform::write_ui_openapi(&root),
         Task::RequireTestResult(args) => process::require(&std::env::current_dir()?, &args).await,
         Task::TestChanges { base } => test_changes::run(&root, &base),
@@ -85,8 +85,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Task::EnvSchema { check } => env_schema(&root, check),
         Task::Machete => machete::run(&root).await,
         Task::KindClusterCreate => kind::create_cluster(&root).await.map(drop),
-        Task::Preflight(args) => preflight::run(&root, args).await,
-        Task::JourneyCluster(args) => journey_cluster::run(&root, args).await,
+        Task::Preflight(args) => preflight::run(&root, args, registry_auth_file).await,
+        Task::JourneyCluster(args) => journey_cluster::run(&root, args, registry_auth_file).await,
         Task::CheckoutEnv {
             print_env,
             worktree,

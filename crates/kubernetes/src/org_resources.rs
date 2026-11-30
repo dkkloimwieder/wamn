@@ -5,22 +5,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use k8s_openapi::api::{
     admissionregistration::v1::ValidatingWebhookConfiguration,
     apps::v1::{Deployment, ReplicaSet},
-    batch::v1::Job,
     core::v1::{ConfigMap, Namespace, Pod, Secret, Service},
     discovery::v1::EndpointSlice,
 };
 use kube::{
     Api, ResourceExt as _,
-    api::{ListParams, Patch, PatchParams, PostParams},
+    api::{ListParams, Patch, PatchParams},
     core::Selector,
 };
-use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 use wamn_kubernetes_client::client::{APPLY_MANAGER, wait_named};
 use wamn_registry::{OrgId, name::REGISTRY_PULL};
 
-use crate::{Target, job};
+use crate::Target;
 
 const CREDENTIAL_JOB: &str = "wamn.dev/control-credential-job";
 const REVISION: &str = "deployment.kubernetes.io/revision";
@@ -261,23 +259,4 @@ pub async fn api_addresses(client: kube::Client) -> anyhow::Result<BTreeSet<(IpA
         }
     }
     Ok(destinations)
-}
-
-pub async fn run_job(
-    target: &Target,
-    org: &OrgId,
-    manifest: &Value,
-    deadline: Duration,
-) -> anyhow::Result<()> {
-    let jobs = Api::<Job>::namespaced(target.client.client(), org.as_str());
-    let job = Job::deserialize(manifest).context("decode invitation Job")?;
-    let created = jobs
-        .create(&PostParams::default(), &job)
-        .await
-        .with_context(|| format!("start invitation Job in {org}"))?;
-    let name = created
-        .metadata
-        .name
-        .context("Kubernetes did not return a Job name")?;
-    job::wait(&jobs, &name, deadline + Duration::from_secs(30)).await
 }

@@ -70,22 +70,21 @@ pub struct StagedFile {
 /// The file namespace beneath the environment segment.
 pub const FILE_PREFIX: &str = "_wamn_files/";
 
-/// Refuse raw changes to either private or public file objects.
-pub(super) fn permit_raw_mutation(key: &str) -> Result<(), StoreError> {
-    // Object-store Path removes empty segments. Apply the reservation to that spelling.
-    let canonical = ObjectPath::new(key);
-    let key = canonical.as_ref();
-    let reserved = |key: &str| {
-        let key = key.strip_prefix("public/").unwrap_or(key);
-        key == FILE_PREFIX.trim_end_matches('/') || key.starts_with(FILE_PREFIX)
-    };
-    if key.split_once('/').is_some_and(|(_, key)| reserved(key)) {
+/// Refuse raw access to native file objects and their public copies.
+pub(super) fn permit_raw_key(path: &str, verb: &'static str) -> Result<(), StoreError> {
+    if is_file_key(path) {
         return Err(StoreError::Refused {
-            verb: "raw mutation",
+            verb,
             reason: "file-managed keys are reserved for native file operations",
         });
     }
     Ok(())
+}
+
+/// Identify the reserved segment anywhere in a bucket path or prefix.
+pub(super) fn is_file_key(path: &str) -> bool {
+    let reserved = FILE_PREFIX.trim_end_matches('/');
+    path.split('/').any(|segment| segment == reserved)
 }
 
 fn backend(operation: &'static str, source: ObjectError) -> FileStorageError {
@@ -808,22 +807,15 @@ mod tests {
                 Err(StoreError::Refused { .. })
             ));
         }
-        assert!(files.bound.clear().await.is_err());
-        assert_eq!(
-            files
-                .bound
-                .get_range("ordinary", 0, u64::MAX)
-                .await
-                .unwrap(),
-            vec![1]
-        );
+        files.bound.clear().await.unwrap();
+        assert!(!files.bound.has("ordinary").await.unwrap());
         assert!(files.path("../other/secret").is_err());
         files.finish(id).await.unwrap();
         files
             .expose(&live_key(&"dev".parse().unwrap(), id))
             .await
             .unwrap();
-        assert!(files.bound.clear().await.is_err());
+        files.bound.clear().await.unwrap();
         assert_eq!(
             files
                 .get(&live_key(&"dev".parse().unwrap(), id))

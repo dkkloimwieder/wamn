@@ -56,7 +56,8 @@ impl ConnectionAnswer {
     }
 }
 
-/// Access to the host's single project-lifetime cache.
+/// Access to the host's cache for connection answers.
+/// Answers have a fixed 60-second lifetime, even when `revocation_seconds` is zero.
 pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
     fn get(
         &self,
