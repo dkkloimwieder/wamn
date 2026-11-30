@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use sqlx::{
@@ -10,6 +11,8 @@ use sqlx::{
 };
 
 use crate::database::{ConnectionConfig, credential_directory};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Open options using the credential directory in the connection configuration.
 async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConnectOptions> {
@@ -163,7 +166,11 @@ pub async fn connect_options<'a>(
         }
         ConnectionInput::Configuration(input) => input,
     };
-    let input = configuration(input)?;
+    let input = if input.starts_with('/') {
+        Cow::Owned(tokio::fs::read_to_string(input).await?)
+    } else {
+        Cow::Borrowed(input)
+    };
     let options = if input.trim_start().starts_with('{') {
         let config: ConnectionConfig = serde_json::from_str(&input)?;
         credential_options(&config).await?
@@ -185,13 +192,19 @@ pub async fn connect_options<'a>(
 pub async fn connect<'a>(
     input: impl Into<ConnectionInput<'a>>,
 ) -> anyhow::Result<sqlx::PgConnection> {
-    Ok(sqlx::PgConnection::connect_with(&connect_options(input).await?).await?)
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let options = connect_options(input).await?;
+        Ok(sqlx::PgConnection::connect_with(&options).await?)
+    })
+    .await
+    .context("database connect timed out")?
 }
 
 /// Construct one initially idle pool for a role and database.
 pub async fn pool(input: &str, max_connections: u32) -> anyhow::Result<sqlx::PgPool> {
     Ok(sqlx::postgres::PgPoolOptions::new()
         .max_connections(max_connections)
+        .acquire_timeout(CONNECT_TIMEOUT)
         .connect_lazy_with(connect_options(input).await?))
 }
 

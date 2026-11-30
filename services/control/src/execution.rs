@@ -12,7 +12,7 @@ use wamn_routes::host_wire::{
 };
 use wamn_routes::{HostAttachment, HostOperation, HostRouteAuthority, host_operations as routes};
 
-use crate::control_route::{ProjectTarget, decode_route, operation_refusal};
+use crate::control_route::{ProjectTarget, decode_route, invalid_input, operation_refusal};
 use crate::platform_event::Command;
 use wamn_app::native_routes::Refusal;
 
@@ -54,21 +54,31 @@ impl Execution<'_> {
     ) -> Result<Value, Refusal> {
         use service::Request as Service;
 
-        let authorized_target = match attachment.route.authority {
-            HostRouteAuthority::ProjectAdmin => Some(
-                ProjectTarget::deserialize(&payload)
-                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?,
-            ),
-            HostRouteAuthority::OrgAdmin => None,
+        let operation = attachment.route.operation;
+        let (authorized_project, authorized_env) = match (attachment.route.authority, operation) {
+            (
+                HostRouteAuthority::ProjectAdmin,
+                HostOperation::EnvConfigure
+                | HostOperation::ProjectEnvDeactivate
+                | HostOperation::EnvOperationStatus,
+            ) => {
+                let target = ProjectTarget::deserialize(&payload)
+                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?;
+                (Some(target.project), target.env)
+            }
+            (HostRouteAuthority::ProjectAdmin, _) => {
+                let project = ProjectId::deserialize(&payload["project"])
+                    .map_err(|_| invalid_input("project"))?;
+                (Some(project), None)
+            }
+            (HostRouteAuthority::OrgAdmin, _) => (None, None),
             _ => unreachable!("execution requires org or project administration"),
         };
-        let authorization =
-            match authorize(authorized_target.as_ref().map(|target| &target.project)).await {
-                Err(error) if command.is_none() => return Err(error),
-                result => result,
-            };
+        let authorization = match authorize(authorized_project.as_ref()).await {
+            Err(error) if command.is_none() => return Err(error),
+            result => result,
+        };
 
-        let operation = attachment.route.operation;
         let parsed = match operation {
             HostOperation::EnvConfigure => {
                 decode_route(&routes::ENV_CONFIGURE, payload).map(Request::Configure)
@@ -99,7 +109,16 @@ impl Execution<'_> {
                 .map(Service::ListPats)
                 .map(Request::Service),
             HostOperation::PatRevoke => decode_route(&routes::PAT_REVOKE, payload)
-                .map(Service::RevokePat)
+                .and_then(|request| {
+                    Ok(Service::RevokePat {
+                        prefix: request
+                            .token_prefix
+                            .parse()
+                            .map_err(|_| invalid_input("token_prefix"))?,
+                        project: request.project,
+                        env: request.env,
+                    })
+                })
                 .map(Request::Service),
             _ => {
                 return Err(
@@ -113,13 +132,19 @@ impl Execution<'_> {
         authorization?;
         let request = parsed?;
         let (project, env) = request.target();
-        let (project, authorized_env) = match authorized_target {
-            Some(target) => (target.project, target.env),
-            None => (project.parse().map_err(anyhow::Error::from)?, None),
+        let project = match authorized_project {
+            Some(project) => project,
+            None => project.parse().map_err(|error| match &request {
+                Request::Service(_) => invalid_input("project"),
+                _ => anyhow::Error::from(error).into(),
+            })?,
         };
         let env = match authorized_env {
             Some(env) => env,
-            None => env.parse().map_err(anyhow::Error::from)?,
+            None => env.parse().map_err(|error| match &request {
+                Request::Service(_) => invalid_input("env"),
+                _ => anyhow::Error::from(error).into(),
+            })?,
         };
 
         let result = match request {

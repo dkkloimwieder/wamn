@@ -1,6 +1,6 @@
 //! Connection administration in one project database, with system-owned type metadata.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection, Postgres};
@@ -457,13 +457,11 @@ pub(crate) async fn prepare_write(
         check_credential(credential, credential_id, auth, &metadata.credential_schema)?;
     let insert = if let Some(target) = target {
         let resource = resource_key(
-            database,
             metadata.resource_key_template.as_deref(),
             authority,
             &schemas,
             parameters,
-        )
-        .await?;
+        )?;
         Some(ConnectionInsert {
             id,
             integration: integration.to_owned(),
@@ -573,8 +571,7 @@ fn check_credential(
     }
 }
 
-async fn resource_key(
-    database: &mut Administration<'_, '_>,
+fn resource_key(
     template: Option<&str>,
     authority: Option<&str>,
     schemas: &[&Value],
@@ -601,10 +598,11 @@ async fn resource_key(
         {
             return Err(refuse("invalid_input", "resource_key"));
         }
-        let value = database
-            .resource_value(parameters, field)
-            .await?
-            .ok_or_else(|| refuse("invalid_input", "resource_key"))?;
+        let value = match parameters.get(field) {
+            Some(Value::String(value)) => Cow::Borrowed(value.as_str()),
+            None | Some(Value::Null) => return Err(refuse("invalid_input", "resource_key")),
+            Some(value) => Cow::Owned(value.to_string()),
+        };
         resource = resource.replace(&format!("{{{field}}}"), &value);
     }
     Ok(Some(resource))
@@ -722,7 +720,7 @@ impl StagedWrite {
         ))
     }
 
-    /// Discard a staged version after a confirmed rollback.
+    /// Discard a staged version when publication fails before commit.
     pub(crate) async fn discard(self, store: &dyn WriteCredentials) -> Result<(), ConnectionError> {
         if let Some(stored) = self.stored {
             store
@@ -873,7 +871,7 @@ async fn store_credential(
     env: &EnvName,
     value: &str,
 ) -> Result<StoredCredential, ConnectionError> {
-    let id = Uuid::new_v4();
+    let id = Uuid::now_v7();
     let secret = CredentialSecret {
         name: wamn_registry::credential_secret_name(org, project, env),
         org: org.as_str(),

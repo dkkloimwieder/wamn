@@ -17,6 +17,7 @@ use super::{Claim, CommitFailure, SqlRows, SqlValue};
 pub(super) struct TxnState {
     conn: Option<Object>,
     pub(super) finished: bool,
+    pub(super) outcome_uncertain: bool,
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
@@ -26,7 +27,7 @@ pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
     pub(super) destroyed: Arc<AtomicU64>,
     pub(super) finish: Mutex<Option<[String; 3]>>,
-    xid: String,
+    xid: Arc<str>,
     statement_timeout_ms: u32,
 }
 
@@ -41,10 +42,11 @@ impl Transaction {
             state: Arc::new(Mutex::new(TxnState {
                 conn: Some(connection.into_connection()),
                 finished: false,
+                outcome_uncertain: false,
             })),
             destroyed,
             finish: Mutex::new(None),
-            xid,
+            xid: xid.into(),
             statement_timeout_ms,
         }
     }
@@ -81,7 +83,15 @@ impl Transaction {
         params: Vec<SqlValue>,
     ) -> Result<SqlRows, SqlError> {
         let connection = ConnectionGuard::new(take_conn(&self.state)?, Arc::clone(&self.destroyed));
-        open_stream(connection, Arc::clone(&self.state), execution, sql, params).await
+        open_stream(
+            connection,
+            Arc::clone(&self.state),
+            Arc::clone(&self.xid),
+            execution,
+            sql,
+            params,
+        )
+        .await
     }
 
     pub(crate) async fn claim(
@@ -199,17 +209,21 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// Returns the error of `ROLLBACK`. The connection is then destroyed, so
-    /// the server aborts the transaction. A transaction whose connection is
-    /// already lost, for example after a failed statement, is rolled back, so
-    /// it answers `Ok`.
+    /// Returns the session error if the host cannot confirm the transaction ID after a guest statement.
+    /// Returns other `ROLLBACK` errors after destroying the connection.
+    /// Returns `Ok` if the connection was lost in the original transaction.
     pub(crate) async fn rollback(&self) -> Result<(), SqlError> {
-        if self
-            .state
-            .lock()
-            .is_ok_and(|state| state.finished && state.conn.is_none())
         {
-            return Ok(());
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| SqlError::closed_transaction())?;
+            if state.outcome_uncertain {
+                return Err(SqlError::closed_transaction());
+            }
+            if state.finished && state.conn.is_none() {
+                return Ok(());
+            }
         }
         let connection = take_conn(&self.state)?;
         let connection = ConnectionGuard::new(connection, Arc::clone(&self.destroyed));

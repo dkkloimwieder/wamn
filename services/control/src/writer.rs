@@ -47,11 +47,8 @@ impl Writer {
         }
 
         // Hold the lock during the reconnect attempt so only one caller can open a writer.
-        let connection = timeout(CONNECTION_TIMEOUT, wamn_postgres::connect(&self.database))
+        let connection = wamn_postgres::connect(&self.database)
             .await
-            .map_err(|source| ReconnectError {
-                source: source.into(),
-            })?
             .map_err(|source| ReconnectError { source })?;
         Ok(MutexGuard::map(guard, |stored| stored.insert(connection)))
     }

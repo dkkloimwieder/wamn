@@ -221,9 +221,9 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
     let writer = wait_for_system_schema(&database, &config.org).await?;
     // These four SQLx clients share the control transaction Pooler's backends.
     let pool = wamn_postgres::pool(&database, 3).await?;
-    let operation_jobs = wamn_kubernetes_client::client::KubernetesApi::in_cluster()?;
+    let kubernetes = wamn_kubernetes_client::client::KubernetesApi::in_cluster()?;
     let logins = Arc::new(project_login::ProjectLogins::new(
-        operation_jobs.clone(),
+        kubernetes.clone(),
         pool.clone(),
         config.org.clone(),
     ));
@@ -242,8 +242,12 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
                     Some(wamn_key::from_kms(project, region)?)
                 }
             };
-            control_route::oauth_authorization::Authorization::new(&config.public_origin, envelope)
-                .map(Arc::new)
+            control_route::oauth_authorization::Authorization::new(
+                &config.public_origin,
+                envelope,
+                kubernetes.clone(),
+            )
+            .map(Arc::new)
         })
         .transpose()?;
     let transport = Arc::new(wamn_http::transport::HttpTransport::new()?);
@@ -256,7 +260,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         org: config.org.clone(),
         control_authenticator: ControlRouteAuthenticator::new(verifier),
         worker: config.worker(),
-        operation_jobs,
+        kubernetes: kubernetes.clone(),
         registry_token_metadata: config.registry_token_metadata,
         connection_health: connection_health::ConnectionHealth::new(transport),
         oauth: oauth.as_ref().map(Arc::clone),
@@ -275,6 +279,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
                 &pool,
                 &config.org,
                 &config.identity_issuer,
+                &kubernetes,
                 &mut history,
                 |triple, instance| {
                     let logins = &retention_logins;

@@ -27,7 +27,7 @@ impl Execution<'_> {
         project: &ProjectId,
         env: &EnvName,
     ) -> anyhow::Result<(KubernetesApi, String)> {
-        let mut api = self.handlers.operation_jobs.clone();
+        let mut api = self.handlers.kubernetes.clone();
         api.namespace = self.handlers.logins.namespace(env).await?;
         let org = &self.handlers.org;
         wamn_registry::name::validate_project_env(org, project, env)?;

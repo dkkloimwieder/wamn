@@ -92,8 +92,18 @@ pub(crate) fn decode_route<'de, I: DeserializeOwned, O: Serialize>(
 ) -> Result<I, Refusal> {
     let mut track = serde_path_to_error::Track::new();
     let parsed = route.parse(serde_path_to_error::Deserializer::new(input, &mut track));
-    let first = || track.path().iter().next().map(ToString::to_string);
-    parsed.map_err(|_| invalid_input(first().unwrap_or_else(|| "value".into())))
+    parsed.map_err(|error| {
+        if let Some(field) = track.path().iter().next() {
+            return invalid_input(field.to_string());
+        }
+        // Serde reports a missing member on the object itself.
+        let message = error.to_string();
+        let field = message
+            .strip_prefix("missing field `")
+            .and_then(|message| message.split_once('`'))
+            .map_or("value", |(field, _)| field);
+        invalid_input(field)
+    })
 }
 
 /// A refusal of the identity writes is the declared error of the route, with
@@ -585,9 +595,14 @@ impl ControlRoutes<'_> {
                     }));
                 }
                 let namespace = self.logins.namespace(&request.env).await?;
-                let status =
-                    crate::env_status::read(&namespace, self.org, &request.project, &request.env)
-                        .await?;
+                let status = crate::env_status::read(
+                    &self.execution.handlers.kubernetes,
+                    &namespace,
+                    self.org,
+                    &request.project,
+                    &request.env,
+                )
+                .await?;
                 let login = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     self.login(&request.project, &request.env),
@@ -1405,9 +1420,8 @@ mod tests {
         let control = wamn_routes::HostRouteSet::Control;
         let openapi = control.openapi();
         let paged = control.attachments().filter_map(|(_, attachment)| {
-            let route = &attachment.definition["route"];
-            let path = route["path"].as_str()?;
-            let method = route["method"].as_str()?.to_ascii_lowercase();
+            let path = attachment.path()?;
+            let method = attachment.method().to_ascii_lowercase();
             let parameters = openapi["paths"][path][method]["parameters"].as_array()?;
             let declares = |name| parameters.iter().any(|parameter| parameter["name"] == name);
             (declares("limit") || declares("cursor")).then_some((attachment, declares("project")))

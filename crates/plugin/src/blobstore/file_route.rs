@@ -406,7 +406,7 @@ impl FileRoutes {
         request: FileDeleteRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let file_id = file_id(&request.file_id)?;
+        let file_id = request.file_id;
         let principal = principal(caller, attachment)?;
         let _lock =
             file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
@@ -453,7 +453,7 @@ impl FileRoutes {
         request: FileExposeRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let file_id = file_id(&request.file_id)?;
+        let file_id = request.file_id;
         let principal = principal(caller, attachment)?;
         let _lock =
             file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
@@ -542,10 +542,9 @@ impl FileRoutes {
                 let request = routes::FILE_GET
                     .parse(payload)
                     .map_err(|_| invalid_input())?;
-                let file_id = file_id(&request.file_id)?;
                 let principal = principal(caller, attachment)?;
                 let row = self
-                    .record(&principal, &request.app, file_id, attachment)
+                    .record(&principal, &request.app, request.file_id, attachment)
                     .await?;
                 require_exposure(row.exposure)?;
                 routes::FILE_GET
@@ -761,10 +760,6 @@ fn require_binding(connection: &FileConnection, write: bool) -> Result<(), FileE
 }
 fn invalid_input() -> FileError {
     refused(FileRefusal::InvalidInput, "input")
-}
-
-fn file_id(value: &str) -> Result<Uuid, FileError> {
-    value.parse().map_err(|_| invalid_input())
 }
 
 fn require_exposure(exposure: Exposure) -> Result<(), FileError> {

@@ -753,7 +753,7 @@ async fn control_delivery(
             configuration: "control-test".into(),
             service_account: "control-test".into(),
         },
-        operation_jobs: kubernetes,
+        kubernetes,
         registry_token_metadata: false,
         connection_health: crate::connection_health::ConnectionHealth::new(Arc::new(
             wamn_http::transport::HttpTransport::new()?,
@@ -1111,7 +1111,8 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     .await?;
     tx.commit().await?;
 
-    let authorization = Authorization::new("https://control.example.invalid", None)?;
+    let kubernetes = KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse()?))?;
+    let authorization = Authorization::new("https://control.example.invalid", None, kubernetes)?;
     let envelope = control_session_envelope()?;
     let login = fixture.login_url(wamn_role::PLATFORM_LOGIN)?;
     let login = wamn_postgres::connect_options(login.as_str()).await?;
