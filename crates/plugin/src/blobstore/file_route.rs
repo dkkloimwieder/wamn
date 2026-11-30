@@ -5,7 +5,7 @@
 //!
 //! POST `/api/<app>/files?binding=<alias>&name=<filename>` sends the raw
 //! request body. Its Content-Type supplies the media type. GET
-//! `/api/<app>/files/<id>` streams the stored bytes after session admission.
+//! `/api/<app>/files/<id>` serves the stored bytes as an attachment after session admission.
 
 use bytes::Bytes;
 use futures_util::TryStreamExt as _;
@@ -391,6 +391,8 @@ impl FileRoutes {
             .status(200)
             .header("content-type", &row.media_type)
             .header("content-length", row.size)
+            .header("content-security-policy", "sandbox; default-src 'none'")
+            .header("content-disposition", "attachment")
             .header("cache-control", "private, no-store")
             .header("x-content-type-options", "nosniff")
             .body(StreamBody::new(body).boxed_unsync())

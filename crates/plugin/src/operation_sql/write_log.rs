@@ -1,18 +1,20 @@
 //! Operation claims and outcomes in the write log.
 
-use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
 use sqlx::Row as _;
-use sqlx::postgres::PgRow as Row;
+use sqlx::postgres::{PgDatabaseError, PgRow as Row, PgSeverity};
 use std::fmt::Write as _;
 
 use std::sync::Arc;
 
+use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
+use super::identity::finish_guest_transaction;
+use super::query::interrupted_sql_error;
 use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
-use super::{Claim, DatabaseTarget};
+use super::{Claim, CommitFailure, DatabaseTarget};
 
 /// Insert the claim of one key, or nothing when a committed row holds the key.
 ///
@@ -33,23 +35,19 @@ const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::text \
      WHERE operation = $1::text AND idempotency_key = $2::text AND result IS NULL \
      RETURNING idempotency_key";
 
-/// Whether the identity check completed before a commit batch failed.
-#[derive(Debug)]
-pub(super) struct CommitError {
-    pub(super) source: sqlx::Error,
-    pub(super) identity_checked: bool,
-}
-
 /// Check identity, finish the claim, emit causation and commit in one batch.
 pub(super) async fn commit_transaction(
-    connection: &mut sqlx::PgConnection,
+    mut connection: ConnectionGuard,
     xid: &str,
     finish: Option<&[String; 3]>,
     run: Option<&wamn_event::Causation>,
-) -> Result<(), CommitError> {
+    statement_timeout_ms: u32,
+    execution: &InvocationExecution,
+) -> Result<(), CommitFailure> {
     let mut batch = format!(
         "SELECT 1 / COALESCE(\
-         ((SELECT (wamn_authority.current_identity()).xid) = {}::text::xid8)::integer, 0);",
+         ((SELECT (wamn_authority.current_identity()).xid) = {}::text::xid8)::integer, 0); \
+         SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
         escape::escape_literal(xid),
     );
     if let Some([operation, key, output]) = finish {
@@ -68,20 +66,39 @@ pub(super) async fn commit_transaction(
         batch.push_str(&super::identity::causation_sql(run));
     }
     batch.push_str("COMMIT;");
-    let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(batch)).execute_many(connection);
-    let mut identity_checked = false;
-    loop {
-        match results.try_next().await {
-            Ok(Some(_)) => identity_checked = true,
-            Ok(None) => return Ok(()),
-            Err(source) => {
-                return Err(CommitError {
-                    source,
-                    identity_checked,
-                });
-            }
+    let commit_statement = 3 + usize::from(finish.is_some()) + usize::from(run.is_some());
+    let mut statements_completed = 0;
+    let result = execution
+        .run(finish_guest_transaction(
+            connection.connection(),
+            batch,
+            statement_timeout_ms,
+            &mut statements_completed,
+        ))
+        .await;
+    match result {
+        Some(Ok(())) => connection.repool(),
+        Some(Err(error)) if statements_completed >= commit_statement => {
+            tracing::warn!(%error, "guest database session reset failed");
+        }
+        Some(Err(error)) => {
+            let database = error
+                .as_database_error()
+                .and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
+            // Until the identity check passes, the guest can have committed.
+            let refused = database.is_some_and(|error| error.severity() == PgSeverity::Error);
+            return Err(if refused && statements_completed > 0 {
+                CommitFailure::RolledBack(map_pg_error(&error))
+            } else {
+                CommitFailure::Uncertain(map_pg_error(&error))
+            });
+        }
+        None if statements_completed >= commit_statement => drop(connection),
+        None => {
+            return Err(CommitFailure::Uncertain(interrupted_sql_error(execution)));
         }
     }
+    Ok(())
 }
 
 /// Free the key of a two-step claim whose request element was refused.

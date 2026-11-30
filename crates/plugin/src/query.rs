@@ -52,11 +52,19 @@ pub(super) async fn transaction_query<T: 'static + Send>(
     })?;
     let opened = trace
         .run(async {
+            let execution = plugin
+                .scopes
+                .execution(&component)
+                .ok_or(PgError::ConnectionUnavailable)?;
             let project = scope_registry::project_for(&plugin.scopes, &component);
             let span = db_span_for_project(&plugin, &component, &project, "statement.txn.run");
             let started = std::time::Instant::now();
             let result = transaction
-                .query(sql, params.into_iter().map(into_database_value).collect())
+                .query(
+                    execution,
+                    sql,
+                    params.into_iter().map(into_database_value).collect(),
+                )
                 .instrument(span)
                 .await
                 .map_err(into_guest_error);
