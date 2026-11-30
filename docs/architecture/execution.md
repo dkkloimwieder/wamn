@@ -311,7 +311,8 @@ In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.
 The device and HTTP paths use the same admission, claim, dispatch and completion functions.
-Device completion stores its sample and outcome in one transaction.
+Device completion stores the sample body and records its key as the claim outcome in one transaction.
+A platform acceptance or an operator resolution deletes the device sample and its claim together.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
 An unfinished cloud write-log claim answers `in-progress` for 35 seconds, then `outcome-unknown`.
 This includes the 30-second maximum call duration and five seconds for clock skew.
