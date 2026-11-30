@@ -44,7 +44,7 @@ use wamn_package::canonical_name::CanonicalName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use wamn_package::{OperationType, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE};
+use wamn_package::{AttachmentAuthPolicy, OperationType};
 use wamn_package::{operation_token, sealed_operation_reference};
 
 const PACKAGE: &str = "wamn_control";
@@ -762,7 +762,7 @@ pub struct HostAttachment {
     pub reference: String,
     /// The JSON route definition. Native-only operations have no JSON route.
     pub definition: Value,
-    pub auth_policy: Value,
+    pub auth_policy: AttachmentAuthPolicy,
 }
 
 impl HostAttachment {
@@ -808,12 +808,10 @@ static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachm
                         .expect("fixed local host operation"),
                 )
                 .expect("fixed registered host operation");
-                let modes = match route.operation.set() {
-                    HostRouteSet::App => {
-                        json!([PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE])
-                    }
+                let auth_policy = match route.operation.set() {
+                    HostRouteSet::App => AttachmentAuthPolicy::PatAndSession,
                     // A control audience is for browser sessions only.
-                    HostRouteSet::Control => json!([SESSION_AUTHENTICATION_MODE]),
+                    HostRouteSet::Control => AttachmentAuthPolicy::Session,
                 };
                 let attachment = HostAttachment {
                     route,
@@ -832,7 +830,7 @@ static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachm
                             },
                         })
                     },
-                    auth_policy: json!({ "modes": modes }),
+                    auth_policy,
                 };
                 ((route.operation.set(), id), attachment)
             })
@@ -999,12 +997,7 @@ mod tests {
             app.definition["route"]["path"],
             "/wamn_control/permission/mine"
         );
-        {
-            let observed = &(app.auth_policy);
-            assert_eq!(observed["modes"].as_array().expect("array").len(), 2);
-            assert_eq!(observed["modes"][0], serde_json::json!("pat"));
-            assert_eq!(observed["modes"][1], serde_json::json!("session"));
-        };
+        assert_eq!(app.auth_policy, AttachmentAuthPolicy::PatAndSession);
 
         let control = HostRouteSet::Control
             .attachment(&"wamn-control-control-mine-http".parse().unwrap())
@@ -1013,11 +1006,7 @@ mod tests {
             control.operation,
             "wamn-control:control/mine@0.10.0".parse().unwrap()
         );
-        {
-            let observed = &(control.auth_policy);
-            assert_eq!(observed["modes"].as_array().expect("array").len(), 1);
-            assert_eq!(observed["modes"][0], serde_json::json!("session"));
-        };
+        assert_eq!(control.auth_policy, AttachmentAuthPolicy::Session);
         assert!(
             HostRouteSet::App
                 .attachment(&"wamn-control-control-mine-http".parse().unwrap())

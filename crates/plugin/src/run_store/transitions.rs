@@ -3,7 +3,52 @@
 //! Each transition locks the run and its queue entry by run ID. The queue
 //! entry must have the supplied lease owner and generation and a live lease.
 
+use sqlx::postgres::PgRow;
+
+use super::{CompletionResult, LeaseError, LeaseErrorType, row_value};
 use crate::RunStatus;
+
+/// Result of an attempt to complete a run under a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalizeResult {
+    Terminalized,
+    RunTerminal(RunStatus),
+    LeaseLost,
+    NotFound,
+}
+
+impl TerminalizeResult {
+    fn from_parts(code: &str, run_status: &str) -> Option<TerminalizeResult> {
+        match code {
+            "terminalized" => Some(TerminalizeResult::Terminalized),
+            "run-terminal" => Some(TerminalizeResult::RunTerminal(RunStatus::from_sql(
+                run_status,
+            )?)),
+            "lease-lost" => Some(TerminalizeResult::LeaseLost),
+            "not-found" => Some(TerminalizeResult::NotFound),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn decode_terminalization(row: &PgRow) -> Result<CompletionResult, LeaseError> {
+    let code: String = row_value(row, 0, "terminalization result")?;
+    let status: Option<String> = row_value(row, 1, "terminalization run status")?;
+    let result = TerminalizeResult::from_parts(&code, status.as_deref().unwrap_or_default())
+        .ok_or_else(|| {
+            LeaseError::new(
+                LeaseErrorType::Contract,
+                "decode production terminalization",
+                format!("unknown or incomplete result {code:?}"),
+            )
+        })?;
+    Ok(match result {
+        TerminalizeResult::Terminalized => CompletionResult::Terminalized,
+        TerminalizeResult::RunTerminal(status) => CompletionResult::AlreadyTerminal(status),
+        TerminalizeResult::LeaseLost => CompletionResult::LeaseLost,
+        TerminalizeResult::NotFound => CompletionResult::NotFound,
+    })
+}
 
 static LEASE_CHECK_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(

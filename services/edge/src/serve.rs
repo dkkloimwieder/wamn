@@ -64,7 +64,7 @@ impl EdgeHost {
     /// Refuse new requests and frames, let the device call in flight finish,
     /// drop a forward in flight, then stop the host and its workloads. The
     /// platform key makes the repeat of a dropped forward harmless. Returns
-    /// after the run-state file closes, so another process can open it.
+    /// success after the run-state file closes, so another process can open it.
     pub async fn stop(self) -> anyhow::Result<()> {
         let Self {
             host,
@@ -93,8 +93,8 @@ impl EdgeHost {
         // A request task of the stopped host can hold the delivery, and with
         // it the store, a moment longer.
         drop(samples);
-        closed.wait().await;
-        stopped
+        let closed = closed.wait().await;
+        stopped.and(closed)
     }
 }
 
@@ -111,13 +111,9 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
     let ingress = core_instances_of_component(release.ingress())
         .context("count the core modules of the route guest")?;
     let mut app = 0;
-    for component in release.native_components() {
-        app += core_instances_of_component(&component.bytes).with_context(|| {
-            format!(
-                "count the core modules of {}",
-                component.fact.component_digest
-            )
-        })?;
+    for (fact, bytes) in release.component_bodies() {
+        app += core_instances_of_component(bytes)
+            .with_context(|| format!("count the core modules of {}", fact.component_digest))?;
     }
     let requests = u32::try_from(EDGE_POOL_SIZE.get())?;
     let core_instances = requests * (ingress + app) + app;
@@ -139,15 +135,13 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
 /// Load the pinned release, serve its routes, and run the device loop when
 /// the configuration names a device.
 pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
-    let release = Arc::new(
-        EdgeRelease::load(
-            &config.release.dir,
-            &config.release.digest,
-            config.target.release_target(),
-        )
-        .await
-        .context("load the release bundle")?,
-    );
+    let mut release = EdgeRelease::load(
+        &config.release.dir,
+        &config.release.digest,
+        config.target.release_target(),
+    )
+    .await
+    .context("load the release bundle")?;
     let engine = Arc::new(edge_engine(&release, &config.store.db).context("build the engine")?);
     let store = EdgeStore::open(&config.store.db)
         .await
@@ -157,10 +151,12 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let status_socket = status::socket_path(&config.store.db)?;
     let status_listener = status::bind(&status_socket)?;
-    let app = EdgeApp::load(Arc::clone(&engine), &release)
+    let app = EdgeApp::load(Arc::clone(&engine), &mut release)
         .await
         .context("load the release application")?;
 
+    let route_workload = ingress_workload(&mut release, &config.http.route_host);
+    let release = Arc::new(release);
     let app = Arc::new(app);
     let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
     let routing =
@@ -185,7 +181,6 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         .context("bind the ingress")?,
     );
     let addr = ingress.addr();
-    let route_workload = ingress_workload(&release, &config.http.route_host);
     let host = HostBuilder::default()
         .with_engine((*engine).clone())
         .with_plugin(Arc::clone(&scopes) as Arc<dyn wash_runtime::plugin::HostPlugin>)?
@@ -239,7 +234,7 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         status_listener,
         Facts {
             started_at,
-            dropped_frames: device.as_ref().map(DeviceLoop::dropped_counter),
+            device: device.as_ref().map(DeviceLoop::status_counters),
             forward: forward.as_ref().map(Forward::status_counters),
             samples: samples.clone(),
         },
@@ -266,11 +261,13 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
 }
 
 /// The standalone ingress workload, with its bytes from the bundle.
-fn ingress_workload(release: &EdgeRelease, route_host: &str) -> WorkloadStartRequest {
+fn ingress_workload(release: &mut EdgeRelease, route_host: &str) -> WorkloadStartRequest {
     let mut handler = WitInterface::from("wasi:http/handler@0.3.0");
     handler
         .config
         .insert("host".to_owned(), route_host.to_owned());
+    let bytes = release.take_ingress();
+    let digest = bytes_sha256(&bytes).to_string();
     WorkloadStartRequest {
         workload_id: INGRESS_WORKLOAD.to_owned(),
         workload: Workload {
@@ -280,8 +277,8 @@ fn ingress_workload(release: &EdgeRelease, route_host: &str) -> WorkloadStartReq
             service: None,
             components: vec![Component {
                 name: INGRESS_WORKLOAD.to_owned(),
-                bytes: release.ingress().to_vec().into(),
-                digest: Some(bytes_sha256(release.ingress()).to_string()),
+                bytes,
+                digest: Some(digest),
                 local_resources: LocalResources::default(),
                 pool_size: 0,
                 max_invocations: 0,

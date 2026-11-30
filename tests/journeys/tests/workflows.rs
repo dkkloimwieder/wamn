@@ -219,7 +219,7 @@ common::journey! {
             )
             .await?;
         for (id, source, deadline) in [
-            ("change", "event", RUN_DEADLINE),
+            ("change", "data_change", RUN_DEADLINE),
             ("minute", "schedule", SCHEDULE_DEADLINE),
         ] {
             request::until(deadline, &format!("{id} admits a {source} run"), async || {

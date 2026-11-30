@@ -1,7 +1,7 @@
 //! Project admitted HTTP routes into the ingress configuration.
 
 use wamn_package::canonical_name::CanonicalName;
-use wamn_package::{AttachmentAuthPolicy, OperationType, parse_attachment_auth_policy};
+use wamn_package::{AttachmentAuthPolicy, OperationType};
 
 #[path = "../http_route_data.rs"]
 mod wire;
@@ -22,6 +22,7 @@ pub fn route_definition<'a>(
     attachment_id: &CanonicalName,
     definition: &serde_json::Value,
     auth_policy: &serde_json::Value,
+    parsed_policy: &AttachmentAuthPolicy,
     operation: &CanonicalName,
     type_: OperationType,
     reads: impl Iterator<Item = (&'a str, &'a str)>,
@@ -97,7 +98,7 @@ pub fn route_definition<'a>(
         body_limit,
         cache_control: (!signs_files)
             .then_some(type_)
-            .and_then(|type_| read_cache_control(type_, parse_attachment_auth_policy(auth_policy))),
+            .and_then(|type_| read_cache_control(type_, parsed_policy)),
     })
 }
 
@@ -138,11 +139,8 @@ fn page_limit(schema: &serde_json::Value) -> Option<PageLimit> {
 
 /// The Cache-Control value for a successful read. Other operation types return None.
 /// A read is private unless its route admits anonymous callers.
-fn read_cache_control(
-    type_: OperationType,
-    policy: Option<AttachmentAuthPolicy<'_>>,
-) -> Option<String> {
-    let target = if policy == Some(AttachmentAuthPolicy::None) {
+fn read_cache_control(type_: OperationType, policy: &AttachmentAuthPolicy) -> Option<String> {
+    let target = if *policy == AttachmentAuthPolicy::None {
         "public"
     } else {
         "private"
@@ -179,6 +177,7 @@ mod tests {
                 &"widget-query".parse().unwrap(),
                 &definition,
                 &json!({"modes": ["pat"]}),
+                &wamn_package::AttachmentAuthPolicy::Pat,
                 &operation,
                 wamn_package::OperationType::Query,
                 std::iter::empty(),

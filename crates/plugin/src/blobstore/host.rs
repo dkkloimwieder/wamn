@@ -509,13 +509,7 @@ async fn resolve_alias<T>(
 where
     T: 'static,
 {
-    let resolved = accessor.with(|mut access| {
-        let ctx = access.get();
-        let component_id = ctx.component_id.to_string();
-        ctx.try_get_plugin::<WamnBlobstore>(WAMN_BLOBSTORE_ID)
-            .map(|plugin| (plugin, component_id))
-    });
-    let (plugin, component_id) = match resolved {
+    let (plugin, component_id) = match plugin_and_caller(accessor) {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(error = %error, "blobstore plugin is not registered on this host");

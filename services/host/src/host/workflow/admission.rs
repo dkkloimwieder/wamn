@@ -12,12 +12,10 @@ use tokio::time::Instant;
 use wamn_event::{Causation, SourceEvent, matching};
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::workflow_user_id;
-use wamn_plugin::admission::{RunAdmission, RunAdmitted, RunTrigger};
 use wamn_plugin::operation_sql::executor_write;
-use wamn_plugin::persistence::{LeaseTurn, ProductionLeaseResult};
-use wamn_plugin::run_store::PostgresRunStore;
 use wamn_plugin::run_store::{
-    ProductionCompletion, ProductionCompletionResult, ProductionLeaseError, ProductionLeaseRenewal,
+    Completion, CompletionResult, LeaseError, LeaseRenewal, LeaseResult, LeaseTurn,
+    PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_plugin::workflow::admission::{self as stored, Definition};
 use wash_runtime::wasmtime::component::Accessor;
@@ -69,11 +67,11 @@ pub(super) enum Admission {
 }
 
 impl Admission {
-    fn winner(self) -> Result<Option<Admitted>, ProductionLeaseError> {
+    fn winner(self) -> Result<Option<Admitted>, LeaseError> {
         match self {
             Self::Leased(run) => Ok(Some(*run)),
             Self::Existing(_) => Ok(None),
-            Self::Conflict => Err(ProductionLeaseError::contract(
+            Self::Conflict => Err(LeaseError::contract(
                 "admit workflow",
                 "idempotency conflict",
             )),
@@ -87,12 +85,12 @@ impl Workload {
         connection: &mut sqlx::PgConnection,
         definition: Definition,
         delivery: Delivery<'_>,
-    ) -> Result<Admission, ProductionLeaseError> {
+    ) -> Result<Admission, LeaseError> {
         let depth = delivery.parent.map(|parent| parent.depth.saturating_add(1));
         let stored_depth = depth
             .map(i32::try_from)
             .transpose()
-            .map_err(|error| ProductionLeaseError::invalid("convert workflow depth", error))?;
+            .map_err(|error| LeaseError::invalid("convert workflow depth", error))?;
         let run = PostgresRunStore::new(connection)
             .admit_run(
                 &RunAdmission {
@@ -161,9 +159,9 @@ impl Workflow {
             let mut admitted = Vec::new();
             for row in rows {
                 let schedule = row.schedule()?;
-                if !wamn_workflow_graph::schedule::is_due(schedule, due.naive_utc()).map_err(
-                    |error| ProductionLeaseError::invalid("match workflow schedule", error),
-                )? {
+                if !wamn_workflow_graph::schedule::is_due(schedule, due.naive_utc())
+                    .map_err(|error| LeaseError::invalid("match workflow schedule", error))?
+                {
                     continue;
                 }
                 let definition = row.definition()?;
@@ -298,10 +296,10 @@ impl Workflow {
                 .await?;
             let outcome = match turn {
                 LeaseTurn::GrantRefused(error) => return Ok(Err(error)),
-                LeaseTurn::Leased(ProductionLeaseResult::Empty) => return Ok(Ok(None)),
+                LeaseTurn::Leased(LeaseResult::Empty) => return Ok(Ok(None)),
                 LeaseTurn::Leased(outcome) => outcome,
             };
-            let ProductionLeaseResult::Ready {
+            let LeaseResult::Ready {
                 run_id,
                 input_json,
                 checkpoint_json,
@@ -352,21 +350,21 @@ impl Workflow {
     }
 }
 
-fn event_error(error: matching::MatchError) -> ProductionLeaseError {
+fn event_error(error: matching::MatchError) -> LeaseError {
     let operation = error.operation();
     if std::error::Error::source(&error).is_some() {
-        ProductionLeaseError::invalid(operation, error)
+        LeaseError::invalid(operation, error)
     } else {
-        ProductionLeaseError::contract(operation, error.to_string())
+        LeaseError::contract(operation, error.to_string())
     }
 }
 
-fn completion(outcome: wit_run::Completion) -> Result<ProductionCompletion, serde_json::Error> {
+fn completion(outcome: wit_run::Completion) -> Result<Completion, serde_json::Error> {
     use wamn_plugin::FailType;
     use wit_run::FailureType;
     Ok(match outcome {
         wit_run::Completion::Completed(result) => {
-            ProductionCompletion::completed(serde_json::from_str(&result)?)
+            Completion::completed(serde_json::from_str(&result)?)
         }
         wit_run::Completion::Failed(failure) => {
             let failure_type = match failure.failure_type {
@@ -377,7 +375,7 @@ fn completion(outcome: wit_run::Completion) -> Result<ProductionCompletion, serd
                 FailureType::UnresolvableName => FailType::UnresolvableName,
                 FailureType::ForeignRevision => FailType::ForeignRevision,
             };
-            ProductionCompletion::failed(serde_json::from_str(&failure.result_json)?, failure_type)
+            Completion::failed(serde_json::from_str(&failure.result_json)?, failure_type)
         }
     })
 }
@@ -451,7 +449,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             )
             .await
             .map_err(|error| storage_error(&error))?;
-            if outcome != ProductionLeaseRenewal::Renewed {
+            if outcome != LeaseRenewal::Renewed {
                 workload.remove_authority(&handle);
                 return Err(Refusal::LeaseLost);
             }
@@ -522,11 +520,8 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             .map_err(|error| storage_error(&error))?;
             workload.remove_authority(&handle);
             match finished {
-                ProductionCompletionResult::Terminalized
-                | ProductionCompletionResult::AlreadyTerminal(_) => Ok(()),
-                ProductionCompletionResult::LeaseLost | ProductionCompletionResult::NotFound => {
-                    Err(Refusal::LeaseLost)
-                }
+                CompletionResult::Terminalized | CompletionResult::AlreadyTerminal(_) => Ok(()),
+                CompletionResult::LeaseLost | CompletionResult::NotFound => Err(Refusal::LeaseLost),
             }
         }
         .await)

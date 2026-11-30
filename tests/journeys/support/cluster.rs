@@ -33,6 +33,22 @@ pub(crate) struct Outputs {
     pub observer_password: String,
 }
 
+/// Create or reset the read-only login that journeys use to observe database state.
+pub(crate) fn observer_role_sql(role: &str, password: &str, database: &str) -> String {
+    // The caller supplies fixed names or chart names and a URL-safe base64 password.
+    format!(
+        r#"DO $$ BEGIN
+             IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN
+               CREATE ROLE "{role}";
+             END IF;
+           END $$;
+           ALTER ROLE "{role}" LOGIN BYPASSRLS PASSWORD '{password}';
+           ALTER ROLE "{role}" SET default_transaction_read_only = on;
+           GRANT pg_read_all_data, pg_read_all_stats TO "{role}";
+           GRANT CONNECT ON DATABASE "{database}" TO "{role}";"#
+    )
+}
+
 /// Find the primary pod in the system database Cluster.
 pub(crate) async fn system_primary_pod(pods: &Api<Pod>) -> anyhow::Result<String> {
     pods.list(&ListParams::default().labels(&format!(

@@ -22,8 +22,8 @@ use wamn_component_policy::{AdmittedComponent, ComponentDescriptor};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::package_version::PackageVersion;
 use wamn_package::{
-    ComponentConnection, OperationType, PackageCoordinate, PackageName, ServingAttachment,
-    parse_attachment_auth_policy, validate_canonical_operation_for_package,
+    AttachmentAuthPolicy, ComponentConnection, OperationType, PackageCoordinate, PackageName,
+    ServingAttachment, parse_attachment_auth_policy, validate_canonical_operation_for_package,
 };
 use wamn_routes::{HostAttachment, HostRouteSet};
 
@@ -196,13 +196,6 @@ impl<'a> ServedAttachment<'a> {
         }
     }
 
-    pub fn auth_policy(self) -> &'a Value {
-        match self {
-            Self::Authored(attachment) => &attachment.auth_policy,
-            Self::Host(attachment) => &attachment.auth_policy,
-        }
-    }
-
     pub fn registered_operation(
         self,
     ) -> Option<&'a wamn_package::registered_operation::RegisteredOperation> {
@@ -228,6 +221,34 @@ pub struct ServingManifest {
     /// their routes, so the manifest names only the sets.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub host_routes: BTreeSet<HostRouteSet>,
+}
+
+/// A canonical manifest with the policies parsed during admission.
+#[derive(Debug, PartialEq)]
+pub struct AdmittedServingManifest {
+    manifest: ServingManifest,
+    digest: wamn_digest::Digest,
+    pub(crate) auth_policies: BTreeMap<CanonicalName, AttachmentAuthPolicy>,
+}
+
+impl AdmittedServingManifest {
+    /// The manifest read from canonical bytes.
+    pub fn manifest(&self) -> &ServingManifest {
+        &self.manifest
+    }
+
+    /// The SHA-256 digest of the canonical manifest.
+    pub fn digest(&self) -> &wamn_digest::Digest {
+        &self.digest
+    }
+
+    /// Return the admitted policy for an authored attachment or a fixed host route.
+    pub fn auth_policy(&self, id: &CanonicalName) -> Option<&AttachmentAuthPolicy> {
+        match self.manifest.served_attachment(id)? {
+            ServedAttachment::Authored(_) => self.auth_policies.get(id),
+            ServedAttachment::Host(attachment) => Some(&attachment.auth_policy),
+        }
+    }
 }
 
 impl ServingManifest {
@@ -321,17 +342,12 @@ impl ServingManifest {
         wamn_digest::canonical_json_bytes(&self.as_value())
     }
 
-    /// The content digest over [`Self::canonical_bytes`].
-    pub fn digest(&self) -> wamn_digest::Digest {
-        wamn_digest::canonical_json_sha256(&self.as_value())
-    }
-
     /// Admit canonical bytes for the current serving manifest format.
     ///
     /// The reader returns an unsupported version error before it decodes the manifest.
     pub fn from_canonical_bytes(
         bytes: &[u8],
-    ) -> Result<(Self, wamn_digest::Digest), CatalogIdentityError> {
+    ) -> Result<AdmittedServingManifest, CatalogIdentityError> {
         within_delivery_limit(bytes.len())?;
         let document = serde_json::from_slice::<Value>(bytes).map_err(|error| {
             CatalogIdentityError::InvalidDefinition {
@@ -347,13 +363,17 @@ impl ServingManifest {
         let package_versions = manifest.validate_packages()?;
         manifest.validate_components(&package_versions)?;
         let routes = manifest.validate_routes(&package_versions)?;
-        manifest.validate_attachments(&package_versions, &routes)?;
+        let auth_policies = manifest.validate_attachments(&package_versions, &routes)?;
         if manifest.as_value() != document || wamn_digest::canonical_json_bytes(&document) != bytes
         {
             return Err(CatalogIdentityError::NonCanonicalJson);
         }
         let digest = wamn_digest::canonical_json_sha256(&document);
-        Ok((manifest, digest))
+        Ok(AdmittedServingManifest {
+            manifest,
+            digest,
+            auth_policies,
+        })
     }
 
     fn as_value(&self) -> Value {
@@ -495,11 +515,12 @@ impl ServingManifest {
         &self,
         package_versions: &PackageVersions<'_>,
         routes: &RouteTargets<'_>,
-    ) -> Result<(), CatalogIdentityError> {
+    ) -> Result<BTreeMap<CanonicalName, AttachmentAuthPolicy>, CatalogIdentityError> {
+        let mut auth_policies = BTreeMap::new();
         for (attachment_id, attachment) in &self.attachments {
             validate_package_member(package_versions, &attachment.package_id)?;
             validate_route_target(routes, attachment_id, attachment)?;
-            validate_attachment(
+            let policy = validate_attachment(
                 package_versions,
                 attachment_id,
                 &attachment.package_id,
@@ -507,9 +528,10 @@ impl ServingManifest {
                 &attachment.auth_policy,
                 attachment.registered_operation.as_ref(),
             )?;
+            auth_policies.insert(attachment_id.clone(), policy);
         }
 
-        Ok(())
+        Ok(auth_policies)
     }
 }
 
@@ -563,7 +585,7 @@ fn validate_attachment(
     definition: &Value,
     auth_policy: &Value,
     registered_operation: Option<&wamn_package::registered_operation::RegisteredOperation>,
-) -> Result<(), CatalogIdentityError> {
+) -> Result<AttachmentAuthPolicy, CatalogIdentityError> {
     if !definition.is_object() {
         return invalid("attachment definition must be a JSON object");
     }
@@ -577,7 +599,8 @@ fn validate_attachment(
             attachment_id: attachment_id.to_owned(),
         });
     }
-    validate_registered_operation(package_versions, package_id, registered_operation)
+    validate_registered_operation(package_versions, package_id, registered_operation)?;
+    Ok(policy)
 }
 
 fn validate_package_member(
@@ -626,9 +649,7 @@ fn within_delivery_limit(bytes: usize) -> Result<(), CatalogIdentityError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wamn_package::{
-        AttachmentAuthPolicy, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE,
-    };
+    use wamn_package::{PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE};
 
     const COMPONENT_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -742,7 +763,7 @@ mod tests {
             host_routes: BTreeSet::new(),
         };
         ServingManifest::from_canonical_bytes(&document.canonical_bytes())
-            .map(|(manifest, _)| manifest)
+            .map(|admitted| admitted.manifest)
     }
 
     fn manifest() -> ServingManifest {
@@ -773,17 +794,15 @@ mod tests {
         .expect("reordered fixture is valid");
 
         assert_eq!(forward.canonical_bytes(), reversed.canonical_bytes());
-        assert_eq!(forward.digest(), reversed.digest());
     }
 
     #[test]
     fn only_canonical_manifest_bytes_are_admitted() {
         let manifest = manifest();
         let bytes = manifest.canonical_bytes();
-        assert_eq!(
-            ServingManifest::from_canonical_bytes(&bytes),
-            Ok((manifest.clone(), manifest.digest()))
-        );
+        let admitted = ServingManifest::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(admitted.manifest(), &manifest);
+        assert_eq!(admitted.digest(), &wamn_digest::bytes_sha256(&bytes));
 
         let value: Value = serde_json::from_slice(&bytes).expect("canonical bytes are JSON");
         let indented = serde_json::to_vec_pretty(&value).expect("document serializes");
@@ -853,8 +872,8 @@ mod tests {
         assert_eq!(
             parsed,
             AttachmentAuthPolicy::Signature {
-                header: "X-Signature",
-                credential: "webhook"
+                header: "X-Signature".into(),
+                credential: "webhook".into(),
             }
         );
         assert!(parsed.has_no_caller());
@@ -896,9 +915,8 @@ mod tests {
         );
         signed.registered_operation = None;
         let manifest = build(signed).unwrap();
-        let (decoded, _) =
-            ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).unwrap();
-        assert_eq!(decoded, manifest);
+        let decoded = ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).unwrap();
+        assert_eq!(decoded.manifest(), &manifest);
     }
 
     #[test]

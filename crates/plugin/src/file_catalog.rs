@@ -162,10 +162,7 @@ pub(crate) async fn set_exposure(
         sqlx::query("UPDATE platform.file SET exposure = $3, url = $4 WHERE id = $1::text::uuid AND app = $2 AND (exposure IS DISTINCT FROM $3 OR url IS DISTINCT FROM $4)")
             .bind(file.id.to_string())
             .bind(file.app.as_str())
-            .bind(match file.exposure {
-                Exposure::App => "app",
-                other => other.literal(),
-            })
+            .bind(file.exposure.literal())
             .bind(file.url)
             .execute(client)
             .await

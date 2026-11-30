@@ -17,31 +17,31 @@ pub const SESSION_AUTHENTICATION_MODE: &str = "session";
 ///
 /// This parsed view is not a second wire representation. The manifest retains
 /// the original JSON, including the canonical order of a combined modes list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachmentAuthPolicy<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentAuthPolicy {
     None,
     Pat,
     Session,
     PatAndSession,
     Signature {
-        header: &'a str,
-        credential: &'a str,
+        header: Box<str>,
+        credential: Box<str>,
     },
 }
 
-impl AttachmentAuthPolicy<'_> {
+impl AttachmentAuthPolicy {
     /// Whether this policy admits a request without a caller principal.
-    pub fn has_no_caller(self) -> bool {
+    pub fn has_no_caller(&self) -> bool {
         matches!(self, Self::None | Self::Signature { .. })
     }
 
     /// Whether this attachment admits a platform access token.
-    pub fn allows_pat(self) -> bool {
+    pub fn allows_pat(&self) -> bool {
         matches!(self, Self::Pat | Self::PatAndSession)
     }
 
     /// Whether this attachment admits a verified session token.
-    pub fn allows_session(self) -> bool {
+    pub fn allows_session(&self) -> bool {
         matches!(self, Self::Session | Self::PatAndSession)
     }
 }
@@ -52,7 +52,7 @@ impl AttachmentAuthPolicy<'_> {
 /// `{"modes":["session"]}`, `{"modes":["pat","session"]}`, and
 /// `{"modes":["signature"],"header":"…","credential":"…"}`. Unknown
 /// fields, scalar modes, duplicates, and other list orders are refused.
-pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPolicy<'_>> {
+pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPolicy> {
     let object = policy.as_object()?;
     let modes = object.get("modes")?.as_array()?;
     if matches!(modes.as_slice(), [mode] if mode.as_str() == Some("signature")) {
@@ -61,8 +61,12 @@ pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPoli
         }
         let header = object.get("header")?.as_str()?;
         let credential = object.get("credential")?.as_str()?;
-        return (!header.is_empty() && !credential.is_empty())
-            .then_some(AttachmentAuthPolicy::Signature { header, credential });
+        return (!header.is_empty() && !credential.is_empty()).then(|| {
+            AttachmentAuthPolicy::Signature {
+                header: header.into(),
+                credential: credential.into(),
+            }
+        });
     }
     if object.len() != 1 {
         return None;
