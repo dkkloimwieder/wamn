@@ -1,5 +1,6 @@
 use super::{BTreeMap, Deserialize, EnvApps, Serialize, Triple, ensure};
 use anyhow::Context as _;
+use wamn_app::app_config::MAX_GRANT_CACHE_SECONDS;
 use wamn_registry::configuration::EnvSettings;
 
 /// One environment document.
@@ -14,7 +15,8 @@ pub struct EnvDocument {
     /// Time for the host to drain before shutdown.
     #[serde(default = "default_drain_bound_seconds")]
     pub drain_bound_seconds: i32,
-    /// Lifetime of cached positive project facts in seconds. Zero disables the cache.
+    /// Lifetime of cached environment status, subjects, and PATs in seconds.
+    /// Zero disables caching for these facts.
     pub revocation_seconds: u32,
     /// Application name to its selection and membership.
     #[serde(deserialize_with = "read_apps")]
@@ -160,8 +162,8 @@ pub(super) fn require_settings(
         "drain_bound_seconds must be positive"
     );
     ensure!(
-        revocation_seconds <= 3600,
-        "revocation_seconds must be between 0 and 3600"
+        revocation_seconds <= MAX_GRANT_CACHE_SECONDS,
+        "revocation_seconds must be between 0 and {MAX_GRANT_CACHE_SECONDS}"
     );
     for (name, integration) in integrations {
         ensure!(
