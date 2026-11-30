@@ -2,19 +2,18 @@
 
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use wamn_app::native_routes::parse_route;
 use wamn_authentication::identity_error::IdentityRefusal;
 use wamn_identity::identity::org::invite_member;
 use wamn_identity::principal::require_user_contact;
 use wamn_identity_client::users::{DisableOutcome, UserClient, UserRefused};
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_identity_protocol::{PrincipalId, wire::UserResponse};
-use wamn_routes::HostAttachment;
 use wamn_routes::host_wire::DeclaredRefusal;
-use wamn_routes::host_wire::{
-    UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult,
-};
+use wamn_routes::host_wire::{UserActivateResult, UserCreateResult, UserInviteResult};
+use wamn_routes::{HostAttachment, host_operations as routes};
 
-use super::{ControlRoutes, Refusal, identity_refusal, parse, principal};
+use super::{ControlRoutes, Refusal, identity_refusal, parse_principal};
 
 impl ControlRoutes<'_> {
     pub(super) async fn create_user(
@@ -23,7 +22,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: &Value,
     ) -> Result<Value, Refusal> {
-        let request: UserCreateRequest = parse(payload)?;
+        let request = parse_route(&routes::USER_CREATE, payload)?;
         let user = create_identity(self.identity, &request.email, &request.display_name).await?;
         let mut writer = self.writer.lock().await?;
         self.write_user_membership(
@@ -34,23 +33,26 @@ impl ControlRoutes<'_> {
             &MemberGrants::default(),
         )
         .await?;
-        Ok(serde_json::to_value(UserCreateResult {
-            principal_id: user.principal_id.to_string(),
-            enrolled: user.enrolled,
-        })
-        .map_err(anyhow::Error::from)?)
+        Ok(routes::USER_CREATE
+            .answer(UserCreateResult {
+                principal_id: user.principal_id.to_string(),
+                enrolled: user.enrolled,
+            })
+            .map_err(anyhow::Error::from)?)
     }
 
     pub(super) async fn disable_user(&self, payload: &Value) -> Result<Value, Refusal> {
-        let principal = principal(payload)?;
+        let request = parse_route(&routes::USER_DISABLE, payload)?;
+        let principal = parse_principal(&request.principal_id)?;
         let field = json!("principal_id");
         let error = match self.identity.disable(&principal).await? {
             DisableOutcome::Disabled => {
-                return Ok(serde_json::to_value(UserActivateResult {
-                    principal_id: principal.to_string(),
-                    status: "disabled".into(),
-                })
-                .map_err(anyhow::Error::from)?);
+                return Ok(routes::USER_DISABLE
+                    .answer(UserActivateResult {
+                        principal_id: principal.to_string(),
+                        status: "disabled".into(),
+                    })
+                    .map_err(anyhow::Error::from)?);
             }
             DisableOutcome::UserNotFound => DeclaredRefusal::UserNotFound { field },
             DisableOutcome::UserInAnotherOrg => DeclaredRefusal::UserInAnotherOrg { field },
@@ -99,7 +101,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: &Value,
     ) -> Result<Value, Refusal> {
-        let request: UserInviteRequest = parse(payload)?;
+        let request = parse_route(&routes::USER_INVITE, payload)?;
         let identity = self.identity;
         let user = create_identity(identity, &request.email, &request.display_name).await?;
         let grants = MemberGrants {
@@ -141,12 +143,13 @@ impl ControlRoutes<'_> {
         if !user.enrolled {
             identity.invite(&user.principal_id).await?;
         }
-        Ok(serde_json::to_value(UserInviteResult {
-            principal_id: user.principal_id.to_string(),
-            enrolled: user.enrolled,
-            invited: !user.enrolled,
-        })
-        .map_err(anyhow::Error::from)?)
+        Ok(routes::USER_INVITE
+            .answer(UserInviteResult {
+                principal_id: user.principal_id.to_string(),
+                enrolled: user.enrolled,
+                invited: !user.enrolled,
+            })
+            .map_err(anyhow::Error::from)?)
     }
 }
 

@@ -72,7 +72,7 @@ pub fn route(operation: &str) -> anyhow::Result<&'static HostAttachment> {
         .attachments()
         .chain(HostRouteSet::App.attachments())
         .map(|(_, attachment)| attachment)
-        .find(|attachment| attachment.route.operation == operation)
+        .find(|attachment| attachment.route.operation.name() == operation)
         .with_context(|| format!("control route {operation} is absent"))
 }
 

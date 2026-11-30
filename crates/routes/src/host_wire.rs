@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_registry::{EnvName, ProjectId};
 
-use crate::{HostAttachment, HostHandler};
+use crate::{HostAttachment, HostOperation};
 
 mod refusals;
 mod types;
@@ -24,9 +24,9 @@ pub fn request_element(
         return None;
     };
     let [mut element] = <[Value; 1]>::try_from(elements).ok()?;
-    let read = attachment.route.type_.is_read();
+    let read = attachment.method() == "GET";
     // File handlers report invalid fields as declared refusals.
-    if attachment.route.handler.is_file_json() {
+    if attachment.route.operation.is_file_json() {
         if read {
             return Some((None, element));
         }
@@ -49,7 +49,7 @@ pub fn request_element(
         .remove("value")
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let valid_value = value.is_object()
-        || (attachment.route.handler == HostHandler::AppDefault && value.is_null());
+        || (attachment.route.operation == HostOperation::AppDefault && value.is_null());
     (element.is_empty() && !request_id.is_empty() && valid_value)
         .then_some((Some(Value::String(request_id)), value))
 }
@@ -78,6 +78,12 @@ pub(super) fn schema<T: JsonSchema>() -> Value {
         .expect("native JSON Schema serializes");
     openapi_schema(&mut schema);
     schema
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
@@ -240,10 +246,12 @@ pub struct ConnectionEventsResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionEventsRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     #[schemars(with = "String")]
     pub before: Option<String>,
 }

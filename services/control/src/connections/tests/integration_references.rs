@@ -4,8 +4,8 @@ use crate::connections::{
     administration::configure,
     project::{Administration, SystemFacts},
 };
-use serde_json::json;
 use sqlx::Connection as _;
+use wamn_routes::HostOperation;
 
 #[tokio::test]
 #[ignore = "requires: docker"]
@@ -27,8 +27,9 @@ async fn record_refuses_external_system_deletion() -> anyhow::Result<()> {
     let error = configure(
         &mut database,
         &SystemFacts::default(),
-        "external_system.delete",
-        &json!({"project":"app", "env":"dev", "name":"source"}),
+        HostOperation::ExternalSystemDelete,
+        Some("source"),
+        None,
     )
     .await
     .unwrap_err();

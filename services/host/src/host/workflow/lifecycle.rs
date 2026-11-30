@@ -1,7 +1,6 @@
 //! Author and change the enabled workflow under the project lifecycle lock.
 
 use anyhow::Context as _;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use std::sync::Arc;
@@ -14,37 +13,18 @@ use wamn_plugin::operation_sql::{administration_transaction, begin_administratio
 use wamn_plugin::workflow;
 use wamn_postgres::{WamnPostgres, advisory_lock};
 use wamn_routes::HostAttachment;
-use wamn_routes::HostHandler;
+use wamn_routes::HostOperation;
+use wamn_routes::host_operations as routes;
+use wamn_routes::host_wire::{
+    WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunResult,
+};
 use wamn_workflow_graph::{GraphTrigger, WorkflowGraph};
 
 use super::{
-    RunAs, RunNow, Workflow, Workload,
+    RunNow, Workflow, Workload,
     broker::{Broker, Consumer},
 };
-use wamn_app::native_routes::{Refusal, parse};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Author {
-    graph: Value,
-    execution_role: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Version {
-    workflow_id: CanonicalName,
-    version: i32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunRequest {
-    workflow_id: CanonicalName,
-    run_as: RunAs,
-    input_json: Value,
-    idempotency_key: CanonicalName,
-}
+use wamn_app::native_routes::{Refusal, parse_route};
 
 impl Workflow {
     pub(in crate::host) async fn administer(
@@ -58,8 +38,8 @@ impl Workflow {
             .workload(workload)
             .map_err(|error| entry_refusal(&error))?;
         let app = &state.app;
-        if attachment.route.handler == HostHandler::WorkflowRun {
-            let run: RunRequest = parse(payload)?;
+        if attachment.route.operation == HostOperation::WorkflowRun {
+            let run = parse_route(&routes::WORKFLOW_RUN, payload)?;
             let id = self
                 .run_now(RunNow {
                     workload,
@@ -74,15 +54,22 @@ impl Workflow {
                 .ok_or_else(|| {
                     Refusal::declared("workflow_not_enabled", json!({"field": "workflow_id"}))
                 })?;
-            return Ok(json!({"run_id": id}));
+            return Ok(routes::WORKFLOW_RUN
+                .answer(WorkflowRunResult { run_id: id })
+                .map_err(anyhow::Error::from)?);
         }
-        let handler = attachment.route.handler;
+        let handler = attachment.route.operation;
         let operation = CanonicalName::from(attachment.operation.clone());
         if matches!(
             handler,
-            HostHandler::WorkflowEnable | HostHandler::WorkflowDisable
+            HostOperation::WorkflowEnable | HostOperation::WorkflowDisable
         ) {
-            let version = parse(payload)?;
+            let route = if handler == HostOperation::WorkflowEnable {
+                &routes::WORKFLOW_ENABLE
+            } else {
+                &routes::WORKFLOW_DISABLE
+            };
+            let version = parse_route(route, payload)?;
             let broker = Arc::clone(&self.broker);
             let pools = Arc::clone(&self.database);
             let principal = *caller.principal_id();
@@ -108,21 +95,27 @@ impl Workflow {
             caller.principal_id(),
             &operation,
             async |connection| {
-                let result = match handler {
-                    HostHandler::WorkflowList => workflow::list(connection, app)
-                        .await
-                        .map_err(anyhow::Error::from)?,
-                    HostHandler::WorkflowAuthor => {
+                let response = match handler {
+                    HostOperation::WorkflowList => {
+                        parse_route(&routes::WORKFLOW_LIST, payload)?;
+                        let result = workflow::list(connection, app)
+                            .await
+                            .map_err(anyhow::Error::from)?;
+                        routes::WORKFLOW_LIST.answer(WorkflowAuthorResult { result })
+                    }
+                    HostOperation::WorkflowAuthor => {
                         require_lock(
                             workflow::try_author_lock(connection, app)
                                 .await
                                 .map_err(anyhow::Error::from)?,
                         )?;
-                        author(connection, app, caller, parse(payload)?).await?
+                        let request = parse_route(&routes::WORKFLOW_AUTHOR, payload)?;
+                        let result = author(connection, app, caller, request).await?;
+                        routes::WORKFLOW_AUTHOR.answer(WorkflowAuthorResult { result })
                     }
                     _ => return Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
                 };
-                Ok(json!({"result": result}))
+                Ok(response.map_err(anyhow::Error::from)?)
             },
         )
         .await?
@@ -149,8 +142,8 @@ async fn change(
     workload: &Workload,
     principal: &PrincipalId,
     operation: &CanonicalName,
-    handler: HostHandler,
-    version: Version,
+    handler: HostOperation,
+    version: WorkflowDisableRequest,
 ) -> Result<Value, Refusal<Value>> {
     let app = &workload.app;
     let mut session = begin_administration(pools, &app.project, principal, operation).await?;
@@ -164,8 +157,8 @@ async fn change(
                 .map_err(anyhow::Error::from)?,
         )?;
         match handler {
-            HostHandler::WorkflowEnable => enable(connection, broker, workload, &version).await,
-            HostHandler::WorkflowDisable => disable(connection, broker, workload, &version).await,
+            HostOperation::WorkflowEnable => enable(connection, broker, workload, &version).await,
+            HostOperation::WorkflowDisable => disable(connection, broker, workload, &version).await,
             _ => Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
         }
     }
@@ -194,14 +187,22 @@ async fn change(
     session.repool();
     cleanup?;
     outcome?;
-    Ok(json!({"result": version_result(version)}))
+    let result = WorkflowAuthorResult {
+        result: version_result(version),
+    };
+    let response = match handler {
+        HostOperation::WorkflowEnable => routes::WORKFLOW_ENABLE.answer(result),
+        HostOperation::WorkflowDisable => routes::WORKFLOW_DISABLE.answer(result),
+        _ => return Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
+    };
+    Ok(response.map_err(anyhow::Error::from)?)
 }
 
 async fn author(
     connection: &mut PgConnection,
     app: &AppConfig,
     caller: &AuthenticatedCaller,
-    request: Author,
+    request: WorkflowAuthorRequest,
 ) -> Result<Value, Refusal<Value>> {
     let graph = WorkflowGraph::parse(&request.graph).map_err(invalid_graph)?;
     let version = i32::try_from(graph.version).map_err(invalid_graph)?;
@@ -250,7 +251,7 @@ async fn enable(
     connection: &mut PgConnection,
     broker: &Broker,
     workload: &Workload,
-    version: &Version,
+    version: &WorkflowDisableRequest,
 ) -> Result<ConsumerChange, Refusal<Value>> {
     let app = &workload.app;
     let row = workflow::load_version(connection, app, &version.workflow_id, version.version)
@@ -329,7 +330,7 @@ async fn disable(
     connection: &mut PgConnection,
     broker: &Broker,
     workload: &Workload,
-    version: &Version,
+    version: &WorkflowDisableRequest,
 ) -> Result<ConsumerChange, Refusal<Value>> {
     let app = &workload.app;
     let trigger = workflow::disable_version(connection, app, &version.workflow_id, version.version)
@@ -350,7 +351,7 @@ async fn disable(
     ))
 }
 
-fn version_result(version: Version) -> Value {
+fn version_result(version: WorkflowDisableRequest) -> Value {
     json!({"workflow_id": String::from(version.workflow_id), "version": version.version})
 }
 

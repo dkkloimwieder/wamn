@@ -67,6 +67,16 @@ pub fn parse<T: serde::de::DeserializeOwned, D>(payload: &Value) -> Result<T, Re
     T::deserialize(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
 }
 
+/// Decode a request with the contract of its host operation.
+pub fn parse_route<I: serde::de::DeserializeOwned, O: serde::Serialize, D>(
+    route: &wamn_routes::HostRouteContract<I, O>,
+    payload: &Value,
+) -> Result<I, Refusal<D>> {
+    route
+        .parse(payload)
+        .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+}
+
 /// Decode, handle and report one admitted native route request.
 pub async fn serve<D: TryInto<Value>>(
     attachment: &HostAttachment,
@@ -121,7 +131,7 @@ pub fn http_result(
     attachment: &HostAttachment,
     outcome: Result<DeliveryOutcome, DeliveryError>,
 ) -> (u16, Value) {
-    let file = attachment.route.handler.is_file_json();
+    let file = attachment.route.operation.is_file_json();
     match outcome {
         Ok(body) => (200, body),
         Err(DeliveryError::InvalidPayload) if file => (400, refusal_body("invalid-input")),

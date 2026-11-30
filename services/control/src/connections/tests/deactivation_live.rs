@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::connections::{
-    administration::{Outcome, configure, prepare_write, read_system_facts, validate_request},
+    administration::{Outcome, configure, prepare_write, read_system_facts, request_target},
     credentials::{StoreVersion, WriteCredentials},
     project::{Administration, SystemFacts},
 };
@@ -16,6 +16,7 @@ use wamn_identity_protocol::PlatformComponent;
 use wamn_kubernetes_client::kubernetes::CredentialSecret;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::OrgId;
+use wamn_routes::HostOperation;
 use wamn_test_infrastructure::database;
 
 #[derive(Debug, Default)]
@@ -53,36 +54,54 @@ async fn command(
     project: &mut PgConnection,
     system: &mut PgConnection,
     secrets: &Secrets,
-    operation: &str,
-    payload: &Value,
+    operation: HostOperation,
+    payload: Value,
 ) -> anyhow::Result<()> {
     let org = "acme".parse::<OrgId>()?;
-    validate_request(operation, payload)?;
-    let env = payload["env"].as_str().unwrap().parse()?;
-    let project_id = payload["project"].as_str().unwrap().parse()?;
+    let target =
+        request_target(operation, payload).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let env = target
+        .env
+        .as_ref()
+        .expect("connection routes name an environment");
     let mut facts = read_system_facts(
         system,
         project,
         PlatformComponent::Provisioning.principal_id(),
         &org,
-        &env,
+        env,
         operation,
-        payload,
+        target.write.lookup(target.name.as_deref()),
     )
     .await?;
     let mut transaction = provisioning_transaction(project).await?;
     let mut database = Administration::new(&mut transaction);
-    if operation == "connection.deactivate" {
-        configure(&mut database, &facts, operation, payload).await?;
+    if operation == HostOperation::ConnectionDeactivate {
+        configure(
+            &mut database,
+            &facts,
+            operation,
+            target.name.as_deref(),
+            None,
+        )
+        .await?;
         transaction.commit().await?;
         return Ok(());
     }
-    let write = prepare_write(&mut database, operation, payload.clone(), &mut facts, None).await;
+    let write = prepare_write(
+        &mut database,
+        operation,
+        target.name.unwrap(),
+        target.write,
+        &mut facts,
+        None,
+    )
+    .await;
     transaction.rollback().await?;
-    let staged = write?.stage(secrets, &org, &project_id, &env).await?;
+    let staged = write?.stage(secrets, &org, &target.project, env).await?;
     let mut transaction = provisioning_transaction(project).await?;
     let mut database = Administration::new(&mut transaction);
-    staged.publish(&mut database, &env, &mut facts).await?;
+    staged.publish(&mut database, env, &mut facts).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -149,19 +168,19 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     .await?;
     tx.commit().await?;
 
-    let mut request = json!({"project":"billing","env":"dev","name":"invoices"});
+    let request = || json!({"project":"billing","env":"dev","name":"invoices"});
     for key in ["older fixture value", "current fixture value"] {
-        request["credential"] = json!(json!({"client_secret":key}).to_string());
+        let mut candidate = request();
+        candidate["credential"] = json!(json!({"client_secret":key}).to_string());
         command(
             &mut project,
             &mut system,
             &secrets,
-            "connection.set_credential",
-            &request,
+            HostOperation::ConnectionSetCredential,
+            candidate,
         )
         .await?;
     }
-    request.as_object_mut().unwrap().remove("credential");
     let saved_credentials = credentials(&mut project, id).await?;
     let saved_generations = generations(&mut project, id).await?;
     let active_generation = saved_generations.last().unwrap().0;
@@ -187,8 +206,8 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         &mut project,
         &mut system,
         &secrets,
-        "connection.deactivate",
-        &request,
+        HostOperation::ConnectionDeactivate,
+        request(),
     )
     .await?;
     assert!(!is_active(&mut project, id).await?);
@@ -207,8 +226,8 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         &mut project,
         &mut system,
         &secrets,
-        "connection.activate",
-        &request,
+        HostOperation::ConnectionActivate,
+        request(),
     )
     .await
     .unwrap_err();
@@ -219,13 +238,14 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     );
 
     let replacement = json!({"client_secret":"replacement fixture value"}).to_string();
-    request["credential"] = json!(replacement);
+    let mut candidate = request();
+    candidate["credential"] = json!(replacement);
     command(
         &mut project,
         &mut system,
         &secrets,
-        "connection.activate",
-        &request,
+        HostOperation::ConnectionActivate,
+        candidate,
     )
     .await?;
     assert!(is_active(&mut project, id).await?);
@@ -252,8 +272,9 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     let Outcome::Events { events, .. } = configure(
         &mut administration,
         &SystemFacts::default(),
-        "connection.events",
-        &json!({"project":"billing","env":"dev","name":"invoices"}),
+        HostOperation::ConnectionEvents,
+        Some("invoices"),
+        None,
     )
     .await?
     else {
@@ -278,8 +299,9 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     let Outcome::Events { events: older, .. } = configure(
         &mut administration,
         &SystemFacts::default(),
-        "connection.events",
-        &json!({"project":"billing","env":"dev","name":"invoices","before":events[1].id}),
+        HostOperation::ConnectionEvents,
+        Some("invoices"),
+        Some(&events[1].id),
     )
     .await?
     else {
@@ -307,21 +329,21 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         .await?;
     tx.commit().await?;
 
-    let plain = json!({"project":"billing","env":"dev","name":"plain"});
+    let plain = || json!({"project":"billing","env":"dev","name":"plain"});
     command(
         &mut project,
         &mut system,
         &secrets,
-        "connection.deactivate",
-        &plain,
+        HostOperation::ConnectionDeactivate,
+        plain(),
     )
     .await?;
     command(
         &mut project,
         &mut system,
         &secrets,
-        "connection.activate",
-        &plain,
+        HostOperation::ConnectionActivate,
+        plain(),
     )
     .await?;
     assert!(is_active(&mut project, plain_id).await?);
@@ -370,8 +392,8 @@ async fn deactivated_store_refuses_new_files() -> anyhow::Result<()> {
         &mut project,
         &mut system,
         &Secrets::default(),
-        "connection.deactivate",
-        &json!({"project":"billing","env":"dev","name":"files"}),
+        HostOperation::ConnectionDeactivate,
+        json!({"project":"billing","env":"dev","name":"files"}),
     )
     .await?;
 

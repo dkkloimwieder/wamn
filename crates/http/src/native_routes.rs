@@ -38,7 +38,7 @@ where
     }) else {
         return error_response(404, "route-not-found");
     };
-    if attachment.definition["route"]["method"].as_str() != Some(parts.method.as_str()) {
+    if attachment.method() != parts.method.as_str() {
         return error_response(405, "method-not-allowed");
     }
     let headers: Vec<_> = parts
@@ -74,7 +74,7 @@ where
     };
     let authorized = resolve_authorized_host_route(routes, id, caller.as_ref());
     // File routes refuse missing callers before they decode the request.
-    if attachment.route.handler.is_file_json() {
+    if attachment.route.operation.is_file_json() {
         if caller.is_none() {
             let error = ingress::unauthorized();
             return error_response(error.status, &error.code);
@@ -83,7 +83,7 @@ where
             return error_response(403, PERMISSION_DENIED);
         }
     }
-    let payload = if attachment.route.type_.is_read() {
+    let payload = if attachment.method() == "GET" {
         match read_query::decode_read_query(parts.uri.query().unwrap_or_default()) {
             Ok(input) => json!([input]),
             Err(_) => return error_response(400, "invalid-query"),

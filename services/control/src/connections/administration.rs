@@ -7,12 +7,17 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId, connections::CredentialReference};
+use wamn_routes::host_wire::ConnectionTestRequest;
+use wamn_routes::{HostOperation, host_operations as routes};
 
 use wamn_connection::administration::{
     ConnectionError, refuse, validate_required_fields, validates,
 };
 use wamn_connection::project_connections::EventType;
 use wamn_kubernetes_client::kubernetes::CredentialSecret;
+
+use crate::control_route::{decode_route, invalid_input};
+use wamn_app::native_routes::Refusal;
 
 use super::credentials::{StoreVersion, WriteCredentials};
 use super::project::{
@@ -25,80 +30,164 @@ pub(crate) fn store_error(source: anyhow::Error) -> ConnectionError {
     ConnectionError::with_source("store_error", "credential", source)
 }
 
-/// Validate the non-secret request shape before any database call.
-pub(crate) fn validate_request(operation: &str, request: &Value) -> Result<(), ConnectionError> {
-    let object = request
-        .as_object()
-        .ok_or_else(|| refuse("invalid_input", "value"))?;
-    let allowed: &[&str] = match operation {
-        "integration_type.list" => &["project"],
-        "external_system.list" | "connection.list" => &["project", "env"],
-        "external_system.write"
-        | "external_system.delete"
-        | "connection.authorize"
-        | "connection.get"
-        | "connection.deactivate" => &["project", "env", "name"],
-        "connection.events" => &["project", "env", "name", "before"],
-        "connection.write" => &[
-            "project",
-            "env",
-            "name",
-            "integration_type",
-            "auth_type",
-            "external_system",
-            "authority",
-            "parameters",
-            "credential",
-        ],
-        "connection.test" => &[
-            "project",
-            "env",
-            "name",
-            "parameters",
-            "credential",
-            "version",
-        ],
-        "connection.copy" => &["project", "env", "name", "source_env"],
-        "connection.activate" | "connection.set_credential" => {
-            &["project", "env", "name", "credential"]
+/// The project databases selected by a parsed integration request.
+pub(crate) struct RequestTarget {
+    pub(crate) project: ProjectId,
+    pub(crate) env: Option<EnvName>,
+    pub(crate) source_env: Option<EnvName>,
+    pub(crate) name: Option<String>,
+    pub(crate) before: Option<String>,
+    pub(crate) write: WriteFields,
+}
+
+#[derive(Default)]
+pub(crate) struct WriteFields {
+    creation: Option<CreationFields>,
+    pub(crate) credential: Option<String>,
+}
+
+struct CreationFields {
+    authority: Option<String>,
+    parameters: Value,
+    integration_type: String,
+    auth_type: String,
+    external_system: Option<String>,
+}
+
+pub(crate) struct ConnectionLookup<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) creation_types: Option<(&'a str, &'a str)>,
+}
+
+impl WriteFields {
+    pub(crate) fn lookup<'a>(&'a self, name: Option<&'a str>) -> ConnectionLookup<'a> {
+        ConnectionLookup {
+            name,
+            creation_types: self.creation.as_ref().map(|request| {
+                (
+                    request.integration_type.as_str(),
+                    request.auth_type.as_str(),
+                )
+            }),
         }
-        _ => return Err(refuse("invalid_input", "operation")),
+    }
+}
+
+/// Read the database coordinates and check the connection name.
+pub(crate) fn request_target(
+    operation: HostOperation,
+    request: Value,
+) -> Result<RequestTarget, Refusal> {
+    let mut write = WriteFields::default();
+    let mut before = None;
+    let (project, env, name, source_env) = match operation {
+        HostOperation::IntegrationTypeList => {
+            let request = decode_route(&routes::INTEGRATION_TYPE_LIST, request)?;
+            (request.project, None, None, None)
+        }
+        HostOperation::ExternalSystemList | HostOperation::ConnectionList => {
+            let request = if operation == HostOperation::ExternalSystemList {
+                decode_route(&routes::EXTERNAL_SYSTEM_LIST, request)?
+            } else {
+                decode_route(&routes::CONNECTION_LIST, request)?
+            };
+            (request.project, Some(request.env), None, None)
+        }
+        HostOperation::ExternalSystemWrite | HostOperation::ExternalSystemDelete => {
+            let route = match operation {
+                HostOperation::ExternalSystemWrite => &routes::EXTERNAL_SYSTEM_WRITE,
+                _ => &routes::EXTERNAL_SYSTEM_DELETE,
+            };
+            let request = decode_route(route, request)?;
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionAuthorize => {
+            let request = decode_route(&routes::CONNECTION_AUTHORIZE, request)?;
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionGet => {
+            let request = decode_route(&routes::CONNECTION_GET, request)?;
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionDeactivate => {
+            let request = decode_route(&routes::CONNECTION_DEACTIVATE, request)?;
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionEvents => {
+            let request = decode_route(&routes::CONNECTION_EVENTS, request)?;
+            before = request.before;
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionWrite => {
+            let request = decode_route(&routes::CONNECTION_WRITE, request)?;
+            if request.integration_type.is_empty() {
+                return Err(invalid_input("integration_type"));
+            }
+            if request.auth_type.is_empty() {
+                return Err(invalid_input("auth_type"));
+            }
+            if !request.parameters.is_object() {
+                return Err(invalid_input("parameters"));
+            }
+            write = WriteFields {
+                creation: Some(CreationFields {
+                    authority: request.authority,
+                    parameters: request.parameters,
+                    integration_type: request.integration_type,
+                    auth_type: request.auth_type,
+                    external_system: request.external_system,
+                }),
+                credential: request.credential,
+            };
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionCopy => {
+            let request = decode_route(&routes::CONNECTION_COPY, request)?;
+            (
+                request.project,
+                Some(request.env),
+                Some(request.name),
+                Some(request.source_env),
+            )
+        }
+        HostOperation::ConnectionSetCredential => {
+            let request = decode_route(&routes::CONNECTION_SET_CREDENTIAL, request)?;
+            write.credential = Some(request.credential);
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        HostOperation::ConnectionActivate => {
+            let request = decode_route(&routes::CONNECTION_ACTIVATE, request)?;
+            write.credential = request.credential;
+            (request.project, Some(request.env), Some(request.name), None)
+        }
+        _ => return Err(invalid_input("operation")),
     };
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(refuse("invalid_input", "value"));
-    }
-    for field in [
-        "project",
-        "env",
-        "name",
-        "integration_type",
-        "auth_type",
-        "source_env",
-    ] {
-        if allowed.contains(&field) && request[field].as_str().is_none_or(str::is_empty) {
-            return Err(refuse("invalid_input", field));
-        }
-    }
-    if let Some(name) = request["name"].as_str()
-        && !wamn_registry::configuration::valid_connection_name(name)
+    if name
+        .as_deref()
+        .is_some_and(|name| !wamn_registry::configuration::valid_connection_name(name))
     {
-        return Err(refuse("invalid_input", "name"));
+        return Err(invalid_input("name"));
     }
-    if matches!(operation, "connection.write" | "connection.test")
-        && !request["parameters"].is_object()
-    {
-        return Err(refuse("invalid_input", "parameters"));
+    Ok(RequestTarget {
+        project,
+        env,
+        source_env,
+        name,
+        before,
+        write,
+    })
+}
+
+/// Check the candidate version, connection name, and parameters.
+pub(crate) fn validate_test_request(request: &ConnectionTestRequest) -> Result<(), Refusal> {
+    if request.version.is_some_and(|version| version <= 0) {
+        return Err(invalid_input("version"));
     }
-    if operation == "connection.set_credential" && !request["credential"].is_string() {
-        return Err(refuse("invalid_input", "credential"));
+    if !wamn_registry::configuration::valid_connection_name(&request.name) {
+        return Err(invalid_input("name"));
     }
-    if operation == "connection.test"
-        && request
-            .get("version")
-            .filter(|v| !v.is_null())
-            .is_some_and(|v| v.as_i64().is_none_or(|v| v <= 0 || v > i64::from(i32::MAX)))
-    {
-        return Err(refuse("invalid_input", "version"));
+    if !request.parameters.is_object() {
+        return Err(invalid_input("parameters"));
     }
     Ok(())
 }
@@ -110,54 +199,45 @@ pub(crate) async fn read_system_facts(
     caller: PrincipalId,
     org: &OrgId,
     env: &EnvName,
-    operation: &str,
-    request: &Value,
+    operation: HostOperation,
+    lookup: ConnectionLookup<'_>,
 ) -> Result<SystemFacts, ConnectionError> {
     let mut facts = SystemFacts::default();
-    if operation == "connection.list" {
+    if operation == HostOperation::ConnectionList {
         facts.read_versions(system, None).await?;
         return Ok(facts);
     }
     if !matches!(
         operation,
-        "connection.write"
-            | "connection.get"
-            | "connection.copy"
-            | "connection.activate"
-            | "connection.set_credential"
-            | "connection.test"
+        HostOperation::ConnectionWrite
+            | HostOperation::ConnectionGet
+            | HostOperation::ConnectionCopy
+            | HostOperation::ConnectionActivate
+            | HostOperation::ConnectionSetCredential
+            | HostOperation::ConnectionTest
     ) {
         return Ok(facts);
     }
-    let name = request["name"].as_str().expect("validated name");
+    let name = lookup.name.expect("validated name");
     let existing = connection_types(project, name, &caller).await?;
     let new = existing.is_none();
-    let (integration, auth) = match existing {
-        Some(types) => types,
-        None if operation == "connection.write" => (
-            request["integration_type"]
-                .as_str()
-                .expect("validated integration type")
-                .to_owned(),
-            request["auth_type"]
-                .as_str()
-                .expect("validated auth type")
-                .to_owned(),
-        ),
-        None => return Err(refuse("not_found", "connection")),
+    let (integration, auth) = match (existing, lookup.creation_types) {
+        (Some(types), _) => types,
+        (None, Some((integration, auth))) => (integration.to_owned(), auth.to_owned()),
+        (None, None) => return Err(refuse("not_found", "connection")),
     };
-    if operation == "connection.get" {
+    if operation == HostOperation::ConnectionGet {
         facts.read_versions(system, Some(&integration)).await?;
         return Ok(facts);
     }
-    let testing = operation == "connection.test";
-    let metadata = integration_metadata(system, &integration, &auth, operation).await?;
+    let testing = operation == HostOperation::ConnectionTest;
+    let metadata = integration_metadata(system, &integration, &auth, operation.name()).await?;
     if new && let Some(metadata) = &metadata {
         facts.target = Some(
             target(
                 system,
                 caller,
-                operation,
+                operation.name(),
                 org,
                 Some(env.as_str()),
                 metadata.exclusive,
@@ -169,10 +249,10 @@ pub(crate) async fn read_system_facts(
     }
     if !testing {
         facts.required_version =
-            required_version(system, caller, operation, org, env, name).await?;
+            required_version(system, caller, operation.name(), org, env, name).await?;
     }
     let versions = versions(system, &integration).await?;
-    if !testing && operation != "connection.activate" {
+    if !testing && operation != HostOperation::ConnectionActivate {
         facts.read_versions(system, Some(&integration)).await?;
     }
     facts.integration = Some(IntegrationFacts {
@@ -238,38 +318,38 @@ impl fmt::Debug for ConnectionWrite {
 /// Validate a write against the current project and registry state.
 pub(crate) async fn prepare_write(
     database: &mut Administration<'_, '_>,
-    operation: &str,
-    mut request: Value,
+    operation: HostOperation,
+    name: String,
+    request: WriteFields,
     facts: &mut SystemFacts,
     source: Option<CopySource>,
 ) -> Result<ConnectionWrite, ConnectionError> {
-    let credential = request
-        .as_object_mut()
-        .expect("validated object")
-        .remove("credential")
-        .filter(|value| operation != "connection.activate" || !value.is_null());
-    let requested_parameters = request
-        .as_object_mut()
-        .expect("validated object")
-        .remove("parameters");
-    let name = request["name"].as_str().expect("validated name").to_owned();
-    let activating = operation == "connection.activate";
+    let WriteFields {
+        mut creation,
+        credential,
+    } = request;
+    let requested_parameters = creation
+        .as_mut()
+        .map(|request| std::mem::take(&mut request.parameters));
+    let activating = operation == HostOperation::ConnectionActivate;
     let existing = database.lock_connection(&name).await?;
-    if existing.is_none() && operation != "connection.write" {
+    if existing.is_none() && operation != HostOperation::ConnectionWrite {
         return Err(refuse("not_found", "connection"));
     }
     let new = existing.is_none();
     let id = existing
         .as_ref()
         .map_or_else(Uuid::new_v4, |row| row.state.id);
-    let (integration, auth) = match &existing {
-        Some(row) => (row.integration_type.as_str(), row.auth_type.as_str()),
-        None => (
-            request["integration_type"]
-                .as_str()
-                .expect("validated integration type"),
-            request["auth_type"].as_str().expect("validated auth type"),
-        ),
+    let (integration, auth) = if let Some(row) = &existing {
+        (row.integration_type.as_str(), row.auth_type.as_str())
+    } else {
+        let request = creation
+            .as_ref()
+            .expect("new connection has request fields");
+        (
+            request.integration_type.as_str(),
+            request.auth_type.as_str(),
+        )
     };
     let types = facts
         .integration
@@ -295,7 +375,9 @@ pub(crate) async fn prepare_write(
     let stored_authority = existing.as_ref().and_then(|row| row.authority.as_deref());
     let authority = check_authority(
         operation,
-        &request["authority"],
+        creation
+            .as_ref()
+            .and_then(|request| request.authority.as_deref()),
         stored_authority,
         !new,
         &metadata.runtime_type,
@@ -334,7 +416,10 @@ pub(crate) async fn prepare_write(
             .ok_or_else(|| refuse("invalid_input", "version"))?;
         validate_version_parameters(parameters, &published.parameter_schema)?;
     }
-    let external: Option<Uuid> = if let Some(name) = request["external_system"].as_str() {
+    let external: Option<Uuid> = if let Some(name) = creation
+        .as_ref()
+        .and_then(|request| request.external_system.as_deref())
+    {
         Some(
             database
                 .external_system_id(Some(name), Lookup::Read)
@@ -344,10 +429,9 @@ pub(crate) async fn prepare_write(
     } else {
         None
     };
-    if operation == "connection.write"
-        && let Some(row) = &existing
-        && (Some(row.integration_type.as_str()) != request["integration_type"].as_str()
-            || Some(row.auth_type.as_str()) != request["auth_type"].as_str()
+    if let (Some(request), Some(row)) = (&creation, &existing)
+        && (row.integration_type != request.integration_type
+            || row.auth_type != request.auth_type
             || row.external_system_id != external)
     {
         return Err(refuse("immutable_field", "connection"));
@@ -407,15 +491,15 @@ pub(crate) async fn prepare_write(
 }
 
 fn select_parameters(
-    operation: &str,
+    operation: HostOperation,
     requested: Option<Value>,
     source: Option<CopySource>,
     (integration, auth): (&str, &str),
     authority: Option<&str>,
 ) -> Result<Option<Value>, ConnectionError> {
     match operation {
-        "connection.write" => Ok(requested),
-        "connection.copy" => {
+        HostOperation::ConnectionWrite => Ok(requested),
+        HostOperation::ConnectionCopy => {
             let source = source.ok_or_else(|| refuse("not_found", "connection"))?;
             if integration != source.integration_type || auth != source.auth_type {
                 return Err(refuse("immutable_field", "integration_type"));
@@ -425,24 +509,20 @@ fn select_parameters(
             }
             Ok(Some(source.parameters))
         }
-        "connection.activate" | "connection.set_credential" => Ok(None),
+        HostOperation::ConnectionActivate | HostOperation::ConnectionSetCredential => Ok(None),
         _ => unreachable!("the route selects connection writes"),
     }
 }
 
 fn check_authority<'a>(
-    operation: &str,
-    requested: &'a Value,
+    operation: HostOperation,
+    requested: Option<&'a str>,
     stored_authority: Option<&'a str>,
     existing: bool,
     runtime_type: &str,
 ) -> Result<Option<&'a str>, ConnectionError> {
-    let authority = if operation == "connection.write" {
-        match requested {
-            Value::String(value) => Some(value.as_str()),
-            Value::Null => None,
-            _ => return Err(refuse("invalid_input", "authority")),
-        }
+    let authority = if operation == HostOperation::ConnectionWrite {
+        requested
     } else {
         stored_authority
     };
@@ -460,7 +540,7 @@ fn check_authority<'a>(
 }
 
 fn check_credential(
-    credential: Option<Value>,
+    credential: Option<String>,
     credential_id: Option<Uuid>,
     auth: &str,
     schema: &Value,
@@ -469,7 +549,7 @@ fn check_credential(
         return Err(refuse("invalid_input", "credential"));
     }
     match credential {
-        Some(Value::String(value)) => {
+        Some(value) => {
             let parsed: Value =
                 serde_json::from_str(&value).map_err(|_| refuse("invalid_input", "credential"))?;
             if !validates(&parsed, schema) {
@@ -477,7 +557,6 @@ fn check_credential(
             }
             Ok(Some(value))
         }
-        Some(_) => Err(refuse("invalid_input", "credential")),
         None => Ok(None),
     }
 }
@@ -653,18 +732,23 @@ pub(crate) struct StoredCredential {
 pub(crate) async fn configure(
     database: &mut Administration<'_, '_>,
     facts: &SystemFacts,
-    operation: &str,
-    request: &Value,
+    operation: HostOperation,
+    name: Option<&str>,
+    before: Option<&str>,
 ) -> Result<Outcome, ConnectionError> {
-    let name = request["name"].as_str();
-    if operation.starts_with("external_system.") {
+    if matches!(
+        operation,
+        HostOperation::ExternalSystemList
+            | HostOperation::ExternalSystemWrite
+            | HostOperation::ExternalSystemDelete
+    ) {
         let value = match operation {
-            "external_system.list" => database.list_external_systems().await?,
-            "external_system.write" => {
+            HostOperation::ExternalSystemList => database.list_external_systems().await?,
+            HostOperation::ExternalSystemWrite => {
                 database.insert_external_system(name).await?;
                 json!({"name":name})
             }
-            "external_system.delete" => {
+            HostOperation::ExternalSystemDelete => {
                 let id = database
                     .external_system_id(name, Lookup::Lock)
                     .await?
@@ -677,7 +761,7 @@ pub(crate) async fn configure(
         };
         return Ok(Outcome::Other(value));
     }
-    if operation == "connection.list" {
+    if operation == HostOperation::ConnectionList {
         let ids = database.connection_ids().await?;
         let mut rows = Vec::with_capacity(ids.len());
         for id in ids {
@@ -685,7 +769,10 @@ pub(crate) async fn configure(
         }
         return Ok(Outcome::List(rows));
     }
-    let lookup = if matches!(operation, "connection.test" | "connection.events") {
+    let lookup = if matches!(
+        operation,
+        HostOperation::ConnectionTest | HostOperation::ConnectionEvents
+    ) {
         Lookup::Read
     } else {
         Lookup::Lock
@@ -694,7 +781,7 @@ pub(crate) async fn configure(
         .connection_id(name, lookup)
         .await?
         .ok_or_else(|| refuse("not_found", "connection"))?;
-    if operation == "connection.deactivate" {
+    if operation == HostOperation::ConnectionDeactivate {
         let (name, principal_id, credentials) = database.deactivate_connection(id).await?;
         return Ok(Outcome::Deactivated {
             id,
@@ -703,17 +790,16 @@ pub(crate) async fn configure(
             credentials,
         });
     }
-    if operation == "connection.get" {
+    if operation == HostOperation::ConnectionGet {
         return Ok(Outcome::Connection(details(database, facts, id).await?));
     }
-    if operation == "connection.events" {
+    if operation == HostOperation::ConnectionEvents {
         const PAGE_SIZE: u16 = 100;
-        let before = request
-            .get("before")
-            .map(|before| {
-                before
-                    .as_str()
-                    .and_then(|value| value.parse::<i64>().ok())
+        let before = before
+            .map(|value| {
+                value
+                    .parse::<i64>()
+                    .ok()
                     .filter(|id| *id > 0)
                     .ok_or_else(|| refuse("invalid_input", "before"))
             })
@@ -733,7 +819,7 @@ pub(crate) async fn configure(
         });
     }
     match operation {
-        "connection.authorize" => {
+        HostOperation::ConnectionAuthorize => {
             let row = database.connection_summary(id).await?;
             if !row.active {
                 return Err(refuse("connection_inactive", "connection"));
@@ -743,7 +829,7 @@ pub(crate) async fn configure(
             }
             Ok(Outcome::Authorize(row))
         }
-        "connection.test" => {
+        HostOperation::ConnectionTest => {
             let types = facts
                 .integration
                 .as_ref()
@@ -861,19 +947,22 @@ mod tests {
     #[test]
     fn candidate_versions_are_optional_positive_integers() {
         let mut request = json!({"project":"one","env":"dev","name":"api","parameters":{}});
-        validate_request("connection.test", &request).unwrap();
+        let parse = |payload: &Value| {
+            let request = decode_route(&routes::CONNECTION_TEST, payload)?;
+            validate_test_request(&request)
+        };
+        parse(&request).unwrap();
         for version in [Value::Null, json!(1), json!(i32::MAX)] {
             request["version"] = version;
-            validate_request("connection.test", &request).unwrap();
+            parse(&request).unwrap();
         }
         for version in [json!(0), json!(-1), json!(i64::MAX), json!("1")] {
             request["version"] = version;
-            assert_eq!(
-                validate_request("connection.test", &request)
-                    .unwrap_err()
-                    .field,
-                "version"
-            );
+            let error = parse(&request).unwrap_err();
+            assert!(matches!(error, Refusal::Declared(refusal) if matches!(
+                refusal.as_ref(), wamn_routes::host_wire::DeclaredRefusal::InvalidInput { field }
+                    if field == "version"
+            )));
         }
     }
 
