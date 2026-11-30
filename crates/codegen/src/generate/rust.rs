@@ -6,7 +6,10 @@ use wamn_scalar::SqlValueType;
 
 use wamn_package::OperationType;
 
+use super::operations::ModelShape;
 use super::rust_source::{insert_rust, rust_ident};
+use super::validation::{ValidatedAction, ValidatedModel};
+use crate::key::KeyType;
 
 use super::{
     AccessorBind, AccessorFetch, BTreeMap, CHANGES_STATEMENT, CREATE_STATEMENT, CatalogIr,
@@ -162,17 +165,19 @@ pub(super) fn emit_static_sql_projection(
 
 pub(super) fn wamn_api(
     catalog: &CatalogIr,
-    model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    validated: &super::validation::ValidatedModel<'_>,
-    key: crate::key::KeyType,
+    shape: &ModelShape<'_>,
     operation_sql: &BTreeMap<String, Vec<String>>,
 ) -> Result<WamnApi, GenerateError> {
+    let validated = shape.model;
+    let key = shape.key;
     let table = validated.table;
-    let model_row = format!("{}Row", rust_type_identifier(model_name.as_str()));
-    let mut mutation_constraints = Vec::new();
-    let mut operation_rows = Vec::new();
-    let mut accessors = Vec::new();
+    let model_row = format!("{}Row", rust_type_identifier(validated.name.as_str()));
+    let mut api = WamnApi {
+        mutation_constraints: Vec::new(),
+        operation_rows: Vec::new(),
+        accessors: Vec::new(),
+    };
 
     for (action, facts) in &validated.operations {
         let operation = facts.declaration;
@@ -183,156 +188,212 @@ pub(super) fn wamn_api(
             action,
             CrudAction::Create | CrudAction::Update | CrudAction::Delete
         ) {
-            mutation_constraints.push(mutation_constraint_names(
+            api.mutation_constraints.push(mutation_constraint_names(
                 catalog, table, *action, operation, model,
             ));
         }
         match action {
-            CrudAction::Get => accessors.push(WamnAccessor {
-                name: "get".to_owned(),
-                operation: *action,
-                statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                sql_path: paths[0].clone(),
-                row: model_row.clone(),
-                fetch: AccessorFetch::Optional,
-                binds: vec![accessor_bind("id", key.column_type(), false)],
-            }),
+            CrudAction::Get => api.accessors.push(get_accessor(&model_row, key, paths)),
             CrudAction::Query => {
-                let feed_rows = feed_rows(model_name, model, table, key);
-                let query_row = feed_rows
-                    .first()
-                    .map_or_else(|| model_row.clone(), |row| row.name.clone());
-                for (index, (field, direction)) in query_variants(operation, &model.default_sort)
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut binds = filter_binds(operation);
-                    binds.push(bind_for_column(
-                        validated.column(field)?,
-                        "cursor_key",
-                        true,
-                    ));
-                    binds.push(accessor_bind("cursor_id", key.column_type(), true));
-                    binds.push(accessor_bind("limit", SqlValueType::Int64, false));
-                    accessors.push(WamnAccessor {
-                        name: format!("query_{field}_{}", sql::direction_name(direction)),
-                        operation: *action,
-                        statement_constant: statement_constant_name(
-                            action.as_str(),
-                            index,
-                            paths.len(),
-                        ),
-                        sql_path: paths[index].clone(),
-                        row: query_row.clone(),
-                        fetch: AccessorFetch::All,
-                        binds,
-                    });
-                }
-                if let Some(changes_row) = feed_rows.get(1) {
-                    let mut binds = filter_binds(operation);
-                    binds.push(accessor_bind(
-                        "cursor_transaction",
-                        SqlValueType::Int64,
-                        true,
-                    ));
-                    binds.push(accessor_bind("cursor_id", key.column_type(), true));
-                    binds.push(accessor_bind("limit", SqlValueType::Int64, false));
-                    let index = paths.len() - 1;
-                    accessors.push(WamnAccessor {
-                        name: CHANGES_STATEMENT.to_owned(),
-                        operation: *action,
-                        statement_constant: statement_constant_name(
-                            action.as_str(),
-                            index,
-                            paths.len(),
-                        ),
-                        sql_path: paths[index].clone(),
-                        row: changes_row.name.clone(),
-                        fetch: AccessorFetch::All,
-                        binds,
-                    });
-                }
-                operation_rows.extend(feed_rows);
+                query_accessor(
+                    &mut api, model, validated, &model_row, key, paths, operation,
+                )?;
             }
             CrudAction::Create => {
-                let mut binds = Vec::new();
-                if !crate::key::database_generated(table) {
-                    binds.push(accessor_bind("id", key.column_type(), false));
-                }
-                for field in &operation.writable_fields {
-                    binds.push(bind_for_column(validated.column(field)?, field, false));
-                }
-                // The numbered field binds the text guest numbering SQL returned.
-                if let Some((field, _)) = model.number_field() {
-                    binds.push(accessor_bind(field, SqlValueType::Text, false));
-                }
-                accessors.push(WamnAccessor {
-                    name: CREATE_STATEMENT.to_owned(),
-                    operation: *action,
-                    statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                    sql_path: paths[0].clone(),
-                    row: model_row.clone(),
-                    fetch: AccessorFetch::One,
-                    binds,
-                });
+                api.accessors
+                    .push(create_accessor(model, shape, &model_row, paths, operation)?);
             }
             CrudAction::Update => {
-                let revision = facts.revision()?;
-                let result_row = operation_result_row(model_name, table, *action, revision);
-                let mut binds = vec![accessor_bind("id", key.column_type(), false)];
-                binds.push(bind_for_column(
-                    revision,
-                    &format!("expected_{}", revision.name()),
-                    false,
-                ));
-                for field in &operation.writable_fields {
-                    binds.push(accessor_bind(
-                        &format!("{field}_present"),
-                        SqlValueType::Boolean,
-                        false,
-                    ));
-                    binds.push(bind_for_column(
-                        validated.column(field)?,
-                        &format!("{field}_value"),
-                        true,
-                    ));
-                }
-                accessors.push(WamnAccessor {
-                    name: "update".to_owned(),
-                    operation: *action,
-                    statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                    sql_path: paths[0].clone(),
-                    row: result_row.name.clone(),
-                    fetch: AccessorFetch::One,
-                    binds,
-                });
-                operation_rows.push(result_row);
+                let (accessor, row) = update_accessor(validated, key, paths, facts)?;
+                api.accessors.push(accessor);
+                api.operation_rows.push(row);
             }
             CrudAction::Delete => {
-                let revision = facts.revision()?;
-                let result_row = operation_result_row(model_name, table, *action, revision);
-                accessors.push(WamnAccessor {
-                    name: "delete".to_owned(),
-                    operation: *action,
-                    statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                    sql_path: paths[0].clone(),
-                    row: result_row.name.clone(),
-                    fetch: AccessorFetch::One,
-                    binds: vec![
-                        accessor_bind("id", key.column_type(), false),
-                        bind_for_column(revision, &format!("expected_{}", revision.name()), false),
-                    ],
-                });
-                operation_rows.push(result_row);
+                let (accessor, row) = delete_accessor(validated, key, paths, facts)?;
+                api.accessors.push(accessor);
+                api.operation_rows.push(row);
             }
         }
     }
 
-    Ok(WamnApi {
-        mutation_constraints,
-        operation_rows,
-        accessors,
+    Ok(api)
+}
+
+fn get_accessor(model_row: &str, key: KeyType, paths: &[String]) -> WamnAccessor {
+    WamnAccessor {
+        name: "get".to_owned(),
+        operation: CrudAction::Get,
+        statement_constant: statement_constant_name(CrudAction::Get.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: model_row.to_owned(),
+        fetch: AccessorFetch::Optional,
+        binds: vec![accessor_bind("id", key.column_type(), false)],
+    }
+}
+
+fn query_accessor(
+    api: &mut WamnApi,
+    model: &ModelDeclaration,
+    validated: &ValidatedModel<'_>,
+    model_row: &str,
+    key: KeyType,
+    paths: &[String],
+    operation: &OperationDeclaration,
+) -> Result<(), GenerateError> {
+    let feed_rows = feed_rows(validated.name, model, validated.table, key);
+    let query_row = feed_rows.first().map_or(model_row, |row| row.name.as_str());
+    for (index, (field, direction)) in query_variants(operation, &model.default_sort)
+        .into_iter()
+        .enumerate()
+    {
+        let mut binds = filter_binds(operation);
+        binds.push(bind_for_column(
+            validated.column(field)?,
+            "cursor_key",
+            true,
+        ));
+        binds.push(accessor_bind("cursor_id", key.column_type(), true));
+        binds.push(accessor_bind("limit", SqlValueType::Int64, false));
+        api.accessors.push(WamnAccessor {
+            name: format!("query_{field}_{}", sql::direction_name(direction)),
+            operation: CrudAction::Query,
+            statement_constant: statement_constant_name(
+                CrudAction::Query.as_str(),
+                index,
+                paths.len(),
+            ),
+            sql_path: paths[index].clone(),
+            row: query_row.to_owned(),
+            fetch: AccessorFetch::All,
+            binds,
+        });
+    }
+    if let Some(changes_row) = feed_rows.get(1) {
+        let mut binds = filter_binds(operation);
+        binds.push(accessor_bind(
+            "cursor_transaction",
+            SqlValueType::Int64,
+            true,
+        ));
+        binds.push(accessor_bind("cursor_id", key.column_type(), true));
+        binds.push(accessor_bind("limit", SqlValueType::Int64, false));
+        let index = paths.len() - 1;
+        api.accessors.push(WamnAccessor {
+            name: CHANGES_STATEMENT.to_owned(),
+            operation: CrudAction::Query,
+            statement_constant: statement_constant_name(
+                CrudAction::Query.as_str(),
+                index,
+                paths.len(),
+            ),
+            sql_path: paths[index].clone(),
+            row: changes_row.name.clone(),
+            fetch: AccessorFetch::All,
+            binds,
+        });
+    }
+    api.operation_rows.extend(feed_rows);
+    Ok(())
+}
+
+fn create_accessor(
+    model: &ModelDeclaration,
+    shape: &ModelShape<'_>,
+    model_row: &str,
+    paths: &[String],
+    operation: &OperationDeclaration,
+) -> Result<WamnAccessor, GenerateError> {
+    let mut binds = Vec::new();
+    if !shape.generated_id {
+        binds.push(accessor_bind("id", shape.key.column_type(), false));
+    }
+    for field in &operation.writable_fields {
+        binds.push(bind_for_column(shape.column(field)?, field, false));
+    }
+    // The numbered field binds the text guest numbering SQL returned.
+    if let Some((field, _)) = model.number_field() {
+        binds.push(accessor_bind(field, SqlValueType::Text, false));
+    }
+    Ok(WamnAccessor {
+        name: CREATE_STATEMENT.to_owned(),
+        operation: CrudAction::Create,
+        statement_constant: statement_constant_name(CrudAction::Create.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: model_row.to_owned(),
+        fetch: AccessorFetch::One,
+        binds,
     })
+}
+
+fn update_accessor(
+    validated: &ValidatedModel<'_>,
+    key: KeyType,
+    paths: &[String],
+    facts: &ValidatedAction<'_>,
+) -> Result<(WamnAccessor, RustRow), GenerateError> {
+    let revision = facts.revision()?;
+    let result_row = operation_result_row(
+        validated.name,
+        validated.table,
+        CrudAction::Update,
+        revision,
+    );
+    let mut binds = vec![accessor_bind("id", key.column_type(), false)];
+    binds.push(bind_for_column(
+        revision,
+        &format!("expected_{}", revision.name()),
+        false,
+    ));
+    for field in &facts.declaration.writable_fields {
+        binds.push(accessor_bind(
+            &format!("{field}_present"),
+            SqlValueType::Boolean,
+            false,
+        ));
+        binds.push(bind_for_column(
+            validated.column(field)?,
+            &format!("{field}_value"),
+            true,
+        ));
+    }
+    let accessor = WamnAccessor {
+        name: "update".to_owned(),
+        operation: CrudAction::Update,
+        statement_constant: statement_constant_name(CrudAction::Update.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: result_row.name.clone(),
+        fetch: AccessorFetch::One,
+        binds,
+    };
+    Ok((accessor, result_row))
+}
+
+fn delete_accessor(
+    validated: &ValidatedModel<'_>,
+    key: KeyType,
+    paths: &[String],
+    facts: &ValidatedAction<'_>,
+) -> Result<(WamnAccessor, RustRow), GenerateError> {
+    let revision = facts.revision()?;
+    let result_row = operation_result_row(
+        validated.name,
+        validated.table,
+        CrudAction::Delete,
+        revision,
+    );
+    let accessor = WamnAccessor {
+        name: "delete".to_owned(),
+        operation: CrudAction::Delete,
+        statement_constant: statement_constant_name(CrudAction::Delete.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: result_row.name.clone(),
+        fetch: AccessorFetch::One,
+        binds: vec![
+            accessor_bind("id", key.column_type(), false),
+            bind_for_column(revision, &format!("expected_{}", revision.name()), false),
+        ],
+    };
+    Ok((accessor, result_row))
 }
 
 fn mutation_constraint_names(

@@ -4,11 +4,11 @@ use proc_macro2::{Ident, Literal, TokenStream};
 use quote::quote;
 
 use super::BTreeMap;
-use super::client_fields::FieldIr;
+use super::client_fields::{FieldIr, FieldType};
 use super::operations::{CustomDescription, ModelDescription, ModelOperation, ModelShape};
 use super::rust_source::{check_column_name, insert_rust, rust_ident};
 use super::typed_exports::{emit_error_mapper, emit_export_adapter, emit_row_adapter};
-use super::wit::{access_error_literal, crud_is_keyed, custom_is_keyed, detail_name};
+use super::wit::{crud_is_keyed, custom_is_keyed, detail_name};
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, OperationDeclaration,
@@ -16,6 +16,7 @@ use wamn_package::manifest::{
 };
 use wamn_package::manifest::{ENVELOPE, PAGE_LIMIT};
 use wamn_package::schema::FilterMatch;
+use wamn_scalar::SqlValueType;
 
 const HEADER: &str = "// @generated from operation declarations; do not edit.\n";
 
@@ -112,7 +113,7 @@ fn emit_model_export(
         facts
             .refusals
             .iter()
-            .map(|(code, detail)| (access_error_literal(*code), detail)),
+            .map(|(code, detail)| (code.as_str(), detail)),
         facts.validated.revision.map(super::Column::column_type),
         &facts.guarded_fields,
     ));
@@ -126,20 +127,26 @@ fn support() -> TokenStream {
     }
 }
 
-fn scalar_refusal(type_name: &str, value: &TokenStream) -> Option<TokenStream> {
-    if type_name == "json" {
-        return Some(quote! {
+fn scalar_refusal(ty: SqlValueType, value: &TokenStream) -> Option<TokenStream> {
+    match ty {
+        SqlValueType::Json => Some(quote! {
             wamn_guest::data_access::scalar::json(&(#value).encoded_json)
                 .map(|parsed| { (#value).encoded_json = parsed.0; }).is_err()
-        });
-    }
-    matches!(type_name, "uuid" | "numeric" | "timestamptz").then(|| {
-        let parser = rust_ident(type_name);
-        quote! {
-            wamn_guest::data_access::scalar::#parser(#value)
-                .map(|parsed| { *#value = parsed.0; }).is_err()
+        }),
+        SqlValueType::Uuid | SqlValueType::Numeric | SqlValueType::Timestamptz => {
+            let parser = rust_ident(ty.as_str());
+            Some(quote! {
+                wamn_guest::data_access::scalar::#parser(#value)
+                    .map(|parsed| { *#value = parsed.0; }).is_err()
+            })
         }
-    })
+        SqlValueType::Boolean
+        | SqlValueType::Int32
+        | SqlValueType::Int64
+        | SqlValueType::Float64
+        | SqlValueType::Text
+        | SqlValueType::Bytes => None,
+    }
 }
 
 fn emit_query_limit(
@@ -242,7 +249,7 @@ fn emit_mutation_validation(
             Vec::as_slice,
         );
         let mut conditions = Vec::new();
-        if let Some(condition) = scalar_refusal(column.column_type().as_str(), &quote!(value)) {
+        if let Some(condition) = scalar_refusal(column.column_type(), &quote!(value)) {
             conditions.push(condition);
         }
         if !values.is_empty() {
@@ -297,7 +304,7 @@ fn emit_crud_validation(
             let column = table.column(&filter.field)?;
             let name = rust_ident(&filter.field);
             let path = ["filter.", &filter.field].concat();
-            if let Some(condition) = scalar_refusal(column.column_type().as_str(), &quote!(value)) {
+            if let Some(condition) = scalar_refusal(column.column_type(), &quote!(value)) {
                 if filter.match_mode.takes_list() {
                     body.extend(quote! {
                         if let Some(values) = &mut request.#name {
@@ -483,7 +490,10 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
             .request_fields()
             .iter()
             .find(|field| field.path == "limit" || field.path == "value.limit")
-        && matches!(field.type_name.as_str(), "int32" | "int64")
+        && matches!(
+            field.ty,
+            FieldType::Scalar(SqlValueType::Int32 | SqlValueType::Int64)
+        )
     {
         let check = if field.required && !field.nullable {
             quote!(!(#minimum..=#maximum).contains(&request.limit))
@@ -519,7 +529,7 @@ fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream
         );
         let field_access = quote!(#access.#member);
         if !field.children.is_empty() {
-            if field.type_name == "array" || path.ends_with("[]") {
+            if field.ty == FieldType::Array {
                 if let Some(minimum) = field.minimum {
                     let check = if minimum == 1 {
                         quote!(#field_access.is_empty())
@@ -544,7 +554,10 @@ fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream
             }
             continue;
         }
-        let Some(condition) = scalar_refusal(&field.type_name, &quote!(value)) else {
+        let FieldType::Scalar(ty) = field.ty else {
+            continue;
+        };
+        let Some(condition) = scalar_refusal(ty, &quote!(value)) else {
             continue;
         };
         if field.nullable {

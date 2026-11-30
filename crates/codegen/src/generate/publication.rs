@@ -1,19 +1,21 @@
 //! Inline publication schemas and OpenAPI from compiled operations.
-use super::client_fields::{FieldIr, fields_of};
+use super::client_fields::{FieldIr, FieldType, fields_of};
 use super::operations::CompiledOperation;
 use super::{OperationDescription, insert_json_line};
 use crate::openapi::{add_route, document, scalar};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_component_policy::PackageManifest;
 use wamn_package::canonical_name::CanonicalName;
+use wamn_package::local_operation::LocalOperation;
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::deploy::CompiledComponentDeclaration;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
     ContractFieldDeclaration, ENVELOPE, ManifestErrorType, OperationVisibility, PAGE_LIMIT,
-    RAW_BODY_MAXIMUM, ResultClass,
+    RAW_BODY_MAXIMUM, ResultClass, RoutesDeclaration,
 };
 use wamn_package::registered_operation::RegisteredOperation;
 use wamn_package::{ComponentOperationDeclaration, ComponentPortDeclaration, PackageName};
@@ -30,24 +32,30 @@ struct HttpAttachment<'a> {
     operation: &'a RegisteredOperation,
     registered_operation: &'a RegisteredOperation,
     definition_hash: wamn_digest::Digest,
-    definition: HttpDefinition,
+    definition: HttpDefinition<'a>,
     auth_policy: AuthPolicy<'a>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct HttpDefinition {
+struct HttpDefinition<'a> {
     id: CanonicalName,
     #[serde(rename = "type")]
     type_: &'static str,
     route: HttpPath,
-    input_schema: Value,
+    input_schema: &'a Value,
     raw_body_bytes: RawBodyBytes,
 }
 
 #[derive(Serialize)]
 struct HttpPath {
     path: String,
+}
+
+struct ValidatedRoute<'a> {
+    component: &'a SourceName,
+    description: &'a OperationDescription,
+    path: HttpPath,
 }
 
 #[derive(Serialize)]
@@ -63,9 +71,68 @@ struct AuthPolicy<'a> {
 pub(super) fn emit_package_publication(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &PackageManifest,
-    operations: &BTreeMap<wamn_package::local_operation::LocalOperation, CompiledOperation>,
+    operations: &BTreeMap<LocalOperation, CompiledOperation>,
 ) -> Result<(), GenerateError> {
-    let mut attachments = BTreeMap::new();
+    let mut components = component_declarations(manifest)?;
+    let mut routes = BTreeMap::new();
+    for (local, compiled) in operations {
+        let (module, action) = local
+            .as_str()
+            .split_once('.')
+            .expect("validated operation name");
+        let (component, is_model_operation) = operation_component(manifest, local, module, action);
+        publish_component_operation(
+            components
+                .get_mut(component)
+                .expect("validated component owner"),
+            manifest,
+            local,
+            component,
+            compiled,
+        )?;
+        if let Some((id, path)) = validate_route(
+            &manifest.routes,
+            local,
+            (module, action),
+            is_model_operation,
+        )? {
+            match routes.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(ValidatedRoute {
+                        component,
+                        description: &compiled.description,
+                        path,
+                    });
+                }
+                Entry::Occupied(entry) => {
+                    return Err(GenerateError::new(
+                        ManifestErrorType::InvalidManifest,
+                        format!("duplicate HTTP attachment id {}", entry.key()),
+                    ));
+                }
+            }
+        }
+    }
+    let default_modes = ["pat".to_owned(), "session".to_owned()];
+    let modes = manifest
+        .routes
+        .auth_modes
+        .as_deref()
+        .filter(|modes| !modes.is_empty())
+        .unwrap_or(&default_modes);
+    let attachments = route_attachments(routes, &components, &manifest.package.id, modes);
+    insert_json_line(files, ATTACHMENTS, &attachments)?;
+    insert_json_line(files, COMPONENTS, &components)?;
+    insert_json_line(
+        files,
+        "generated/openapi.json",
+        &openapi(manifest, operations, &attachments, &components),
+    )
+}
+
+fn component_declarations(
+    manifest: &PackageManifest,
+) -> Result<BTreeMap<&SourceName, CompiledComponentDeclaration>, GenerateError> {
     let mut components = BTreeMap::new();
     let interface_version: CanonicalName = "0.1.0".parse().expect("fixed interface version");
     for (component, declaration) in &manifest.components {
@@ -86,146 +153,163 @@ pub(super) fn emit_package_publication(
             },
         );
     }
-    let routes = &manifest.routes;
-    let default_modes = ["pat".to_owned(), "session".to_owned()];
-    let modes = routes
-        .auth_modes
-        .as_deref()
-        .filter(|modes| !modes.is_empty())
-        .unwrap_or(&default_modes);
-    let single = (manifest.components.len() == 1)
-        .then(|| manifest.components.keys().next())
-        .flatten();
-    for (local, compiled) in operations {
-        let description = &compiled.description;
-        let (module, action) = local
-            .as_str()
-            .split_once('.')
-            .expect("validated operation name");
-        let model_operation = manifest.models.get(module).and_then(|model| {
-            model
-                .operations
-                .iter()
-                .find(|(operation, _)| operation.as_str() == action)
-                .map(|(_, declaration)| declaration)
-        });
-        let component = model_operation
-            .and_then(|operation| operation.component.as_ref())
-            .or_else(|| {
-                manifest
-                    .custom_operations
-                    .get(local)
-                    .and_then(|operation| operation.component.as_ref())
-            })
-            .or(single)
-            .expect("validated component owner");
-        let identity = &description.operation.operation;
-        let input = input_schema(compiled);
-        let result = result_schema(description, &input);
-        let declaration = components
-            .get_mut(component)
-            .expect("validated component owner");
-        let registered = description.operation.visibility == OperationVisibility::Public;
-        let published = ComponentOperationDeclaration {
-            registered_operation: registered.then(|| identity.clone()),
-            committed_result_schema: (registered
-                && !description.operation.type_.is_read()
-                && description.result.is_some())
-            .then(|| json!({"type": "array", "items": result["items"]["oneOf"][0]})),
-            input_ports: vec![ComponentPortDeclaration {
-                name: "input".parse().expect("fixed input port"),
-                schema: input.clone(),
-            }],
-            output_ports: vec![ComponentPortDeclaration {
-                name: "main".parse().expect("fixed output port"),
-                schema: result,
-            }],
-            parameters: manifest.components[component]
-                .parameters
-                .get(local.as_str())
-                .cloned()
-                .unwrap_or_default(),
-        };
-        let export = CanonicalName::from(identity.clone());
-        if declaration.operations.insert(export, published).is_some() {
-            return Err(GenerateError::new(
-                ManifestErrorType::InvalidManifest,
-                format!("component export {identity} is already generated"),
-            ));
-        }
-        let exposure = manifest.routes.operations.get(local);
-        if model_operation.is_none() && exposure.is_none() {
-            continue;
-        }
-        let id = wamn_routes::route_attachment_id(
-            routes.id_prefix.as_deref().unwrap_or(""),
-            module,
-            action,
-        );
-        let id = exposure.map_or(id, |exposure| exposure.id.clone());
-        let path = exposure.map_or_else(
-            || wamn_routes::route_path(routes.path_prefix.as_deref().unwrap_or(""), module, action),
-            |exposure| exposure.path.clone(),
-        );
-        let path = wamn_routes::exposure::normalize_http_route(
-            &wamn_routes::exposure::HttpRoute {
-                path,
-                method: "POST".to_owned(),
-            },
-            id.as_str(),
-        )
-        .map_err(|source| {
-            wamn_package::manifest::ManifestError::new(
-                wamn_package::manifest::ManifestErrorType::InvalidManifest,
-                source.to_string(),
-            )
-        })?
-        .path;
-        let definition = HttpDefinition {
-            id: id.clone(),
-            type_: "http",
-            route: HttpPath { path },
-            input_schema: input,
-            raw_body_bytes: RawBodyBytes {
-                maximum: description
-                    .input
-                    .raw_body_bytes
-                    .as_ref()
-                    .map_or(RAW_BODY_MAXIMUM, |bound| bound.maximum),
-            },
-        };
-        let definition_hash = wamn_digest::canonical_json_sha256(
-            &serde_json::to_value(&definition).expect("route definition serializes"),
-        );
-        let attachment = HttpAttachment {
-            package_id: &manifest.package.id,
-            component,
-            operation: identity,
-            registered_operation: identity,
-            definition_hash,
-            definition,
-            auth_policy: AuthPolicy { modes },
-        };
-        if attachments.insert(id.clone(), attachment).is_some() {
-            return Err(GenerateError::new(
-                ManifestErrorType::InvalidManifest,
-                format!("duplicate HTTP attachment id {id}"),
-            ));
-        }
+    Ok(components)
+}
+
+fn operation_component<'a>(
+    manifest: &'a PackageManifest,
+    local: &LocalOperation,
+    module: &str,
+    action: &str,
+) -> (&'a SourceName, bool) {
+    let model_operation = manifest.models.get(module).and_then(|model| {
+        model
+            .operations
+            .iter()
+            .find(|(operation, _)| operation.as_str() == action)
+            .map(|(_, declaration)| declaration)
+    });
+    let component = model_operation
+        .and_then(|operation| operation.component.as_ref())
+        .or_else(|| {
+            manifest
+                .custom_operations
+                .get(local)
+                .and_then(|operation| operation.component.as_ref())
+        })
+        .or_else(|| {
+            (manifest.components.len() == 1)
+                .then(|| manifest.components.keys().next())
+                .flatten()
+        })
+        .expect("validated component owner");
+    (component, model_operation.is_some())
+}
+
+fn validate_route(
+    routes: &RoutesDeclaration,
+    local: &LocalOperation,
+    (module, action): (&str, &str),
+    is_model_operation: bool,
+) -> Result<Option<(CanonicalName, HttpPath)>, GenerateError> {
+    let exposure = routes.operations.get(local);
+    if !is_model_operation && exposure.is_none() {
+        return Ok(None);
     }
-    insert_json_line(files, ATTACHMENTS, &attachments)?;
-    insert_json_line(files, COMPONENTS, &components)?;
-    insert_json_line(
-        files,
-        "generated/openapi.json",
-        &openapi(manifest, operations, &attachments, &components),
+    let id =
+        wamn_routes::route_attachment_id(routes.id_prefix.as_deref().unwrap_or(""), module, action);
+    let id = exposure.map_or(id, |exposure| exposure.id.clone());
+    let path = exposure.map_or_else(
+        || wamn_routes::route_path(routes.path_prefix.as_deref().unwrap_or(""), module, action),
+        |exposure| exposure.path.clone(),
+    );
+    let path = wamn_routes::exposure::normalize_http_route(
+        &wamn_routes::exposure::HttpRoute {
+            path,
+            method: "POST".to_owned(),
+        },
+        id.as_str(),
     )
+    .map_err(|source| GenerateError::new(ManifestErrorType::InvalidManifest, source.to_string()))?
+    .path;
+    Ok(Some((id, HttpPath { path })))
+}
+
+fn route_attachments<'a>(
+    routes: BTreeMap<CanonicalName, ValidatedRoute<'a>>,
+    components: &'a BTreeMap<&SourceName, CompiledComponentDeclaration>,
+    package_id: &'a PackageName,
+    modes: &'a [String],
+) -> BTreeMap<CanonicalName, HttpAttachment<'a>> {
+    routes
+        .into_iter()
+        .map(|(id, route)| {
+            let identity = &route.description.operation.operation;
+            let input_schema = &components[route.component].operations[identity.as_str()]
+                .input_ports
+                .iter()
+                .find(|port| port.name == "input")
+                .expect("published operation has an input port")
+                .schema;
+            let definition = HttpDefinition {
+                id: id.clone(),
+                type_: "http",
+                route: route.path,
+                input_schema,
+                raw_body_bytes: RawBodyBytes {
+                    maximum: route
+                        .description
+                        .input
+                        .raw_body_bytes
+                        .as_ref()
+                        .map_or(RAW_BODY_MAXIMUM, |bound| bound.maximum),
+                },
+            };
+            let definition_hash = wamn_digest::canonical_json_sha256(
+                &serde_json::to_value(&definition).expect("route definition serializes"),
+            );
+            (
+                id,
+                HttpAttachment {
+                    package_id,
+                    component: route.component,
+                    operation: identity,
+                    registered_operation: identity,
+                    definition_hash,
+                    definition,
+                    auth_policy: AuthPolicy { modes },
+                },
+            )
+        })
+        .collect()
+}
+
+fn publish_component_operation(
+    declaration: &mut CompiledComponentDeclaration,
+    manifest: &PackageManifest,
+    local: &LocalOperation,
+    component: &SourceName,
+    compiled: &CompiledOperation,
+) -> Result<(), GenerateError> {
+    let description = &compiled.description;
+    let identity = &description.operation.operation;
+    let input = input_schema(compiled);
+    let result = result_schema(description, &input);
+    let registered = description.operation.visibility == OperationVisibility::Public;
+    let published = ComponentOperationDeclaration {
+        registered_operation: registered.then(|| identity.clone()),
+        committed_result_schema: (registered
+            && !description.operation.type_.is_read()
+            && description.result.is_some())
+        .then(|| json!({"type": "array", "items": result["items"]["oneOf"][0]})),
+        input_ports: vec![ComponentPortDeclaration {
+            name: "input".parse().expect("fixed input port"),
+            schema: input,
+        }],
+        output_ports: vec![ComponentPortDeclaration {
+            name: "main".parse().expect("fixed output port"),
+            schema: result,
+        }],
+        parameters: manifest.components[component]
+            .parameters
+            .get(local.as_str())
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let export = CanonicalName::from(identity.clone());
+    if declaration.operations.insert(export, published).is_some() {
+        return Err(GenerateError::new(
+            ManifestErrorType::InvalidManifest,
+            format!("component export {identity} is already generated"),
+        ));
+    }
+    Ok(())
 }
 
 fn input_schema(compiled: &CompiledOperation) -> Value {
     let description = &compiled.description;
     if description.input.writable_fields.is_some() {
-        return super::routes::route_input_schema(&description.input);
+        return super::routes::route_input_schema(&description.input, &compiled.input_fields);
     }
     let mut object = object_schema(&compiled.input_fields);
     if description.operation.lists.is_some() && description.result.is_some() {
@@ -276,7 +360,20 @@ fn page_limit_schema(field: &ContractFieldDeclaration) -> Option<Value> {
 }
 
 fn field_schema(field: &FieldIr) -> Value {
-    let mut schema = scalar(&field.type_name);
+    let mut schema = match field.ty {
+        FieldType::Object => object_schema(&field.children),
+        FieldType::Array => {
+            let mut schema = json!({"type": "array", "items": if let [item] = field.children.as_slice() && item.path == field.path { field_schema(item) } else { object_schema(&field.children) }});
+            if let Some(minimum) = field.minimum {
+                schema["minItems"] = json!(minimum);
+            }
+            if let Some(maximum) = field.maximum {
+                schema["maxItems"] = json!(maximum);
+            }
+            schema
+        }
+        FieldType::Scalar(ty) => scalar(ty),
+    };
     if !field.values.is_empty() {
         schema["enum"] = json!(field.values);
     }
@@ -305,24 +402,7 @@ fn object_schema(fields: &[FieldIr]) -> Value {
             .next()
             .unwrap_or(&field.path)
             .trim_end_matches("[]");
-        let mut schema = match field.type_name.as_str() {
-            "object" => object_schema(&field.children),
-            "array" | "list" => {
-                let mut schema = json!({"type": "array", "items": if let [item] = field.children.as_slice() && item.path == field.path { field_schema(item) } else { object_schema(&field.children) }});
-                if let Some(minimum) = field.minimum {
-                    schema["minItems"] = json!(minimum);
-                }
-                if let Some(maximum) = field.maximum {
-                    schema["maxItems"] = json!(maximum);
-                }
-                schema
-            }
-            ty => scalar(ty),
-        };
-        if !field.values.is_empty() {
-            schema["enum"] = json!(field.values);
-        }
-        schema = nullable_schema(schema, field.nullable);
+        let schema = field_schema(field);
         properties.insert(name.to_owned(), schema);
         if field.required {
             required.push(name);
@@ -423,7 +503,7 @@ fn result_schema(description: &OperationDescription, input: &Value) -> Value {
             .detail
             .types
             .iter()
-            .map(|(&name, ty)| (name.as_str().to_owned(), scalar(ty.as_str())))
+            .map(|(&name, ty)| (name.as_str().to_owned(), scalar(*ty)))
             .collect();
         match refusals.entry(literal) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -465,7 +545,7 @@ fn result_schema(description: &OperationDescription, input: &Value) -> Value {
 
 fn openapi(
     manifest: &PackageManifest,
-    operations: &BTreeMap<wamn_package::local_operation::LocalOperation, CompiledOperation>,
+    operations: &BTreeMap<LocalOperation, CompiledOperation>,
     attachments: &BTreeMap<CanonicalName, HttpAttachment<'_>>,
     components: &BTreeMap<&SourceName, CompiledComponentDeclaration>,
 ) -> oas3::Spec {
@@ -481,7 +561,7 @@ fn openapi(
         let operation = &compiled.description;
         let path = &attachment.definition.route.path;
         let method = operation.operation.type_.http_method();
-        let mut input = attachment.definition.input_schema.clone();
+        let mut input = Value::clone(attachment.definition.input_schema);
         let mut output = components
             .get(attachment.component)
             .and_then(|component| component.operations.get(identity.as_str()))

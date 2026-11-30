@@ -99,11 +99,10 @@ pub(super) fn validate<'a>(
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     super::numbering::validate_numbering(&models, manifest)?;
     for (relation_name, relation) in &manifest.internal_relations {
-        if !input
+        if input
             .catalog
-            .tables()
-            .iter()
-            .any(|table| table.schema() == relation.schema && table.name() == relation.table)
+            .table(relation.schema.as_str(), relation.table.as_str())
+            .is_none()
         {
             return Err(GenerateError::for_object(
                 GenerateErrorType::UnknownRelation,
@@ -173,6 +172,47 @@ fn validate_model<'a>(
         model_name.as_str(),
         &model.default_sort.field,
     )?;
+    validate_ownership(manifest, model_name, model, table)?;
+    validate_field_sets(manifest, model_name, model, table)?;
+    validate_revisions(model_name, model)?;
+    let key = if model.operations.is_empty() {
+        None
+    } else {
+        let id = validate_field(table, model_name, "id")?;
+        let key = crate::key::key_type(table)?;
+        if id.nullable() {
+            return Err(GenerateError::new(
+                GenerateErrorType::InvalidModel,
+                format!("{model_name}.id must be non-null"),
+            ));
+        }
+        Some(key)
+    };
+    let operations = model
+        .operations
+        .iter()
+        .map(|(action, operation)| {
+            validate_operation(model_name, model, table, *action, operation)
+                .map(|operation| (*action, operation))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let revision = operations.values().find_map(|operation| operation.revision);
+    Ok(ValidatedModel {
+        name: model_name,
+        table,
+        key,
+        revision,
+        tombstoned: model.delete_mode == Some(DeleteMode::Tombstone),
+        operations,
+    })
+}
+
+fn validate_ownership(
+    manifest: &PackageManifest,
+    model_name: &SourceName,
+    model: &ModelDeclaration,
+    table: &Table,
+) -> Result<(), GenerateError> {
     let admitted_owners = std::iter::once(&manifest.package.id)
         .chain(
             manifest
@@ -209,6 +249,15 @@ fn validate_model<'a>(
         }
         validate_definition_owner(model_name.as_str(), constraint, owner, &admitted_owners)?;
     }
+    Ok(())
+}
+
+fn validate_field_sets(
+    manifest: &PackageManifest,
+    model_name: &SourceName,
+    model: &ModelDeclaration,
+    table: &Table,
+) -> Result<(), GenerateError> {
     let mut seen = BTreeSet::new();
     for field in &model.server_owned_fields {
         if field == "id" && !crate::key::database_generated(table) {
@@ -268,6 +317,13 @@ fn validate_model<'a>(
         }
     }
 
+    Ok(())
+}
+
+fn validate_revisions(
+    model_name: &SourceName,
+    model: &ModelDeclaration,
+) -> Result<(), GenerateError> {
     // A get reads its revision from the model, so the model has one revision
     // column, whichever operations name it.
     let revisions = model
@@ -281,36 +337,7 @@ fn validate_model<'a>(
             format!("{model_name} operations name more than one revision field"),
         ));
     }
-    let key = if model.operations.is_empty() {
-        None
-    } else {
-        let id = validate_field(table, model_name, "id")?;
-        let key = crate::key::key_type(table)?;
-        if id.nullable() {
-            return Err(GenerateError::new(
-                GenerateErrorType::InvalidModel,
-                format!("{model_name}.id must be non-null"),
-            ));
-        }
-        Some(key)
-    };
-    let operations = model
-        .operations
-        .iter()
-        .map(|(action, operation)| {
-            validate_operation(model_name, model, table, *action, operation)
-                .map(|operation| (*action, operation))
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let revision = operations.values().find_map(|operation| operation.revision);
-    Ok(ValidatedModel {
-        name: model_name,
-        table,
-        key,
-        revision,
-        tombstoned: model.delete_mode == Some(DeleteMode::Tombstone),
-        operations,
-    })
+    Ok(())
 }
 
 fn validate_definition_owner(
@@ -705,6 +732,18 @@ fn validate_query<'a>(
     operation: &'a OperationDeclaration,
 ) -> Result<&'a PaginationDeclaration, GenerateError> {
     let context = format!("{model_name}.query");
+    validate_filters(model, model_name, table, operation, &context)?;
+    validate_search(model_name, table, operation, &context)?;
+    validate_paging(model, model_name, table, operation, &context)
+}
+
+fn validate_filters(
+    model: &ModelDeclaration,
+    model_name: &SourceName,
+    table: &Table,
+    operation: &OperationDeclaration,
+    context: &str,
+) -> Result<(), GenerateError> {
     let mut filter_fields = BTreeSet::new();
     for filter in &operation.filters {
         let column = validate_field(table, model_name, &filter.field)?;
@@ -761,6 +800,15 @@ fn validate_query<'a>(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_search(
+    model_name: &SourceName,
+    table: &Table,
+    operation: &OperationDeclaration,
+    context: &str,
+) -> Result<(), GenerateError> {
     if let Some(search) = &operation.search {
         let mut fields = BTreeSet::new();
         if search.fields.is_empty() {
@@ -784,6 +832,16 @@ fn validate_query<'a>(
             }
         }
     }
+    Ok(())
+}
+
+fn validate_paging<'a>(
+    model: &ModelDeclaration,
+    model_name: &SourceName,
+    table: &Table,
+    operation: &'a OperationDeclaration,
+    context: &str,
+) -> Result<&'a PaginationDeclaration, GenerateError> {
     if let Some(sort) = &operation.sort {
         if sort.fields.is_empty()
             || sort.directions.is_empty()
@@ -797,7 +855,7 @@ fn validate_query<'a>(
         }
         for field in &sort.fields {
             if *field != model.default_sort.field {
-                validate_sort_field(table, model_name, &context, field)?;
+                validate_sort_field(table, model_name, context, field)?;
             }
         }
     }
@@ -845,7 +903,7 @@ fn validate_query<'a>(
                 format!("{context} authored variants require an explicit sort declaration"),
             )
         })?;
-        validate_authored_variants(&context, sort, default_sort, authored)?;
+        validate_authored_variants(context, sort, default_sort, authored)?;
     }
     Ok(pagination)
 }
@@ -857,14 +915,8 @@ fn validate_custom_operation_sql(
     declaration: &CustomOperationDeclaration,
 ) -> Result<(), GenerateError> {
     for relation in &declaration.relations {
-        let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == relation.schema && table.name() == relation.table);
-        let view = catalog
-            .views()
-            .iter()
-            .find(|view| view.schema() == relation.schema && view.name() == relation.table);
+        let table = catalog.table(relation.schema.as_str(), relation.table.as_str());
+        let view = catalog.view(relation.schema.as_str(), relation.table.as_str());
         // A history table has the fixed columns and no constraint that an operation maps.
         let (columns, constraints) = match (table, view) {
             (Some(table), _) => (
@@ -1027,10 +1079,7 @@ pub(super) fn derive_relation_access(
                 || !access.update_fields.is_empty()
                 || access.delete
                 || access.lock)
-                && catalog
-                    .views()
-                    .iter()
-                    .any(|view| view.schema() == owners[table] && view.name() == table.as_str())
+                && catalog.view(&owners[table], table).is_some()
             {
                 return Err(GenerateError::for_path(
                     GenerateErrorType::InvalidOperation,
@@ -1183,22 +1232,16 @@ fn defining_relation<'a>(
     derived
         .iter_mut()
         .find(|(table, relation)| {
-            catalog
-                .tables()
-                .iter()
-                .find(|candidate| {
-                    candidate.schema() == relation.schema && candidate.name() == table.as_str()
-                })
-                .is_some_and(|table| {
-                    table
-                        .constraints()
+            catalog.table(&relation.schema, table).is_some_and(|table| {
+                table
+                    .constraints()
+                    .iter()
+                    .any(|constraint| constraint.name() == name)
+                    || table
+                        .exclusions()
                         .iter()
-                        .any(|constraint| constraint.name() == name)
-                        || table
-                            .exclusions()
-                            .iter()
-                            .any(|exclusion| exclusion.name() == name)
-                })
+                        .any(|exclusion| exclusion.name() == name)
+            })
         })
         .map(|(_, relation)| relation)
 }

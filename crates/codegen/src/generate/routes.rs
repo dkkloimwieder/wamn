@@ -7,28 +7,36 @@
 
 use serde_json::{Map, Value, json};
 
+use super::client_fields::{FieldIr, FieldType};
 use crate::openapi::scalar;
 use wamn_package::operation_contract::{
     FilterBinding, InputDeclaration, Omitted, QuerySort, WritableInput,
 };
 
 use wamn_package::manifest::ENVELOPE;
+use wamn_scalar::SqlValueType;
 
 /// The route input schema of one generated operation, from its input contract.
-pub(super) fn route_input_schema(contract: &InputDeclaration) -> Value {
+pub(super) fn route_input_schema(contract: &InputDeclaration, fields: &[FieldIr]) -> Value {
     let mut request_element_schema = ObjectSchema::default();
-    for (name, member) in &contract.scalar_inputs {
-        let ty = &member.ty;
+    for name in contract.scalar_inputs.keys() {
+        // The input contract appends its scalar fields after the writable fields.
+        let field = fields
+            .iter()
+            .rfind(|field| field.path == *name)
+            .expect("the compiled input includes every scalar field");
+        let FieldType::Scalar(ty) = field.ty else {
+            unreachable!("compiled scalar input {name} must have a scalar type");
+        };
         request_element_schema.insert(
             name,
-            present(scalar(ty), ty, member.required),
-            member.required,
+            present(scalar(ty), ty, field.required),
+            field.required,
         );
     }
     for writable in contract.writable_fields.iter().flatten() {
-        let ty = writable.ty.as_str();
         let required = writable.omitted == Omitted::InvalidInput;
-        let schema = present(nullable(writable), ty, required);
+        let schema = present(nullable(writable), writable.ty, required);
         match writable.path.split_once('.') {
             Some((group, name)) => request_element_schema
                 .group(group)
@@ -38,7 +46,7 @@ pub(super) fn route_input_schema(contract: &InputDeclaration) -> Value {
     }
     let mut filter = ObjectSchema::default();
     for declared in contract.filters.iter().flatten() {
-        let mut value = scalar(declared.ty.as_str());
+        let mut value = scalar(declared.ty);
         if let Some(values) = &declared.values {
             value["enum"] = json!(values);
         }
@@ -167,8 +175,8 @@ impl ObjectSchema {
 
 /// The JSON form of one contract type, as the generated operation reads it.
 /// A required free-text input is not empty.
-fn present(mut schema: Value, ty: &str, required: bool) -> Value {
-    if required && matches!(ty, "text" | "string") && schema.get("enum").is_none() {
+fn present(mut schema: Value, ty: SqlValueType, required: bool) -> Value {
+    if required && ty == SqlValueType::Text && schema.get("enum").is_none() {
         schema["minLength"] = json!(1);
     }
     schema
@@ -177,7 +185,7 @@ fn present(mut schema: Value, ty: &str, required: bool) -> Value {
 /// A writable field admits null at the route, and its contract states what an
 /// explicit null means to the operation.
 fn nullable(writable: &WritableInput) -> Value {
-    let mut schema = scalar(writable.ty.as_str());
+    let mut schema = scalar(writable.ty);
     if let Some(single) = schema.get("type").cloned() {
         schema["type"] = json!([single, "null"]);
     }

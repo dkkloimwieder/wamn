@@ -309,7 +309,7 @@ fn emit_operation_errors(
     revision: Option<SqlValueType>,
 ) {
     let cases = details.iter().map(|(literal, detail)| {
-        let literal = wit_ident(access_error_literal(*literal));
+        let literal = wit_ident(literal.as_str());
         if detail.required.is_empty() && detail.optional.is_empty() {
             VariantCase::empty(literal)
         } else {
@@ -356,24 +356,6 @@ fn model_type(ty: SqlValueType) -> Type {
 
 pub(super) fn wit_ident(value: &str) -> Ident {
     Ident::new(value.replace('_', "-"))
-}
-
-pub(super) fn access_error_literal(literal: AccessOperationErrorLiteral) -> &'static str {
-    match literal {
-        AccessOperationErrorLiteral::InvalidInput => "invalid_input",
-        AccessOperationErrorLiteral::NotFound => "not_found",
-        AccessOperationErrorLiteral::ConcurrencyConflict => "concurrency_conflict",
-        AccessOperationErrorLiteral::IdempotencyConflict => "idempotency_conflict",
-        AccessOperationErrorLiteral::UniqueViolation => "unique_violation",
-        AccessOperationErrorLiteral::ForeignKeyViolation => "foreign_key_violation",
-        AccessOperationErrorLiteral::CheckViolation => "check_violation",
-        AccessOperationErrorLiteral::ExclusionViolation => "exclusion_violation",
-        AccessOperationErrorLiteral::Retry => "retry",
-        AccessOperationErrorLiteral::Timeout => "timeout",
-        AccessOperationErrorLiteral::PermissionDenied => "permission_denied",
-        AccessOperationErrorLiteral::InternalError => "internal_error",
-        AccessOperationErrorLiteral::CursorExpired => "cursor_expired",
-    }
 }
 
 /// Whether the request elements of a generated CRUD operation carry a `request_id`.

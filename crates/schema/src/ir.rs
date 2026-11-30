@@ -61,9 +61,23 @@ impl CatalogIr {
         &self.tables
     }
 
+    /// Find the first table with the given schema and name.
+    pub fn table(&self, schema: &str, name: &str) -> Option<&Table> {
+        self.tables
+            .iter()
+            .find(|table| table.schema() == schema && table.name() == name)
+    }
+
     /// Application views, ordered by schema and name.
     pub fn views(&self) -> &[View] {
         &self.views
+    }
+
+    /// Find the first view with the given schema and name.
+    pub fn view(&self, schema: &str, name: &str) -> Option<&View> {
+        self.views
+            .iter()
+            .find(|view| view.schema() == schema && view.name() == name)
     }
 
     /// Serialize the complete normalized IR as stable compact JSON.

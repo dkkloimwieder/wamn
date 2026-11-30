@@ -4,11 +4,10 @@ use super::adapter::{emit_custom_adapter, emit_model_adapters};
 use super::client_fields::{self, FieldIr, authored_input_fields};
 use super::rust::{emit_projection, emit_static_sql_projection, static_sql_rows, wamn_api};
 use super::validation::{ValidatedAction, ValidatedModel};
-use super::wit::access_error_literal;
 use super::wit::emit_model_wit;
 use super::{
     BTreeMap, CHANGES_STATEMENT, CREATE_STATEMENT, CURSOR_VERSION, CatalogIr, ConstraintType,
-    StatementContract, StatementTransactionality, StatementValueContract, Table, WamnApi,
+    GenerationContext, StatementContract, StatementValueContract, Table, WamnApi,
     constraint_error_code, constraint_field, custom_operation_constraint_origin,
     operation_constraints, operation_exclusions, query_variants, server_owned_fields, sql,
     writable_path,
@@ -120,19 +119,11 @@ impl CustomDescription<'_> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "model emission owns the complete validated model and catalog context"
-)]
 pub(super) fn emit_model(
     files: &mut BTreeMap<String, Vec<u8>>,
-    paths: super::OutputPaths<'_>,
     operations: &mut BTreeMap<wamn_package::local_operation::LocalOperation, CompiledOperation>,
-    sql_corpus: &super::SqlCorpus<'_>,
-    transactional: &StatementTransactionality,
+    context: &GenerationContext<'_>,
     operation_sql: &BTreeMap<String, Vec<String>>,
-    catalog: &CatalogIr,
-    manifest: &PackageManifest,
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
     validated: &ValidatedModel<'_>,
@@ -141,23 +132,16 @@ pub(super) fn emit_model(
         return Ok(());
     }
 
-    let key = validated.key()?;
-    let api = wamn_api(catalog, model_name, model, validated, key, operation_sql)?;
+    let shape = ModelShape {
+        model: validated,
+        key: validated.key()?,
+        generated_id: crate::key::database_generated(validated.table),
+    };
+    let api = wamn_api(context.catalog, model, &shape, operation_sql)?;
     let mut compiled = BTreeMap::new();
     for (action, operation) in &validated.operations {
-        let (description, facts) = describe_model_operation(
-            catalog,
-            sql_corpus,
-            transactional,
-            manifest,
-            model_name,
-            model,
-            validated,
-            key,
-            *action,
-            operation,
-            &api,
-        )?;
+        let (description, facts) =
+            describe_model_operation(context, model_name, model, &shape, *action, operation, &api)?;
         operations.insert(
             wamn_package::local_operation::LocalOperation::try_from(format!(
                 "{model_name}.{}",
@@ -171,19 +155,15 @@ pub(super) fn emit_model(
         (
             field,
             sequence,
-            wamn_number_pattern::parse(&manifest.sequences[sequence].pattern)
+            wamn_number_pattern::parse(&context.manifest.sequences[sequence].pattern)
                 .expect("validated number pattern"),
         )
     });
     let compiled = ModelDescription {
-        package: &manifest.package,
+        package: &context.manifest.package,
         name: model_name,
         min_lengths: &model.min_lengths,
-        shape: ModelShape {
-            model: validated,
-            key,
-            generated_id: crate::key::database_generated(validated.table),
-        },
+        shape,
         operations: compiled,
         api,
         paths: operation_sql,
@@ -194,7 +174,7 @@ pub(super) fn emit_model(
     emit_model_adapters(files, &compiled)?;
     super::data::emit_model_data(files, &compiled, &model.default_sort)?;
     super::component::emit_model_component(files, &compiled)?;
-    emit_projection(files, paths, &compiled)
+    emit_projection(files, context.paths, &compiled)
 }
 
 pub(super) fn compile_custom<'a>(
@@ -281,29 +261,14 @@ pub(super) fn compile_custom<'a>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emission shares the compiled SQL corpus and operation descriptions"
-)]
 pub(super) fn emit_custom_operation(
     files: &mut BTreeMap<String, Vec<u8>>,
-    paths: super::OutputPaths<'_>,
     operations: &mut BTreeMap<wamn_package::local_operation::LocalOperation, CompiledOperation>,
-    sql_corpus: &super::SqlCorpus<'_>,
-    transactional: &StatementTransactionality,
-    catalog: &CatalogIr,
-    manifest: &PackageManifest,
+    context: &GenerationContext<'_>,
     operation_name: &wamn_package::local_operation::LocalOperation,
     operation: CustomDescription<'_>,
 ) -> Result<(), GenerateError> {
-    let description = describe_custom_operation(
-        sql_corpus,
-        transactional,
-        catalog,
-        manifest,
-        operation_name,
-        &operation,
-    )?;
+    let description = describe_custom_operation(context, operation_name, &operation)?;
     let (group, local_name) = operation_name.as_str().split_once('.').ok_or_else(|| {
         GenerateError::new(
             GenerateErrorType::InvalidOperation,
@@ -311,11 +276,11 @@ pub(super) fn emit_custom_operation(
         )
     })?;
     emit_custom_adapter(files, group, local_name, &operation)?;
-    super::authored_feed::emit(files, manifest, operation_name, &operation)?;
+    super::authored_feed::emit(files, context.manifest, operation_name, &operation)?;
     if !operation.statements.is_empty() {
         emit_static_sql_projection(
             files,
-            paths,
+            context.paths,
             &custom_artifact_stem(operation_name),
             &operation,
         )?;
@@ -332,15 +297,12 @@ pub(super) fn emit_custom_operation(
 }
 
 fn describe_custom_operation(
-    sql_corpus: &super::SqlCorpus<'_>,
-    transactional: &StatementTransactionality,
-    catalog: &CatalogIr,
-    manifest: &PackageManifest,
+    context: &GenerationContext<'_>,
     operation_name: &wamn_package::local_operation::LocalOperation,
     compiled: &CustomDescription<'_>,
 ) -> Result<super::OperationDescription, GenerateError> {
     let operation = compiled.declaration;
-    let operation_id = canonical_operation_identity(&manifest.package, operation_name)?;
+    let operation_id = canonical_operation_identity(&context.manifest.package, operation_name)?;
     let statements = compiled
         .statements
         .iter()
@@ -348,8 +310,7 @@ fn describe_custom_operation(
             statement_contract(
                 name.as_str(),
                 &statement.path,
-                sql_corpus,
-                transactional,
+                context,
                 statement.parameters.iter().map(|value| {
                     statement_value_contract(value.name.as_str(), value.ty, value.nullable)
                 }),
@@ -424,28 +385,27 @@ fn describe_custom_operation(
         operation: operation_contract,
         input,
         result: compiled.result.as_deref().cloned(),
-        errors: custom_operation_error_contract(catalog, compiled)?,
+        errors: custom_operation_error_contract(context.catalog, compiled)?,
     })
 }
 
 fn statement_contract(
     name: &str,
     path: &str,
-    sql_corpus: &super::SqlCorpus<'_>,
-    transactional: &StatementTransactionality,
+    context: &GenerationContext<'_>,
     binds: impl IntoIterator<Item = StatementValueContract>,
     columns: impl IntoIterator<Item = StatementValueContract>,
 ) -> Result<StatementContract, GenerateError> {
     let binds = binds.into_iter().collect::<Vec<_>>();
     let columns = columns.into_iter().collect::<Vec<_>>();
-    if !sql_corpus.statements.contains_key(path) {
+    if !context.corpus.statements.contains_key(path) {
         return Err(GenerateError::for_path(
             GenerateErrorType::InvalidOperation,
             "statement is absent from the SQL corpus",
             path,
         ));
     }
-    if let Some(description) = transactional.described.get(path) {
+    if let Some(description) = context.transactional.described.get(path) {
         crate::describe::validate_contract(path, description, &binds, &columns)?;
     }
     Ok(StatementContract {
@@ -506,7 +466,7 @@ fn custom_operation_error_contract(
                             format!("unknown constraint {constraint} mapped to {literal}"),
                         )
                     })?;
-            (one_origin(access_error_literal(origin)), None)
+            (one_origin(origin.as_str()), None)
         } else {
             custom_operation_error_origin(operation, literal.as_str())
         };
@@ -686,23 +646,18 @@ pub(super) fn emit_operation_sql(
     Ok(vec![path])
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "operation contract generation owns this complete validated context"
-)]
 fn describe_model_operation<'a>(
-    catalog: &CatalogIr,
-    sql_corpus: &super::SqlCorpus<'_>,
-    transactional: &StatementTransactionality,
-    manifest: &PackageManifest,
+    context: &GenerationContext<'_>,
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    validated: &ValidatedModel<'_>,
-    key: crate::key::KeyType,
+    shape: &ModelShape<'_>,
     action: CrudAction,
     facts: &'a ValidatedAction<'a>,
     wamn_api: &WamnApi,
 ) -> Result<(CompiledOperation, ModelOperation<'a>), GenerateError> {
+    let catalog = context.catalog;
+    let manifest = context.manifest;
+    let validated = shape.model;
     let table = validated.table;
     let operation = facts.declaration;
     let operation_id = canonical_operation_identity(
@@ -724,6 +679,8 @@ fn describe_model_operation<'a>(
             statement_value_contract(column.name(), column.column_type(), column.nullable())
         })
         .collect::<Vec<_>>();
+    let statements =
+        statement_contracts(context, model_name, wamn_api, &accessors, &model_columns)?;
     // A public create or update succeeds with the model row, and a delete
     // with its outcome. The observed revision of an update or a delete
     // remains an SQL accessor column.
@@ -735,7 +692,7 @@ fn describe_model_operation<'a>(
                 .collect()
         })
     } else {
-        model_columns.clone()
+        model_columns
     };
     if action == CrudAction::Query && model.feed_enabled() {
         columns.retain(|column| column.name != "row_version");
@@ -745,37 +702,6 @@ fn describe_model_operation<'a>(
             false,
         ));
     }
-    let statements = accessors
-        .iter()
-        .map(|accessor| {
-            let statement_columns =
-                if accessor.row == format!("{}Row", rust_type_identifier(model_name.as_str())) {
-                    model_columns.clone()
-                } else {
-                    operation_row_columns(wamn_api, &accessor.row)
-                };
-            statement_contract(
-                &accessor.name,
-                &accessor.sql_path,
-                sql_corpus,
-                transactional,
-                accessor.binds.iter().map(|bind| {
-                    statement_value_contract(
-                        authored_name(&bind.parameter),
-                        bind.statement_type,
-                        bind.nullable,
-                    )
-                }),
-                statement_columns,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // A get uses the model's revision column to set a strong ETag.
-    let revision_field = if action == CrudAction::Get {
-        validated.revision
-    } else {
-        facts.revision
-    };
     let fields = table
         .columns()
         .iter()
@@ -794,11 +720,7 @@ fn describe_model_operation<'a>(
             CrudAction::Update => wamn_package::OperationType::Update,
             CrudAction::Delete => wamn_package::OperationType::Delete,
         },
-        record: Some(wamn_package::RecordContract {
-            revision_field: revision_field
-                .map(|column| column.name().parse())
-                .transpose()?,
-        }),
+        record: Some(record_contract(validated, action, facts)?),
         visibility: OperationVisibility::Public,
         result: Some(operation.result),
         statements,
@@ -809,16 +731,8 @@ fn describe_model_operation<'a>(
             .transpose()?,
         operation: operation_id,
     };
-    let (mut input, input_fields) = input_contract(manifest, model, validated, key, action, facts)?;
-    // A list read with a change feed takes the feed part in place of a page
-    // request: the cursor a page or a previous feed read returned, and the
-    // limit of the page (docs/architecture/execution.md#change-feed).
-    if action == CrudAction::Query
-        && model.feed_enabled()
-        && let Some(limit) = &operation.limit
-    {
-        input.feed = Some(feed_contract(limit));
-    }
+    let (mut input, input_fields) = input_contract(manifest, model, shape, action, facts)?;
+    input.feed = feed_input_contract(model, action, operation);
     let result = crud_result_contract(
         manifest,
         model,
@@ -828,21 +742,7 @@ fn describe_model_operation<'a>(
         &columns,
     );
     let mut refusals = super::operation_error_details(catalog, table, action, operation, model);
-    let guarded_fields = operation_constraints(catalog, table, action, operation, model)
-        .into_iter()
-        .filter_map(|constraint| {
-            let field = constraint_field(constraint, action, operation)?;
-            let detail = refusals
-                .get_mut(&constraint_error_code(constraint.constraint_type()))
-                .expect("constraint refusal is declared");
-            if !detail.required.contains(&OperationErrorDetailKey::Field)
-                && !detail.optional.contains(&OperationErrorDetailKey::Field)
-            {
-                detail.optional.push(OperationErrorDetailKey::Field);
-            }
-            Some((constraint.name().to_owned(), field))
-        })
-        .collect();
+    let guarded_fields = guarded_fields(catalog, table, action, operation, model, &mut refusals);
     let facts = ModelOperation {
         result,
         refusals,
@@ -863,6 +763,94 @@ fn describe_model_operation<'a>(
         },
         facts,
     ))
+}
+
+fn statement_contracts(
+    context: &GenerationContext<'_>,
+    model_name: &wamn_package::manifest::source_name::SourceName,
+    wamn_api: &WamnApi,
+    accessors: &[&super::WamnAccessor],
+    model_columns: &[StatementValueContract],
+) -> Result<Vec<StatementContract>, GenerateError> {
+    let model_row = format!("{}Row", rust_type_identifier(model_name.as_str()));
+    accessors
+        .iter()
+        .map(|accessor| {
+            let statement_columns = if accessor.row == model_row {
+                model_columns.to_vec()
+            } else {
+                operation_row_columns(wamn_api, &accessor.row)
+            };
+            statement_contract(
+                &accessor.name,
+                &accessor.sql_path,
+                context,
+                accessor.binds.iter().map(|bind| {
+                    statement_value_contract(
+                        authored_name(&bind.parameter),
+                        bind.statement_type,
+                        bind.nullable,
+                    )
+                }),
+                statement_columns,
+            )
+        })
+        .collect()
+}
+
+fn record_contract(
+    validated: &ValidatedModel<'_>,
+    action: CrudAction,
+    facts: &ValidatedAction<'_>,
+) -> Result<wamn_package::RecordContract, GenerateError> {
+    // A get uses the model's revision column to set a strong ETag.
+    let revision = if action == CrudAction::Get {
+        validated.revision
+    } else {
+        facts.revision
+    };
+    Ok(wamn_package::RecordContract {
+        revision_field: revision.map(|column| column.name().parse()).transpose()?,
+    })
+}
+
+fn feed_input_contract(
+    model: &ModelDeclaration,
+    action: CrudAction,
+    operation: &super::OperationDeclaration,
+) -> Option<FeedInput> {
+    // A list read with a change feed takes the feed cursor and page limit.
+    // See docs/architecture/execution.md#change-feed.
+    if action == CrudAction::Query && model.feed_enabled() {
+        operation.limit.as_ref().map(feed_contract)
+    } else {
+        None
+    }
+}
+
+fn guarded_fields(
+    catalog: &CatalogIr,
+    table: &Table,
+    action: CrudAction,
+    operation: &super::OperationDeclaration,
+    model: &ModelDeclaration,
+    refusals: &mut BTreeMap<super::AccessOperationErrorLiteral, OperationErrorDetailDeclaration>,
+) -> BTreeMap<String, String> {
+    operation_constraints(catalog, table, action, operation, model)
+        .into_iter()
+        .filter_map(|constraint| {
+            let field = constraint_field(constraint, action, operation)?;
+            let detail = refusals
+                .get_mut(&constraint_error_code(constraint.constraint_type()))
+                .expect("constraint refusal is declared");
+            if !detail.required.contains(&OperationErrorDetailKey::Field)
+                && !detail.optional.contains(&OperationErrorDetailKey::Field)
+            {
+                detail.optional.push(OperationErrorDetailKey::Field);
+            }
+            Some((constraint.name().to_owned(), field))
+        })
+        .collect()
 }
 
 fn model_text(model: &ModelDeclaration, column: &str) -> FieldText {
@@ -962,14 +950,61 @@ fn crud_result_contract(
 fn input_contract(
     manifest: &PackageManifest,
     model: &ModelDeclaration,
-    validated: &ValidatedModel<'_>,
-    key_type: crate::key::KeyType,
+    shape: &ModelShape<'_>,
     action: CrudAction,
     facts: &ValidatedAction<'_>,
 ) -> Result<(InputDeclaration, Vec<FieldIr>), GenerateError> {
+    let table = shape.model.table;
+    let writable = writable_contract(manifest, model, shape.model, action, facts.declaration)?;
+    let mut input_fields = Vec::new();
+    client_fields::writable_fields(&mut input_fields, &writable);
+    let mut server_owned = server_owned_fields(model, table);
+    if action != CrudAction::Create {
+        server_owned.retain(|field| *field != "id");
+    }
+    let mut input = InputDeclaration {
+        server_owned_fields: Some(ServerOwnedInput {
+            fields: server_owned.into_iter().map(str::to_owned).collect(),
+            if_supplied: "invalid_input".to_owned(),
+        }),
+        writable_fields: Some(writable),
+        ..InputDeclaration::default()
+    };
+    if action.changes_records() {
+        input
+            .scalar_inputs
+            .insert("request_id".to_owned(), required_scalar("string"));
+    }
+    if action != CrudAction::Query && !(action == CrudAction::Create && shape.generated_id) {
+        input.scalar_inputs.insert(
+            "id".to_owned(),
+            ScalarInput {
+                text: model_text(model, "id"),
+                ..required_scalar(shape.key.column_type().as_str())
+            },
+        );
+    }
+    match action {
+        CrudAction::Get => {}
+        CrudAction::Query => {
+            query_contract(&mut input, &mut input_fields, model, shape.model, facts)?;
+        }
+        CrudAction::Create => create_contract(&mut input, shape.generated_id),
+        CrudAction::Update | CrudAction::Delete => mutation_contract(&mut input, facts)?,
+    }
+    input_fields.extend(client_fields::scalar_fields(&input.scalar_inputs));
+    Ok((input, input_fields))
+}
+
+fn writable_contract(
+    manifest: &PackageManifest,
+    model: &ModelDeclaration,
+    validated: &ValidatedModel<'_>,
+    action: CrudAction,
+    operation: &super::OperationDeclaration,
+) -> Result<Vec<WritableInput>, GenerateError> {
     let table = validated.table;
-    let operation = facts.declaration;
-    let writable = operation
+    operation
         .writable_fields
         .iter()
         .map(|field| {
@@ -1005,133 +1040,119 @@ fn input_contract(
                     .cloned(),
             })
         })
-        .collect::<Result<Vec<_>, GenerateError>>()?;
-    let mut input_fields = Vec::new();
-    client_fields::writable_fields(&mut input_fields, &writable);
-    let mut server_owned = server_owned_fields(model, table);
-    if action != CrudAction::Create {
-        server_owned.retain(|field| *field != "id");
+        .collect()
+}
+
+fn query_contract(
+    input: &mut InputDeclaration,
+    input_fields: &mut Vec<FieldIr>,
+    model: &ModelDeclaration,
+    validated: &ValidatedModel<'_>,
+    facts: &ValidatedAction<'_>,
+) -> Result<(), GenerateError> {
+    let operation = facts.declaration;
+    let mut filters = Vec::new();
+    let mut group = client_fields::filter_group();
+    for filter in &operation.filters {
+        let column = validated.column(&filter.field)?;
+        let ty = column.column_type();
+        let text = model_text(model, &filter.field);
+        client_fields::add_filter_field(&mut group, filter, ty, &text);
+        filters.push(FilterInput {
+            field: filter.field.clone(),
+            ty,
+            binding: filter.match_mode.into(),
+            match_mode: filter.match_mode,
+            required: filter.required,
+            default: filter.default,
+            text,
+            values: model.enum_fields.get(&filter.field).cloned(),
+        });
     }
-    let mut input = InputDeclaration {
-        server_owned_fields: Some(ServerOwnedInput {
-            fields: server_owned.into_iter().map(str::to_owned).collect(),
-            if_supplied: "invalid_input".to_owned(),
-        }),
-        writable_fields: Some(writable),
-        ..InputDeclaration::default()
-    };
-    let scalar = |ty: &str| ScalarInput {
+    if !group.children.is_empty() {
+        input_fields.push(group);
+    }
+    input.filters = Some(filters);
+    if let Some(search) = &operation.search {
+        input.search = Some(SearchInput {
+            fields: search.fields.clone(),
+            binding: "text".to_owned(),
+        });
+        input_fields.push(client_fields::search_field());
+    }
+    input.sort = Some(
+        operation
+            .sort
+            .as_ref()
+            .map_or(QuerySort::DefaultOrder(()), |sort| {
+                QuerySort::Declared(SortInput {
+                    fields: sort.fields.clone(),
+                    directions: sort.directions.clone(),
+                    max_fields: 1,
+                })
+            }),
+    );
+    let pagination = facts.pagination()?;
+    input.pagination = Some(PaginationInput {
+        type_: "keyset".to_owned(),
+        cursor: PageCursorInput {
+            version: CURSOR_VERSION,
+            payload: "canonical_compact_json".to_owned(),
+            encoding: "base64url_unpadded".to_owned(),
+            opaque: true,
+            invalid: "invalid_input".to_owned(),
+        },
+        default_sort: model.default_sort.clone(),
+        tie_breaker: pagination.tie_breaker.clone(),
+    });
+    input.limit = operation.limit.as_ref().map(page_limit_contract);
+    input.validation_order = Some(["cursor", "limit", "sql"].map(str::to_owned));
+    input.invalid_cursor = Some("invalid_input".to_owned());
+    input.invalid_limit = Some("invalid_input".to_owned());
+    Ok(())
+}
+
+fn create_contract(input: &mut InputDeclaration, generated_id: bool) {
+    input
+        .scalar_inputs
+        .insert(IDEMPOTENCY_KEY_FIELD.to_owned(), required_scalar("text"));
+    input.request = Some(IdempotencyInput {
+        over: if generated_id {
+            "writable_fields"
+        } else {
+            "id_and_writable_fields"
+        }
+        .to_owned(),
+        payload: "canonical_compact_json".to_owned(),
+        changed: "idempotency_conflict".to_owned(),
+    });
+}
+
+fn mutation_contract(
+    input: &mut InputDeclaration,
+    facts: &ValidatedAction<'_>,
+) -> Result<(), GenerateError> {
+    let column = facts.revision()?;
+    let field = column.name();
+    input.scalar_inputs.insert(
+        format!("expected_{field}"),
+        ScalarInput {
+            field: Some(field.to_owned()),
+            revision: wamn_package::manifest::Revision::Flag(true),
+            ..required_scalar(column.column_type().as_str())
+        },
+    );
+    Ok(())
+}
+
+fn required_scalar(ty: &str) -> ScalarInput {
+    ScalarInput {
         ty: ty.to_owned(),
         required: true,
         field: None,
         revision: wamn_package::manifest::Revision::default(),
         text: FieldText::default(),
-    };
-    if action.changes_records() {
-        input
-            .scalar_inputs
-            .insert("request_id".to_owned(), scalar("string"));
     }
-    let generated = crate::key::database_generated(table);
-    if action != CrudAction::Query && !(action == CrudAction::Create && generated) {
-        input.scalar_inputs.insert(
-            "id".to_owned(),
-            ScalarInput {
-                text: model_text(model, "id"),
-                ..scalar(key_type.column_type().as_str())
-            },
-        );
-    }
-    match action {
-        CrudAction::Get => {}
-        CrudAction::Query => {
-            let mut filters = Vec::new();
-            let mut group = client_fields::filter_group();
-            for filter in &operation.filters {
-                let column = validated.column(&filter.field)?;
-                let ty = column.column_type();
-                let text = model_text(model, &filter.field);
-                client_fields::add_filter_field(&mut group, filter, ty, &text);
-                filters.push(FilterInput {
-                    field: filter.field.clone(),
-                    ty,
-                    binding: filter.match_mode.into(),
-                    match_mode: filter.match_mode,
-                    required: filter.required,
-                    default: filter.default,
-                    text,
-                    values: model.enum_fields.get(&filter.field).cloned(),
-                });
-            }
-            if !group.children.is_empty() {
-                input_fields.push(group);
-            }
-            input.filters = Some(filters);
-            if let Some(search) = &operation.search {
-                input.search = Some(SearchInput {
-                    fields: search.fields.clone(),
-                    binding: "text".to_owned(),
-                });
-                input_fields.push(client_fields::search_field());
-            }
-            input.sort = Some(operation.sort.as_ref().map_or(
-                QuerySort::DefaultOrder(()),
-                |sort| {
-                    QuerySort::Declared(SortInput {
-                        fields: sort.fields.clone(),
-                        directions: sort.directions.clone(),
-                        max_fields: 1,
-                    })
-                },
-            ));
-            let pagination = facts.pagination()?;
-            input.pagination = Some(PaginationInput {
-                type_: "keyset".to_owned(),
-                cursor: PageCursorInput {
-                    version: CURSOR_VERSION,
-                    payload: "canonical_compact_json".to_owned(),
-                    encoding: "base64url_unpadded".to_owned(),
-                    opaque: true,
-                    invalid: "invalid_input".to_owned(),
-                },
-                default_sort: model.default_sort.clone(),
-                tie_breaker: pagination.tie_breaker.clone(),
-            });
-            input.limit = operation.limit.as_ref().map(page_limit_contract);
-            input.validation_order = Some(["cursor", "limit", "sql"].map(str::to_owned));
-            input.invalid_cursor = Some("invalid_input".to_owned());
-            input.invalid_limit = Some("invalid_input".to_owned());
-        }
-        CrudAction::Create => {
-            input
-                .scalar_inputs
-                .insert(IDEMPOTENCY_KEY_FIELD.to_owned(), scalar("text"));
-            input.request = Some(IdempotencyInput {
-                over: if generated {
-                    "writable_fields"
-                } else {
-                    "id_and_writable_fields"
-                }
-                .to_owned(),
-                payload: "canonical_compact_json".to_owned(),
-                changed: "idempotency_conflict".to_owned(),
-            });
-        }
-        CrudAction::Update | CrudAction::Delete => {
-            let column = facts.revision()?;
-            let field = column.name();
-            input.scalar_inputs.insert(
-                format!("expected_{field}"),
-                ScalarInput {
-                    field: Some(field.to_owned()),
-                    revision: wamn_package::manifest::Revision::Flag(true),
-                    ..scalar(column.column_type().as_str())
-                },
-            );
-        }
-    }
-    input_fields.extend(client_fields::scalar_fields(&input.scalar_inputs));
-    Ok((input, input_fields))
 }
 
 fn feed_contract(limit: &wamn_package::manifest::LimitDeclaration) -> FeedInput {
@@ -1177,7 +1198,7 @@ fn error_contract(
             }
         }
         cases.push(ErrorCase {
-            literal: access_error_literal(code).to_owned(),
+            literal: code.as_str().to_owned(),
             from,
             constraint: constraint.map(str::to_owned),
             automatic,
@@ -1239,7 +1260,7 @@ fn error_contract(
         let code = constraint_error_code(constraint.constraint_type());
         add(
             code,
-            Some(one_origin(access_error_literal(code))),
+            Some(one_origin(code.as_str())),
             Some(constraint.name()),
             None,
         );

@@ -570,7 +570,7 @@ pub struct OperationErrorDetailDeclaration {
 }
 
 /// Closed generated-operation refusal vocabulary.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessOperationErrorLiteral {
     InvalidInput,
@@ -589,7 +589,36 @@ pub enum AccessOperationErrorLiteral {
     CursorExpired,
 }
 
+impl Serialize for AccessOperationErrorLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit_variant(
+            "AccessOperationErrorLiteral",
+            *self as u32,
+            self.as_str(),
+        )
+    }
+}
+
 impl AccessOperationErrorLiteral {
+    /// The literal used in the package contract.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::NotFound => "not_found",
+            Self::ConcurrencyConflict => "concurrency_conflict",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::UniqueViolation => "unique_violation",
+            Self::ForeignKeyViolation => "foreign_key_violation",
+            Self::CheckViolation => "check_violation",
+            Self::ExclusionViolation => "exclusion_violation",
+            Self::Retry => "retry",
+            Self::Timeout => "timeout",
+            Self::PermissionDenied => "permission_denied",
+            Self::InternalError => "internal_error",
+            Self::CursorExpired => "cursor_expired",
+        }
+    }
+
     fn from_literal(literal: &str) -> Option<Self> {
         Self::deserialize(
             serde::de::value::StrDeserializer::<serde::de::value::Error>::new(literal),
@@ -2754,13 +2783,31 @@ pub struct AuthoredSqlVariant {
 }
 
 /// Closed result cardinality vocabulary from the POC design.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultClass {
     One,
     OptionalOne,
     Page,
     BoundedList,
+}
+
+impl ResultClass {
+    /// The literal used in the package contract.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::One => "one",
+            Self::OptionalOne => "optional_one",
+            Self::Page => "page",
+            Self::BoundedList => "bounded_list",
+        }
+    }
+}
+
+impl Serialize for ResultClass {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit_variant("ResultClass", *self as u32, self.as_str())
+    }
 }
 
 /// Binding strategy for one query filter.

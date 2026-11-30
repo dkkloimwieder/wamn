@@ -146,9 +146,7 @@ pub(crate) async fn render(
             statements.push(history_table_sql(model));
         }
         let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == model.schema && table.name() == model.table)
+            .table(model.schema.as_str(), model.table.as_str())
             .with_context(|| format!("history table missing for {id}"))?;
         for trigger in history_triggers(model, table)? {
             statements.push(format!(

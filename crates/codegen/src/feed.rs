@@ -77,10 +77,11 @@ fn alias(relation: &RangeVar) -> &str {
 }
 
 fn find_table<'a>(catalog: &'a CatalogIr, schema: &str, name: &str) -> Option<&'a Table> {
-    catalog
-        .tables()
-        .iter()
-        .find(|table| table.name() == name && (schema.is_empty() || table.schema() == schema))
+    if schema.is_empty() {
+        catalog.tables().iter().find(|table| table.name() == name)
+    } else {
+        catalog.table(schema, name)
+    }
 }
 
 fn foreign_key<'a>(from: &'a Table, to: &Table, field: &str) -> Option<&'a [ForeignKeyColumn]> {
@@ -249,19 +250,20 @@ fn feed_select<'a>(
             _ => None,
         })
         .map(|relation| {
-            let view = catalog
-                .views()
-                .iter()
-                .find(|view| {
-                    view.name() == relation.relname
-                        && (relation.schemaname.is_empty() || view.schema() == relation.schemaname)
-                })
-                .ok_or_else(|| {
-                    refusal(
-                        name,
-                        format!("relation {} is not an authored view", relation.relname),
-                    )
-                })?;
+            let view = if relation.schemaname.is_empty() {
+                catalog
+                    .views()
+                    .iter()
+                    .find(|view| view.name() == relation.relname)
+            } else {
+                catalog.view(&relation.schemaname, &relation.relname)
+            }
+            .ok_or_else(|| {
+                refusal(
+                    name,
+                    format!("relation {} is not an authored view", relation.relname),
+                )
+            })?;
             Ok((relation, view))
         })
         .collect::<Result<Vec<_>, GenerateError>>()?;
