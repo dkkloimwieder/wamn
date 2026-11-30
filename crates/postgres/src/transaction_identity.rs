@@ -6,8 +6,6 @@ use postgres_protocol::escape;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::{PgConnection, Row as _};
 use tracing::Instrument as _;
-use wamn_app::database::SqlError;
-use wamn_app::session_identity::{SessionIdentity, validate_sql_identity};
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_principal::PrincipalId;
@@ -17,7 +15,80 @@ use wamn_role::{
     SYSTEM_ROLE,
 };
 
-use crate::map_pg_error;
+use crate::{SqlError, map_pg_error};
+
+/// The complete host-injected identity set for an operation session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionIdentity {
+    /// The target project environment, required before database selection.
+    pub project_env_key: Option<wamn_registry::ProjectEnvKey>,
+    /// The selected project database. If absent, use the default project.
+    pub project: Option<wamn_registry::ProjectId>,
+    /// The local search path. If absent, use the server's search path.
+    pub schema: Option<String>,
+    pub runner: Option<String>,
+    pub role: Option<String>,
+    pub user_id: Option<PrincipalId>,
+    pub operation: Option<CanonicalName>,
+    pub app: Option<AppName>,
+}
+
+/// Test whether a runner is a valid owner for a durable queue lease.
+pub fn valid_runner(runner: &str) -> bool {
+    !runner.is_empty()
+        && runner.len() <= 128
+        && runner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Test whether the name fits the schema rules for SQL and migrations.
+pub fn valid_schema(schema: &str) -> bool {
+    !schema.is_empty()
+        && schema.len() <= 63
+        && schema
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && schema
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Refuse a malformed session identity before binding the transaction.
+fn validate_sql_identity(
+    schema: Option<&str>,
+    runner: Option<&str>,
+    role: Option<&str>,
+) -> Result<(), SqlError> {
+    if let Some(schema) = schema
+        && !valid_schema(schema)
+    {
+        return Err(SqlError::QueryError((
+            "WAMN0".to_string(),
+            "invalid search_path schema".to_string(),
+        )));
+    }
+    if let Some(runner) = runner
+        && !valid_runner(runner)
+    {
+        return Err(SqlError::QueryError((
+            "WAMN0".to_string(),
+            "invalid runner owner".to_string(),
+        )));
+    }
+    if let Some(role) = role
+        && !role
+            .parse::<wamn_role::RoleName>()
+            .is_ok_and(|parsed| parsed.as_str() == role)
+    {
+        return Err(SqlError::QueryError((
+            "WAMN0".to_string(),
+            "invalid caller role".to_string(),
+        )));
+    }
+    Ok(())
+}
 
 /// Allow a role to bind and read its own transaction identity through the authority functions.
 pub fn grant_identity_surface_sql(role: &str) -> String {
@@ -205,4 +276,19 @@ pub fn prepare_identity(
     )
     .expect("writing transaction setup to String cannot fail");
     Ok(BoundIdentity { batch, class })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_sql_identity;
+
+    #[test]
+    fn validate_identity_rejects_malformed_identities() {
+        assert!(validate_sql_identity(Some("public"), Some("owner-1"), Some("inspector")).is_ok());
+        assert!(validate_sql_identity(None, None, None).is_ok());
+        assert!(validate_sql_identity(Some("has-hyphen"), None, None).is_err());
+        assert!(validate_sql_identity(None, Some("bad;runner"), None).is_err());
+        // `''` is the base denial policy, never an identity.
+        assert!(validate_sql_identity(None, None, Some("")).is_err());
+    }
 }

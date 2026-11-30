@@ -3,16 +3,15 @@
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 use sqlx::Statement as _;
-use wamn_app::database::{Claim, CommitFailure, SqlError, SqlRows, SqlValue};
 use wamn_event::Causation;
 use wamn_package::canonical_name::CanonicalName;
+use wamn_postgres::{
+    ConnectionGuard, Object, SqlError, connection_lost, destroy_connection, map_pg_error,
+};
 use wamn_registry::AppName;
 
-use wamn_postgres::{Object, destroy_connection};
-
 use super::query::open_stream;
-use wamn_postgres::ConnectionGuard;
-use wamn_postgres::{connection_lost, map_pg_error};
+use super::{Claim, CommitFailure, SqlRows, SqlValue};
 
 #[derive(Debug)]
 pub(super) struct TxnState {

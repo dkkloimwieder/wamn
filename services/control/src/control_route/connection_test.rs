@@ -206,7 +206,14 @@ impl ControlRoutes<'_> {
                 parameters,
                 auth,
                 credential,
-                || wamn_storage::client::health(&integration_type, parameters, credential),
+                || {
+                    wamn_storage::client::health(
+                        &integration_type,
+                        parameters,
+                        credential,
+                        wamn_app::MAX_HOST_CALL_DURATION,
+                    )
+                },
             )
             .await;
         test_outcome(result)
