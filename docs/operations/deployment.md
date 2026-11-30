@@ -185,6 +185,7 @@ The command reads the environment boundary chart from the pinned platform bundle
 The chart adopts the workload namespace and creates the environment Helm storage namespace.
 It adds `wamn.dev/prod=true` to the prod workload namespace.
 The chart prepares the worker Secret. A second Job creates the login in SQL and publishes its credentials after commit.
+The chart also prepares the NATS user Secrets. The worker fills the host credentials before Helm starts the host group.
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
@@ -454,8 +455,10 @@ The kstatus watcher retains `list` and `watch` on the non-Secret kinds that envi
 
 `wamn env apply --env env.yaml` holds one environment lock.
 The worker requires a provisioned environment with the same `prod` value as the file.
-The worker reserves the selected projects, asks identity to publish the environment account, and writes the host and admin credential Secrets.
-It upgrades one project chart per project and runs that project's SQL in file order.
+The worker reserves the selected projects and asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
+Before it applies the project chart, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
+The reader mounts only that key as `user.creds`.
+The worker upgrades each project chart and runs its SQL in file order.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
 After the last project succeeds, the worker stages the three timing settings in the registry and upgrades the environment chart with `--wait=watcher`, using the stored drain bound.
 The worker commits the settings and, on a full apply, removes unused connection pins after Helm succeeds.
@@ -489,8 +492,8 @@ Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove resources kep
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
 See [Recover after deactivation](backup-and-recovery.md#recover-after-deactivation) for cleanup when the Cluster is already gone.
 Deactivation stops the reader before it removes the stream, then removes the replication slot and publication.
-It removes the project's CDC credential Secret. Identity revokes the project's NATS users and keeps the environment account.
-For the last active project, the worker removes the host group and the shared host credentials.
+Identity revokes the project's NATS users and keeps the environment account. The old credential stays in the shared CDC Secret until the next apply for this project.
+For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
 If you reactivate a project with a retained deployment, run `wamn env apply` to issue a new CDC credential and restart the reader.
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
 Use `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX` from an org admin session.

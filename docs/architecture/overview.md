@@ -88,7 +88,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `deploy/charts/infrastructure` | Cluster operators and system PostgreSQL |
 | `deploy/charts/platform` | Shared identity, edge, NATS, database Poolers, and runtime operator |
 | `deploy/charts/org` | Org resources |
-| `deploy/charts/env-boundary` | Environment namespaces, access, quotas, and worker configuration |
+| `deploy/charts/env-boundary` | Environment namespaces, access, quotas, worker configuration, and NATS user Secrets |
 | `deploy/charts/env` | Shared host group for each environment |
 | `deploy/charts/project` | Project PostgreSQL Cluster, backups, accounts, certificates, and change capture |
 | `deploy/charts/app` | Application release and web selection |

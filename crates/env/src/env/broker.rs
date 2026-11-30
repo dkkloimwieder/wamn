@@ -3,10 +3,9 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use tokio::time::Instant;
 use wamn_broker::nats::{CREDENTIALS_KEY, credentials_inbox};
 use wamn_identity_client::{IDENTITY_CA, TOKEN_PATH, nats::NatsClient};
-use wamn_identity_protocol::nats::{EnsureAccount, SignUser, UserPurpose, UserRefusal};
+use wamn_identity_protocol::nats::{ENV_USERS, EnsureAccount, SignUser, UserPurpose, UserRefusal};
 use wamn_registry::{EnvName, OrgId, Triple, name};
 use zeroize::Zeroizing;
 
@@ -14,14 +13,6 @@ use super::Platform;
 
 fn identity_client(issuer: &str) -> anyhow::Result<NatsClient> {
     NatsClient::new(issuer, Path::new(IDENTITY_CA), Path::new(TOKEN_PATH))
-}
-
-fn env_users() -> [(&'static str, UserPurpose); 3] {
-    [
-        ("data", UserPurpose::HostData),
-        ("workflow", UserPurpose::Workflow),
-        ("workflow-native", UserPurpose::WorkflowNative),
-    ]
 }
 
 pub(super) async fn configure(
@@ -32,7 +23,7 @@ pub(super) async fn configure(
 ) -> anyhow::Result<()> {
     let identity = identity_client(&platform.identity_issuer)?;
     set_limit(&identity, org, env, count).await?;
-    for (purpose_name, user) in env_users() {
+    for (purpose_name, user) in ENV_USERS {
         ensure_user(
             platform,
             &identity,
@@ -51,7 +42,7 @@ pub(super) async fn configure_project(
     triple: &Triple,
 ) -> anyhow::Result<String> {
     let identity = identity_client(&platform.identity_issuer)?;
-    let secret = name::project_nats_secret(triple, "cdc");
+    let (secret, entry) = cdc_secret_entry(triple);
     let request = |public_key| SignUser {
         org: triple.org.clone(),
         env: triple.env.clone(),
@@ -60,7 +51,7 @@ pub(super) async fn configure_project(
         },
         public_key,
     };
-    if let Some(creds) = read_user(platform, &secret).await? {
+    if let Some(creds) = read_user(platform, &secret, &entry).await? {
         let inbox = credentials_inbox(&creds)?;
         let (_, public_key) = inbox
             .rsplit_once('.')
@@ -78,24 +69,15 @@ pub(super) async fn configure_project(
     let request = request(key.public_key());
     let signed = identity.sign_user(&request).await?;
     let creds = credentials(&key, &signed)?;
-    platform
-        .cluster
-        .write_credentials(&secret, CREDENTIALS_KEY, creds.as_bytes())
-        .await?;
+    patch_user(platform, &secret, &entry, &creds).await?;
     Ok(request.public_key)
 }
 
-pub(super) async fn delete_project_user(
-    platform: &Platform,
-    triple: &Triple,
-    deadline: Instant,
-) -> anyhow::Result<()> {
-    delete_secret(
-        platform,
-        &name::project_nats_secret(triple, "cdc"),
-        deadline,
+pub(super) fn cdc_secret_entry(triple: &Triple) -> (String, String) {
+    (
+        name::env_nats_secret(&triple.org, &triple.env, "cdc"),
+        format!("{}.creds", triple.project),
     )
-    .await
 }
 
 pub(super) async fn after_delete(
@@ -103,19 +85,8 @@ pub(super) async fn after_delete(
     org: &OrgId,
     env: &EnvName,
     remaining: u32,
-    deadline: Instant,
 ) -> anyhow::Result<()> {
     let identity = identity_client(&platform.identity_issuer)?;
-    if remaining == 0 {
-        for (purpose_name, _) in env_users() {
-            delete_secret(
-                platform,
-                &name::env_nats_secret(org, env, purpose_name),
-                deadline,
-            )
-            .await?;
-        }
-    }
     set_limit(&identity, org, env, remaining).await
 }
 
@@ -143,7 +114,10 @@ async fn ensure_user(
     secret_name: &str,
     purpose: UserPurpose,
 ) -> anyhow::Result<()> {
-    if read_user(platform, secret_name).await?.is_some() {
+    if read_user(platform, secret_name, CREDENTIALS_KEY)
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
     let key = nkeys::KeyPair::new_user();
@@ -156,10 +130,26 @@ async fn ensure_user(
         })
         .await?;
     let creds = credentials(&key, &signed)?;
+    patch_user(platform, secret_name, CREDENTIALS_KEY, &creds).await
+}
+
+async fn patch_user(
+    platform: &Platform,
+    secret: &str,
+    entry: &str,
+    credentials: &str,
+) -> anyhow::Result<()> {
     platform
         .cluster
-        .write_credentials(secret_name, CREDENTIALS_KEY, creds.as_bytes())
-        .await
+        .client
+        .patch_namespaced_secret_data(
+            &platform.cluster.namespace,
+            secret,
+            entry,
+            credentials.as_bytes(),
+        )
+        .await?;
+    Ok(())
 }
 
 fn credentials(
@@ -174,25 +164,17 @@ fn credentials(
     Ok(creds)
 }
 
-async fn read_user(platform: &Platform, name: &str) -> anyhow::Result<Option<Zeroizing<String>>> {
-    let Some(bytes) = platform
-        .cluster
-        .read_credentials(name, CREDENTIALS_KEY)
-        .await?
-    else {
+async fn read_user(
+    platform: &Platform,
+    name: &str,
+    entry: &str,
+) -> anyhow::Result<Option<Zeroizing<String>>> {
+    let Some(bytes) = platform.cluster.read_credentials(name, entry).await? else {
         return Ok(None);
     };
     let bytes = Zeroizing::new(bytes);
     let credentials = std::str::from_utf8(&bytes).context("broker credentials are invalid")?;
     Ok(Some(Zeroizing::new(credentials.to_owned())))
-}
-
-async fn delete_secret(platform: &Platform, name: &str, deadline: Instant) -> anyhow::Result<()> {
-    platform
-        .cluster
-        .delete_secret(name, deadline)
-        .await
-        .map(drop)
 }
 
 pub(super) async fn workflow_inbox(
@@ -201,7 +183,7 @@ pub(super) async fn workflow_inbox(
     env: &EnvName,
 ) -> anyhow::Result<String> {
     let name = name::env_nats_secret(org, env, "workflow");
-    let creds = read_user(platform, &name)
+    let creds = read_user(platform, &name, CREDENTIALS_KEY)
         .await?
         .context("workflow NATS credential is absent")?;
     credentials_inbox(&creds)

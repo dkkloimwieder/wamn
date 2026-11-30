@@ -350,7 +350,8 @@ Identity reserves file storage across environments in a short SQL transaction.
 Identity publishes the signed account revision after commit and keeps the previous reservation until the resolver acknowledges a decrease.
 The account contains all the environment's project streams. Accounts exchange no imports or exports.
 
-The environment worker creates the shared host credentials and each project's CDC credential as Secrets in the environment namespace.
+The environment boundary chart owns the shared host Secrets and one CDC Secret for the environment.
+The worker writes each project's credential to `<project>.creds` before it starts the reader. Each reader mounts its project's key as `user.creds`.
 A CDC credential can publish to its own project's event subjects.
 Stream administration and recovery Jobs keep their keys and credentials in memory.
 Identity limits each Job JWT to the verified Job deadline.
@@ -358,7 +359,9 @@ A recovery JWT grants stream information and message reads for the Job's project
 Each JWT authorizes its own reply inbox.
 
 Identity records project user public keys in `identity.nats_user`.
-Project deactivation revokes those keys. Identity publishes the revocations in the retained account JWT.
+Identity revokes the project keys on deactivation and publishes the revocations in the retained account JWT.
+Deactivation keeps the revoked credential in the Secret. The next apply for that project replaces it.
+The account key and shared host credentials stay when the last project deactivates.
 Environment deactivation keeps the namespace, account and streams and blocks new credentials.
 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
