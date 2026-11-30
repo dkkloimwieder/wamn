@@ -2,14 +2,17 @@
 
 use anyhow::Context as _;
 
-/// Take the org lock for the lifetime of the dedicated connection.
+/// Hold the org login lock across SQL commit and Secret publication.
 pub async fn lock_org_login(
     connection: &mut sqlx::PgConnection,
-    control: &wamn_role::LoginName,
+    org: &wamn_registry::OrgId,
 ) -> anyhow::Result<()> {
-    lock_login(connection, control.as_str())
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended(registry.control_login($1), 0))")
+        .bind(org.as_str())
+        .execute(connection)
         .await
-        .context("lock the org login")
+        .context("lock the org login")?;
+    Ok(())
 }
 
 /// Hold the worker login lock across SQL commit and Secret publication.

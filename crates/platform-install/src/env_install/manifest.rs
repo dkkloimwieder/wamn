@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wamn_kubernetes::env_resources;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
@@ -88,9 +89,7 @@ pub fn sql_prerequisites(namespace: &str) -> [Value; 4] {
 
     [
         json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":account,"namespace":PLATFORM}}),
-        // Basic-auth validation requires one key. This shell holds no credential.
-        json!({"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/basic-auth",
-            "metadata":{"name":APPLY_SECRET,"namespace":namespace},"data":{"username":"cGVuZGluZw=="}}),
+        env_resources::login_secret(namespace, APPLY_SECRET),
         role,
         binding,
     ]

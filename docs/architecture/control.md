@@ -8,8 +8,9 @@ The org chart deploys the `control` image.
 Start the service with `wamn-control platform`. Control reads `/etc/wamn/control/settings.json`.
 The org chart renders the control settings and mounts the org control login and system database CA.
 Environment provisioning prepares the worker settings and the environment apply login.
-Both database fields use `wamn-postgres::ConnectionConfig`.
-Control verifies that its login belongs to the org namespace.
+The control database settings take the username from the mounted Secret.
+The worker database settings use `wamn-postgres::ConnectionConfig`.
+Control checks that its login and CA come from the org namespace and that PostgreSQL assigns the login to the org.
 The worker verifies that its apply login, pod namespace, and registry mapping belong to the same environment.
 
 | Field | Meaning |

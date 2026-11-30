@@ -387,7 +387,7 @@ async fn activity_test_org(
 
     let database = database_admin_url(postgres, database_name)?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    let login = create_org_control_login(&mut admin, org, database_name).await?;
+    let login = create_org_control_login(&mut admin, org).await?;
     let control_url =
         postgres.database_url(database_name, login.login.as_str(), &login.password)?;
     let mut seed =
