@@ -119,6 +119,8 @@ kind: Service
 metadata:
   name: {{ $name }}-http
   namespace: {{ $namespace | quote }}
+  labels:
+    wamn.dev/web-release: "true"
   annotations:
     wamn.dev/web-release: {{ dict "digest" $digest "platformUi" .Values.control.platformUi | toJson | quote }}
 spec:

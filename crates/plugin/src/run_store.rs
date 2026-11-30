@@ -5,18 +5,17 @@ mod transitions;
 mod types;
 
 use self::queue::{
-    advance_lease_attempts_sql, grant_production_lease_sql, renew_production_lease_sql,
-    select_exhausted_production_sql, select_production_lease_sql,
-    terminalize_exhausted_production_sql,
+    SELECT_EXHAUSTED_SQL, TERMINALIZE_EXHAUSTED_SQL, advance_lease_attempts_sql,
+    grant_production_lease_sql, renew_production_lease_sql, select_production_lease_sql,
 };
-use self::transitions::{decode_terminalization, terminalize_sql};
+use self::transitions::{CHECKPOINT_SQL, TERMINALIZE_SQL, decode_terminalization};
 use crate::{FailType, RunStatus};
 use sqlx::postgres::PgRow as Row;
 use sqlx::{Decode, Row as _, Type};
 use std::time::SystemTime;
 pub use types::{
-    AdmittedWorkflow, Completion, CompletionResult, LeaseError, LeaseErrorType, LeaseRenewal,
-    LeaseResult, LeaseTurn, ProductionReapResult, RunAdmission, RunAdmitted, RunTrigger,
+    AdmittedWorkflow, CheckpointResult, Completion, CompletionResult, LeaseError, LeaseErrorType,
+    LeaseRenewal, LeaseResult, LeaseTurn, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_package::canonical_name::CanonicalName;
 
@@ -195,8 +194,7 @@ impl PostgresRunStore<'_> {
         let connection = &mut *self.connection;
         validate_generation(lease_generation)?;
         validate_duration(lease_ttl_ms)?;
-        let sql = renew_production_lease_sql();
-        let renewed = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let renewed = sqlx::query(renew_production_lease_sql())
             .bind(run_id)
             .bind(runner)
             .bind(lease_generation)
@@ -226,8 +224,7 @@ impl PostgresRunStore<'_> {
         let completed_at = SystemTime::now();
         let result_json = completion.result().to_string();
         let fail_type = completion.fail_type().map(FailType::as_sql);
-        let sql = terminalize_sql();
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let row = sqlx::query(sqlx::AssertSqlSafe(TERMINALIZE_SQL.as_str()))
             .bind(run_id)
             .bind(runner)
             .bind(lease_generation)
@@ -328,22 +325,16 @@ impl PostgresRunStore<'_> {
         &mut self,
         app: &wamn_registry::AppName,
         env: &wamn_registry::EnvName,
-        grace_ms: i64,
-    ) -> Result<ProductionReapResult, LeaseError> {
+    ) -> Result<(), LeaseError> {
         let connection = &mut *self.connection;
-        if grace_ms < 0 {
-            return Err(invalid_parameters("janitor grace must be nonnegative"));
-        }
-        let select_sql = select_exhausted_production_sql();
-        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(select_sql))
-            .bind(grace_ms)
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(SELECT_EXHAUSTED_SQL.as_str()))
             .bind(app.as_str())
             .bind(env.as_str())
             .fetch_optional(&mut *connection)
             .await
             .map_err(|error| postgres_error("select exhausted run", &error))?
         else {
-            return Ok(ProductionReapResult::Empty);
+            return Ok(());
         };
         let run_id: String = row_value(&row, 0, "exhausted run id")?;
         let graph_id = graph_id_value(&row, 1, "exhausted graph id")?;
@@ -357,10 +348,9 @@ impl PostgresRunStore<'_> {
             },
         })
         .to_string();
-        let terminalize_sql = terminalize_exhausted_production_sql();
         // D2b: this host owns the instant the reap stamps.
         let reaped_at = SystemTime::now();
-        let row = sqlx::query(sqlx::AssertSqlSafe(terminalize_sql))
+        let row = sqlx::query(sqlx::AssertSqlSafe(TERMINALIZE_EXHAUSTED_SQL.as_str()))
             .bind(&run_id)
             .bind(&body)
             .bind(chrono::DateTime::<chrono::Utc>::from(reaped_at))
@@ -382,20 +372,20 @@ impl PostgresRunStore<'_> {
                 format!("unexpected status {status:?}"),
             ));
         }
-        Ok(ProductionReapResult::Reaped { run_id })
+        Ok(())
     }
 
-    /// Record the Response checkpoint if the lease is valid.
+    /// Record the Response checkpoint if the lease is valid and the state agrees.
     pub async fn checkpoint(
         &mut self,
         run_id: &str,
         runner: &str,
         lease_generation: i64,
         state: &serde_json::Value,
-    ) -> Result<bool, LeaseError> {
+    ) -> Result<CheckpointResult, LeaseError> {
         let connection = &mut *self.connection;
         validate_generation(lease_generation)?;
-        let row = sqlx::query(sqlx::AssertSqlSafe(transitions::checkpoint_sql()))
+        let row = sqlx::query(sqlx::AssertSqlSafe(CHECKPOINT_SQL.as_str()))
             .bind(run_id)
             .bind(runner)
             .bind(lease_generation)
@@ -403,7 +393,18 @@ impl PostgresRunStore<'_> {
             .fetch_one(connection)
             .await
             .map_err(|error| postgres_error("store Response checkpoint", &error))?;
-        row_value(&row, 0, "Response checkpoint result")
+        let code: String = row_value(&row, 0, "Response checkpoint result")?;
+        match code.as_str() {
+            "recorded" => Ok(CheckpointResult::Recorded),
+            "run-terminal" => Ok(CheckpointResult::AlreadyTerminal),
+            "lease-lost" => Ok(CheckpointResult::LeaseLost),
+            "not-found" => Ok(CheckpointResult::NotFound),
+            "checkpoint-differs" => Ok(CheckpointResult::CheckpointDiffers),
+            _ => Err(LeaseError::contract(
+                "decode Response checkpoint",
+                format!("unknown result {code:?}"),
+            )),
+        }
     }
 
     /// Check that the host still owns the unexpired lease before dispatching a node.

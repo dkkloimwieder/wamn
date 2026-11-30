@@ -26,6 +26,8 @@ use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 /// The chart-owned Service annotation with the route and its pinned browser assets.
 pub const WEB_RELEASE_ANNOTATION: &str = "wamn.dev/web-release";
 
+pub(crate) const WEB_RELEASE_LABEL: &str = "wamn.dev/web-release";
+
 /// The workload annotation with the application package digest.
 pub const PACKAGE_DIGEST_ANNOTATION: &str = "wamn.package-digest";
 
@@ -338,22 +340,30 @@ async fn list_metadata<K: Clone + std::fmt::Debug + serde::de::DeserializeOwned>
     }
 }
 
-async fn watch_metadata<K, F, Fut>(api: Api<K>, selector: &'static str, mut update: F)
+async fn watch_metadata<K, F, Fut>(api: Api<K>, selector: &str, mut update: F)
 where
     K: Clone + std::fmt::Debug + serde::de::DeserializeOwned,
     F: FnMut(MetadataChange) -> Fut,
     Fut: Future<Output = ()> + Send,
 {
+    const WATCH_SECONDS: u32 = 290;
+    // Allow the server to close an idle watch even if it sends no bookmarks.
+    let idle_timeout = Duration::from_secs(u64::from(WATCH_SECONDS)) + REQUEST_TIMEOUT;
     loop {
         let result = async {
             let (revision, initial) = list_metadata(&api, selector).await?;
             update(initial).await;
-            let params = WatchParams::default().labels(selector);
+            let params = WatchParams::default()
+                .labels(selector)
+                .timeout(WATCH_SECONDS);
             let events =
                 tokio::time::timeout(REQUEST_TIMEOUT, api.watch_metadata(&params, &revision))
                     .await??;
             tokio::pin!(events);
-            while let Some(event) = events.try_next().await? {
+            while let Some(event) = tokio::time::timeout(idle_timeout, events.try_next())
+                .await
+                .context("web route metadata watch is idle")??
+            {
                 match event {
                     WatchEvent::Added(item) | WatchEvent::Modified(item) => {
                         update(MetadataChange::Apply(item.metadata)).await;
@@ -411,6 +421,7 @@ impl Releases {
 
     /// Maintain the route table until the caller stops polling the watches.
     pub async fn watch(&self) {
+        let service_selector = format!("{WEB_RELEASE_LABEL}=true");
         tokio::join!(
             watch_metadata(
                 Api::<Namespace>::all(self.api.client()),
@@ -424,7 +435,7 @@ impl Releases {
             ),
             watch_metadata(
                 Api::<Service>::all(self.api.client()),
-                "",
+                &service_selector,
                 |change| async move {
                     let mut discovery = self.discovery.write().await;
                     if discovery.services(change) {

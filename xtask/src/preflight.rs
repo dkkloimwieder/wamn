@@ -32,7 +32,6 @@ use serde_json::{Value, json};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_env::env::document::EnvFile;
-use wamn_env::env::release;
 use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
@@ -364,7 +363,7 @@ async fn render(
         .as_str()
         .context("control configuration has no registry")?;
     let registry_token_metadata = control["registry_token_metadata"] == true;
-    let host_image = release::host_image(chart.directory()).await?;
+    let host_image = chart.image("host")?;
 
     let (org_id, env, project) = (&triple.org, &triple.env, &triple.project);
     let inbox = name::nats_user_inbox(STAND_IN_NATS_KEY);
@@ -377,7 +376,7 @@ async fn render(
         org_id,
         env,
         &env_namespace,
-        &host_image,
+        host_image,
         document.drain_bound_seconds,
         &serde_json::Map::from_iter([(
             project.to_string(),
@@ -431,7 +430,7 @@ async fn render(
     project_values["cdcReader"] = lifecycle::reader_values(
         &triple,
         &capture_configuration(connection)?,
-        &host_image,
+        host_image,
         nats_url,
         registry_token_metadata,
     );

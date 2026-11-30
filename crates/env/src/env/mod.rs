@@ -12,7 +12,7 @@ pub mod drain;
 pub mod ensure;
 pub mod lifecycle;
 pub mod operation;
-pub mod release;
+mod release;
 pub mod runtime;
 pub mod sql;
 pub mod stage;

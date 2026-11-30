@@ -36,7 +36,8 @@ Control authenticates native JSON requests before it reads their bodies. It allo
 The registry provides the environment namespace for Job submission.
 
 Control commits grant changes before it copies authority to project databases.
-The copy holds the system membership row lock across project database writes. This keeps those writes in order with grant changes.
+Route projection holds the system membership row lock across project writes. This keeps those writes in order with grant changes.
+Periodic reconciliation commits its system reads before it starts the project transaction.
 
 Control admits integration administration based on current system grants and project status.
 An active project can accept these requests in an inactive environment.
@@ -51,8 +52,10 @@ It updates the caller's own org membership and returns an empty object in the ou
 If the choice is outside the caller's list, the outcome contains `error.code` set to `not_found` and `error.detail.field` set to `app`.
 Control reads and writes the preference through its existing grants. The system reader sees only the membership admission fields.
 
-Control authorizes the target and submits the operation Jobs.
-It puts each request in an immutable ConfigMap owned by its Job. For a journaled command, the ConfigMap also carries the command ID and authenticated actor.
+Control authorizes the target and creates a suspended operation Job.
+It puts the request in an immutable ConfigMap owned by the Job, then starts the Job.
+If input creation fails, control requests deletion of the suspended Job.
+For a journaled command, the ConfigMap also carries the command ID and authenticated actor.
 The worker mounts the request and reads applied project configuration from the registry.
 The request cannot select an image, command, credential, namespace, or chart path.
 
@@ -60,7 +63,7 @@ Deploy resolves the package closure and bindings under the lifecycle lock.
 It reads the manifest of each application and integration image and of the ingress and workflow images pinned in the chart.
 After those reads and the workflow checks pass, deploy applies SQL and upgrades the application.
 Control reads the current package digest and content revision from the WorkloadDeployment.
-Only the rollback worker reads Helm history for the target package and application configuration.
+The rollback worker reads the target package digest and application configuration from the WorkloadDeployment in the saved Helm manifest.
 Job status is visible only through the authorized target and operation annotations.
 Control writes command starts and dispatch refusals or failures to `provisioning.platform_event`. Workers use the apply login to write the result of a command they run.
 

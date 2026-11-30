@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use wamn_authentication::authorization::Authorization;
 use wamn_connection::connection_facts::ConnectionFacts;
+use wamn_connection::connection_memory::ConnectionStatus;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -153,6 +154,9 @@ impl bound::Host for ActiveCtx<'_> {
             .await
             .map_err(|error| wash_runtime::wasmtime::Error::msg(error.to_string()))?
             .ok_or_else(|| wash_runtime::wasmtime::Error::msg("connection unavailable"))?;
+        if answer.fact.status != ConnectionStatus::Active {
+            return Err(wash_runtime::wasmtime::Error::msg("connection disabled"));
+        }
         answer
             .fact
             .authority
@@ -168,7 +172,7 @@ impl bound::Host for ActiveCtx<'_> {
                 .await?
                 .context("connection unavailable")?;
             anyhow::ensure!(
-                answer.fact.status == wamn_connection::connection_memory::ConnectionStatus::Active,
+                answer.fact.status == ConnectionStatus::Active,
                 "connection disabled"
             );
             let mut parameters = answer.generation.parameters.clone();
@@ -176,12 +180,14 @@ impl bound::Host for ActiveCtx<'_> {
                 parameters.remove("auth");
             }
             let credential = match answer.fact.credential_id {
-                Some(id) => Some(bound.secret(id, None).await?),
-                None => None,
+                Some(id) if answer.generation.auth_type == "custom" => {
+                    Some(bound.secret(id, None).await?)
+                }
+                _ => None,
             };
             Ok::<_, anyhow::Error>(Call {
                 parameters: parameters.to_string(),
-                credential: credential.filter(|_| answer.generation.auth_type == "custom"),
+                credential,
             })
         }
         .await;
