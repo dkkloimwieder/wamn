@@ -15,7 +15,10 @@ use wamn_event::Causation;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
-pub use native::{administration_transaction, begin_administration, executor_write};
+pub use native::{
+    administration_transaction, executor_write, prepare_administration,
+    run_administration_transaction,
+};
 pub(crate) use transaction::Transaction;
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;

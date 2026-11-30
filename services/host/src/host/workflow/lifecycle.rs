@@ -9,9 +9,11 @@ use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::DeliveryError;
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
-use wamn_plugin::operation_sql::{administration_transaction, begin_administration};
+use wamn_plugin::operation_sql::{
+    administration_transaction, prepare_administration, run_administration_transaction,
+};
 use wamn_plugin::workflow::{self, WorkflowTrigger};
-use wamn_postgres::{WamnPostgres, advisory_lock};
+use wamn_postgres::{BoundIdentity, WamnPostgres, advisory_lock};
 use wamn_routes::HostAttachment;
 use wamn_routes::HostOperation;
 use wamn_routes::host_operations as routes;
@@ -20,10 +22,7 @@ use wamn_routes::host_wire::{
 };
 use wamn_workflow_graph::{GraphTrigger, WorkflowGraph};
 
-use super::{
-    RunNow, Workflow, Workload,
-    broker::{Broker, Consumer},
-};
+use super::{RunNow, Workflow, Workload, broker::Broker};
 use wamn_app::native_routes::{Refusal, parse_route};
 
 impl Workflow {
@@ -130,12 +129,6 @@ fn require_lock(held: bool) -> Result<(), Refusal<Value>> {
     }
 }
 
-enum ConsumerChange {
-    Keep,
-    DeleteAfterCommit(Consumer),
-    DeleteOnRollback(Consumer),
-}
-
 async fn change(
     pools: &WamnPostgres,
     broker: &Broker,
@@ -146,46 +139,30 @@ async fn change(
     version: WorkflowDisableRequest,
 ) -> Result<Value, Refusal<Value>> {
     let app = &workload.app;
-    let mut session = begin_administration(pools, &app.project, principal, operation).await?;
+    let (mut session, identity) =
+        prepare_administration(pools, &app.project, principal, operation).await?;
     let connection = session.connection();
-    // Keep the same key through commit and broker settlement so another host
-    // cannot enable a replacement while this host deletes its predecessor.
-    let outcome = async {
-        require_lock(
-            advisory_lock::try_env_lock(connection, &app.org, &app.env)
-                .await
-                .map_err(anyhow::Error::from)?,
-        )?;
-        match handler {
-            HostOperation::WorkflowEnable => enable(connection, broker, workload, &version).await,
-            HostOperation::WorkflowDisable => disable(connection, broker, workload, &version).await,
-            _ => Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
-        }
+    // Keep the session lock across database and broker changes to exclude a concurrent enable.
+    let locked = advisory_lock::try_env_lock(connection, &app.org, &app.env)
+        .await
+        .map_err(anyhow::Error::from)?;
+    if let Err(refusal) = require_lock(locked) {
+        session.repool();
+        return Err(refusal);
     }
-    .await;
-    let ended = if outcome.is_ok() {
-        workflow::commit_change(connection).await
-    } else {
-        workflow::rollback_change(connection).await
-    };
-    let cleanup = match (&outcome, ended.is_ok()) {
-        (Ok(ConsumerChange::DeleteAfterCommit(consumer)), true)
-        | (Ok(ConsumerChange::DeleteOnRollback(consumer)), false) => consumer.delete().await,
-        _ => Ok(()),
-    };
-    if let Err(error) = ended {
-        if let Err(cleanup) = cleanup {
-            tracing::warn!(error = %cleanup, workflow_id = %version.workflow_id, "compensate workflow consumer creation");
+    let outcome = match handler {
+        HostOperation::WorkflowEnable => {
+            enable(connection, &identity, broker, workload, &version).await?
         }
-        return Err(Refusal::Failed(
-            anyhow::Error::from(error).context("end the workflow lifecycle transaction"),
-        ));
-    }
+        HostOperation::WorkflowDisable => {
+            disable(connection, &identity, broker, workload, &version).await?
+        }
+        _ => Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
+    };
     advisory_lock::unlock_all_advisory_locks(connection)
         .await
         .map_err(anyhow::Error::from)?;
     session.repool();
-    cleanup?;
     outcome?;
     let result = WorkflowAuthorResult {
         result: version_result(version),
@@ -247,13 +224,114 @@ async fn check_path(
     }
 }
 
+enum EnableChange {
+    Keep,
+    DeleteConsumer,
+    Enable(Option<ConsumerChange>),
+}
+
+enum ConsumerChange {
+    Create {
+        filters: Vec<String>,
+        already_enabled: bool,
+    },
+    Delete,
+}
+
 async fn enable(
     connection: &mut PgConnection,
+    identity: &BoundIdentity,
     broker: &Broker,
     workload: &Workload,
     version: &WorkflowDisableRequest,
-) -> Result<ConsumerChange, Refusal<Value>> {
+) -> anyhow::Result<Result<(), Refusal<Value>>> {
     let app = &workload.app;
+    let change = match run_administration_transaction(connection, identity, async |connection| {
+        prepare_enable(connection, app, version).await
+    })
+    .await?
+    {
+        Ok(EnableChange::Keep) => return Ok(Ok(())),
+        Ok(EnableChange::DeleteConsumer) => {
+            return Ok(delete_consumer(broker, workload, &version.workflow_id).await);
+        }
+        Ok(EnableChange::Enable(change)) => change,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let consumer = if let Some(change) = change {
+        let prepared = async {
+            let consumer = broker.consumer(workload, &version.workflow_id).await?;
+            let create = match change {
+                ConsumerChange::Create {
+                    filters,
+                    already_enabled,
+                } => {
+                    if already_enabled && consumer.exists().await? {
+                        return Ok(None);
+                    }
+                    let start = consumer
+                        .last_sequence()
+                        .await?
+                        .checked_add(1)
+                        .context("workflow source stream sequence overflow")?;
+                    Some((filters, start))
+                }
+                ConsumerChange::Delete => None,
+            };
+            Ok::<_, anyhow::Error>(Some((consumer, create)))
+        }
+        .await;
+        match prepared {
+            Ok(Some(prepared)) => Some(prepared),
+            Ok(None) => return Ok(Ok(())),
+            Err(error) => return Ok(Err(error.into())),
+        }
+    } else {
+        None
+    };
+    let previous = match run_administration_transaction(connection, identity, async |connection| {
+        workflow::enable_version(connection, app, &version.workflow_id, version.version).await
+    })
+    .await?
+    {
+        Ok(previous) => previous,
+        Err(error) => return Ok(Err(anyhow::Error::from(error).into())),
+    };
+    let Some((consumer, create)) = consumer else {
+        return Ok(Ok(()));
+    };
+    let Some((filters, start)) = create else {
+        return Ok(consumer.delete().await.map_err(Refusal::from));
+    };
+    if let Err(error) = consumer.create(filters, start).await {
+        let recovery_context =
+            || format!("restore workflow state after consumer creation failed with {error:#}");
+        let restored = run_administration_transaction(connection, identity, async |connection| {
+            workflow::undo_enable(
+                connection,
+                app,
+                &version.workflow_id,
+                version.version,
+                previous,
+            )
+            .await
+        })
+        .await
+        .with_context(recovery_context)?;
+        let error = match restored {
+            Ok(()) => error,
+            Err(restore_error) => anyhow::Error::from(restore_error).context(recovery_context()),
+        };
+        return Ok(Err(error.into()));
+    }
+    Ok(Ok(()))
+}
+
+async fn prepare_enable(
+    connection: &mut PgConnection,
+    app: &AppConfig,
+    version: &WorkflowDisableRequest,
+) -> Result<EnableChange, Refusal<Value>> {
     let row = workflow::load_version(connection, app, &version.workflow_id, version.version)
         .await
         .map_err(anyhow::Error::from)?
@@ -269,38 +347,8 @@ async fn enable(
     if let GraphTrigger::Request { path } = checked.entry {
         check_path(connection, app, &version.workflow_id, path).await?;
     }
-    if row.enabled().map_err(anyhow::Error::from)? {
-        if !matches!(checked.entry, GraphTrigger::DataChange { .. }) {
-            // A retry of a trigger change must finish any post-commit deletion.
-            if workflow::previously_had_consumer(connection, app, &version.workflow_id)
-                .await
-                .map_err(anyhow::Error::from)?
-            {
-                return Ok(ConsumerChange::DeleteAfterCommit(
-                    broker.consumer(workload, &version.workflow_id).await?,
-                ));
-            }
-        }
-        return Ok(ConsumerChange::Keep);
-    }
-    let data_change = if let GraphTrigger::DataChange { entity, ops, .. } = checked.entry {
-        let consumer = broker.consumer(workload, &version.workflow_id).await?;
-        let start = consumer
-            .last_sequence()
-            .await?
-            .checked_add(1)
-            .context("workflow source stream sequence overflow")?;
-        Some((consumer, start, entity, ops))
-    } else {
-        None
-    };
-    let previous_trigger =
-        workflow::enable_version(connection, app, &version.workflow_id, version.version)
-            .await
-            .map_err(anyhow::Error::from)?;
-    let had_data_change = previous_trigger == Some(WorkflowTrigger::DataChange);
-    if let Some((consumer, start, entity, ops)) = data_change {
-        let already_owned = had_data_change && consumer.exists().await?;
+    let enabled = row.enabled().map_err(anyhow::Error::from)?;
+    if let GraphTrigger::DataChange { entity, ops, .. } = checked.entry {
         let filters = ops
             .iter()
             .map(|op| {
@@ -312,44 +360,97 @@ async fn enable(
                 )
             })
             .collect();
-        consumer.create(filters, start).await?;
-        // A rollback keeps another version's existing consumer.
-        return Ok(if already_owned {
-            ConsumerChange::Keep
+        return Ok(EnableChange::Enable(Some(ConsumerChange::Create {
+            filters,
+            already_enabled: enabled,
+        })));
+    }
+    if enabled {
+        // Finish any pending consumer deletion on retry.
+        let remove = workflow::previously_had_consumer(connection, app, &version.workflow_id)
+            .await
+            .map_err(anyhow::Error::from)?;
+        return Ok(if remove {
+            EnableChange::DeleteConsumer
         } else {
-            ConsumerChange::DeleteOnRollback(consumer)
+            EnableChange::Keep
         });
     }
-    if had_data_change {
-        let consumer = broker.consumer(workload, &version.workflow_id).await?;
-        return Ok(ConsumerChange::DeleteAfterCommit(consumer));
-    }
-    Ok(ConsumerChange::Keep)
+    let remove = workflow::has_other_enabled_data_change(
+        connection,
+        app,
+        &version.workflow_id,
+        version.version,
+    )
+    .await
+    .map_err(anyhow::Error::from)?;
+    Ok(EnableChange::Enable(
+        remove.then_some(ConsumerChange::Delete),
+    ))
 }
 
 async fn disable(
     connection: &mut PgConnection,
+    identity: &BoundIdentity,
     broker: &Broker,
     workload: &Workload,
     version: &WorkflowDisableRequest,
-) -> Result<ConsumerChange, Refusal<Value>> {
+) -> anyhow::Result<Result<(), Refusal<Value>>> {
     let app = &workload.app;
-    let trigger = workflow::disable_version(connection, app, &version.workflow_id, version.version)
-        .await
-        .map_err(anyhow::Error::from)?
-        .ok_or_else(unknown_version)?;
-    if trigger != WorkflowTrigger::DataChange {
-        return Ok(ConsumerChange::Keep);
-    }
-    if workflow::has_enabled_data_change(connection, app, &version.workflow_id)
-        .await
-        .map_err(anyhow::Error::from)?
+    let remove = match run_administration_transaction(connection, identity, async |connection| {
+        let trigger =
+            workflow::version_trigger(connection, app, &version.workflow_id, version.version)
+                .await
+                .map_err(anyhow::Error::from)?
+                .ok_or_else(unknown_version)?;
+        let remove = trigger == WorkflowTrigger::DataChange
+            && !workflow::has_other_enabled_data_change(
+                connection,
+                app,
+                &version.workflow_id,
+                version.version,
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
+        Ok(remove)
+    })
+    .await?
     {
-        return Ok(ConsumerChange::Keep);
+        Ok(remove) => remove,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let consumer = if remove {
+        match broker.consumer(workload, &version.workflow_id).await {
+            Ok(consumer) => Some(consumer),
+            Err(error) => return Ok(Err(error.into())),
+        }
+    } else {
+        None
+    };
+    if let Err(error) = run_administration_transaction(connection, identity, async |connection| {
+        workflow::disable_version(connection, app, &version.workflow_id, version.version).await
+    })
+    .await?
+    {
+        return Ok(Err(anyhow::Error::from(error).into()));
     }
-    Ok(ConsumerChange::DeleteAfterCommit(
-        broker.consumer(workload, &version.workflow_id).await?,
-    ))
+    if let Some(consumer) = consumer {
+        return Ok(consumer.delete().await.map_err(Refusal::from));
+    }
+    Ok(Ok(()))
+}
+
+async fn delete_consumer(
+    broker: &Broker,
+    workload: &Workload,
+    workflow_id: &CanonicalName,
+) -> Result<(), Refusal<Value>> {
+    broker
+        .consumer(workload, workflow_id)
+        .await?
+        .delete()
+        .await?;
+    Ok(())
 }
 
 fn version_result(version: WorkflowDisableRequest) -> Value {

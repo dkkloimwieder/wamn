@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use wamn_identity_protocol::{AuthorityClass, PrincipalId};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
-    ConnectionGuard, TransactionIdentity, WamnPostgres, open_executor_transaction,
+    BoundIdentity, ConnectionGuard, TransactionIdentity, WamnPostgres, open_executor_transaction,
     prepare_identity, run_executor_transaction,
 };
 use wamn_registry::ProjectId;
@@ -33,35 +33,31 @@ where
     .await
 }
 
-/// Open an administration transaction whose caller owns settlement and any session locks.
-pub async fn begin_administration(
+/// Check out an administration connection and prepare its transaction identity.
+pub async fn prepare_administration(
     postgres: &WamnPostgres,
     project: &ProjectId,
     principal_id: &PrincipalId,
     operation: &CanonicalName,
-) -> anyhow::Result<ConnectionGuard> {
+) -> anyhow::Result<(ConnectionGuard, BoundIdentity)> {
     let (connection, policy) = postgres
         .checkout_platform(project, AuthorityClass::Platform)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let mut connection =
-        ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
+    let connection = ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
     let identity = TransactionIdentity {
         principal: Some(principal_id),
         operation: Some(operation),
         ..TransactionIdentity::default()
     };
-    prepare_identity(
+    let identity = prepare_identity(
         AuthorityClass::Platform,
         false,
         &identity,
         policy.statement_timeout_ms,
     )
-    .context("begin the host route transaction")?
-    .bind(connection.connection())
-    .await
-    .context("begin the host route transaction")?;
-    Ok(connection)
+    .context("prepare the host route transaction identity")?;
+    Ok((connection, identity))
 }
 
 /// Run the callback with the caller’s authority and settle its transaction.
@@ -75,12 +71,28 @@ pub async fn administration_transaction<T, E>(
     operation: &CanonicalName,
     work: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, E>,
 ) -> anyhow::Result<Result<T, E>> {
-    let mut session = begin_administration(postgres, project, principal, operation).await?;
-    let result = work(session.connection()).await;
+    let (mut session, identity) =
+        prepare_administration(postgres, project, principal, operation).await?;
+    let result = run_administration_transaction(session.connection(), &identity, work).await?;
+    session.repool();
+    Ok(result)
+}
+
+/// Run an administration transaction on a connection and keep its session locks.
+/// Drop the connection guard if the transaction cannot start or end.
+pub async fn run_administration_transaction<T, E>(
+    connection: &mut sqlx::PgConnection,
+    identity: &BoundIdentity,
+    work: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, E>,
+) -> anyhow::Result<Result<T, E>> {
+    identity
+        .bind(connection)
+        .await
+        .context("begin the host route transaction")?;
+    let result = work(connection).await;
     let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-    finish_transaction(session.connection(), end)
+    finish_transaction(connection, end)
         .await
         .context("end the host route transaction")?;
-    session.repool();
     Ok(result)
 }

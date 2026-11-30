@@ -55,18 +55,6 @@ pub async fn try_author_lock(
         .await
 }
 
-/// Commit the version change while retaining the session lock.
-pub async fn commit_change(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-    sqlx::query("COMMIT").execute(connection).await?;
-    Ok(())
-}
-
-/// Roll back the version change while retaining the session lock.
-pub async fn rollback_change(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql("ROLLBACK").execute(connection).await?;
-    Ok(())
-}
-
 /// Store a validated graph and derive the index columns from its entry.
 /// Returns the graph hash if a new version was stored.
 pub async fn insert_version(
@@ -231,25 +219,24 @@ pub async fn previously_had_consumer(
     .await
 }
 
-/// Enable a version and return the trigger of any previously enabled version.
+/// Enable a version and return the number of any previously enabled version.
 pub async fn enable_version(
     connection: &mut PgConnection,
     app: &AppConfig,
     id: &CanonicalName,
     version: i32,
-) -> Result<Option<WorkflowTrigger>, sqlx::Error> {
+) -> Result<Option<i32>, sqlx::Error> {
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(&mut *connection)
         .await?;
-    let previous = sqlx::query(
+    let previous = sqlx::query_scalar(
         "UPDATE catalog.workflow SET enabled = false
           WHERE env = $1 AND app = $2 AND workflow_id = $3 AND enabled
-          RETURNING trigger",
+          RETURNING version",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
     .bind(id.as_str())
-    .try_map(|row| decode_trigger(&row))
     .fetch_optional(&mut *connection)
     .await?;
     sqlx::query(
@@ -266,17 +253,41 @@ pub async fn enable_version(
     Ok(previous)
 }
 
-/// Disable the selected version and return its trigger, if the version exists.
-pub async fn disable_version(
+/// Disable the failed version and restore a distinct predecessor at its original log position.
+pub async fn undo_enable(
+    connection: &mut PgConnection,
+    app: &AppConfig,
+    id: &CanonicalName,
+    version: i32,
+    previous: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    disable_version(connection, app, id, version).await?;
+    let Some(previous) = previous.filter(|previous| *previous != version) else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE catalog.workflow SET enabled = true
+          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND version = $4",
+    )
+    .bind(app.env.as_str())
+    .bind(app.app.as_str())
+    .bind(id.as_str())
+    .bind(previous)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Read the trigger of the selected version, if it exists.
+pub async fn version_trigger(
     connection: &mut PgConnection,
     app: &AppConfig,
     id: &CanonicalName,
     version: i32,
 ) -> Result<Option<WorkflowTrigger>, sqlx::Error> {
     sqlx::query(
-        "UPDATE catalog.workflow SET enabled = false
-          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND version = $4
-          RETURNING trigger",
+        "SELECT trigger FROM catalog.workflow
+          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND version = $4",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
@@ -287,21 +298,43 @@ pub async fn disable_version(
     .await
 }
 
-/// Whether an enabled data-change version still owns the consumer.
-pub async fn has_enabled_data_change(
+/// Disable the selected version.
+pub async fn disable_version(
     connection: &mut PgConnection,
     app: &AppConfig,
     id: &CanonicalName,
+    version: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE catalog.workflow SET enabled = false
+          WHERE env = $1 AND app = $2 AND workflow_id = $3 AND version = $4",
+    )
+    .bind(app.env.as_str())
+    .bind(app.app.as_str())
+    .bind(id.as_str())
+    .bind(version)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Whether another enabled data-change version owns the consumer.
+pub async fn has_other_enabled_data_change(
+    connection: &mut PgConnection,
+    app: &AppConfig,
+    id: &CanonicalName,
+    version: i32,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM catalog.workflow
           WHERE env = $1 AND app = $2 AND workflow_id = $3
-            AND enabled AND trigger = $4)",
+            AND enabled AND trigger = $4 AND version <> $5)",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
     .bind(id.as_str())
     .bind(WorkflowTrigger::DataChange.as_sql())
+    .bind(version)
     .fetch_one(connection)
     .await
 }
