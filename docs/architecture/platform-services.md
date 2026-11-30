@@ -96,7 +96,8 @@ Credential changes use the current generation without a host restart.
 Guest SQL, queue maintenance, HTTP admission, and event materialization use distinct authority classes.
 Private event binding files remain outside guest configuration, and workload configuration cannot replace them.
 Credential generations remain separate from invocation identity.
-Credential rotation gives the previous version time to retire. Deactivation removes every credential version for the connection in one command.
+Control can remove a rotated value once its replacement generation is five minutes old.
+Deactivation deletes all encrypted values for the connection and preserves their metadata.
 A resource or connection cannot silently cross a project, environment, or generation boundary.
 The [database contract](data-access.md) owns SQL-specific authorization and transaction behavior.
 
@@ -176,7 +177,7 @@ The [REST connector](../../apps/rest_connector/README.md) carries the schedule d
 It calls the registered command of the separate consumer application, then advances its checkpoint after success.
 
 The integration selects its authentication scheme with `auth_type`.
-The credential store holds secret fields. The connection generation holds public authentication fields under `parameters.auth`.
+`platform.credential_value` holds encrypted secret fields. The connection generation holds public authentication fields under `parameters.auth`.
 Connection administration accepts only the `parameters.auth` fields that the selected auth type declares.
 The host reads both objects and applies the selected scheme.
 
@@ -203,7 +204,7 @@ The host signs the exact outbound body bytes and injects `sha256=<lowercase hex>
 The secret and header name must be nonempty, and the name must be valid and not reserved by the host.
 The HMAC shape refuses unknown fields and algorithms other than `sha256`.
 
-The `oauth2_client_credentials` type uses a client secret from the store and public fields from `parameters.auth`.
+The `oauth2_client_credentials` type uses the decrypted client secret and public fields from `parameters.auth`.
 The `scopes` field is an array of strings.
 The host requests a client-credentials token with HTTP Basic authentication and a form body.
 The token endpoint stays inside the bound authority and base path and uses the same transport and address policy.

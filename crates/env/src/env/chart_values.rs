@@ -6,7 +6,7 @@ use wamn_event::reader::CDC_PUBLISH;
 use wamn_platform_install::{org::SYSTEM_DATABASE_CA, provision_org::APPLY_SECRET};
 use wamn_registry::{Triple, name};
 
-/// Set worker and credential values on the project release.
+/// Set worker and control login values on the project release.
 ///
 /// # Errors
 /// Returns an error when the coordinates cannot name an environment resource.
@@ -48,8 +48,8 @@ pub fn set_operation_values<'a>(
         "systemCa":SYSTEM_DATABASE_CA,
         "publication":database,
     });
-    values["credentials"] = json!({
-        "name":wamn_registry::credential_secret_name(&triple.org, &triple.project, &triple.env),
+    values["controlLogin"] = json!({
+        "name":format!("{name}-platform-login"),
         "controlNamespace":triple.org,
         "controlAccount":wamn_registry::name::control_service_account(&triple.org),
         "platformLogin":wamn_registry::name::project_login_certificate(database, wamn_role::PLATFORM_LOGIN),

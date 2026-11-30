@@ -254,15 +254,14 @@ pub fn parse_package(value: &str) -> Result<PackageCoordinate, String> {
     let (package_id, package_version) = value
         .rsplit_once('@')
         .ok_or_else(|| "expected PACKAGE_ID@PACKAGE_VERSION".to_owned())?;
-    PackageCoordinate::new(
+    Ok(PackageCoordinate::new(
         package_id
             .parse()
             .map_err(|error: wamn_package::ParsePackageNameError| error.to_string())?,
         package_version
             .parse::<wamn_package::package_version::PackageVersion>()
             .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    ))
 }
 
 fn has_base_exports<'a>(

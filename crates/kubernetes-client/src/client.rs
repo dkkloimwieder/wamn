@@ -82,10 +82,6 @@ impl KubernetesApi {
         Self::from_config_with_body_limit(cluster_config()?, body_limit)
     }
 
-    pub(crate) fn into_secrets(self) -> Api<Secret> {
-        Api::namespaced(self.client, &self.namespace)
-    }
-
     pub fn client(&self) -> Client {
         self.client.clone()
     }

@@ -3,12 +3,6 @@
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_test_infrastructure::database;
 
-const CREDENTIAL_TABLES: [&str; 3] = [
-    "platform.credential",
-    "platform.oauth_token",
-    "platform.oauth_authorization",
-];
-
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn guest_sql_login_has_no_grant_on_credential_tables() -> anyhow::Result<()> {
@@ -23,18 +17,22 @@ async fn guest_sql_login_has_no_grant_on_credential_tables() -> anyhow::Result<(
     .fetch_one(&mut admin)
     .await?;
     assert!(binds, "{login} cannot bind its transaction identity");
-    for table in CREDENTIAL_TABLES {
-        let granted: bool = sqlx::query_scalar(
-            "SELECT has_table_privilege($1::text::name, $2::text::regclass, \
-                 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') \
-                 OR has_any_column_privilege($1::text::name, $2::text::regclass, 'SELECT,INSERT,UPDATE,REFERENCES')",
-        )
-        .bind(login)
-        .bind(table)
-        .fetch_one(&mut admin)
-        .await?;
-        assert!(!granted, "{login} has a grant on {table}");
-    }
+    let grants: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables
+         WHERE schemaname='platform'
+           AND tablename::text ~ '^(credential($|_)|oauth_)'
+           AND tablename::text !~ '_history$'
+           AND (has_table_privilege($1::text::name,
+                    format('%I.%I', schemaname, tablename)::regclass,
+                    'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                OR has_any_column_privilege($1::text::name,
+                    format('%I.%I', schemaname, tablename)::regclass,
+                    'SELECT,INSERT,UPDATE,REFERENCES'))",
+    )
+    .bind(login)
+    .fetch_all(&mut admin)
+    .await?;
+    assert!(grants.is_empty(), "{login} has grants on {grants:?}");
     Ok(())
 }
 

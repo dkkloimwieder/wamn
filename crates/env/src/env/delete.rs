@@ -8,15 +8,14 @@
 //! Retire the host when empty and remove the project stream before revoking the project users.
 //! Then remove the replication slot, Publication CR, and Database CR.
 //! With `--data`, remove the instance roles.
-//! Wait for Helm to remove the credential store Secret before the final registry transaction.
+//! In a retained database, disable connection principals and delete their encrypted values.
 //! The final transaction marks the deployment inactive and removes its
 //! app bindings and memberships.
 //! After commit, refresh the retained environment account and publish revocations.
-//! Disable connection principals in a retained database.
 //!
 //! Helm preserves the Cluster, ObjectStore, and certificates unless deletion includes data.
 //! With `--data`, remove kept generations after deactivation.
-//! An absent or unreachable project database skips database-side cleanup.
+//! With `--data`, an unreachable database skips database-side cleanup.
 
 use super::database::DatabaseConnection;
 use crate::env_sql_effects;
@@ -91,17 +90,14 @@ async fn deactivate_locked(
         .await?;
     let apps = app_releases(platform, system, triple).await?;
     let cr_present = platform.cluster.database_exists(&database).await?;
-    let database_managed = cr_present && (!data || release_present);
-    let (project_connection, project_lock) = open_project_lock(
-        platform,
-        triple,
-        &instance,
-        &database,
-        database_managed,
-        data,
-        &mut lines,
-    )
-    .await?;
+    let (project_connection, project_lock) = if data && (!cr_present || !release_present) {
+        (None, None)
+    } else {
+        open_project_lock(
+            platform, triple, &instance, &database, cr_present, data, &mut lines,
+        )
+        .await?
+    };
     let deleting = async {
         lines.extend(
             drain_apps(
@@ -129,7 +125,7 @@ async fn deactivate_locked(
         if let Some(lock) = &project_lock
             && !data
         {
-            env_sql_effects::disable_connection_principals(lock).await?;
+            env_sql_effects::revoke_project_connections(lock).await?;
         }
         Ok(())
     };
@@ -151,12 +147,6 @@ async fn deactivate_locked(
         platform.cluster.uninstall(&host).await?;
     }
     super::broker::delete_project_user(platform, triple, deadline).await?;
-    // Keep the registry inputs until the credential store is gone.
-    let secret = wamn_registry::credential_secret_name(org, project, env);
-    platform
-        .cluster
-        .wait_secret_deleted(&secret, deadline)
-        .await?;
     lines.extend(env_sql_effects::deactivate_registry_row(system, triple).await?);
     super::broker::after_delete(platform, org, env, remaining, deadline).await?;
     Ok(lines)
@@ -167,22 +157,22 @@ async fn open_project_lock(
     triple: &Triple,
     instance: &InstanceSuffix,
     database: &str,
-    database_managed: bool,
+    cr_present: bool,
     data: bool,
     lines: &mut Vec<String>,
 ) -> anyhow::Result<(Option<ConnectionConfig>, Option<LifecycleLock>)> {
-    if !database_managed {
-        return Ok((None, None));
-    }
-    if data
+    // A missing Database object can leave its database on the recorded Cluster.
+    if (data || !cr_present)
         && !platform
             .cluster
             .database_cluster_exists(&name::project_cluster(database))
             .await?
     {
-        lines.push(format!(
-            "--data: project database {database} unreachable (Cluster is absent). Deleted without the database-side steps."
-        ));
+        if data {
+            lines.push(format!(
+                "--data: project database {database} unreachable (Cluster is absent). Deleted without the database-side steps."
+            ));
+        }
         return Ok((None, None));
     }
     let connection =
@@ -197,6 +187,9 @@ async fn open_project_lock(
     .await
     {
         Ok(lock) => Some(lock),
+        Err(error) if !cr_present && env_sql_effects::database_missing(&error) => {
+            return Ok((None, None));
+        }
         Err(error) if data && env_sql_effects::database_unreachable(&error) => {
             lines.push(format!(
                 "--data: project database {database} unreachable ({error:#}). Deleted without the database-side steps."

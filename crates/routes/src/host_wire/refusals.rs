@@ -31,6 +31,9 @@ pub enum DeclaredRefusal {
     ConnectionInactive {
         field: Value,
     },
+    CredentialKeyUnavailable {
+        field: Value,
+    },
     CounterAssignedPerKey {
         field: Value,
     },

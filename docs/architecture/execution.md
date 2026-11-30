@@ -91,7 +91,8 @@ A host-run route is a route that the host answers with a fixed handler instead o
 It follows the same rules for routing, credentials, browser request checks and operation grants.
 The fixed route sets live in [`wamn-routes`](../../crates/routes/src/host_route.rs) and are built with the platform.
 An edge serving manifest names the sets it serves in `host-routes` and leaves out the member when the list is empty.
-The native route table declares its package id `wamn_control`, its version and its route prefixes in [`host_route.rs`](../../crates/routes/src/host_route.rs).
+The package crate reserves the `wamn_control` id for native routes and the `wamn_workflow` id for workflow references.
+The native route table uses the `wamn_control` id and declares its version and path prefix in [`host_route.rs`](../../crates/routes/src/host_route.rs).
 A host route derives its sealed operation ID and attachment ID from those constants.
 A JSON host route also derives its path from the route prefix.
 For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wamn_control/permission/mine`, with the attachment id `wamn-control-permission-mine-http`.
@@ -708,9 +709,12 @@ It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.
 
 One credential reader serves the whole host process.
-It keeps a bounded cache of successful reads by project coordinate and credential UUID.
-On a miss, it reads the project Secret by name through the Kubernetes API.
-Concurrent misses for the same credential share one request.
+The reader keeps a bounded cache of decrypted values by project coordinate and credential UUID.
+If the cache misses or an integration rejects the value, the reader loads the encrypted row through the project platform login.
+Calls through the project pool share one read and decryption for concurrent misses on the same credential.
+These calls return the connection to the pool before they decrypt the value with the OAuth envelope provider.
+On a cache miss, file delete and expose read the encrypted row on the connection that holds their file lock.
+These calls decrypt the value after the query ends, without waiting for a read from the pool.
 Credential rotation writes a new UUID, which the host sees when it reloads the current connection fact.
 An HTTP API response of 401 or 403 tells the host to reload that fact and refresh the credential before one retry.
 
@@ -778,7 +782,8 @@ The authorization URL preserves existing query parameters and adds the state, ca
 The callback and token refresh share a lease in the project's OAuth token row.
 The callback opens its own connection through the control login.
 A short transaction locks the connection before the pending state and claims the lease.
-The callback closes the database connection before it decrypts the verifier, reads the Secret, exchanges the code, and encrypts the token.
+The callback reads the encrypted credential after it commits the lease. It then closes the database connection.
+It decrypts the verifier and credential before it exchanges the code and encrypts the token.
 A second transaction checks the generation and lease and commits the token, state deletion, and success event together.
 A refused callback leaves the pending state in place.
 Expired or stale states remain until a generation write or deactivation removes them.
@@ -845,13 +850,13 @@ The generation transaction deletes tokens for either client credentials type whe
 For authorization code, a change to `parameters.auth` deletes the token.
 A secret change alone sets its expiry to negative infinity and preserves its encrypted token bytes.
 Every new generation deletes pending authorizations for that connection.
-`connection.deactivate` sets the connection inactive and clears its rows from both OAuth tables.
-After the database commit, it erases the connection's credential keys from the project Secret.
-Credential and generation records stay in Postgres.
+`connection.deactivate` sets the connection inactive and deletes its OAuth rows and credential values in one transaction.
+Postgres keeps the credential metadata and generation records.
+Control removes rotated credential values when their replacement generation is at least five minutes old.
 `connection.activate` creates a new generation and requires a fresh credential unless the authentication type is `none`.
 OAuth authorization-code connections must authorize again after activation.
 
-`wamn env deactivate-project` tears down the project deployment and deletes its connection credential Secret.
+`wamn env deactivate-project` tears down the project deployment and deletes its connection credential values.
 The registry keeps the inactive project env and removes its memberships and app connection bindings.
 `wamn env apply` marks omitted apps inactive and reactivates them when they return to the env file.
 

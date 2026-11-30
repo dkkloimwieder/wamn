@@ -18,7 +18,9 @@ use wamn_package::manifest::{
     ResultClass, RoutesDeclaration,
 };
 use wamn_package::registered_operation::RegisteredOperation;
-use wamn_package::{ComponentOperationDeclaration, ComponentPortDeclaration, PackageName};
+use wamn_package::{
+    AttachmentAuthPolicy, ComponentOperationDeclaration, ComponentPortDeclaration, PackageName,
+};
 use wamn_scalar::SqlValueType;
 
 pub const ATTACHMENTS: &str = "generated/publication/attachments.json";
@@ -33,7 +35,7 @@ struct HttpAttachment<'a> {
     registered_operation: &'a RegisteredOperation,
     definition_hash: wamn_digest::Digest,
     definition: HttpDefinition<'a>,
-    auth_policy: AuthPolicy<'a>,
+    auth_policy: &'a Value,
 }
 
 #[derive(Serialize)]
@@ -61,11 +63,6 @@ struct ValidatedRoute<'a> {
 #[derive(Serialize)]
 struct RawBodyBytes {
     maximum: u32,
-}
-
-#[derive(Serialize)]
-struct AuthPolicy<'a> {
-    modes: &'a [String],
 }
 
 pub(super) fn emit_package_publication(
@@ -113,14 +110,9 @@ pub(super) fn emit_package_publication(
             }
         }
     }
-    let default_modes = ["pat".to_owned(), "session".to_owned()];
-    let modes = manifest
-        .routes
-        .auth_modes
-        .as_deref()
-        .filter(|modes| !modes.is_empty())
-        .unwrap_or(&default_modes);
-    let attachments = route_attachments(routes, &components, &manifest.package.id, modes);
+    let auth_policy =
+        AttachmentAuthPolicy::from(manifest.routes.auth_modes.unwrap_or_default()).to_value();
+    let attachments = route_attachments(routes, &components, &manifest.package.id, &auth_policy);
     insert_json_line(files, ATTACHMENTS, &attachments)?;
     insert_json_line(files, COMPONENTS, &components)?;
     insert_json_line(
@@ -219,7 +211,7 @@ fn route_attachments<'a>(
     routes: BTreeMap<CanonicalName, ValidatedRoute<'a>>,
     components: &'a BTreeMap<&SourceName, CompiledComponentDeclaration>,
     package_id: &'a PackageName,
-    modes: &'a [String],
+    auth_policy: &'a Value,
 ) -> BTreeMap<CanonicalName, HttpAttachment<'a>> {
     routes
         .into_iter()
@@ -257,7 +249,7 @@ fn route_attachments<'a>(
                     registered_operation: identity,
                     definition_hash,
                     definition,
-                    auth_policy: AuthPolicy { modes },
+                    auth_policy,
                 },
             )
         })

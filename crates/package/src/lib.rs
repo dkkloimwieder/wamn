@@ -22,7 +22,7 @@ mod text_name;
 
 pub use attachment::{
     AttachmentAuthPolicy, INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL, PAT_AUTHENTICATION_MODE,
-    SESSION_AUTHENTICATION_MODE, ServingAttachment, parse_attachment_auth_policy,
+    RouteAuthModes, SESSION_AUTHENTICATION_MODE, ServingAttachment, parse_attachment_auth_policy,
 };
 pub use component_declaration::{
     ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, ComponentDeclaration,
@@ -31,14 +31,15 @@ pub use component_declaration::{
 };
 pub use operation_type::OperationType;
 pub use package::{
-    PackageCoordinate, PackageName, ParsePackageNameError, validate_canonical_operation_for_package,
+    CONTROL_PACKAGE_ID, PackageCoordinate, PackageName, ParsePackageNameError, WORKFLOW_PACKAGE_ID,
+    validate_canonical_operation_for_package,
 };
 pub use palette::{
     PALETTE_DESCRIPTOR_ANNOTATION, PALETTE_PACKAGE_ID, PALETTE_PACKAGE_VERSION, palette_package,
 };
 pub use route_identity::{
     OperationContract, OperationDescription, RecordContract, StatementDescription, StatementValue,
-    operation_token, sealed_operation_reference,
+    operation_token, operation_token_from_wit_name, sealed_operation_reference,
 };
 pub use row_operation::RowOperation;
 pub use signed_file_read::{

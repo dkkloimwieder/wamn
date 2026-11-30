@@ -96,7 +96,7 @@ spec:
             matchLabels: {wamn.dev/org-name: {{ $org | quote }}, wamn.dev/env: "true", wamn.dev/org-workloads: "true"}
           podSelector: {{ $postgres | toJson }}
       ports: [{port: 5432, protocol: TCP}]
-{{- range $purpose, $destinations := dict "api-server" .Values.networkPolicy.apiServer "registry" .Values.networkPolicy.registry }}
+{{- range $purpose, $destinations := dict "api-server" .Values.networkPolicy.apiServer "registry" .Values.networkPolicy.registry "gcp-encryption" .Values.networkPolicy.gcpEncryption }}
 {{- if $destinations }}
 ---
 apiVersion: networking.k8s.io/v1

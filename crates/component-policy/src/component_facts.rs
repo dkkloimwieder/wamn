@@ -741,8 +741,7 @@ mod tests {
     fn declaration() -> ComponentDeclaration {
         ComponentDeclaration {
             connections: Vec::new(),
-            target: PackageCoordinate::new("orders".parse().unwrap(), "1.2.0".parse().unwrap())
-                .unwrap(),
+            target: PackageCoordinate::new("orders".parse().unwrap(), "1.2.0".parse().unwrap()),
             component: "transform".parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
             operations: BTreeMap::from([(

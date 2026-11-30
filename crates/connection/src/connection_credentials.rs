@@ -1,4 +1,4 @@
-//! Connection rows and credential references read only through the project platform login.
+//! Connection credentials read through the project platform login.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -8,18 +8,19 @@ use anyhow::Context as _;
 use moka::sync::Cache;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use wamn_kubernetes_client::kubernetes::KubernetesCredentials;
+use wamn_envelope::encryption::{Encrypted, Envelope, Plaintext};
 use wamn_registry::ProjectEnvKey;
 
+use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::{ConnectionFact, bounded};
 use crate::project_connections::store::ConnectionGeneration;
 
 /// Credential material omitted from debug output.
-pub struct Secret(String);
+pub struct Secret(Plaintext);
 
 impl Secret {
     pub fn expose(&self) -> &str {
-        &self.0
+        std::str::from_utf8(self.0.expose()).expect("credential was checked when decrypted")
     }
 }
 
@@ -27,6 +28,44 @@ impl fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("Secret(..)")
     }
+}
+
+/// Bind each encrypted credential to its immutable identifier.
+pub fn credential_context(id: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&("connection-credential", id)).expect("serialize credential context")
+}
+
+/// Read the encrypted value of a credential through a platform login.
+pub async fn read_encrypted_credential(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> sqlx::Result<Option<Encrypted>> {
+    let row = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, String)>(
+        "SELECT ciphertext, nonce, wrapped_key, key_id FROM platform.credential_value
+         WHERE credential_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await?;
+    Ok(
+        row.map(|(ciphertext, nonce, wrapped_key, key_id)| Encrypted {
+            ciphertext,
+            nonce,
+            wrapped_key,
+            key_id,
+        }),
+    )
+}
+
+/// Decrypt a credential after releasing the database transaction.
+pub async fn decrypt_credential(
+    envelope: &Envelope,
+    id: Uuid,
+    encrypted: &Encrypted,
+) -> anyhow::Result<Secret> {
+    let plaintext = envelope.decrypt(encrypted, &credential_context(id)).await?;
+    std::str::from_utf8(plaintext.expose()).context("credential is not UTF-8")?;
+    Ok(Secret(plaintext))
 }
 
 type Key = (ProjectEnvKey, Uuid);
@@ -54,9 +93,9 @@ impl std::error::Error for ReadError {
     }
 }
 
-/// The host's shared Secret reader and bounded cache of credential values.
+/// The host's shared reader and bounded cache of credential values.
 pub struct CredentialReader {
-    store: KubernetesCredentials,
+    envelope: Arc<Envelope>,
     values: Cache<Key, Arc<Secret>>,
     pending: Mutex<HashMap<Key, Arc<Read>>>,
 }
@@ -70,20 +109,24 @@ impl fmt::Debug for CredentialReader {
 }
 
 impl CredentialReader {
-    pub fn new(store: KubernetesCredentials) -> Self {
+    pub fn new(envelope: Arc<Envelope>) -> Self {
         Self {
-            store,
+            envelope,
             values: bounded(),
             pending: Mutex::default(),
         }
     }
 
-    async fn read(
+    async fn read<F>(
         &self,
         key: Key,
         rejected: Option<&Arc<Secret>>,
-        load: impl Future<Output = anyhow::Result<String>>,
-    ) -> anyhow::Result<Arc<Secret>> {
+        borrowed_session: bool,
+        load: impl FnOnce() -> F,
+    ) -> anyhow::Result<Arc<Secret>>
+    where
+        F: Future<Output = anyhow::Result<Secret>>,
+    {
         if rejected.is_none()
             && let Some(value) = self.values.get(&key)
         {
@@ -97,7 +140,20 @@ impl CredentialReader {
                 }
                 self.values.invalidate(&key);
             }
-            Arc::clone(pending.entry(key.clone()).or_default())
+            if borrowed_session {
+                None
+            } else {
+                Some(Arc::clone(pending.entry(key.clone()).or_default()))
+            }
+        };
+        let Some(read) = read else {
+            // A borrowed session cannot wait for a shared read that needs a checkout.
+            let value = match Box::pin(load()).await {
+                Ok(value) => Arc::new(value),
+                Err(source) => return Err(ReadError { key, source }.into()),
+            };
+            self.values.insert(key, Arc::clone(&value));
+            return Ok(value);
         };
         let pending = PendingRead {
             reader: self,
@@ -107,14 +163,12 @@ impl CredentialReader {
         pending
             .read
             .get_or_init(|| async {
-                load.await
-                    .map(|value| Arc::new(Secret(value)))
-                    .map_err(|source| {
-                        Arc::new(ReadError {
-                            key: pending.key.clone(),
-                            source,
-                        })
+                Box::pin(load()).await.map(Arc::new).map_err(|source| {
+                    Arc::new(ReadError {
+                        key: pending.key.clone(),
+                        source,
                     })
+                })
             })
             .await
             .as_ref()
@@ -234,10 +288,6 @@ impl ConnectionCredentials {
             .context("project database was unloaded")
     }
 
-    pub fn org(&self) -> anyhow::Result<&wamn_registry::OrgId> {
-        self.org.as_ref().context("connection reader has no org")
-    }
-
     pub fn connection_name<'a>(&self, handle: &'a str) -> anyhow::Result<&'a str> {
         let (org, name) = wamn_connection_type::parse_org_credential_handle(handle)
             .map_err(anyhow::Error::msg)?;
@@ -251,9 +301,7 @@ impl ConnectionCredentials {
 }
 
 /// The connection memory reads (docs/architecture/execution.md#connection-memory).
-/// Every read but [`ConnectionCredentials::connection_fact`] and
-/// [`ConnectionCredentials::env_connections`] returns rows that never change
-/// under their keys.
+/// Connection generations are immutable. Credential values can be deleted.
 impl ConnectionCredentials {
     /// The active generation, status, credential, principal and lease coordinates of one
     /// connection of the environment.
@@ -279,37 +327,37 @@ impl ConnectionCredentials {
         crate::project_connections::connection_generation(&database, project, id, generation).await
     }
 
-    /// Read the named project Secret only on a cache miss or after rejection.
-    pub(crate) async fn credential_secret(
+    /// Read and decrypt the value on a cache miss or after a rejection.
+    pub(crate) async fn credential_value(
         &self,
         key: &ProjectEnvKey,
         project: &wamn_registry::ProjectId,
         env: &wamn_registry::EnvName,
         credential: Uuid,
         rejected: Option<&Arc<Secret>>,
+        source: &mut ConnectionSource<'_>,
     ) -> anyhow::Result<Arc<Secret>> {
         let reader = self
             .secrets
             .as_ref()
             .context("credential reader unavailable")?;
+        let borrowed_session = matches!(source, ConnectionSource::Session(_));
+        let load = || async move {
+            let database = self.project_connections(project, env)?;
+            let encrypted = crate::project_connections::encrypted_credential(
+                &database, project, credential, source,
+            )
+            .await?
+            .context("credential unavailable")?;
+            decrypt_credential(&reader.envelope, credential, &encrypted).await
+        };
         reader
-            .read((key.to_owned(), credential), rejected, async {
-                let database = self.project_connections(project, env)?;
-                let reference = crate::project_connections::credential_reference(
-                    &database,
-                    project,
-                    &credential,
-                )
-                .await?;
-                let reference = reference.context("credential unavailable")?;
-                let name = wamn_registry::credential_secret_name(self.org()?, project, env);
-                anyhow::ensure!(
-                    reference.reference == name,
-                    "credential Secret does not match project"
-                );
-                let bytes = Box::pin(reader.store.read(&name, &reference.version)).await?;
-                String::from_utf8(bytes).context("credential is not UTF-8")
-            })
+            .read(
+                (key.to_owned(), credential),
+                rejected,
+                borrowed_session,
+                load,
+            )
             .await
     }
 

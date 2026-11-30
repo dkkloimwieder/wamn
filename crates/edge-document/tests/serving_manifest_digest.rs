@@ -24,13 +24,11 @@ fn release() -> ServingRelease {
             PackageCoordinate::new(
                 "platform_fixture".parse().unwrap(),
                 "1.0.0".parse().unwrap(),
-            )
-            .unwrap(),
+            ),
             PackageCoordinate::new(
                 "platform_fixture_overlay".parse().unwrap(),
                 "3.0.0".parse().unwrap(),
-            )
-            .unwrap(),
+            ),
         ]),
     }
 }

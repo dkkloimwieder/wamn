@@ -18,6 +18,7 @@ pub use types::{
     LeaseRenewal, LeaseResult, LeaseTurn, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_package::canonical_name::CanonicalName;
+use wamn_package::manifest::ENTITY_TABLE;
 
 /// Run storage on a PostgreSQL connection the caller has already authorized.
 #[derive(Debug)]
@@ -114,13 +115,20 @@ impl PostgresRunStore<'_> {
         envelope: &wamn_event::Envelope,
     ) -> Result<Option<wamn_identity_protocol::PrincipalId>, LeaseError> {
         let connection = &mut *self.connection;
-        let schemas = sqlx::query("SELECT n.nspname::text FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid WHERE c.relname = 'wamn_entity' AND c.relkind = 'r' ORDER BY 1").fetch_all(&mut *connection).await
-            .map_err(|error| postgres_error("read entity map schemas", &error))?;
+        let schemas = sqlx::query(
+            "SELECT n.nspname::text FROM pg_namespace n \
+             JOIN pg_class c ON c.relnamespace = n.oid \
+             WHERE c.relname = $1 AND c.relkind = 'r' ORDER BY 1",
+        )
+        .bind(ENTITY_TABLE)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(|error| postgres_error("read entity map schemas", &error))?;
         for row in schemas {
             let schema: String = row.get(0);
             let quoted_schema = postgres_protocol::escape::escape_identifier(&schema);
             let sql = format!(
-                "SELECT c.oid, c.relname::text FROM {quoted_schema}.wamn_entity m JOIN pg_class c ON c.oid = m.relation_oid WHERE m.package_id = $1 AND m.entity_id = $2 AND c.relname = m.table_name AND c.relnamespace = $3::text::regnamespace"
+                "SELECT c.oid, c.relname::text FROM {quoted_schema}.{ENTITY_TABLE} m JOIN pg_class c ON c.oid = m.relation_oid WHERE m.package_id = $1 AND m.entity_id = $2 AND c.relname = m.table_name AND c.relnamespace = $3::text::regnamespace"
             );
             let Some(model) = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(envelope.package_id.as_str())

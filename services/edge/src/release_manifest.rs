@@ -39,8 +39,7 @@ mod tests {
                 packages: BTreeSet::from([PackageCoordinate::new(
                     "cat".parse().unwrap(),
                     "1.0.0".parse().unwrap(),
-                )
-                .unwrap()]),
+                )]),
             },
             components: BTreeSet::from([ServingComponent {
                 package_id: "cat".parse().unwrap(),

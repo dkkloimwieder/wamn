@@ -64,6 +64,36 @@ The owner supplies these external cloud inputs.
    POOL="principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns"
    ```
 
+   Set the Cloud KMS project and region to the values in `identity.oauthEncryption`.
+   Enable the Cloud KMS API in that project.
+   If the `wamn` key ring or the `oauth-token` key is missing, create the missing resource.
+
+   ```bash
+   KMS_PROJECT=wamn-dev
+   KMS_REGION=us-central1
+   gcloud services enable cloudkms.googleapis.com --project "$KMS_PROJECT"
+   gcloud kms keyrings create wamn --project "$KMS_PROJECT" --location "$KMS_REGION"
+   gcloud kms keys create oauth-token --project "$KMS_PROJECT" --location "$KMS_REGION" \
+     --keyring wamn --purpose encryption
+   ```
+
+   Grant encrypt and decrypt access on this key to control, the host, and identity.
+   Apply the identity grant before you deploy the platform.
+   Apply the control and host grants before they use the key.
+   Control saves and reads credentials and OAuth state. The host reads credentials and refreshes tokens. Identity saves and reads signing keys.
+
+   ```bash
+   for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE" platform/identity
+   do
+     gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
+       --location "$KMS_REGION" --keyring wamn \
+       --member "$POOL/${ACCOUNT%/*}/sa/${ACCOUNT#*/}" \
+       --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
+   done
+   ```
+
+   [Cloud KMS key creation](https://docs.cloud.google.com/kms/docs/create-key) and [key permissions](https://docs.cloud.google.com/kms/docs/iam) describe these commands.
+
    Grant registry reads to the accounts that read OCI artifacts:
 
    ```bash
@@ -215,10 +245,17 @@ Make the network and the node service account. `deploy/gcp/project.k` names both
 GKE uses `wamn-nodes` to [pull container images](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), including Job images.
 OpenTofu enables the GKE metadata server on each node pool for workload requests inside containers.
 
+For GCP envelope encryption, provision the key and grants in [Owner inputs](#1-owner-inputs).
+Enable Private Google Access on the node subnet.
+Configure private DNS so that `cloudkms.googleapis.com` resolves to the restricted Google API addresses in `199.36.153.4/30`.
+The control and host network policies allow HTTPS to those addresses and HTTP to the GKE metadata server.
+[Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe these settings.
+
 ```bash
 gcloud compute networks create wamn --project wamn-dev --subnet-mode=custom
 gcloud compute networks subnets create wamn-us-central1 --project wamn-dev \
   --network wamn --region us-central1 --range 10.10.0.0/24 \
+  --enable-private-ip-google-access \
   --secondary-range pods=10.20.0.0/16,services=10.30.0.0/20
 gcloud iam service-accounts create wamn-nodes --project wamn-dev --display-name="wamn GKE nodes"
 NSA=wamn-nodes@wamn-dev.iam.gserviceaccount.com

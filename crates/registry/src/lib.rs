@@ -14,7 +14,7 @@ pub mod name;
 pub mod platform_domain;
 mod types;
 
-pub use name::{credential_secret_name, project_env_key};
+pub use name::project_env_key;
 pub use types::{Env, Triple};
 mod org_id;
 mod project_id;

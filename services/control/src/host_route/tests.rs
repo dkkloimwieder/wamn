@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -561,9 +560,7 @@ async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Res
 }
 
 fn control_session_envelope() -> anyhow::Result<wamn_envelope::encryption::Envelope> {
-    let mut key = tempfile::NamedTempFile::new_in(env!("CARGO_MANIFEST_DIR"))?;
-    key.write_all(&[7; 32])?;
-    Ok(wamn_key::from_file(key.path())?)
+    Ok(wamn_key::from_secret(&[7; 32])?)
 }
 
 fn control_session_password() -> Password {
@@ -1111,8 +1108,7 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     .await?;
     tx.commit().await?;
 
-    let kubernetes = KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse()?))?;
-    let authorization = Authorization::new("https://control.example.invalid", None, kubernetes)?;
+    let authorization = Authorization::new("https://control.example.invalid", None)?;
     let envelope = control_session_envelope()?;
     let login = fixture.login_url(wamn_role::PLATFORM_LOGIN)?;
     let login = wamn_postgres::connect_options(login.as_str()).await?;
@@ -1122,7 +1118,6 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
             &login,
             platform,
             &envelope,
-            "acme--dev",
             &format!("state={state}&error=access_denied&error_description=provider+details"),
         )
         .await;

@@ -14,6 +14,6 @@ backupSidecarResources:
   limits: {memory: 2Gi}
 deleteData: false
 databaseConfig: null
-credentials: null
+controlLogin: null
 networkPolicy:
   objectStorage: []

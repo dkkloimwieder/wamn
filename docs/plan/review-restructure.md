@@ -56,7 +56,7 @@ See [Isolation and access](../structure.md#isolation-and-access) for the current
 | 14 | Medium | A guest `COMMIT; BEGIN; INSERT` can forge `platform.tx_identity` inside its own project database. | Detected, not prevented (T14). | No change needed. |
 | 15 | Low | Single-instance project clusters block node drain. | `enablePDB: false` when `instances` is 1. | Open. |
 
-Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is set; default-deny covers ingress and egress in each org namespace; no wildcard or `impersonate` in wamn Roles, with `bind` limited by name and `escalate` limited to the host Role; database logins use certificates with one CA per project cluster; TokenReview checks audience, service account and namespace; NATS has one inbox prefix per user and no imports or exports; no cross-org path was found through control; each host pod has its own scheduler user limited to its own subjects (`services/identity-service/src/nats.rs::sign_host_user`); the default data user cannot publish; NATS and Postgres images are pinned by digest.
+Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is set; default-deny covers ingress and egress in each org namespace; no wildcard or `impersonate` in wamn Roles, with `bind` limited by name; database logins use certificates with one CA per project cluster; TokenReview checks audience, service account and namespace; NATS has one inbox prefix per user and no imports or exports; no cross-org path was found through control; each host pod has its own scheduler user limited to its own subjects (`services/identity-service/src/nats.rs::sign_host_user`); the default data user cannot publish; NATS and Postgres images are pinned by digest.
 
 ### T6. System database and key custody
 
@@ -249,7 +249,7 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 - Orgs share nodes by default.
 - The control service spans every environment of its org.
 - Host and CDC reader NATS creds do not expire. Identity revokes them.
-- Host pods hold a Kubernetes service account token, against upstream guidance. It can only `get` the credential Secrets of its environment, and the pod already holds every project's database keys and its NATS creds. Mounting the Secrets as files would leave a new credential unreadable for up to about a minute. If the API server is unreachable, an uncached credential cannot be read (I).
+- Host pods read encrypted connection credentials through the project platform login.
 - The environment chart includes the stock chart's private template files by path. The chart update review catches a file move.
 - Inside one project database, a forged transaction identity and an early guest commit are detected, not prevented (T14).
 - During a rollout the old code cannot open new connections on an egress port that the new release dropped. Future option: render the ports of both releases.

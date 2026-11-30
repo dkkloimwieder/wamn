@@ -193,7 +193,7 @@ fn admit_components(
         let target = PackageCoordinate::new(
             manifest.package.id.clone(),
             manifest.package.version.clone(),
-        )?;
+        );
         let declaration = package_declaration(manifest, &name, target)?;
         let path = wamn_build_output::component_path(name.as_str());
         let file = output.join(&path);
@@ -367,7 +367,7 @@ async fn push_package(
     } = verify_package(publisher.admission, &request.package)?;
     let mut base_packages = BTreeMap::new();
     for (alias, base) in &manifest.base_dependencies {
-        let coordinate = PackageCoordinate::new(base.package.clone(), base.version.clone())?;
+        let coordinate = PackageCoordinate::new(base.package.clone(), base.version.clone());
         let prior_release = bases.get(&coordinate).with_context(|| {
             format!("publish base {coordinate:?} before the package that uses it")
         })?;
