@@ -3,40 +3,55 @@
 use std::{net::IpAddr, path::Path, time::Duration};
 
 use anyhow::Context as _;
-use serde_json::Value;
-use wamn_kubernetes::{Target, helm, job, org_resources};
+use serde_json::{Value, json};
+use wamn_kubernetes::{Target, helm, org_resources};
 
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const CERT_MANAGER_WEBHOOK: &str = "wamn-infrastructure-cert-manager-webhook";
+const CNPG_WEBHOOK: &str = "cnpg-validating-webhook-configuration";
 const TRUST_MANAGER_WEBHOOK: &str = "trust-manager";
 const PLATFORM_RELEASE: &str = "wamn";
-const SYSTEM_SQL_JOB: &str = "wamn-system-sql";
 const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(16);
 
 pub(crate) async fn install_infrastructure(
     target: &Target,
     charts: &Path,
     values: &Path,
+    api_server: &[Value],
 ) -> anyhow::Result<()> {
     let infrastructure = charts.join("infra");
-    let trust_values = tempfile::NamedTempFile::new().context("create trust-manager values")?;
-    let set_trust_manager = |enabled: bool| {
-        std::fs::write(
-            trust_values.path(),
-            format!("trust-manager:\n  enabled: {enabled}\n"),
+    let chart_values =
+        tempfile::NamedTempFile::new().context("create resolved infrastructure values")?;
+    let set_dependents = |enabled: bool| {
+        let file = std::fs::File::create(chart_values.path())
+            .context("open resolved infrastructure values")?;
+        serde_json::to_writer(
+            file,
+            &json!({
+                "apiServer": api_server,
+                "trust-manager": {"enabled": enabled},
+                "plugin-barman-cloud": {"enabled": enabled},
+                "systemDatabase": {"enabled": enabled},
+            }),
         )
-        .context("write trust-manager values")
+        .context("write resolved infrastructure values")
     };
-    let values = &[values, trust_values.path()];
-    // The trust-manager Certificate is admitted by cert-manager's webhook.
-    // On a fresh cluster, finish the cert-manager startup check first.
-    if !org_resources::webhook_configured(target, CERT_MANAGER_WEBHOOK).await? {
-        set_trust_manager(false)?;
+    let values = &[values, chart_values.path()];
+    let (cert_manager_configured, cnpg_configured) = tokio::try_join!(
+        org_resources::webhook_configured(target, CERT_MANAGER_WEBHOOK),
+        org_resources::webhook_configured(target, CNPG_WEBHOOK),
+    )?;
+    // Helm resolves resource types before it applies the release. Install the
+    // Certificate and Cluster definitions and their webhooks in the first pass.
+    if !cert_manager_configured || !cnpg_configured {
+        set_dependents(false)?;
         upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
-        org_resources::wait_for_webhook_ca(target, CERT_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
+        tokio::try_join!(
+            org_resources::wait_for_webhook_ca(target, CERT_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT),
+            org_resources::wait_for_webhook_ca(target, CNPG_WEBHOOK, ROLLOUT_TIMEOUT),
+        )?;
     }
-    // Explicitly enable it even when Helm would carry forward the bootstrap values.
-    set_trust_manager(true)?;
+    set_dependents(true)?;
     upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await
 }
@@ -52,7 +67,6 @@ pub(crate) async fn install_platform(
     serde_json::to_writer(chart_values.as_file(), overrides)
         .context("write the resolved platform values")?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
-    job::remove_previous_in_target(target, SYSTEM_SQL_JOB, ROLLOUT_TIMEOUT).await?;
     upgrade(
         target,
         &charts.join("platform"),

@@ -146,7 +146,8 @@ Each CDC reader has a publish-only environment user for its project. Each recove
 
 ## Deployment and configuration
 
-The [deployment guide](operations/deployment.md) owns the commands and ordering. Install the infrastructure release first and wait for CloudNativePG. Then install the platform release. Helm waits for the system SQL Job and platform readiness before it marks the release as deployed. Identity creates its first signing key after SQL provisioning. The platform seeds integration types. Org control cannot publish them. Do not run superuser SQL from a developer machine.
+Install the infrastructure release first. It owns CloudNativePG, Barman Cloud, the system database, and the database inputs for the SQL Job.
+Then install the platform release. Helm runs the system SQL hook before it applies the platform resources. Identity creates its first signing key after SQL provisioning. The platform seeds integration types. Org control cannot publish them. Do not run superuser SQL from a developer machine. [Deployment guide](operations/deployment.md)
 Use one installation values file with schema validation. The schema validates the Google Cloud project ID, zone, and bucket names. Keep separate provider values files without a key-parity check.
 Give each service one rendered settings file for its inputs. Keep constants in code. Deliver host settings through the stock volume mounts and `--settings`. Keep the stock host arguments. The environment chart sets the host HTTP listener and NATS address.
 Create the local cluster and registry through xtask. Pin kind by checksum in `mise.toml`. Pin the Kubernetes 1.36 node image by digest in `deploy/kind/kind-config.yaml`. Update the deployment guide when the kind requirement changes.
@@ -166,7 +167,6 @@ Charts own persistent Kubernetes objects. Rust creates operation and provisionin
 Rust also makes these changes through the Kubernetes API.
 
 - Org and environment provisioning write registry pull Secrets. Environment provisioning also creates local OAuth key Secrets.
-- The platform installer removes the previous system SQL Job before Helm starts a new one.
 - SQL Jobs publish database logins. The org installer patches the control Deployment so that control reloads its new login.
 - Identity writes the NATS operator and runtime-operator Secrets. Environment apply creates NATS user Secrets. Environment deactivation removes them.
 - Control writes and removes individual connection credentials in the project Secret. It builds project login configuration from `registry.project_env`.

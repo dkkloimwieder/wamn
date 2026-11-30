@@ -10,8 +10,10 @@ Run `wamn platform deploy <values>` on a developer machine with Helm 4 and an ad
 The command uses the current Kubernetes context. Helm validates the operator's values against the platform chart schema.
 Set `WAMN_RELEASE_CHART` to the prepared bundle directory or its published OCI digest reference. You can also pass it with `--chart`.
 
-The command installs or upgrades infrastructure first, then the platform. At the end it waits for the SQL Job to complete and the workloads to roll out. Identity reports readiness through its `/readyz` probe.
-Use `--only infrastructure` for cert-manager, trust-manager, CloudNativePG, and Traefik when enabled. Use `--only platform` for the shared platform workloads on an existing infrastructure install.
+The command installs or upgrades infrastructure first, then the platform. Helm waits for the system SQL Job before it applies the platform workloads. Identity reports readiness through its `/readyz` probe.
+Use `--only infrastructure` for cert-manager, trust-manager, CloudNativePG, Barman Cloud, the system database, and Traefik when enabled.
+Use `--only platform` for the shared platform workloads on an existing infrastructure install.
+Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 Use `wamn env apply` to roll out a host image.
 
 Set `registryEgress` to the registry's CIDR blocks and TCP ports. If the list is empty, the command uses the IP address and port from `registryEndpoint`.
@@ -101,10 +103,13 @@ wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --o
 If the chart registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths for preflight and deploy.
 
 The published application bundle includes the infrastructure, platform, org, environment boundary, environment host, and project charts.
-Helm installs cert-manager, trust-manager, CloudNativePG, and the ingress controller before the platform.
-On a fresh cluster, `wamn platform deploy` starts cert-manager before it adds trust-manager to the infrastructure release.
-It waits for the trust-manager webhook before it installs the platform chart.
-The platform chart installs the system PostgreSQL Cluster, its SQL Job, shared identity, edge, NATS, the wasmCloud runtime operator, and the collector.
+If either the cert-manager or CloudNativePG validating webhook lacks its CA bundle, Helm runs a first infrastructure pass.
+This pass registers their custom resource types and disables trust-manager, Barman Cloud, and the system database templates.
+The installer waits for both CA bundles. Then Helm applies the full infrastructure release and enables trust-manager, Barman Cloud, and the system database.
+Both passes include the network policy for system database clients.
+Helm keeps the database, its certificates and issuers, and the SQL ConfigMap during a repeated first pass and on infrastructure uninstall.
+The installer waits for the trust-manager webhook CA before it installs the platform chart. The webhook admits the platform's trust Bundles.
+The platform chart runs the system SQL Job before it installs the database Poolers, shared identity, edge, NATS, the wasmCloud runtime operator, and the collector.
 The org chart owns control, RBAC, and network policies.
 On kind, create a registry auth file with `{"auths":{"localhost:5001":{}}}`.
 On kind, set `WAMN_REGISTRY_AUTH_FILE` to the path of that file.
@@ -998,8 +1003,10 @@ The readiness probe checks that the database answers and that the issuer has an 
 
 ## Platform database initialization
 
-The `provision-system` Job in `platform` installs the control store on an empty system database.
-Each platform upgrade runs the Job again to configure grants and record the platform domain.
+The `wamn-system-sql` Job runs `provision-system` in the `platform` namespace. It installs the control store on an empty system database.
+Helm runs the Job before platform install and upgrade. Helm deletes the previous Job before it creates the next one.
+The Job configures grants and records the platform domain. It uses the infrastructure release's `wamn-system-sql` ConfigMap and database certificates.
+Org and environment provisioning use the same ConfigMap after the Job completes.
 Environment provisioning installs the catalog and project schemas in each new project database.
 
 ## Rollback and maintenance
@@ -1057,7 +1064,8 @@ Org network policies deny ingress and egress by default.
 `wamn org create` finds the API server destinations and copies `registryEgress` from `wamn-org-inputs` into `networkPolicy.registry`.
 The registry rules allow control, the environment worker, and hosts to reach those CIDR blocks and TCP ports.
 The environment and project charts allow connections to their host group and database. The edge accepts ingress from Traefik on installations that use Traefik.
-The platform chart denies ingress by default and allows the specific callers of shared services.
+The infrastructure chart denies ingress by default in `platform` and allows traffic to the system database and its operators.
+The platform chart allows specific callers of its shared services.
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.

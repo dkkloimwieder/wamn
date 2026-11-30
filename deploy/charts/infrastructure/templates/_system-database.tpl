@@ -1,0 +1,20 @@
+{{- define "wamn-platform.systemDatabase" -}}
+{{- $namespace := "platform" -}}
+{{- $cluster := "wamn-pg" -}}
+{{- $name := "wamn_system" -}}
+{{- /* Use the same name as wamn_role::IDENTITY_ISSUER_LOGIN. */ -}}
+{{- $identityRole := dict "name" "wamn_identity_issuer_login" "login" true "inherit" true "inRoles" (list "wamn_identity_issuer") "disablePassword" true -}}
+{{- dict "namespace" $namespace "sqlName" "wamn-system-sql" "cluster" $cluster "name" $name "host" (printf "%s-rw.%s.svc.cluster.local" $cluster $namespace) "port" 5432 "signingCa" (printf "%s-signing-ca" $cluster) "serverTls" (printf "%s-server-tls" $cluster) "adminTlsSecret" (printf "%s-postgres-tls" $cluster) "identityTlsSecret" "wamn-identity-db-tls" "identityRole" $identityRole | toJson -}}
+{{- end -}}
+
+{{- define "wamn-platform.systemDatabasePoolers" -}}
+{{- $system := include "wamn-platform.systemDatabase" . | fromJson -}}
+{{- $names := dict "control" (printf "%s-control" $system.cluster)
+                   "apply" (printf "%s-apply" $system.cluster)
+                   "applyTransaction" (printf "%s-apply-transaction" $system.cluster) -}}
+{{- dict "names" $names "authRole" "wamn_pooler_auth" "authSecret" "wamn-pg-pooler-auth-tls" | toJson -}}
+{{- end -}}
+
+{{- define "wamn-platform.postgresImage" -}}
+{{- .Values.postgres.image | default (.Files.Get "postgres-image" | trim) -}}
+{{- end -}}

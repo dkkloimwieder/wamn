@@ -17,12 +17,12 @@ pub async fn install(
     app_chart: &str,
     registry_egress: Option<Value>,
 ) -> anyhow::Result<()> {
+    let api_server =
+        api_destinations(org_resources::api_addresses(installer.client.client()).await?)?;
     if infrastructure {
-        install_infrastructure(installer, charts, values).await?;
+        install_infrastructure(installer, charts, values, &api_server).await?;
     }
     if let Some(registry_egress) = registry_egress {
-        let api_server =
-            api_destinations(org_resources::api_addresses(installer.client.client()).await?)?;
         let overrides = json!({
             "appChart": app_chart,
             "registryEgress": registry_egress,

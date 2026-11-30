@@ -1,3 +1,4 @@
+{{- if .Values.systemDatabase.enabled }}
 {{- $system := include "wamn-platform.systemDatabase" . | fromJson }}
 {{- $poolers := include "wamn-platform.systemDatabasePoolers" . | fromJson }}
 {{- $namespace := $system.namespace }}
@@ -9,8 +10,53 @@
 {{- $serverTlsName := $system.serverTls }}
 {{- $replicationTlsName := printf "%s-replication-tls" $cluster }}
 apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: wamn-selfsigned
+  namespace: platform
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $system.signingCa }}
+  namespace: platform
+spec:
+  isCA: true
+  secretName: {{ $system.signingCa }}
+  commonName: {{ $system.signingCa }}
+  duration: 87600h
+  renewBefore: 8760h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  issuerRef:
+    kind: Issuer
+    name: wamn-selfsigned
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $system.cluster }}
+  namespace: platform
+spec:
+  ca:
+    secretName: {{ $system.signingCa }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
   name: {{ $serverTlsName }}
   namespace: {{ $namespace }}
 spec:
@@ -36,6 +82,8 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
+  annotations:
+    helm.sh/resource-policy: keep
   name: {{ $replicationTlsName }}
   namespace: {{ $namespace }}
 spec:
@@ -54,6 +102,8 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
+  annotations:
+    helm.sh/resource-policy: keep
   name: {{ .name }}
   namespace: {{ $namespace }}
 spec:
@@ -76,12 +126,14 @@ spec:
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
+  annotations:
+    helm.sh/resource-policy: keep
   name: {{ $system.cluster }}
   namespace: {{ $namespace }}
 spec:
   instances: 1
   enablePDB: false
-  imageName: {{ .Values.postgres.image | quote }}
+  imageName: {{ include "wamn-platform.postgresImage" . | quote }}
   primaryUpdateStrategy: unsupervised
   # Disable the password and keep the instance manager's local peer access.
   enableSuperuserAccess: false
@@ -116,11 +168,11 @@ spec:
         matchExpressions:
           - key: app.kubernetes.io/component
             operator: In
-            values: [wamn-system-sql, wamn-org-sql, wamn-env-sql]
+            values: [{{ $system.sqlName }}, wamn-org-sql, wamn-env-sql]
     - name: system-sql
       selector:
         matchLabels:
-          app.kubernetes.io/component: wamn-system-sql
+          app.kubernetes.io/component: {{ $system.sqlName }}
   postgresql:
     pg_hba:
       - hostssl {{ $database }} {{ $system.identityRole.name }} all cert
@@ -147,3 +199,40 @@ spec:
       owner: {{ $database }}
       postInitSQL:
         - {{ printf "ALTER ROLE %s NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS" (quote $database) | quote }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $poolers.authSecret }}
+  namespace: {{ $system.namespace }}
+spec:
+  secretName: {{ $poolers.authSecret }}
+  secretTemplate:
+    labels:
+      cnpg.io/reload: "true"
+  commonName: {{ $poolers.authRole }}
+  usages: [digital signature, client auth]
+  issuerRef: {kind: Issuer, name: {{ $system.cluster }}}
+{{- range $family, $name := $poolers.names }}
+{{- $tls := printf "%s-tls" $name }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $tls }}
+  namespace: {{ $system.namespace }}
+spec:
+  secretName: {{ $tls }}
+  dnsNames:
+    - {{ $name }}
+    - {{ $name }}.{{ $system.namespace }}
+    - {{ $name }}.{{ $system.namespace }}.svc
+    - {{ $name }}.{{ $system.namespace }}.svc.cluster.local
+  usages: [digital signature, key encipherment, server auth]
+  issuerRef: {kind: Issuer, name: {{ $system.cluster }}}
+{{- end }}
+{{- end }}

@@ -1,0 +1,18 @@
+{{- if .Values.systemDatabase.enabled }}
+{{- $system := include "wamn-platform.systemDatabase" . | fromJson -}}
+{{- $namespace := $system.namespace -}}
+{{- $ca := $system.serverTls -}}
+{{- $admin := $system.adminTlsSecret -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: {{ $system.sqlName }}
+  namespace: {{ $namespace }}
+data:
+  database.json: {{ dict "host" $system.host "port" $system.port "database" $system.name "username" "postgres" "credentials" (dict "namespace" $namespace "name" $admin) "server_ca" (dict "namespace" $namespace "name" $ca) | toJson | quote }}
+  {{- if and (eq .Values.provider "kind") (hasKey .Values "envDefaultCpuMillicores") }}
+  env-default-cpu-millicores: {{ .Values.envDefaultCpuMillicores | quote }}
+  {{- end }}
+{{- end }}

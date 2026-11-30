@@ -85,8 +85,8 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `tests/journeys` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
 | `crates/build` | `wamn-build`: shared package and guest build implementation |
-| `deploy/charts/infrastructure` | Cluster infrastructure chart |
-| `deploy/charts/platform` | Shared identity, edge, NATS, system PostgreSQL, and operators |
+| `deploy/charts/infrastructure` | Cluster operators and system PostgreSQL |
+| `deploy/charts/platform` | Shared identity, edge, NATS, database Poolers, and runtime operator |
 | `deploy/charts/org` | Org resources |
 | `deploy/charts/env-boundary` | Environment namespaces, access, quotas, and worker configuration |
 | `deploy/charts/env` | Shared host group for each environment |
@@ -122,7 +122,8 @@ On kind, `wamn env create` installs the environment boundary chart with the quot
 The registry stores the `--prod` choice at first provisioning. The chart labels the prod workload namespace after the registry commit.
 The environment chart allows traffic for its host group. The project chart allows traffic for its database and change reader.
 Each application release adds its integration ports to the host group's public egress. The runtime enforces the authorities on each wasm integration.
-The platform chart owns the system PostgreSQL Cluster in namespace `platform`.
+The infrastructure chart owns the system PostgreSQL Cluster and its certificates in namespace `platform`.
+The platform chart runs the system SQL Job as a Helm hook before it installs or upgrades shared services.
 Control and stateless worker SQL use separate PgBouncer transaction Poolers. The environment worker uses its env login on both its transaction Pooler and the session Pooler for lifecycle locks.
 Clients check the pooler hostname and TLS certificate against the platform CA.
 The project chart owns each project's PostgreSQL Cluster, database, managed logins, backups, and change capture resources.

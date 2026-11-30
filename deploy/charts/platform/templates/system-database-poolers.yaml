@@ -5,37 +5,9 @@
 {{- if gt $total 150 -}}
 {{- fail "System Pooler caps must sum to at most 150 to leave headroom for direct connections." -}}
 {{- end -}}
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: {{ $poolers.authSecret }}
-  namespace: {{ $system.namespace }}
-spec:
-  secretName: {{ $poolers.authSecret }}
-  secretTemplate:
-    labels:
-      cnpg.io/reload: "true"
-  commonName: {{ $poolers.authRole }}
-  usages: [digital signature, client auth]
-  issuerRef: {kind: Issuer, name: {{ $system.cluster }}}
 {{- range $family, $name := $poolers.names }}
 {{- $limits := index $values $family }}
 {{- $tls := printf "%s-tls" $name }}
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: {{ $tls }}
-  namespace: {{ $system.namespace }}
-spec:
-  secretName: {{ $tls }}
-  dnsNames:
-    - {{ $name }}
-    - {{ $name }}.{{ $system.namespace }}
-    - {{ $name }}.{{ $system.namespace }}.svc
-    - {{ $name }}.{{ $system.namespace }}.svc.cluster.local
-  usages: [digital signature, key encipherment, server auth]
-  issuerRef: {kind: Issuer, name: {{ $system.cluster }}}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Pooler

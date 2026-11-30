@@ -16,10 +16,10 @@ The values schema rejects overrides that change either value.
 The chart defaults to a 16 GiB JetStream file store on a 20 GiB volume. `global.natsFileStoreBytes` sets both the NATS store size and identity's total budget for environment accounts.
 The full resolver has a separate 1 GiB volume. The NATS init container waits for identity to publish the operator JWT.
 
-The SQL Job runs `provision-system` from the `wamn-control` image. Platform artifact stamping pins that image through `systemSql.image`.
-It initializes the system database and records `platformDomain` for application hosts and platform principal email addresses.
-Each deploy waits for the previous SQL Job to finish and deletes it.
-Helm waits for the new Job and the platform resources before it marks the release as deployed.
+The infrastructure chart owns the system database, its certificates, and the `wamn-system-sql` ConfigMap. The platform chart owns the Poolers.
+Before each platform install or upgrade, Helm runs a Job that calls `provision-system`. Platform artifact stamping pins its `wamn-control` image through `systemSql.image`.
+The Job initializes the database and records `platformDomain` for application hosts and platform principal email addresses.
+Helm deletes the previous Job before it starts a new one. Helm waits for the new Job to finish before it applies platform resources.
 The kind values file sets `envDefaultCpuMillicores` to `10` for new environments. The env SQL Job reads it from `wamn-system-sql`.
 If the value is absent, PostgreSQL supplies the default of 100 millicores. An existing environment keeps its stored quota.
 
@@ -28,7 +28,9 @@ The chart mounts the `identity-settings` ConfigMap as a JSON file.
 The readiness probe checks the database and active signing key.
 Both identity replicas share a wrapping key. With local encryption, each environment has its own OAuth wrapping key.
 
-Ingress in `platform` is denied by default. `wamn platform deploy` discovers the Kubernetes API Service and endpoint address and port pairs and sets `apiServer` for the CloudNativePG webhook and kind edge policy. For an offline render, supply representative pairs as `cidr` and `port` entries.
+The infrastructure chart denies ingress in `platform` by default. The platform chart allows traffic to its shared services.
+`wamn platform deploy` discovers Kubernetes API destinations and sets `apiServer` in both charts. The infrastructure chart uses them for the CloudNativePG webhook. The platform chart uses them for kind edge egress.
+For an offline render, supply representative `cidr` and `port` pairs.
 On kind, the edge can reach org and env host groups, org control, identity, DNS and the Kubernetes API. GCP leaves edge egress open for the web bucket.
 
 For local encryption, supply the existing `identity.oauthSecret` with a 32-byte `key`. For Cloud KMS, supply the matching project and region under `identity.oauthEncryption` and configure the pod identity. Identity stores signing keys in encrypted form.

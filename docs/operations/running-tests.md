@@ -107,11 +107,11 @@ Roles belong to the whole server, so a private server keeps the fixed product ro
 
 | Helper | Image | Returns |
 | --- | --- | --- |
-| `wamn_test_infrastructure::containers::start_postgres()` | `postgres.image` | `Postgres` |
+| `wamn_test_infrastructure::containers::start_postgres()` | `deploy/charts/infrastructure/postgres-image` | `Postgres` |
 | `wamn_test_infrastructure::containers::start_nats(platform, operator_include)` | `nats.container.image.fullImageName` | `Nats` |
 
-At compile time, the helpers read the images from `deploy/charts/platform/values.yaml`.
-So the tests use the production digests:
+At compile time, the helpers read the same image references as the charts.
+The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
@@ -216,7 +216,7 @@ cargo test -p wamn-grant-tests -- --ignored
 ```
 
 Each test starts its own PostgreSQL server.
-It renders the database templates of the `project` or `platform` chart with `helm template`.
+It renders the database templates of the project or infrastructure chart with `helm template`.
 It applies the rendered Cluster and Database resources as CloudNativePG does.
 Then it installs the product SQL through the product functions.
 

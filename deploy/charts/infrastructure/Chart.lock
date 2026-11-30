@@ -11,5 +11,8 @@ dependencies:
 - name: traefik
   repository: https://traefik.github.io/charts
   version: 42.4.0
-digest: sha256:6265f3426336cd5957f9562dffcd85b97bc761ad16a7f1f617218b2c9e7cda87
+- name: plugin-barman-cloud
+  repository: https://cloudnative-pg.github.io/charts
+  version: 0.9.0
+digest: sha256:19b8066d5b85552b5aff618dbfe2239d36842bd3a494f71a9e0ea4de7c7ffce0
 generated: "2026-11-26T09:46:13.06024369-05:00"

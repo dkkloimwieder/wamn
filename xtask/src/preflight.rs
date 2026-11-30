@@ -218,29 +218,31 @@ async fn render(
     let resolved = json!({
         "appChart": chart_reference.trim(),
         "registryEgress": platform_install::registry_egress(&platform_file)?,
-        "apiServer": api_server,
     });
     let resolved_file = write_json(directory, "platform-resolved.json", &resolved)?;
-    rendered.push(
-        template(
-            directory,
-            "infrastructure",
-            INFRASTRUCTURE_RELEASE,
-            &charts.join("infra"),
-            PLATFORM,
-            &[&platform_file],
-            true,
-            tally,
-        )
-        .await?,
-    );
+    let network_values = write_json(
+        directory,
+        "api-server.json",
+        &json!({"apiServer": api_server}),
+    )?;
+    let infrastructure = template(
+        directory,
+        "infrastructure",
+        INFRASTRUCTURE_RELEASE,
+        &charts.join("infra"),
+        PLATFORM,
+        &[&platform_file, &network_values],
+        true,
+        tally,
+    )
+    .await?;
     let platform = template(
         directory,
         "platform",
         "wamn",
         &charts.join("platform"),
         PLATFORM,
-        &[&platform_file, &resolved_file],
+        &[&platform_file, &network_values, &resolved_file],
         true,
         tally,
     )
@@ -249,12 +251,19 @@ async fn render(
     // wamn org create: org values from the rendered platform inputs.
     let org: OrgId = ORG.parse()?;
     let inputs = &find(&platform.objects, "ConfigMap", "wamn-org-inputs")?["data"];
-    let sql_config = &find(&platform.objects, "ConfigMap", "wamn-system-sql")?["data"];
+    let sql_config = &find(&infrastructure.objects, "ConfigMap", "wamn-system-sql")?["data"];
     let database: wamn_postgres::database::ConnectionConfig = serde_json::from_str(
         sql_config["database.json"]
             .as_str()
             .context("wamn-system-sql has no database.json")?,
     )?;
+    let default_cpu_millicores = sql_config[env_install::ENV_DEFAULT_CPU_MILLICORES_FILE]
+        .as_str()
+        .map(str::parse::<i64>)
+        .transpose()
+        .context("decode the platform env CPU request")?
+        .unwrap_or(200);
+    rendered.push(infrastructure);
     let provider = Provider::from_inputs(inputs)?;
     let org_values =
         wamn_platform_install::org::org_values(inputs, provider, &database, &org, api_server)?;
@@ -297,12 +306,6 @@ async fn render(
     let triple = document.triple();
     let env_namespace = name::env_key(&triple.org, &triple.env);
     // Stand-in database settings. Provisioning reads the committed prod choice and quota.
-    let default_cpu_millicores = sql_config[env_install::ENV_DEFAULT_CPU_MILLICORES_FILE]
-        .as_str()
-        .map(str::parse::<i64>)
-        .transpose()
-        .context("decode the platform env CPU request")?
-        .unwrap_or(200);
     let prod = true;
     let settings = serde_json::from_value(json!({
         "namespace": env_namespace, "prod": prod, "quota": {
