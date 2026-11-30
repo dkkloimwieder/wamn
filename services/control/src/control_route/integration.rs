@@ -113,7 +113,8 @@ impl ControlRoutes<'_> {
             None
         };
         let namespace = self.logins.namespace(env).await?;
-        let credentials_store = KubernetesStore::in_namespace(&namespace);
+        let credentials_store =
+            KubernetesStore::in_namespace(&self.execution.handlers.kubernetes, &namespace);
         let login = self.login(&target.project, env).await?;
         let mut client = wamn_postgres::connect(login).await?;
         let mut event = None;
@@ -187,10 +188,11 @@ impl ControlRoutes<'_> {
                         outcome
                     }
                     Err(error) => {
-                        project.rollback().await.map_err(anyhow::Error::from)?;
+                        let rollback = project.rollback().await;
                         if let Err(error) = staged.discard(&credentials_store).await {
                             tracing::warn!(%error, "could not discard staged connection credential");
                         }
+                        rollback.map_err(anyhow::Error::from)?;
                         return Err(error);
                     }
                 }

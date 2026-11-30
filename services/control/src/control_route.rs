@@ -585,9 +585,14 @@ impl ControlRoutes<'_> {
                     }));
                 }
                 let namespace = self.logins.namespace(&request.env).await?;
-                let status =
-                    crate::env_status::read(&namespace, self.org, &request.project, &request.env)
-                        .await?;
+                let status = crate::env_status::read(
+                    &self.execution.handlers.kubernetes,
+                    &namespace,
+                    self.org,
+                    &request.project,
+                    &request.env,
+                )
+                .await?;
                 let login = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     self.login(&request.project, &request.env),

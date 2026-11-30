@@ -44,7 +44,7 @@ pub(crate) struct HostRouteHandlers {
     pub(crate) logins: Arc<crate::project_login::ProjectLogins>,
     pub(crate) org: wamn_registry::OrgId,
     pub(crate) registry_token_metadata: bool,
-    pub(crate) operation_jobs: wamn_kubernetes_client::client::KubernetesApi,
+    pub(crate) kubernetes: wamn_kubernetes_client::client::KubernetesApi,
     pub(crate) worker: wamn_kubernetes::job::Worker,
     pub(crate) connection_health: crate::connection_health::ConnectionHealth,
     pub(crate) oauth: Option<Arc<oauth_authorization::Authorization>>,

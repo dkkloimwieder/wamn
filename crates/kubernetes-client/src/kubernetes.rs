@@ -32,10 +32,10 @@ pub struct CredentialSecrets {
 
 impl CredentialSecrets {
     /// Read and patch credential versions in a namespace selected by the caller.
-    pub fn in_namespace(namespace: &str) -> Result<Self, Error> {
-        let mut api = KubernetesApi::in_cluster()?;
-        namespace.clone_into(&mut api.namespace);
-        Ok(Self::new(api))
+    pub fn in_namespace(api: &KubernetesApi, namespace: &str) -> Self {
+        Self {
+            secrets: Api::namespaced(api.client(), namespace),
+        }
     }
 
     pub(crate) fn new(api: KubernetesApi) -> Self {
@@ -137,6 +137,16 @@ impl CredentialSecrets {
             .map(|bytes| bytes.0)
             .ok_or_else(|| failure("get", reference, "credential data is absent"))
     }
+
+    /// Read the credential keys in the project Secret.
+    pub async fn versions(&self, reference: &str) -> Result<Vec<String>, Error> {
+        Ok(self
+            .read(reference)
+            .await?
+            .and_then(|secret| secret.data)
+            .map_or_else(Vec::new, |data| data.into_keys().collect()))
+    }
+
     pub async fn destroy(&self, reference: &str, version: &str) -> Result<(), Error> {
         self.change(reference, version, None, None).await
     }
