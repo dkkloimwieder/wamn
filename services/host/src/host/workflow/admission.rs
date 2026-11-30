@@ -279,11 +279,15 @@ impl Workflow {
                     },
                 )
                 .await
-                .and_then(Admission::winner)
+                .map(Some)
         })
         .await
         .map_err(|error| storage_error(&error))?;
-        Ok(result.map(|run| run.issue(workload)))
+        match result {
+            Some(Admission::Leased(run)) => Ok(Some(run.issue(workload))),
+            Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict),
+            Some(Admission::Existing(_)) | None => Ok(None),
+        }
     }
 
     async fn take(&self, workload: &Workload) -> Result<Option<wit_run::LeasedRun>, Refusal> {

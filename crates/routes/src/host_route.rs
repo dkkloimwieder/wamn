@@ -81,10 +81,13 @@ pub fn is_host_route_operation(operation: &str) -> bool {
 /// route that an authored role holds through a stored permission row
 /// ([`HostRouteAuthority::Granted`]), such as `number_counter.set`.
 pub fn is_granted_host_route_operation(operation: &str) -> bool {
-    ATTACHMENTS.values().any(|attachment| {
-        attachment.route.authority == HostRouteAuthority::Granted
-            && (attachment.reference == operation || attachment.operation.as_str() == operation)
-    })
+    ATTACHMENTS
+        .values()
+        .flat_map(BTreeMap::values)
+        .any(|attachment| {
+            attachment.route.authority == HostRouteAuthority::Granted
+                && (attachment.reference == operation || attachment.operation.as_str() == operation)
+        })
 }
 
 /// The path prefix of JSON host routes, with its closing `/`. Publish
@@ -787,7 +790,7 @@ impl HostAttachment {
 /// Every host route by its set and attachment id. The two sets are served
 /// under different audiences, so a route of each set can derive one id, as
 /// `user.list` does.
-static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachment>> =
+static ATTACHMENTS: LazyLock<BTreeMap<HostRouteSet, BTreeMap<CanonicalName, HostAttachment>>> =
     LazyLock::new(|| {
         ROUTES
             .iter()
@@ -834,7 +837,13 @@ static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachm
                 };
                 ((route.operation.set(), id), attachment)
             })
-            .collect()
+            .fold(
+                BTreeMap::<_, BTreeMap<_, _>>::new(),
+                |mut sets, ((set, id), attachment)| {
+                    sets.entry(set).or_default().insert(id, attachment);
+                    sets
+                },
+            )
     });
 
 impl HostRouteSet {
@@ -906,16 +915,36 @@ impl HostRouteSet {
     pub fn attachments(
         self,
     ) -> impl Iterator<Item = (&'static CanonicalName, &'static HostAttachment)> {
-        ATTACHMENTS
-            .iter()
-            .filter(move |((set, _), _)| *set == self)
-            .map(|((_, id), attachment)| (id, attachment))
+        ATTACHMENTS.get(&self).into_iter().flatten()
     }
 
     /// One route of this set by attachment id.
     pub fn attachment(self, id: &CanonicalName) -> Option<&'static HostAttachment> {
-        self.attachments()
-            .find_map(|(key, attachment)| (key == id).then_some(attachment))
+        ATTACHMENTS.get(&self)?.get(id)
+    }
+
+    /// One JSON route of this set by its HTTP path.
+    pub fn attachment_by_path(
+        self,
+        path: &str,
+    ) -> Option<(&'static CanonicalName, &'static HostAttachment)> {
+        type Paths = BTreeMap<&'static str, (&'static CanonicalName, &'static HostAttachment)>;
+        static BY_PATH: LazyLock<BTreeMap<HostRouteSet, Paths>> = LazyLock::new(|| {
+            ATTACHMENTS
+                .iter()
+                .map(|(&set, attachments)| {
+                    let paths = attachments
+                        .iter()
+                        .filter_map(|(id, attachment)| {
+                            let path = attachment.definition["route"]["path"].as_str()?;
+                            Some((path, (id, attachment)))
+                        })
+                        .collect();
+                    (set, paths)
+                })
+                .collect()
+        });
+        BY_PATH.get(&self)?.get(path).copied()
     }
 }
 

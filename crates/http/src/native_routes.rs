@@ -33,9 +33,7 @@ where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (parts, body) = request.into_parts();
-    let Some((id, attachment)) = routes.attachments().find(|(_, attachment)| {
-        attachment.definition["route"]["path"].as_str() == Some(parts.uri.path())
-    }) else {
+    let Some((id, attachment)) = routes.attachment_by_path(parts.uri.path()) else {
         return error_response(404, "route-not-found");
     };
     if attachment.method() != parts.method.as_str() {
