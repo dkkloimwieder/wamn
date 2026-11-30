@@ -93,14 +93,20 @@ pub async fn renewal(
     secret: &str,
     event: &mut Event,
 ) -> Result<Option<Session>, ExchangeFailure> {
-    let absent = || match action {
-        RenewalAction::Logout => Ok(None),
-        RenewalAction::Renew | RenewalAction::LogoutAll => Err(ExchangeFailure::Unauthorized),
+    let (signing_key, logout_this_session) = match action {
+        RenewalAction::Renew => (
+            Some(read_active_session_key(store.0, exchange.issuer, exchange.envelope).await),
+            false,
+        ),
+        RenewalAction::Logout => (None, true),
+        RenewalAction::LogoutAll => (None, false),
     };
-    let signing_key = if matches!(action, RenewalAction::Renew) {
-        Some(read_active_session_key(store.0, exchange.issuer, exchange.envelope).await)
-    } else {
-        None
+    let absent = || {
+        if logout_this_session {
+            Ok(None)
+        } else {
+            Err(ExchangeFailure::Unauthorized)
+        }
     };
     let Some((mut tx, actor)) = store
         .begin_renewal(exchange.issuer, exchange.audience, secret, event)
@@ -126,28 +132,18 @@ pub async fn renewal(
             .map_err(|_| ExchangeFailure::Unavailable)?;
         return absent();
     };
-    let outcome = match action {
-        RenewalAction::Renew => {
-            let renewal = password_login::rotate_login(&mut tx, login)
-                .await
-                .map_err(|_| ExchangeFailure::Unavailable)?;
-            return finish_session(
-                tx,
-                &principal,
-                exchange,
-                renewal,
-                signing_key.expect("renewal reads the signing key before opening the transaction"),
-                Some(event),
-            )
+    if let Some(signing_key) = signing_key {
+        let renewal = password_login::rotate_login(&mut tx, login)
+            .await
+            .map_err(|_| ExchangeFailure::Unavailable)?;
+        return finish_session(tx, &principal, exchange, renewal, signing_key, Some(event))
             .await
             .map(Some);
-        }
-        RenewalAction::Logout => {
-            password_login::revoke_login(&mut tx, exchange.issuer, exchange.audience, secret).await
-        }
-        RenewalAction::LogoutAll => {
-            password_login::revoke_all(&mut tx, principal.principal().id()).await
-        }
+    }
+    let outcome = if logout_this_session {
+        password_login::revoke_login(&mut tx, exchange.issuer, exchange.audience, secret).await
+    } else {
+        password_login::revoke_all(&mut tx, principal.principal().id()).await
     };
     outcome.map_err(|_| ExchangeFailure::Unavailable)?;
     tx.commit()

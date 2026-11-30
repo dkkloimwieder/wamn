@@ -214,15 +214,18 @@ impl Issuer<'_> {
         let mut tx = transaction::read_connection(self.0, principal)
             .await
             .map_err(|error| database_error(&error))?;
-        let Ok(Some(row)) = sqlx::query("SELECT email FROM identity.principal WHERE id = $1")
-            .bind(Uuid::from(*principal))
-            .fetch_optional(&mut *tx)
-            .await
+        let Some(email) = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT email FROM identity.principal WHERE id = $1",
+        )
+        .bind(Uuid::from(*principal))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| database_error(&error))?
         else {
             return Ok(None);
         };
-        let _ = tx.commit().await;
-        Ok(Some(row.get(0)))
+        tx.commit().await.map_err(|error| database_error(&error))?;
+        Ok(email)
     }
 
     pub(crate) async fn invitation_email(

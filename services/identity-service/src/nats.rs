@@ -20,7 +20,7 @@ use wamn_kubernetes::job::{ENV_OPERATION, RECOVER_OPERATION, credential_expiry};
 use wamn_kubernetes_client::client::{KubernetesApi, ServiceAccountIdentity};
 use wamn_registry::{EnvName, OrgId, name};
 
-use crate::{IdentityServiceError, Inner, refusal_response, response, unavailable};
+use crate::{IO_TIMEOUT, IdentityServiceError, Inner, refusal_response, response, unavailable};
 
 const PLATFORM_NAMESPACE: &str = "platform";
 const OPERATOR_SECRET: &str = "wamn-nats-operator";
@@ -343,9 +343,13 @@ async fn refresh_pending(inner: &Inner, state: &State) -> Result<(), nats::Error
         let env = env
             .parse()
             .map_err(|source| nats::Error::new("read NATS account env", source))?;
-        if let Err(error) =
-            publish_account(inner, state, connect().await?.client, &org, &env, None).await
-        {
+        let result = tokio::time::timeout(
+            IO_TIMEOUT,
+            publish_account(inner, state, connect().await?.client, &org, &env, None),
+        )
+        .await
+        .unwrap_or_else(|source| Err(nats::Error::new("NATS account refresh timed out", source)));
+        if let Err(error) = result {
             tracing::warn!(%org, %env, error = ?error, "refresh NATS environment limits failed");
         }
     }

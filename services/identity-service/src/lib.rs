@@ -178,15 +178,19 @@ pub(crate) async fn connect_database(input: &str) -> Result<Database, IdentitySe
 
 impl Inner {
     async fn rotate_keys(&self) -> Result<(), IdentityServiceError> {
-        let mut database = connect_database(&self.connection).await?;
-        wamn_identity::identity::session_keys::rotate_session_keys(
-            &mut database.client,
-            &self.issuer,
-            DEFAULT_KEY_ROTATION,
-            &self.envelope,
-        )
+        tokio::time::timeout(IO_TIMEOUT, async {
+            let mut database = connect_database(&self.connection).await?;
+            wamn_identity::identity::session_keys::rotate_session_keys(
+                &mut database.client,
+                &self.issuer,
+                DEFAULT_KEY_ROTATION,
+                &self.envelope,
+            )
+            .await
+            .map_err(|_| IdentityServiceError::new("rotate signing keys failed"))
+        })
         .await
-        .map_err(|_| IdentityServiceError::new("rotate signing keys failed"))
+        .map_err(|_| IdentityServiceError::new("signing key rotation timed out"))?
     }
 
     async fn prune_tx_identity(&self) -> Result<(), IdentityServiceError> {
