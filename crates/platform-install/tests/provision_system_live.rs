@@ -52,13 +52,14 @@ async fn snapshot(client: &mut sqlx::PgConnection) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn bootstrap_is_atomic_and_uses_database_facts() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    postgres.create_system_role().await.unwrap();
-    let url = postgres.create_database("fixture_1").await.unwrap();
+    let url = wamn_test_infrastructure::database::bootstrap_system(&postgres)
+        .await
+        .unwrap();
     let mut client = connect(url.as_str()).await;
     assert_eq!(
         system_state(&mut client).await.unwrap(),

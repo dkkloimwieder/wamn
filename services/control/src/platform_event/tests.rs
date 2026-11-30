@@ -6,13 +6,9 @@ use wamn_test_infrastructure::containers::start_postgres;
 use super::{Outcome, command, record};
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
     let postgres = start_postgres().await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
     let url = wamn_test_infrastructure::identity::system(&postgres).await;
     let mut admin = wamn_postgres::connect(url.as_str()).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
@@ -130,7 +126,7 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result<()> {
     use hyper::{Method, service::service_fn};
     use hyper_util::rt::TokioIo;
@@ -141,10 +137,6 @@ async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result
     use wamn_platform_install::provision_org::provision_org;
 
     let postgres = start_postgres().await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
     let url = wamn_test_infrastructure::identity::system(&postgres).await;
     let mut admin = wamn_postgres::connect(url.as_str()).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

@@ -5,17 +5,13 @@ use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_platform_install::provision_org::create_org_control_login;
 use wamn_registry::name::SYSTEM_DATABASE;
+use wamn_test_infrastructure::database::PASSWORD;
 use wamn_test_infrastructure::identity as common;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn maintenance_copies_current_authority_past_an_unreachable_database() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    // CloudNativePG creates the apply group before system installation.
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
     let system = common::system(&postgres).await;
     let mut authority = wamn_postgres::connect(system.as_str()).await?;
     let org = "fill".parse()?;
@@ -46,12 +42,6 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
 
     let database = common::project(&postgres, "fixture_prod").await;
     let mut target = wamn_postgres::connect(database.as_str()).await?;
-    sqlx::raw_sql(
-        "CREATE ROLE wamn_platform_login LOGIN IN ROLE wamn_platform PASSWORD 'test-only';
-         GRANT CONNECT ON DATABASE fixture_prod TO wamn_platform_login;",
-    )
-    .execute(&mut target)
-    .await?;
     let issuer = "https://identity.example.invalid";
     wamn_env::env_fill::fill(
         &mut authority,
@@ -82,9 +72,8 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     tx.commit().await?;
 
     // The pass sees dev first. This database does not exist on the live server.
-    let dev_login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, "test-only")?;
-    let prod_login =
-        postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, "test-only")?;
+    let dev_login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let prod_login = postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     let attempted_dev = Cell::new(false);
     super::identities(
         &control,

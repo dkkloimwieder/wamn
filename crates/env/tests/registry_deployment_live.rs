@@ -168,13 +168,14 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
 
 /// A deployment update with no marker preserves the stored disposable setting.
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn a_record_without_a_marker_keeps_the_disposable_row() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    postgres.create_system_role().await.unwrap();
-    let database = postgres.create_database("wamn_system").await.unwrap();
+    let database = wamn_test_infrastructure::database::bootstrap_system(&postgres)
+        .await
+        .unwrap();
     let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
     install_control_store(&mut client).await.unwrap();
 

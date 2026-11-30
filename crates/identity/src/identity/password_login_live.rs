@@ -355,7 +355,7 @@ async fn wait_blocked(observer: &mut Client, pid: i32) {
     .expect("the second writer waits for the principal lock");
 }
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -414,7 +414,7 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn disable_waits_for_issuance_and_reenable_cannot_restore_a_family() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await

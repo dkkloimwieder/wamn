@@ -8,8 +8,8 @@ use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_env::project_setup::ensure_project_roles_sql;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::record_history_sql;
+use wamn_test_infrastructure::database;
 
-const APP_GENERATION_PASSWORD: &str = "test-owned-app-generation-password";
 const OTHER_APP_PASSWORD: &str = "other-test-app-password";
 
 fn deploy_dir() -> std::path::PathBuf {
@@ -31,39 +31,6 @@ fn record_history_app_grants_sql() -> String {
         .expect("read deploy/sql/record-history-app-grants.sql")
 }
 
-fn current_database(url: &str) -> String {
-    use std::process::Command;
-
-    let output = Command::new("psql")
-        .arg(url)
-        .args(["-X", "-Atq", "-c", "SELECT current_database()"])
-        .output()
-        .expect("spawn psql (is it installed?)");
-    assert!(
-        output.status.success(),
-        "current_database() probe failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let database = String::from_utf8(output.stdout).expect("database name is utf-8");
-    let database = database.trim();
-    assert!(!database.is_empty(), "current_database() returned no name");
-    database.to_owned()
-}
-
-/// Create an App login as CNPG would, with the grants that provisioning adds.
-fn app_login_sql(database: &str, login: &wamn_role::LoginName, password: &str) -> String {
-    let family = WorkloadRoleFamily::App;
-    let role = escape_identifier(login.as_str());
-    format!(
-        "{} CREATE ROLE {role} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {}; \
-         GRANT {} TO {role} WITH ADMIN FALSE, INHERIT TRUE, SET FALSE; {}",
-        wamn_env::project_setup::ensure_workload_acl_role_sql(family),
-        escape_literal(password),
-        escape_identifier(family.acl_role()),
-        wamn_env::project_setup::grant_workload_login_sql(family, database, login)
-    )
-}
-
 /// Begin a fixture write under its principal and operation.
 async fn transaction<'connection>(
     connection: &'connection mut sqlx::PgConnection,
@@ -83,10 +50,10 @@ async fn transaction<'connection>(
     Ok(transaction)
 }
 
-/// Apply `deploy/sql/app-schema.sql` as the test database superuser.
+/// Apply `deploy/sql/app-schema.sql` as the project database owner.
 /// Make sure that PostgreSQL enforces project isolation.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker, bin:psql, bin:helm"]
 async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     const U1: &str = "11111111-1111-1111-1111-111111111111";
     const U2: &str = "22222222-2222-2222-2222-222222222222";
@@ -95,19 +62,38 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     let case_server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let test_database = case_server.create_database("fixture_1").await.unwrap();
+    let database = "fixture_1";
+    database::bootstrap_project(&case_server, database)
+        .await
+        .unwrap();
+    let test_database = database::database_admin_url(&case_server, database).unwrap();
     let url = test_database.as_str();
 
-    let database = current_database(url);
-    let app_login = WorkloadRoleFamily::App.login_name().parse().unwrap();
+    let family = WorkloadRoleFamily::App;
+    let app_login = family.login_name().parse().unwrap();
+    let migration_login = WorkloadRoleFamily::Migration.login_name();
 
     let other_server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let other = other_server.create_database("fixture_extra").await.unwrap();
-    let other_database = current_database(other.as_str());
-    let mut other_script = app_login_sql(&other_database, &app_login, OTHER_APP_PASSWORD);
+    let other_database = "fixture_extra";
+    database::bootstrap_project(&other_server, other_database)
+        .await
+        .unwrap();
+    let other = database::database_admin_url(&other_server, other_database).unwrap();
+    let mut other_script =
+        wamn_env::project_setup::grant_workload_login_sql(family, other_database, &app_login);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {} PASSWORD {}",
+        escape_identifier(app_login.as_str()),
+        escape_literal(OTHER_APP_PASSWORD),
+    )))
+    .execute(&mut wamn_postgres::connect(other.as_str()).await.unwrap())
+    .await
+    .expect("set a distinct password for the other project's App login");
     other_script.push_str(wamn_platform_install::sql::revoke_public_connect_base_grants_sql());
+    writeln!(other_script, "\nSET ROLE {migration_login};")
+        .expect("writing to a String cannot fail");
     other_script.push_str(&record_history_sql());
     other_script.push_str(&record_history_app_grants_sql());
     other_script.push_str(&app_schema_sql());
@@ -116,16 +102,15 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
         END $$; RESET ROLE;").unwrap();
     run(other.as_str(), &other_script);
 
-    // Production preparation hardens the stable ACL carrier to passwordless
-    // NOLOGIN/NOINHERIT and makes each project generation the only LOGIN.
-    let mut script = app_login_sql(&database, &app_login, APP_GENERATION_PASSWORD);
-    script.push('\n');
-
-    script.push_str(
-        "\nDROP SCHEMA IF EXISTS platform CASCADE;\n\
-         DROP SCHEMA IF EXISTS wamn_sysschema_test CASCADE;\n",
-    );
-    // The schema itself (deploy/sql/app-schema.sql, applied verbatim as the superuser).
+    let mut script =
+        wamn_env::project_setup::grant_workload_login_sql(family, database, &app_login);
+    writeln!(
+        script,
+        "\nSET ROLE {migration_login};\n\
+         DROP SCHEMA IF EXISTS platform CASCADE;\n\
+         DROP SCHEMA IF EXISTS wamn_sysschema_test CASCADE;"
+    )
+    .expect("writing to a String cannot fail");
     script.push_str(&record_history_sql());
     script.push_str(&record_history_app_grants_sql());
     script.push_str(&app_schema_sql());
@@ -295,7 +280,7 @@ fn run(url: &str, script: &str) -> String {
 
 /// Project history covers the platform and catalog, including credential references.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker, bin:psql, bin:helm"]
 async fn project_history_covers_platform_and_catalog_writes() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await

@@ -2,9 +2,10 @@
 
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
+use wamn_test_infrastructure::database;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn app_mutations_require_row_security_in_each_database() {
     async fn assert_author_sql_boundaries(client: &mut Client) {
         let rows = sqlx::query(
@@ -55,26 +56,20 @@ async fn app_mutations_require_row_security_in_each_database() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let migration = postgres.create_project_database("project").await.unwrap();
-    postgres.create_system_role().await.unwrap();
-    let system = postgres.create_database("wamn_system").await.unwrap();
+    let migration = database::bootstrap_project(&postgres, "project")
+        .await
+        .unwrap();
+    let system = database::bootstrap_system(&postgres).await.unwrap();
     let mut client = wamn_postgres::connect(system.as_str()).await.unwrap();
     wamn_platform_install::provision_system::install_control_store(&mut client)
         .await
         .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_env::project_setup::ensure_project_roles_sql().to_owned(),
-    ))
-    .execute(&mut client)
-    .await
-    .unwrap();
     assert_author_sql_boundaries(&mut client).await;
     let mut migrator = wamn_postgres::connect(migration.as_str()).await.unwrap();
     wamn_env::project_setup::install_project(&mut migrator)
         .await
         .expect("install canonical project schemas through reconciler");
-    let mut project = url::Url::parse(postgres.admin_url()).unwrap();
-    project.set_path("project");
+    let project = database::database_admin_url(&postgres, "project").unwrap();
     let mut client = wamn_postgres::connect(project.as_str()).await.unwrap();
     assert_author_sql_boundaries(&mut client).await;
 }

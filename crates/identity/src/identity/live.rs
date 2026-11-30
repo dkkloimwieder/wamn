@@ -13,7 +13,7 @@ use super::{
 use wamn_test_infrastructure::identity as common;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn platform_identity_round_trip_on_postgres() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await

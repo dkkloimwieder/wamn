@@ -6,7 +6,7 @@ use wamn_identity_protocol::PlatformComponent;
 use wamn_test_infrastructure::containers::start_postgres;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn admission_stamps_every_bucket_as_the_platform_principal() {
     let postgres = start_postgres().await.unwrap();
     let database = wamn_test_infrastructure::identity::system(&postgres).await;

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use wamn_test_infrastructure::{containers::start_postgres, identity};
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn seeded_auth_schemas_refuse_undeclared_parameters() -> anyhow::Result<()> {
     let postgres = start_postgres().await?;
     let url = identity::system(&postgres).await;

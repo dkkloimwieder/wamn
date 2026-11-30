@@ -201,48 +201,15 @@ impl Postgres {
 
     /// Create an empty database and return its administrator URL.
     pub async fn create_database(&self, name: &str) -> Result<Url> {
-        let name_sql = database_identifier(name)?;
+        validate_database_name(name)?;
         let mut admin = PgConnection::connect(self.admin_url()).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name_sql}")))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&mut admin)
             .await
             .context("create the test database")?;
         let mut url = self.admin_url.clone();
         set_database(&mut url, name);
         Ok(url)
-    }
-
-    /// Create the restricted role that owns the control store after installation.
-    pub async fn create_system_role(&self) -> Result<()> {
-        let mut admin = PgConnection::connect(self.admin_url()).await?;
-        sqlx::raw_sql("CREATE ROLE wamn_system NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
-            .execute(&mut admin)
-            .await
-            .context("create the control store owner role")?;
-        Ok(())
-    }
-
-    /// Create the project roles and database, then return the direct migration login URL.
-    pub async fn create_project_database(&self, name: &str) -> Result<Url> {
-        let name_sql = database_identifier(name)?;
-        let password = random_password()?;
-        let mut admin = PgConnection::connect(self.admin_url()).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE ROLE wamn_app NOLOGIN NOINHERIT; \
-             CREATE ROLE wamn_platform NOLOGIN NOINHERIT; \
-             CREATE ROLE wamn_migration LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'; \
-             GRANT wamn_platform TO wamn_migration;"
-        )))
-        .execute(&mut admin)
-        .await
-        .context("create the project database roles")?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE {name_sql} OWNER wamn_migration"
-        )))
-        .execute(&mut admin)
-        .await
-        .context("create the migration-owned test database")?;
-        self.database_url(name, "wamn_migration", &password)
     }
 }
 
@@ -471,7 +438,7 @@ fn set_database(url: &mut Url, name: &str) {
         .push(name);
 }
 
-fn database_identifier(name: &str) -> Result<String> {
+pub(crate) fn validate_database_name(name: &str) -> Result<()> {
     ensure!(
         name.len() <= 63
             && name.starts_with(|letter: char| letter.is_ascii_lowercase())
@@ -480,7 +447,7 @@ fn database_identifier(name: &str) -> Result<String> {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
         "the test database name must be a lowercase SQL identifier"
     );
-    Ok(format!("\"{name}\""))
+    Ok(())
 }
 
 fn random_password() -> Result<String> {

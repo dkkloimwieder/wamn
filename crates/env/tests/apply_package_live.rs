@@ -1,7 +1,7 @@
 //! PostgreSQL refusal of an attempt to rebind a registered relation.
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Result<()> {
     use wamn_build_output::COMPILED_MANIFEST;
     use wamn_env::apply_package::{self, ApplyPackageRequest};
@@ -9,7 +9,8 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
 
     const INITIAL: &str = "CREATE TABLE fixture_app.item(id int PRIMARY KEY)";
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let migration = postgres.create_project_database("project").await?;
+    let migration =
+        wamn_test_infrastructure::database::bootstrap_project(&postgres, "project").await?;
     wamn_env::project_setup::install_project(
         &mut wamn_postgres::connect(migration.as_str()).await?,
     )

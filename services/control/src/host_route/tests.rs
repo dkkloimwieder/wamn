@@ -415,7 +415,7 @@ async fn activity_test_org(
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> anyhow::Result<()> {
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_app::native_routes::{DeliveryError, Refusal};
@@ -424,10 +424,6 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     use wamn_routes::{HostHandler, HostRouteSet};
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
     wamn_test_infrastructure::identity::system(&postgres).await;
     let org: OrgId = "grant-projects".parse()?;
     let (database, control_url, principal) =
