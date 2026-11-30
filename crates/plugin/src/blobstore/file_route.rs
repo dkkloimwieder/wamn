@@ -33,13 +33,14 @@ use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, Route
 use wamn_app::native_routes::FILE_UNAVAILABLE;
 use wamn_blobstore::client::ObjectStorage;
 use wamn_blobstore::files::{FileStorageError, FileStorageErrorType, StoredFiles};
+use wamn_connection::connection_facts::ConnectionSource;
 use wamn_engine::ingress::IngressRouting;
 use wamn_http::native_routes::{error_response, json_response};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::WamnPostgres;
 
-use crate::file_catalog::{self, FileExposure, FileInsert, FileRecord};
+use crate::file_catalog::{self, FileExposure, FileInsert, FileLock, FileRecord};
 
 /// Refusals defined by the file operation contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +193,7 @@ impl FileRoutes {
         &self,
         binding: Option<&wamn_package::canonical_name::CanonicalName>,
         pinned: Option<Uuid>,
+        source: &mut ConnectionSource<'_>,
     ) -> Result<FileConnection, FileError> {
         let release = &self.context.release;
         let (id, read_only) = match binding {
@@ -234,7 +236,7 @@ impl FileRoutes {
         let answer = self
             .context
             .connections
-            .answer(&id)
+            .answer_from(&id, source)
             .await
             .map_err(|error| failed("binding", error))?
             .filter(|answer| {
@@ -260,6 +262,7 @@ impl FileRoutes {
         pinned: Option<Uuid>,
         write: bool,
         deadline: tokio::time::Instant,
+        source: &mut ConnectionSource<'_>,
     ) -> Result<(FileConnection, StoredFiles), FileError> {
         if app != &self.context.release.app {
             return Err(refused(FileRefusal::BindingRefused, "app"));
@@ -267,11 +270,17 @@ impl FileRoutes {
         if binding.is_some_and(|alias| !declares_store(&self.context.release, alias)) {
             return Err(refused(FileRefusal::BindingRefused, "binding"));
         }
-        let connection = self.lookup(binding, pinned).await?;
+        let connection = self.lookup(binding, pinned, source).await?;
         require_binding(&connection, write)?;
         let store = self
             .storage
-            .open_files(&self.context, connection.id, connection.read_only, deadline)
+            .open_files(
+                &self.context,
+                connection.id,
+                connection.read_only,
+                deadline,
+                source,
+            )
             .await?;
         Ok((connection, store))
     }
@@ -283,9 +292,7 @@ impl FileRoutes {
         id: Uuid,
         attachment: &HostAttachment,
     ) -> Result<FileRecord, FileError> {
-        if app != &self.context.release.app {
-            return Err(refused(FileRefusal::NotFound, "file_id"));
-        }
+        self.require_file_app(app)?;
         file_catalog::record(
             &self.database,
             &self.context.release.project,
@@ -295,6 +302,13 @@ impl FileRoutes {
             id,
         )
         .await
+    }
+
+    fn require_file_app(&self, app: &wamn_registry::AppName) -> Result<(), FileError> {
+        if app != &self.context.release.app {
+            return Err(refused(FileRefusal::NotFound, "file_id"));
+        }
+        Ok(())
     }
 
     /// Stage bytes, commit one row, then promote staging to the live key.
@@ -333,7 +347,16 @@ impl FileRoutes {
         if name.is_empty() || name.contains(['\0', '\r', '\n']) || !valid_media_type(media_type) {
             return Err(refused(FileRefusal::InvalidInput, "metadata"));
         }
-        let (connection, store) = self.store(app, Some(binding), None, true, deadline).await?;
+        let (connection, store) = self
+            .store(
+                app,
+                Some(binding),
+                None,
+                true,
+                deadline,
+                &mut ConnectionSource::Pool,
+            )
+            .await?;
         let id = Uuid::new_v4();
         let staged = store.stage(id, &mut body).await?;
         let size = i64::try_from(staged.size).map_err(|error| failed("size", error))?;
@@ -377,7 +400,14 @@ impl FileRoutes {
         let row = self.record(principal, app, id, attachment).await?;
         require_exposure(row.exposure)?;
         let (_, store) = self
-            .store(app, None, Some(row.connection_id), false, deadline)
+            .store(
+                app,
+                None,
+                Some(row.connection_id),
+                false,
+                deadline,
+                &mut ConnectionSource::Pool,
+            )
             .await?;
         let body = store
             .get(&row.blob_key)
@@ -406,13 +436,29 @@ impl FileRoutes {
         request: FileDeleteRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let file_id = request.file_id;
         let principal = principal(caller, attachment)?;
-        let _lock =
-            file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
-        let row = self
-            .record(&principal, &request.app, file_id, attachment)
-            .await?;
+        let mut lock = file_catalog::lock(
+            &self.database,
+            &self.context.release.project,
+            &principal,
+            &file_operation(attachment),
+            request.file_id,
+        )
+        .await?;
+        let result = self.delete_locked(&mut lock, request, deadline).await;
+        lock.unlock().await;
+        result
+    }
+
+    async fn delete_locked(
+        &self,
+        lock: &mut FileLock,
+        request: FileDeleteRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, FileError> {
+        self.require_file_app(&request.app)?;
+        let file_id = request.file_id;
+        let row = lock.record(&request.app, file_id).await?;
         let (_, store) = self
             .store(
                 &request.app,
@@ -420,18 +466,11 @@ impl FileRoutes {
                 Some(row.connection_id),
                 true,
                 deadline,
+                &mut lock.source(),
             )
             .await?;
-        file_catalog::delete(
-            &self.database,
-            &self.context.release.project,
-            &principal,
-            &file_operation(attachment),
-            &request.app,
-            file_id,
-        )
-        .await?;
-        if let Err(error) = store.delete(&row.blob_key).await {
+        file_catalog::delete(lock, &request.app, file_id).await?;
+        if let Err(error) = store.delete(&row.blob_key, &mut lock.source()).await {
             // Metadata deletion is committed. The collector (wamn-2wdsf.4)
             // owns orphan cleanup, so this path does not retry object deletion.
             tracing::warn!(%error, file_id = %file_id, connection_id = %row.connection_id,
@@ -453,13 +492,30 @@ impl FileRoutes {
         request: FileExposeRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let file_id = request.file_id;
         let principal = principal(caller, attachment)?;
-        let _lock =
-            file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
-        let row = self
-            .record(&principal, &request.app, file_id, attachment)
-            .await?;
+        let mut lock = file_catalog::lock(
+            &self.database,
+            &self.context.release.project,
+            &principal,
+            &file_operation(attachment),
+            request.file_id,
+        )
+        .await?;
+        let result = self.expose_locked(&mut lock, request, deadline).await;
+        lock.unlock().await;
+        result
+    }
+
+    async fn expose_locked(
+        &self,
+        lock: &mut FileLock,
+        request: FileExposeRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, FileError> {
+        self.require_file_app(&request.app)?;
+        let file_id = request.file_id;
+        let row = lock.record(&request.app, file_id).await?;
+        let mut source = lock.source();
         let (_, store) = self
             .store(
                 &request.app,
@@ -467,6 +523,7 @@ impl FileRoutes {
                 Some(row.connection_id),
                 true,
                 deadline,
+                &mut source,
             )
             .await?;
         if request.exposure == Exposure::Public && store.cdn_host().is_none() {
@@ -479,13 +536,11 @@ impl FileRoutes {
             row.exposure,
             row.url,
             request.exposure,
+            &mut source,
         )
         .await?;
         let written = file_catalog::set_exposure(
-            &self.database,
-            &self.context.release.project,
-            &principal,
-            &file_operation(attachment),
+            lock,
             FileExposure {
                 app: &request.app,
                 id: file_id,
@@ -497,7 +552,9 @@ impl FileRoutes {
         if let Err(error) = written {
             // A confirmed rollback can remove a newly copied public object.
             // A lost COMMIT answer remains uncertain and reaches the caller above.
-            if published && let Err(cleanup) = store.unexpose(&row.blob_key).await {
+            if published
+                && let Err(cleanup) = store.unexpose(&row.blob_key, &mut lock.source()).await
+            {
                 tracing::warn!(%cleanup, file_id = %file_id, "public copy cleanup after catalog rollback failed");
             }
             return Err(error);
@@ -523,7 +580,14 @@ impl FileRoutes {
         let (_, attachment) = file_attachment(HostOperation::FileGet);
         let row = self.record(principal, app, id, attachment).await?;
         let (_, store) = self
-            .store(app, None, Some(row.connection_id), false, deadline)
+            .store(
+                app,
+                None,
+                Some(row.connection_id),
+                false,
+                deadline,
+                &mut ConnectionSource::Pool,
+            )
             .await?;
         store
             .signed_url(&row.blob_key, lifetime)
@@ -701,6 +765,7 @@ async fn change_exposure(
     current: Exposure,
     url: Option<String>,
     requested: Exposure,
+    source: &mut ConnectionSource<'_>,
 ) -> Result<Option<String>, FileError> {
     if requested == Exposure::Public {
         if current == Exposure::Public {
@@ -711,10 +776,10 @@ async fn change_exposure(
                 )
             });
         }
-        Ok(Some(store.expose(blob_key).await?))
+        Ok(Some(store.expose(blob_key, source).await?))
     } else {
         // Repeat deletion after a prior failed metadata update as well.
-        store.unexpose(blob_key).await?;
+        store.unexpose(blob_key, source).await?;
         Ok(None)
     }
 }
@@ -858,7 +923,14 @@ pub(crate) mod tests {
     ) -> Result<(), FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         files
-            .store(app, Some(binding), None, true, deadline)
+            .store(
+                app,
+                Some(binding),
+                None,
+                true,
+                deadline,
+                &mut ConnectionSource::Pool,
+            )
             .await?;
         Ok(())
     }

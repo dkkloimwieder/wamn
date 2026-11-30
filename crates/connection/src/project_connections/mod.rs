@@ -7,6 +7,7 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::ConnectionFact;
 use crate::oauth_token::{Available, Error, Fetch, Refresh};
 use anyhow::Context as _;
@@ -97,7 +98,14 @@ pub(crate) async fn credential_reference(
     pools: &WamnPostgres,
     project: &ProjectId,
     id: &Uuid,
+    source: &mut ConnectionSource<'_>,
 ) -> anyhow::Result<Option<CredentialReference>> {
+    if let ConnectionSource::Session(connection) = source {
+        return ConnectionStore::new(connection)
+            .credential(id)
+            .await
+            .context("read credential reference");
+    }
     ProjectDatabase { pools, project }
         .read("read credential reference", async |store| {
             store.credential(id).await

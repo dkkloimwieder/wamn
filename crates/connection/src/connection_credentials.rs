@@ -11,6 +11,7 @@ use uuid::Uuid;
 use wamn_kubernetes_client::kubernetes::KubernetesCredentials;
 use wamn_registry::ProjectEnvKey;
 
+use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::{ConnectionFact, bounded};
 use crate::project_connections::store::ConnectionGeneration;
 
@@ -82,6 +83,7 @@ impl CredentialReader {
         &self,
         key: Key,
         rejected: Option<&Arc<Secret>>,
+        borrowed_session: bool,
         load: impl Future<Output = anyhow::Result<String>>,
     ) -> anyhow::Result<Arc<Secret>> {
         if rejected.is_none()
@@ -97,7 +99,20 @@ impl CredentialReader {
                 }
                 self.values.invalidate(&key);
             }
-            Arc::clone(pending.entry(key.clone()).or_default())
+            if borrowed_session {
+                None
+            } else {
+                Some(Arc::clone(pending.entry(key.clone()).or_default()))
+            }
+        };
+        let Some(read) = read else {
+            // A borrowed session cannot wait for a shared read that needs a checkout.
+            let value = match load.await {
+                Ok(value) => Arc::new(Secret(value)),
+                Err(source) => return Err(ReadError { key, source }.into()),
+            };
+            self.values.insert(key, Arc::clone(&value));
+            return Ok(value);
         };
         let pending = PendingRead {
             reader: self,
@@ -287,29 +302,38 @@ impl ConnectionCredentials {
         env: &wamn_registry::EnvName,
         credential: Uuid,
         rejected: Option<&Arc<Secret>>,
+        source: &mut ConnectionSource<'_>,
     ) -> anyhow::Result<Arc<Secret>> {
         let reader = self
             .secrets
             .as_ref()
             .context("credential reader unavailable")?;
+        let borrowed_session = matches!(source, ConnectionSource::Session(_));
+        let load = async {
+            let database = self.project_connections(project, env)?;
+            let reference = crate::project_connections::credential_reference(
+                &database,
+                project,
+                &credential,
+                source,
+            )
+            .await?;
+            let reference = reference.context("credential unavailable")?;
+            let name = wamn_registry::credential_secret_name(self.org()?, project, env);
+            anyhow::ensure!(
+                reference.reference == name,
+                "credential Secret does not match project"
+            );
+            let bytes = Box::pin(reader.store.read(&name, &reference.version)).await?;
+            String::from_utf8(bytes).context("credential is not UTF-8")
+        };
         reader
-            .read((key.to_owned(), credential), rejected, async {
-                let database = self.project_connections(project, env)?;
-                let reference = crate::project_connections::credential_reference(
-                    &database,
-                    project,
-                    &credential,
-                )
-                .await?;
-                let reference = reference.context("credential unavailable")?;
-                let name = wamn_registry::credential_secret_name(self.org()?, project, env);
-                anyhow::ensure!(
-                    reference.reference == name,
-                    "credential Secret does not match project"
-                );
-                let bytes = Box::pin(reader.store.read(&name, &reference.version)).await?;
-                String::from_utf8(bytes).context("credential is not UTF-8")
-            })
+            .read(
+                (key.to_owned(), credential),
+                rejected,
+                borrowed_session,
+                load,
+            )
             .await
     }
 

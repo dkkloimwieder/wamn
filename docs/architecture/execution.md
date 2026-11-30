@@ -710,7 +710,8 @@ Inactive connections refuse new calls.
 One credential reader serves the whole host process.
 It keeps a bounded cache of successful reads by project coordinate and credential UUID.
 On a miss, it reads the project Secret by name through the Kubernetes API.
-Concurrent misses for the same credential share one request.
+Calls that use the project pool share one Kubernetes request for concurrent misses on the same credential.
+On a cache miss, file delete and expose read the credential reference on their held connection and request the Secret directly.
 Credential rotation writes a new UUID, which the host sees when it reloads the current connection fact.
 An HTTP API response of 401 or 403 tells the host to reload that fact and refresh the credential before one retry.
 
