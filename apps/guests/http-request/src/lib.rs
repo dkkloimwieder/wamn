@@ -15,7 +15,7 @@ use node_errors::{invalid_config, parse_config, parse_input, terminal};
 
 #[allow(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.61 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({

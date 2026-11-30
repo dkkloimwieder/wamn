@@ -138,8 +138,7 @@ fn admits_version(row_version: &str, version: &str) -> bool {
 
 /// Whether a platform import reaches outside the host.
 ///
-/// Posture is package-grain and **declared**, never inferred from a namespace.
-/// A mixed-posture package would trigger a split ruling; none exists.
+/// The registry declares a single posture for each package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Posture {
     /// Reaches nothing outside the host. Importable without a grant.
@@ -174,28 +173,8 @@ impl PlatformImportRow {
 /// The closed platform import registry: the complete set of packages a project
 /// component may import, each with its declared posture.
 ///
-/// This replaces two implicit classifiers — a `wamn:`-prefix shape test and a
-/// namespace complement rule — with one declared table. Three properties are
-/// deliberate:
-///
-/// * **Closed, and fail-closed.** An import with no matching row here is
-///   refused by ABSENCE, not by a namespace opinion. Expansion is a ruled
-///   change.
-/// * **Exact version.** Each row admits only its declared package version.
-/// * **Code, not catalog.** Posture is a security classification that must be
-///   byte-identical on every host and must move only through code review plus
-///   a stored row. A database row would let an operator reclassify an effect
-///   as ambient.
-///
-/// The registry governs the PROJECT path ([`analyze_project`]) only. `wash push`
-/// workloads are platform-authored and admitted by us, so their imports are the
-/// platform's own responsibility; that path re-converges at the first
-/// non-platform-authored pushed workload.
-///
-/// Rows record what the host **offers**, not what a guest currently imports.
-/// `wasi:logging` is host-implemented by wash-runtime with zero
-/// importers today: a registry keyed on imports would drop an offered interface
-/// the moment its last importer churned, then refuse the next guest to want it.
+/// Project component admission calls [`analyze_project`] to match imports to
+/// exact package versions in this table.
 ///
 /// # Two provenance classes
 ///
@@ -224,8 +203,6 @@ pub const PLATFORM_IMPORT_REGISTRY: [PlatformImportRow; 12] = [
         version: "0.1.0",
         posture: Posture::Effect,
     },
-    // 0.4.0 is 0.3.0 without the participant calls of `statements`. 0.3.0
-    // added `statements.run-stream` and `statements.operation-transaction`.
     PlatformImportRow {
         package: "wamn:postgres",
         version: "0.4.0",
@@ -387,9 +364,7 @@ pub fn analyze_project(
     admitted_platform_packages: &BTreeSet<String>,
     label: &str,
 ) -> Result<PolicyReport, ProjectImportError> {
-    // A grant may only name a registered package. This replaces the old
-    // `wamn:`-prefix shape condition: the registry, not a namespace rule, decides
-    // what a grant is allowed to say.
+    // Each grant must name a registered package.
     let invalid_registry: Vec<_> = admitted_platform_packages
         .iter()
         .filter(|package| {
@@ -407,10 +382,7 @@ pub fn analyze_project(
         });
     }
 
-    // Fail-closed by ABSENCE: an import with no matching row is refused because
-    // nothing declares it, not because its namespace looks wrong. An effect
-    // additionally needs the per-component grant — deleting the shape test
-    // widens no one's grant, because the two layers stay separate.
+    // An import requires a matching registry row. An effect also requires a grant.
     let denied: Vec<_> = imports
         .iter()
         .filter(|name| match import_posture(name) {
@@ -432,10 +404,7 @@ pub fn analyze_project(
     }
 }
 
-/// The denied WIT `namespace:package`. A component importing ANY interface of
-/// this package can open a raw TCP/UDP socket and reach Postgres directly,
-/// bypassing the `wamn:postgres` plugin's project-identity / RLS path. This is the
-/// single load-bearing literal — pinned by a drift guard in the tests.
+/// The WIT package that the import policy refuses for raw socket access.
 pub const DENIED_EGRESS_PKG: &str = "wasi:sockets";
 
 /// Refusal of a component whose world imports a denied egress surface.
@@ -709,9 +678,7 @@ mod tests {
         }
     }
 
-    /// Posture is DECLARED, not inferred. The old complement rule classified an
-    /// unknown `wamn:*` package as an effect; the registry refuses it outright,
-    /// which is the whole behaviour change.
+    /// An unregistered package has no posture.
     #[test]
     fn posture_is_declared_and_an_unregistered_package_has_none() {
         assert_eq!(

@@ -229,8 +229,8 @@ CREATE TRIGGER wamn_record_history_stamp
 
 -- ---------------------------------------------------------------------------
 
--- A user's membership of one org. The principal is global. Deactivation
--- keeps the membership row and removes access to that org.
+-- A user's membership in one org. The principal is global.
+-- An inactive member keeps the row and loses access to the org.
 CREATE TABLE identity.org_membership (
     principal_id   uuid NOT NULL,
     principal_type text NOT NULL DEFAULT 'user',
@@ -516,9 +516,9 @@ CREATE TRIGGER wamn_record_history_stamp
 -- A value of `true` permits schema reset.
 -- Lifecycle state belongs to registry.env. Project database state belongs to its deployment.
 --
--- The active flag controls admission. An inactive environment has no audience
--- and the host stops serving its routes. Identity revokes the recorded NATS
--- user keys for the environment and its projects.
+-- The active flag controls admission. Identity excludes inactive environments
+-- from its audience list. The host stops serving their routes. Identity
+-- revokes the recorded NATS user keys for the environment and its projects.
 -- An issued StreamAdmin credential expires at its Job deadline.
 -- ---------------------------------------------------------------------------
 -- An environment owns the readiness budget, drain bound, project fact cache lifetime, and lifecycle of its project deployments.

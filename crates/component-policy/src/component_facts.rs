@@ -1057,9 +1057,7 @@ mod tests {
         );
     }
 
-    /// A stored row exactly as the wamn-0h0g.21.9 converge ALTER leaves one:
-    /// the audited imports it was admitted with, and the `'[]'` the DEFAULT
-    /// wrote over them.
+    /// A stored component with the supplied imports and an empty effect list.
     fn migration_defaulted_fact(imports: &[&str]) -> AdmittedComponent {
         AdmittedComponent {
             target: deployment(),
@@ -1087,10 +1085,7 @@ mod tests {
         }
     }
 
-    /// wamn-0h0g.21.10. The converge ALTER defaulted every pre-existing row to
-    /// `'[]'` — the positive assertion of purity — for a component whose own
-    /// audited imports show it reaches Postgres. No validator derived that, so
-    /// reading the row must refuse rather than trust it.
+    /// A stored effect list must account for the component's PostgreSQL import.
     #[test]
     fn a_migration_defaulted_effect_projection_is_refused() {
         let stored = migration_defaulted_fact(&["wamn:postgres/client@0.1.0"]);
@@ -1101,10 +1096,7 @@ mod tests {
         assert_eq!(error.type_, ComponentFactErrorType::UnprojectedEffect);
     }
 
-    /// The other half of the same guard: a row whose `'[]'` happens to be the
-    /// value its imports do derive is not a fabricated assertion, and stays
-    /// readable. That is what keeps the refusal targeted to exactly the rows a
-    /// validator never produced.
+    /// A stored empty effect list is valid when the imports have no effects.
     #[test]
     fn a_stored_pure_projection_its_imports_derive_stays_readable() {
         let stored = migration_defaulted_fact(&["wasi:clocks/monotonic-clock@0.2.3"]);
@@ -1112,7 +1104,7 @@ mod tests {
         verify_stored_effect_projection(&stored).expect("a derived pure projection verifies");
     }
 
-    /// Admission itself must never produce the shape the migration fabricated.
+    /// Admission requires an effect list that accounts for every effect import.
     #[test]
     fn admission_refuses_an_effect_projection_narrower_than_the_imports() {
         let error = normalize_component_fact(

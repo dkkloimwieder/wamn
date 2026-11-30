@@ -11,9 +11,6 @@ import { describe, expect, test } from "vitest";
 
 import { control, member, orgAdmin, project, projectAdmin, user } from "../src/control-client";
 
-// The package has no Node types, and the test reads only its environment.
-declare const process: { readonly env: { readonly [name: string]: string | undefined } };
-
 const env = (name: string) => process.env[`WAMN_CONTROL_ORG_CLIENT_${name}`];
 const baseUrl = env("BASE_URL");
 const boss = env("BOSS_TOKEN");

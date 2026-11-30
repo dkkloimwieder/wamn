@@ -1,4 +1,4 @@
-//! PostgreSQL syntax facts used by compilation and release effect review.
+//! PostgreSQL syntax facts used by the package compiler.
 
 use pg_query::protobuf::{ColumnRef, DeleteStmt, FuncCall, InsertStmt, SelectStmt, UpdateStmt};
 use pg_query::{NodeEnum, NodeRef};

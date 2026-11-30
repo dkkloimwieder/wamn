@@ -7,5 +7,4 @@ The edge tests load a [release bundle fixture](../../services/edge/tests/fixture
 [Manifest](wamn.k): Package identity and the declared command. `wamn build` compiles it to `wamn.json` in the build output.
 Generated output: Derived contracts and client code. `wamn build` writes it to `apps/target/wamn/edge_device/`, outside Git.
 [Component](component/): Application guest.
-[Publication](publication/): The session route `/sample/read`.
 [Running tests](../../docs/operations/running-tests.md): The edge tests, which load this bundle.

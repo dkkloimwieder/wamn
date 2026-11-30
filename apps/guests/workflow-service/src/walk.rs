@@ -15,7 +15,7 @@ use crate::retry::RetryPolicy;
 
 const NANOS_PER_MS: u64 = 1_000_000;
 
-// The old router's per-delivery cap. Each retry also spends a hop.
+// Each delivery has a hop limit. Each retry counts as a hop.
 const HOP_LIMIT: u64 = 10_000;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -364,7 +364,7 @@ impl WalkError {
         response: Option<&Response>,
     ) -> Result<Option<Completion>, serde_json::Error> {
         let Some(failure_type) = self.failure_type else {
-            // As in the router, cancellation leaves the lease for recovery.
+            // Cancellation leaves the lease for recovery.
             return Ok(None);
         };
         let error = ErrorDetail {

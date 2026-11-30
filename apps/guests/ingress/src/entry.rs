@@ -131,8 +131,7 @@ async fn execute(
     operation::authorize(caller, operation_id.clone())
         .await
         .map_err(|error| boundary(&error, operation_id))?;
-    // A change feed read takes its tag from the cursor it returns
-    // (docs/plan/wamn-sync.md), so it needs no WAL position.
+    // A change feed read takes its tag from the returned cursor and needs no WAL position.
     let feed = crate::is_feed_read(&input);
     let result = read_call(
         operation_id,

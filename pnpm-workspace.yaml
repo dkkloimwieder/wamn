@@ -3,7 +3,7 @@
 packages:
   - web/runtime
   - apps/platform_ui
-  # The wfe packages come from the web/wfe Git submodule.
+  # These wfe packages come from the pinned web/wfe Git submodule.
   - web/wfe/packages/components
   - web/wfe/packages/form
   - web/wfe/packages/generator

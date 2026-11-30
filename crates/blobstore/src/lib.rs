@@ -1,10 +1,6 @@
 //! Connection-authorized file storage and confined guest object operations.
 //!
-//! WAMN is the single runtime owner of `wasmcloud:blobstore@0.1.0`. Upstream's
-//! `wasi_blobstore` providers are prior-art source only and are never
-//! registered — and, since the `wasi-blobstore` cargo feature is not enabled,
-//! they are not even compiled, so a second runtime for this contract is a
-//! structural impossibility rather than a convention (wamn-jpxo).
+//! The WAMN plugin registers `wasmcloud:blobstore@0.1.0` and uses this crate.
 //!
 //! This crate resolves active connection generations and enforces what a guest
 //! is allowed to do:
@@ -15,17 +11,8 @@
 //!   so a truncated stream cannot overwrite a good object under a
 //!   deterministic key.
 //!
-//! # Two object-store semantics decided here, not inherited
-//!
-//! **`..` is refused as a SEGMENT, never as a substring.** A substring test
-//! would also refuse the legitimate key `report..2026.zpl`, and a containment
-//! rule that refuses valid names teaches authors to work around it.
-//!
-//! **The prefix separator is never doubled.** S3 treats `a//b` and `a/b` as
-//! different keys, so a trailing slash on the environment-owned prefix would
-//! put one logical object under two names — which breaks the deterministic-key
-//! overwrite rule §2c depends on. Both prefix spellings resolve identically,
-//! and a test says so.
+//! Key resolution refuses a path segment equal to `..`.
+//! It trims trailing slashes from the prefix before it joins the prefix and key.
 
 pub mod binding;
 pub mod client;

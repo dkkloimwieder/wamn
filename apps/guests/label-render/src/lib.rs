@@ -18,16 +18,9 @@
 //! resurrect one. A palette transform that means to NARROW the payload
 //! declares itself a projection instead.
 //!
-//! **The payload on an edge is the route ENVELOPE** (RULED `wamn-362o.42`): an array of
-//! request elements, each `{request_id, value}` or `{request_id, error}`, exactly what
-//! the entry operation emits and what the route answers with. The platform carries one
-//! value of one schema per edge and has no fan-out, so a palette node applies itself to
-//! EACH ITEM'S VALUE and passes error request elements through untouched; its ports
-//! declare `{"type": "array"}`, byte-identical to the entry's, which is what the condition's
-//! digest rule compares. `docs/architecture/execution.md#results-and-effects` records
-//! the current limit. Earlier alternatives were router fan-out per request element and
-//! per request element outcome reporting for nodes whose work can fail per request
-//! element.
+//! This node requires an array of request elements as input.
+//! Each element is `{request_id, value}` or `{request_id, error}`.
+//! The node renders each value and passes error elements through unchanged.
 //!
 //! `template_id` is a **graph parameter**, not an input field. Template choice
 //! is authoring intent: the author picks "packaging label" once and the graph then
@@ -48,7 +41,7 @@ mod template;
 
 #[allow(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.44 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({

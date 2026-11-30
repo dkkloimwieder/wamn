@@ -13,7 +13,7 @@
 #![cfg_attr(target_arch = "wasm32", expect(unsafe_code, reason = "wit-bindgen"))]
 #[allow(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.61 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({

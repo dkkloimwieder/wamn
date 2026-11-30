@@ -1,8 +1,9 @@
--- A project environment database stores application accounts, roles,
--- permissions, the environment policy, and platform configuration.
+-- A project environment database holds application access and configuration
+-- tables such as `user`, `role`, `user_role`, `permission`, and `env`.
+--
 -- `catalog.package` in deploy/sql/catalog-schema.sql records the applied SQL
--- package. The WorkloadDeployment's `wamn.package-digest` annotation carries
--- the selected release digest.
+-- package. Kubernetes WorkloadDeployment resources hold live deployment state.
+-- Their `wamn.package-digest` annotation carries the selected release digest.
 --
 -- Project provisioning applies this schema after deploy/sql/catalog-schema.sql.
 -- The restricted wamn_app role must already exist.
@@ -223,10 +224,10 @@ CREATE TRIGGER wamn_record_history_stamp
 GRANT SELECT ON platform.user_role TO wamn_app;
 
 -- ---------------------------------------------------------------------------
--- Permissions are the operations an authored role holds. `permission` is a stable
--- operation reference `<package>:<interface>/<operation>`, with no package
--- version. A caller holds exactly the rows of its roles; nothing derives
--- into them. A row that the serving release does not serve grants nothing.
+-- Permissions grant operations to an authored role. A permission names an
+-- operation as `<package>:<interface>/<operation>` without its version.
+-- A caller holds the permissions of its roles. A permission grants access
+-- only when the serving release provides the operation.
 -- `admin` has no rows. A permission prevents deletion of its role.
 -- ---------------------------------------------------------------------------
 CREATE TABLE platform.permission (
@@ -323,7 +324,9 @@ CREATE TRIGGER wamn_record_history_log
 -- claims. In a host transaction, the claim, guest writes, and result commit
 -- or roll back together. In a two-step operation, the claim first commits
 -- with a null `result`. Completion stores the result, and a refusal deletes
--- the claim. A committed claim with no result has no recorded outcome.
+-- the claim. If the host abandons the call, the committed claim can keep its
+-- null result. A matching retry of an unfinished claim returns `in-progress`
+-- through 35 seconds after the claim began. After that, it returns `outcome-unknown`.
 --
 -- The primary key is the operation and the key. `operation` is the contract
 -- operation without its @version, so a retry across a release answers the

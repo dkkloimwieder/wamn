@@ -46,10 +46,7 @@ pub fn service_host(service: &str, namespace: &str) -> String {
     format!("{service}.{namespace}.svc.cluster.local")
 }
 
-/// The key of a project environment: `<org>--<env>--<project>` (owner
-/// ruling of 2026-10-09 on `wamn-snz0`). The first apply, the analysis of
-/// `env apply` and the host target all derive it here, so neither the
-/// environment document nor the serving manifest repeats the composed key.
+/// The project environment key uses `<org>--<env>--<project>`.
 pub fn project_env_key(
     org: &crate::OrgId,
     project: &crate::ProjectId,

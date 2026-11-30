@@ -1,5 +1,5 @@
-# The platform fixture: the application that platform tests take in place of a
-# real one. The generator compiles this file to generated/wamn.json.
+# Platform tests use this application fixture.
+# The build writes apps/target/wamn/platform_fixture/wamn.json.
 import manifest
 
 _schema = "inventory"

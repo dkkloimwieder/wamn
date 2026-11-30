@@ -1,30 +1,6 @@
-//! Body intake for `write-data`: a size ceiling, and completion honesty.
-//!
-//! # Why this exists
-//!
-//! Upstream drains a guest's `stream<u8>` with `usize::MAX` and commits what
-//! it got. Two things go wrong under WAMN's rules.
-//!
-//! **Unbounded buffering.** A project-facing effect that will hold an entire
-//! object in host memory needs a stated ceiling, not the absence of one.
-//!
-//! **Silent truncation — the sharper half.** A stream that ends early is
-//! byte-for-byte indistinguishable from one that completed. Combine that with
-//! §2c's rule that the caller supplies a DETERMINISTIC key and `put` is an
-//! overwrite, and a half-received body silently replaces a good object under
-//! the same key, with no error anywhere. That is invisible loss at storage
-//! grain: nothing fails, and the data is gone.
-//!
-//! # The seam
-//!
-//! `wasmcloud:blobstore@0.1.0` gives `write-data` no length parameter, so a
-//! length-prefix is not available without deviating from a contract the owner
-//! ratified as exact and single. The remaining honest option is EXPLICIT
-//! COMMIT: buffer the body, and issue the store write only once the stream has
-//! signalled clean end-of-stream. A stream that errors, or is dropped, or
-//! exceeds the ceiling, never reaches the store at all — so a truncated body
-//! cannot overwrite a complete one. The put operation commits only after
-//! it receives the whole body.
+//! `write-data` buffers at most the allowed number of bytes.
+//! It writes the object only when the stream ends cleanly.
+//! The caller supplies the key, so a completed write replaces any object at that key.
 
 /// Ceiling on a single object body, in bytes.
 ///
@@ -85,8 +61,7 @@ pub struct Intake {
 }
 
 impl Intake {
-    /// A new intake at an explicit ceiling. Tests use this; production uses
-    /// [`Intake::new`].
+    /// Start an intake with the given byte limit.
     #[must_use]
     pub fn with_limit(limit: usize) -> Self {
         Self {

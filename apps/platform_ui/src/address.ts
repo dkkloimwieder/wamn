@@ -39,7 +39,7 @@ export function matchPath(pattern: string, path: string): Record<string, string>
   return params;
 }
 
-/** Keep the first value of each query member, as the Solid 1 shell does. */
+/** Keep the first value of each query member. */
 export function queryValues(query: URLSearchParams): Record<string, string> {
   const values: Record<string, string> = {};
   for (const [name, value] of query) if (!Object.hasOwn(values, name)) values[name] = value;

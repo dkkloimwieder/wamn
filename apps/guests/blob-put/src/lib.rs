@@ -1,30 +1,19 @@
-//! `blob-put` — write one object at a caller-supplied deterministic key.
+//! `blob-put` writes one object at a key that the caller supplies.
 //!
 //! # The at-least-once rule this node exists to hold
 //!
-//! **The caller supplies the key. This node never generates one.** `put` is an
-//! overwrite, so a redelivery of the same logical write lands on the same
-//! object: an idempotent overwrite, not a duplicate. A node that minted its own
-//! key — a UUID, a timestamp, a counter — would turn every redelivery into a
-//! new object, and at-least-once delivery would silently accumulate garbage
-//! that nothing reconciles.
+//! The key is required. When a request arrives again with the same key,
+//! `put` overwrites the same object.
 //!
-//! That is why the key is a required INPUT field with no default and no
-//! fallback: there is no code path here that invents one.
+//! # Input envelope
 //!
-//! # The payload is the route envelope
-//!
-//! RULED `wamn-362o.42`: an edge carries the route envelope — an array of
-//! request elements, each `{request_id, value}` or `{request_id, error}` — and the
-//! platform has no fan-out. This node checks each request value and resolves
+//! This node requires an array of request elements as input.
+//! Each element is `{request_id, value}` or `{request_id, error}`.
+//! This node checks each request value and resolves
 //! `key_field` and `body_field` before it writes any objects.
 //! It writes one object per request value and passes error elements through unchanged.
-//! It enriches each value it wrote
-//! with `stored: {container, key}` rather than replacing the payload, because
-//! the route answers with what the last node emits and a caller is owed the
-//! operation's result, not this node's result alone. A failed write fails
-//! the emission as a whole; per request element outcome reporting is noted as future
-//! work in `docs/architecture/execution.md#results-and-effects`.
+//! It adds `stored: {container, key}` to each value it writes.
+//! If a write fails, the node fails the entire emission.
 //!
 //! # Why the container is not named here
 //!
@@ -35,20 +24,10 @@
     target_arch = "wasm32",
     expect(unsafe_code, reason = "wit-bindgen generated FFI glue")
 )]
-// THIS NODE EXPORTS THE ASYNC CONTRACT, wamn:node/async-handler (RULED
-// wamn-362o.46). Every wasmcloud:blobstore function is `async func` carrying
-// streams, and the component model forbids a synchronously-lifted export from
-// blocking on an async import: blob-put's first-ever execution, WMS cluster
-// run 7, trapped with "cannot block a synchronous task before returning" on
-// the blocking bridge that used to sit here. And the validator permits the
-// `async` canonical option only on an `async func` type, so the lift needs
-// the async-typed contract: same `run` shape, awaited. The router dispatches
-// on the exported interface and drives it through call_async; admission
-// admits the async lift on this contract alone. label-render, which imports
-// nothing async, keeps `handler`.
+// The node exports `wamn:node/async-handler` so `run` can await the blobstore imports.
 #[allow(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.61 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({
@@ -197,15 +176,8 @@ async fn write_object(store_alias: &str, key: String, body: Vec<u8>) -> Result<S
         .name()
         .await
         .map_err(|error| terminal("container_unnamed", format!("{error:?}")))?;
-    // THE WRITE AND THE HAND-OVER RUN TOGETHER (wamn-362o.47). A component-
-    // model stream write completes only as its reader consumes, and the
-    // reader reaches the host inside `write-data`. Awaiting the body write
-    // first -- what this node did on its first invocation -- waits on a
-    // consumer that has not been handed the stream: "deadlock detected: event
-    // loop cannot make further progress". So the two futures are driven
-    // together; the writer still drops at end-of-body, which is the clean
-    // end the host commits on, so a body abandoned here never reaches the
-    // store.
+    // Poll both futures together so the host can read the stream as this node writes it.
+    // The writer drops after the full body. The host commits at that clean end.
     let fill = async move {
         writer.write_all(body).await;
         drop(writer);

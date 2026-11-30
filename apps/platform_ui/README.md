@@ -5,7 +5,7 @@ This application owns the Solid 2 shell for the org console.
 The application uses wfe components from the `web/wfe` submodule and the shared session and transport in `web/runtime`.
 Vite uses the `wfe-source` export condition, so it compiles the pinned source without a separate wfe build.
 The runtime and compiler use Solid `2.0.0-rc.18`.
-The build refuses Solid 1 modules and imports from the old UI packages.
+The build requires all bundled Solid modules to use the pinned version.
 
 The shell core owns addresses, permission filtering, navigation, and query values.
 Its tests cover the shell, Control screens, and control requests.
@@ -27,9 +27,8 @@ Cancel shares the form action layout and returns to the same table.
 No data entry action opens a modal.
 
 Records supplies wfe pagination for every table, with 25 rows per page.
-Table reads can request one page from the server or paginate the returned rows in the browser.
+Projects, users, environments, members, and project access request one server page at a time with cursors.
 User detail and membership screens read the selected user and access through `user.access`.
-Project access requests one server page at a time through the same route.
 The grant form opened from a user's Memberships screen uses `user.access` to list active projects and their environments.
 Workloads, conditions, and live releases come from `env.status`.
 Refresh requests fresh data from each table’s owning API.
@@ -57,19 +56,21 @@ Each column shows one fact. Parent tables show counts for growing lists.
 Record links use native anchors with the wfe accent color.
 
 Project, User, Environment, and membership records place normal-sized actions beside the title in one shared group.
-Use Activate and Deactivate for environments. The project action still reads Inactivate.
+The project actions read Activate project and Deactivate project.
+The user actions read Activate user and Deactivate user.
+The environment actions read Activate environment and Deactivate environment.
 State cells contain only the value. Pods cells contain only the count.
 
-Sign-in, invitation, recovery, reset, and no-access pages use standalone wfe EntryPanel pages with distinct titles.
+Sign-in, invitation, recovery, and reset use standalone wfe EntryPanel pages with distinct titles.
 Theme and a main landmark wrap each default viewport panel. These pages contain no dashboard Frame.
-Identity forms use `@wfe/form` and FormView. The no-access panel contains a return link.
+Identity forms use `@wfe/form` and FormView.
 
 The console reads `/config.json` and sends API requests to `/api`.
 It signs in through `/password/session` with `aud=urn:wamn:org:<org>`.
 There is no environment chooser or discovery password check.
 Breadcrumbs appear on dashboard screens and use literal uppercase text, including record names.
 Identity screens omit breadcrumbs.
-An audience with no available screens shows an empty-state card with a link to the org sign-in page.
+An audience with no available screens shows a Choose an audience link to `/`.
 
 Each dashboard uses `Theme` from wfe with its unchanged light defaults.
 WFE owns the theme properties, styles, fonts, and licenses.
@@ -82,7 +83,7 @@ From the repository root, run `pnpm --filter @wamn/platform-ui lint`, `test`, or
 The build writes `apps/platform_ui/dist`.
 The page reads only the org from `/config.json` and signs in directly to that org.
 The platform UI is a platform asset with no `wamn.k` or package artifact.
-[Building](../../docs/operations/building.md#platform-ui) owns its build record.
+[Platform artifacts](../../docs/operations/building.md#platform-artifacts) describes the build.
 [Deployment](../../docs/operations/deployment.md#platform-ui-files) describes upload and routing for the org's control host.
 
 If the OpenAPI document and types already exist, run these commands from the repository root.

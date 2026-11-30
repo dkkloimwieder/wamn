@@ -388,22 +388,8 @@ impl opentelemetry::propagation::Injector for TraceContextHeaders<'_> {
     }
 }
 
-/// [12.6] Put the running `wamn.connection_http` span on the wire.
-///
-/// Without this the only traceparent leaving the process was whatever the guest
-/// happened to forward, so a downstream service parented to the host's caller
-/// and never saw the effect at all.
-///
-/// The span is read through `tracing`, never `opentelemetry::global::tracer`:
-/// the runtime's `initialize_observability` installs a `tracing-opentelemetry`
-/// layer and a propagator but NO global tracer provider, so the global tracer
-/// silently answers with a no-op span.
-///
-/// Public because the `trace-test` condition drives THIS function rather than a
-/// copy of it (`wamn-k9ea`): the condition's whole assertion is that what crosses the
-/// process boundary is what production injects, so a reimplementation there
-/// does not test this one.
-pub fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
+/// Use the propagator to add the current `tracing` span's context to the headers.
+fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
     let context = tracing::Span::current().context();
@@ -530,8 +516,6 @@ mod tests {
     mod oauth2_tests;
     mod outside_call_tests;
 
-    /// The hash of the fixture workflow graph, the one the manifest carries.
-
     #[test]
     fn guest_headers_cannot_supply_transport_or_proxy_authority() {
         for name in [
@@ -633,7 +617,7 @@ mod tests {
 #[cfg(test)]
 mod connection_mode_tests {
     #[test]
-    fn health_accepts_only_the_ruled_statuses() {
+    fn health_refuses_auth_and_server_error_statuses() {
         for status in [200, 204, 301, 400, 404, 429] {
             super::health_status(status).unwrap();
         }

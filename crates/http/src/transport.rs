@@ -38,7 +38,7 @@ use wamn_connection::bound_http::Target as ConnectionTarget;
 
 use super::network_policy;
 
-// Owner-approved limits apply across bindings and credential generations.
+// These limits apply across bindings and credential generations.
 pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_HEADERS: usize = 100;

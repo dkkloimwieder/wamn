@@ -52,9 +52,8 @@ pub(crate) fn get(table: &Table, key: KeyType, tombstoned: bool) -> String {
 
 /// Insert the row and return it, including any database-generated key.
 ///
-/// A numbered field binds last, as the text guest numbering SQL returned, and the
-/// SQL casts it to the column. An actor field reads the `app.user_id` identity,
-/// never a parameter.
+/// A numbered field binds last as text. The SQL casts it to the column type.
+/// An actor field reads `wamn_authority.current_principal_id()`.
 pub(crate) fn create(
     validated: &ValidatedModel<'_>,
     model: &ModelDeclaration,
@@ -106,8 +105,8 @@ pub(crate) fn create(
 
 /// Update the present fields when the revision matches.
 ///
-/// A change also fills the model's `updated_by` actor field from the
-/// `app.user_id` identity; a true no-op leaves it, as it leaves the revision.
+/// A change fills `updated_by` from `wamn_authority.current_principal_id()`.
+/// If the field values stay the same, the actor and revision stay the same.
 pub(crate) fn update(
     validated: &ValidatedModel<'_>,
     key: KeyType,

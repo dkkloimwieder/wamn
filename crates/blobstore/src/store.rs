@@ -27,11 +27,8 @@ pub enum StoreError {
     NoSuchObject,
     /// The backend refused or failed.
     Backend(BackendError),
-    /// The store answered and its body did not arrive.
-    ///
-    /// Distinct from [`StoreError::Backend`] because the store found the object
-    /// and began the read. The remedy is to
-    /// re-read, never to write again (`wamn-b2m6.3`).
+    /// The store found the object, but its response body did not arrive.
+    /// Retry the read.
     ResponseLost(Box<dyn std::error::Error + Send + Sync>),
     /// The verb is refused by WAMN and will not be implemented in this shape.
     Refused {
