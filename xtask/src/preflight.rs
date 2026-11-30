@@ -36,7 +36,7 @@ use wamn_env::env::release;
 use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
-use wamn_kubernetes::org_resources;
+use wamn_kubernetes::{env_resources, org_resources};
 use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
 use wamn_package::PackageName;
 use wamn_package::manifest::deploy::PublishedComponent;
@@ -556,8 +556,7 @@ async fn render(
     ))
 }
 
-/// The objects that wamn org create applies outside the chart. A copy of the
-/// shapes in the private org.rs::create, org_job and registry_pull_secret.
+/// The objects that wamn org create applies outside the chart.
 fn org_create_objects(
     directory: &Path,
     org: &OrgId,
@@ -568,6 +567,7 @@ fn org_create_objects(
     org_values: &Value,
 ) -> anyhow::Result<Vec<Value>> {
     use wamn_platform_install::org::{field, registry_configuration};
+    use wamn_platform_install::provision_org::CONTROL_SECRET;
 
     let mut objects = vec![org_resources::helm_storage_namespace(helm_namespace)];
     if org_values["control"]["configuration"]["registry_token_metadata"] == false {
@@ -589,7 +589,11 @@ fn org_create_objects(
     // The installer supplies these namespaces on its API requests.
     sql["metadata"]["namespace"] = PLATFORM.into();
     invitation["metadata"]["namespace"] = org.as_str().into();
-    objects.extend([sql, invitation]);
+    objects.extend([
+        env_resources::login_secret(org.as_str(), CONTROL_SECRET),
+        sql,
+        invitation,
+    ]);
     std::fs::write(
         directory.join("render/org-create.json"),
         serde_json::to_vec_pretty(&objects)?,

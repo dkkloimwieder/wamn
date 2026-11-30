@@ -10,7 +10,12 @@ async fn workflow_caller_retains_typed_connection_unavailable() -> anyhow::Resul
     let pools = WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::default()));
     let pools = Arc::new(pools);
     let authorization = Authorization::new(Arc::clone(&pools));
-    let postgres = OperationHost::new(pools, Arc::new(authorization), None);
+    let postgres = OperationHost::new(
+        pools,
+        Arc::new(authorization),
+        None,
+        wamn_engine::engine::MEMORY_CAP_BYTES as u64,
+    );
     let error = postgres
         .workflow_node_caller(
             &"default".parse().unwrap(),

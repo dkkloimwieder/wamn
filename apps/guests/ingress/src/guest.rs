@@ -39,13 +39,18 @@ bindings::export!(Component with_types_in bindings);
 struct GuestBackend;
 impl Backend for GuestBackend {
     type AuthenticatedCaller = bindings::wamn::ingress::routing::AuthenticatedCaller;
-    fn routes(&mut self, method: &str) -> Result<Vec<RouteDefinition>, ProviderError> {
-        let data = bindings::wasi::config::store::get("wamn.http.routes")
-            .map_err(|_| ProviderError)?
-            .ok_or(ProviderError)?;
-        let routes: Vec<RouteDefinition> =
-            serde_json::from_str(&data).map_err(|_| ProviderError)?;
-        Ok(routes.into_iter().filter(|r| r.method == method).collect())
+    async fn lookup(
+        &mut self,
+        method: &str,
+        path: &str,
+    ) -> Result<Option<RouteDefinition>, ProviderError> {
+        bindings::wamn::ingress::routing::lookup(method.to_owned(), path.to_owned())
+            .await
+            .map_err(|()| ProviderError)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| ProviderError)
     }
     async fn authenticate(
         &mut self,
@@ -53,10 +58,8 @@ impl Backend for GuestBackend {
         headers: &[Header],
         body: &[u8],
     ) -> Result<Option<Self::AuthenticatedCaller>, AuthRejection> {
-        let policy = route.auth_policy.to_string();
         bindings::wamn::ingress::routing::authenticate(
             route.attachment_id.clone(),
-            policy,
             headers.to_vec(),
             body.to_vec(),
         )

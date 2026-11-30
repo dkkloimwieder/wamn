@@ -63,7 +63,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/identity-client` | `wamn-identity-client`: HTTPS client for identity administration |
 | `crates/identity-protocol` | `wamn-identity-protocol`: principal IDs, database login names, roles, credential formats, and public key documents |
 | `apps/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
-| `apps/guests/ingress` | HTTP matching and JSON invocation of typed application operations |
+| `apps/guests/ingress` | HTTP adaptation and JSON invocation of typed application operations |
 | `apps/guests/blob-put` | Palette node that writes one object |
 | `crates/jsonata` | `wamn-jsonata`: expression evaluation for the JSONata guest |
 | `apps/guests/jsonata-expression` | Palette node that evaluates a JSONata expression |

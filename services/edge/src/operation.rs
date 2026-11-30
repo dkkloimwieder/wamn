@@ -4,7 +4,7 @@ use crate::app::EdgeApp;
 use crate::native_operation::{OperationCall, invoke_operation};
 use crate::policy::EdgeFacts;
 use crate::release::EdgeRelease;
-use crate::store::{Claim, EdgeStore};
+use crate::store::{Claim as EdgeClaim, EdgeStore};
 use anyhow::Context as _;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -12,9 +12,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{authorize_registered_operation, bounded_node_deadline_ms};
-use wamn_engine::entry_operation::operation::{self, Begun, Refusal};
+use wamn_edge_document::ServingRoute;
+use wamn_engine::entry_operation::operation::{self, Refusal};
 use wamn_engine::entry_operation::postgres_types::PgError;
-use wamn_engine::operation::node_types;
+use wamn_engine::operation::logged::{
+    self, Claim, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
+};
+use wamn_engine::operation::node_types::{self, ErrorDetail, NodeError};
 use wamn_package::canonical_name::CanonicalName;
 use wash_runtime::engine::ctx::{ActiveCtx, extract_active_ctx};
 use wash_runtime::engine::workload::WorkloadItem;
@@ -30,11 +34,13 @@ pub struct EdgeOperation {
     app: Arc<EdgeApp>,
     store: EdgeStore,
     org: wamn_registry::OrgId,
+    ingress_memory_bytes: usize,
     scopes: Arc<wamn_engine::invocation_scope::InvocationScopes>,
 }
 
 #[derive(Debug, Clone)]
 struct AuthorizedCall {
+    component: usize,
     operation: CanonicalName,
     caller: Option<AuthenticatedCaller>,
 }
@@ -42,7 +48,6 @@ struct AuthorizedCall {
 #[derive(Debug)]
 struct Open {
     authorized: AuthorizedCall,
-    claim: Option<i64>,
     settled: bool,
 }
 
@@ -52,6 +57,7 @@ impl EdgeOperation {
         app: Arc<EdgeApp>,
         store: EdgeStore,
         org: wamn_registry::OrgId,
+        ingress_memory_bytes: u64,
         scopes: Arc<wamn_engine::invocation_scope::InvocationScopes>,
     ) -> Self {
         Self {
@@ -59,72 +65,71 @@ impl EdgeOperation {
             app,
             store,
             org,
+            ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
             scopes,
         }
+    }
+
+    fn write_route(&self, attachment_id: &CanonicalName) -> Result<&ServingRoute, Refusal> {
+        let manifest = self.release.release().manifest();
+        let attachment = manifest
+            .attachment(attachment_id)
+            .ok_or(Refusal::UnknownOperation)?
+            .route();
+        manifest
+            .route(
+                &attachment.package_id,
+                &attachment.component,
+                &attachment.operation,
+            )
+            .ok_or(Refusal::UnknownOperation)
     }
 
     fn authorize(
         &self,
         caller: Option<AuthenticatedCaller>,
         operation: CanonicalName,
-        write: bool,
+        write_route: Option<&ServingRoute>,
     ) -> Result<AuthorizedCall, Refusal> {
-        let manifest = self.release.release().manifest();
-        let fact = self
+        if let Some(route) = write_route {
+            if route.operation != operation {
+                return Err(Refusal::UnknownOperation);
+            }
+            if route.type_.is_read() {
+                return Err(Refusal::ReadsClaimNothing);
+            }
+        }
+        let (component, fact) = self
             .release
             .components()
             .iter()
-            .find_map(|component| component.operations.get(&operation))
+            .enumerate()
+            .filter(|(_, component)| {
+                write_route.is_none_or(|route| {
+                    component.target.package_id == route.package_id
+                        && component.component == route.component
+                })
+            })
+            .find_map(|(index, component)| {
+                component.operation(&operation).map(|fact| (index, fact))
+            })
             .ok_or(Refusal::UnknownOperation)?;
-        if write
-            && manifest
-                .routes
-                .iter()
-                .any(|route| route.operation == operation && route.type_.is_read())
-        {
-            return Err(Refusal::ReadsClaimNothing);
-        }
         authorize_registered_operation(caller.as_ref(), fact.registered_operation.as_ref())
             .map_err(|_| Refusal::GrantDenied)?;
-        if caller
-            .as_ref()
-            .is_some_and(|caller| manifest.attachment(caller.attachment_id()).is_none())
-        {
+        if caller.as_ref().is_some_and(|caller| {
+            self.release
+                .release()
+                .manifest()
+                .attachment(caller.attachment_id())
+                .is_none()
+        }) {
             return Err(Refusal::InvalidCaller);
         }
-        Ok(AuthorizedCall { operation, caller })
-    }
-
-    async fn begin(
-        &self,
-        authorized: AuthorizedCall,
-        key: &str,
-        request: &[u8],
-    ) -> Result<(Open, Begun), Refusal> {
-        let claim = self
-            .store
-            .claim(&self.org, &authorized.operation, key, request)
-            .await
-            .map_err(|error| storage_refusal(&error))?;
-        let (claim, begun, settled) = match claim {
-            Claim::New(id) => (
-                Some(id),
-                Begun::New(uuid::Uuid::new_v4().to_string()),
-                false,
-            ),
-            Claim::Finished(result) => (None, Begun::Finished(result), true),
-            Claim::InProgress => return Err(Refusal::InProgress),
-            Claim::OutcomeUnknown => return Err(Refusal::OutcomeUnknown),
-            Claim::Conflict => return Err(Refusal::Conflict),
-        };
-        Ok((
-            Open {
-                authorized,
-                claim,
-                settled,
-            },
-            begun,
-        ))
+        Ok(AuthorizedCall {
+            component,
+            operation,
+            caller,
+        })
     }
 
     async fn invoke(
@@ -135,12 +140,7 @@ impl EdgeOperation {
     ) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
         let deadline =
             Instant::now() + Duration::from_millis(bounded_node_deadline_ms(context.deadline_ms));
-        let component = self
-            .release
-            .components()
-            .iter()
-            .find(|component| component.operations.contains_key(&authorized.operation))
-            .context("operation is outside the release")?;
+        let component = &self.release.components()[authorized.component];
         invoke_operation(
             &self.app.native,
             OperationCall {
@@ -163,33 +163,34 @@ impl EdgeOperation {
         captured_at: &str,
         input: &serde_json::Value,
     ) -> anyhow::Result<()> {
-        let attachment = self
-            .release
-            .release()
-            .manifest()
-            .attachment(caller.attachment_id())
-            .context("device attachment is missing")?;
-        let operation = &attachment.route().operation;
+        let route = self
+            .write_route(caller.attachment_id())
+            .map_err(|error| anyhow::anyhow!("device attachment refused: {error:?}"))?;
+        let operation = &route.operation;
         let authorized = self
-            .authorize(Some(caller), operation.clone(), true)
+            .authorize(Some(caller), operation.clone(), Some(route))
             .map_err(|error| anyhow::anyhow!("device admission refused: {error:?}"))?;
         let mut body = input[0].clone();
         body.as_object_mut()
             .context("device request is not an object")?
             .remove("request_id");
         let request = wamn_digest::canonical_json_sha256(&body);
-        let (open, begun) = self
-            .begin(authorized, key, request.as_bytes())
-            .await
-            .map_err(|error| anyhow::anyhow!("device claim refused: {error:?}"))?;
-        let Begun::New(delivery_id) = begun else {
-            return Ok(());
+        let claim = self
+            .store
+            .claim(&self.org, operation, key, request.as_bytes())
+            .await?;
+        let id = match claim {
+            EdgeClaim::New(id) => id,
+            EdgeClaim::Finished(_) => return Ok(()),
+            EdgeClaim::InProgress | EdgeClaim::OutcomeUnknown | EdgeClaim::Conflict => {
+                anyhow::bail!("device claim refused: {claim:?}");
+            }
         };
         let context = node_types::NodeContext {
             graph_id: String::new(),
             graph_version: 0,
             node_id: String::new(),
-            delivery_id,
+            delivery_id: uuid::Uuid::new_v4().to_string(),
             input_port: None,
             occurrence: 0,
             traceparent: None,
@@ -197,8 +198,7 @@ impl EdgeOperation {
             deadline_ms: Some(wamn_app::MAX_HOST_CALL_MS),
             config: "null".into(),
         };
-        let id = open.claim.context("new device call has a claim")?;
-        let outcome = self.invoke(open.authorized, context, input).await?;
+        let outcome = self.invoke(authorized, context, input).await?;
         let emission = match outcome {
             Ok(emission) => emission,
             Err(error) => {
@@ -298,8 +298,12 @@ fn plugin<T: 'static + Send>(
     })
 }
 fn storage_refusal(error: &anyhow::Error) -> Refusal {
+    Refusal::Postgres(storage_error(error))
+}
+
+fn storage_error(error: &anyhow::Error) -> PgError {
     tracing::warn!(%error, "edge storage failed");
-    Refusal::Postgres(PgError::QueryError(("58030".into(), error.to_string())))
+    PgError::QueryError(("58030".into(), error.to_string()))
 }
 
 impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
@@ -337,69 +341,123 @@ impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
         caller: Option<Resource<AuthenticatedCaller>>,
         operation: String,
     ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        enter(accessor, caller, operation, None)
-            .await
-            .map(|answer| answer.map(drop))
+        let (plugin, state) = plugin(accessor)?;
+        let mut current = state.0.lock().await;
+        if current.as_ref().is_some_and(|open| !open.settled) {
+            return Ok(Err(Refusal::AlreadyBegun));
+        }
+        let Ok(operation) = operation.try_into() else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        let caller = match caller_from_store(accessor, caller) {
+            Ok(caller) => caller,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        match plugin.authorize(caller, operation, None) {
+            Ok(authorized) => {
+                *current = Some(Open {
+                    authorized,
+                    settled: false,
+                });
+                Ok(Ok(()))
+            }
+            Err(refusal) => Ok(Err(refusal)),
+        }
     }
-    async fn begin_operation(
+
+    async fn invoke_write(
         accessor: &Accessor<T, Self>,
         caller: Option<Resource<AuthenticatedCaller>>,
+        attachment_id: String,
         operation: String,
-        key: String,
-        request: Vec<u8>,
-    ) -> wash_runtime::wasmtime::Result<Result<Begun, Refusal>> {
-        enter(accessor, caller, operation, Some((key, request))).await
+        context: node_types::NodeContext,
+        input: String,
+    ) -> wash_runtime::wasmtime::Result<Result<Result<String, NodeError>, Refusal>> {
+        let deadline = Instant::now()
+            + Duration::from_millis(
+                context
+                    .deadline_ms
+                    .unwrap_or(wamn_app::MAX_HOST_CALL_MS)
+                    .min(wamn_app::MAX_HOST_CALL_MS),
+            );
+        let (plugin, state) = plugin(accessor)?;
+        let mut current = state.0.lock().await;
+        if current.as_ref().is_some_and(|open| !open.settled) {
+            return Ok(Err(Refusal::AlreadyBegun));
+        }
+        current.take();
+        let Ok(attachment_id) = attachment_id.parse() else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        let Ok(operation) = operation.try_into() else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        let caller = match caller_from_store(accessor, caller) {
+            Ok(caller) => caller,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if caller
+            .as_ref()
+            .is_some_and(|caller| caller.attachment_id() != &attachment_id)
+        {
+            return Ok(Err(Refusal::InvalidCaller));
+        }
+        let route = match plugin.write_route(&attachment_id) {
+            Ok(route) => route,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let authorized = match plugin.authorize(caller, operation, Some(route)) {
+            Ok(authorized) => authorized,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let input = match serde_json::from_str(&input) {
+            Ok(input) => input,
+            Err(error) => {
+                return Ok(Ok(Err(NodeError::InvalidInput(ErrorDetail {
+                    code: Some("invalid_input".into()),
+                    message: error.to_string(),
+                }))));
+            }
+        };
+        let mut write = EdgeLogged {
+            plugin: &plugin,
+            authorized: &authorized,
+            context,
+            deadline,
+            claim: None,
+        };
+        let outcome = logged::invoke(
+            &mut write,
+            &authorized.operation,
+            &input,
+            route.idempotency.as_deref(),
+            Entry::Http {
+                deadline,
+                response_bytes: plugin.ingress_memory_bytes,
+            },
+        )
+        .await;
+        Ok(match outcome {
+            Ok(outcome) => outcome.map(|result| result.map(|emission| emission.payload)),
+            Err(error) => {
+                tracing::warn!(%error, "edge operation execution failed");
+                Ok(Err(NodeError::Retryable(ErrorDetail {
+                    code: Some("execution-failed".into()),
+                    message: "operation execution failed".into(),
+                })))
+            }
+        })
     }
     async fn finish_read(
         accessor: &Accessor<T, Self>,
     ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
         let (_, state) = plugin(accessor)?;
         let mut current = state.0.lock().await;
-        let Some(open) = current
-            .as_mut()
-            .filter(|open| !open.settled && open.claim.is_none())
-        else {
+        let Some(open) = current.as_mut().filter(|open| !open.settled) else {
             return Ok(Err(Refusal::NotBegun));
         };
         open.settled = true;
         Ok(Ok(()))
-    }
-    async fn commit(
-        accessor: &Accessor<T, Self>,
-        result: String,
-    ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        let (plugin, state) = plugin(accessor)?;
-        let mut current = state.0.lock().await;
-        let Some(open) = current
-            .as_mut()
-            .filter(|open| !open.settled && open.claim.is_some())
-        else {
-            return Ok(Err(Refusal::NotBegun));
-        };
-        open.settled = true;
-        Ok(plugin
-            .store
-            .complete(open.claim.expect("write has a claim"), &result, None)
-            .await
-            .map_err(|error| storage_refusal(&error)))
-    }
-    async fn rollback(
-        accessor: &Accessor<T, Self>,
-    ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        let (plugin, state) = plugin(accessor)?;
-        let mut current = state.0.lock().await;
-        let Some(open) = current
-            .as_mut()
-            .filter(|open| !open.settled && open.claim.is_some())
-        else {
-            return Ok(Err(Refusal::NotBegun));
-        };
-        open.settled = true;
-        Ok(plugin
-            .store
-            .release(open.claim.expect("write has a claim"))
-            .await
-            .map_err(|error| storage_refusal(&error)))
     }
     async fn wal_position(
         accessor: &Accessor<T, Self>,
@@ -421,46 +479,83 @@ impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
             .map_err(|error| storage_refusal(&error)))
     }
 }
-async fn enter<T: 'static + Send>(
+fn caller_from_store<T: 'static + Send>(
     accessor: &Accessor<T, EdgeOperationHost>,
     caller: Option<Resource<AuthenticatedCaller>>,
-    operation: String,
-    claim: Option<(String, Vec<u8>)>,
-) -> wash_runtime::wasmtime::Result<Result<Begun, Refusal>> {
-    let (plugin, state) = plugin(accessor)?;
-    let mut current = state.0.lock().await;
-    if current.as_ref().is_some_and(|open| !open.settled) {
-        return Ok(Err(Refusal::AlreadyBegun));
+) -> Result<Option<AuthenticatedCaller>, Refusal> {
+    accessor
+        .with(|mut access| {
+            caller
+                .map(|caller| access.get().table.get(&caller).cloned())
+                .transpose()
+        })
+        .map_err(|_| Refusal::InvalidCaller)
+}
+
+struct EdgeLogged<'a> {
+    plugin: &'a EdgeOperation,
+    authorized: &'a AuthorizedCall,
+    context: node_types::NodeContext,
+    deadline: Instant,
+    claim: Option<i64>,
+}
+
+impl LoggedOperation for EdgeLogged<'_> {
+    async fn claim(&mut self, key: &str, hash: Vec<u8>) -> Result<Claim, Refusal> {
+        let claim = self
+            .plugin
+            .store
+            .claim(&self.plugin.org, &self.authorized.operation, key, &hash)
+            .await
+            .map_err(|error| storage_refusal(&error))?;
+        Ok(match claim {
+            EdgeClaim::New(id) => {
+                self.claim = Some(id);
+                Claim::New
+            }
+            EdgeClaim::Finished(body) => Claim::Finished(body),
+            EdgeClaim::InProgress => Claim::InProgress,
+            EdgeClaim::OutcomeUnknown => Claim::OutcomeUnknown,
+            EdgeClaim::Conflict => Claim::Conflict,
+        })
     }
-    let caller = accessor.with(|mut access| {
-        caller
-            .map(|caller| access.get().table.get(&caller).cloned())
-            .transpose()
-    });
-    let Ok(caller) = caller else {
-        return Ok(Err(Refusal::InvalidCaller));
-    };
-    let Ok(operation) = operation.parse::<CanonicalName>() else {
-        return Ok(Err(Refusal::UnknownOperation));
-    };
-    let authorized = match plugin.authorize(caller, operation, claim.is_some()) {
-        Ok(authorized) => authorized,
-        Err(error) => return Ok(Err(error)),
-    };
-    let (open, begun) = match claim {
-        Some((key, request)) => match plugin.begin(authorized, &key, &request).await {
-            Ok(answer) => answer,
-            Err(error) => return Ok(Err(error)),
-        },
-        None => (
-            Open {
-                authorized,
-                claim: None,
-                settled: false,
-            },
-            Begun::New(String::new()),
-        ),
-    };
-    *current = Some(open);
-    Ok(Ok(begun))
+
+    async fn invoke(&mut self, element: &serde_json::Value) -> anyhow::Result<NodeOutcome> {
+        let mut context = self.context.clone();
+        context.delivery_id = uuid::Uuid::new_v4().to_string();
+        context.deadline_ms = Some(
+            u64::try_from(
+                self.deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(wamn_app::MAX_HOST_CALL_MS),
+        );
+        self.plugin
+            .invoke(
+                self.authorized.clone(),
+                context,
+                &serde_json::json!([element]),
+            )
+            .await
+    }
+
+    async fn settle(&mut self, settlement: Settlement) -> Result<(), SettlementError> {
+        let id = self.claim.take().expect("the element holds a new claim");
+        match settlement {
+            Settlement::Commit(payload) => self
+                .plugin
+                .store
+                .complete(id, &payload, None)
+                .await
+                .map_err(|error| SettlementError::Completion(storage_error(&error))),
+            Settlement::Rollback => self
+                .plugin
+                .store
+                .release(id)
+                .await
+                .map_err(|error| storage_refusal(&error).into()),
+            Settlement::Abandon => Ok(()),
+        }
+    }
 }

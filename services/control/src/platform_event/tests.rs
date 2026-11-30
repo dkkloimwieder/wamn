@@ -21,7 +21,7 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
     .execute(&mut admin)
     .await?;
     let org = "journal".parse()?;
-    let control = create_org_control_login(&mut admin, &org, SYSTEM_DATABASE).await?;
+    let control = create_org_control_login(&mut admin, &org).await?;
     let worker = create_env_worker_login(&mut admin, &org, &"dev".parse()?, false, None).await?;
     let control_url =
         postgres.database_url(SYSTEM_DATABASE, control.login.as_str(), &control.password)?;

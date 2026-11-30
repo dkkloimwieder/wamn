@@ -1,7 +1,6 @@
 package wamn:ingress-component@0.1.0;
 
 world ingress {
-  import wasi:config/store@0.2.0-rc.1;
   import wamn:ingress/routing@0.1.0;
   import wamn:operation/operation@0.1.0;
   import wasi:clocks/monotonic-clock@0.3.0;

@@ -42,10 +42,6 @@ spec:
           package: ingress
           version: "0.1.0"
           interfaces: [routing]
-        - namespace: wasi
-          package: config
-          version: "0.2.0-rc.1"
-          interfaces: [store]
         - namespace: wamn
           package: operation
           version: "0.1.0"

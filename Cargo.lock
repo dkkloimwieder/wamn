@@ -6618,6 +6618,7 @@ dependencies = [
  "async-trait",
  "hyper",
  "opentelemetry",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -6625,6 +6626,7 @@ dependencies = [
  "url",
  "wamn-app",
  "wamn-component-policy",
+ "wamn-digest",
  "wamn-package",
  "wamn-registry",
  "wamn-routes",
@@ -7263,12 +7265,10 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "uuid",
  "wamn-digest",
  "wamn-package",
  "wamn-principal",
- "wamn-role",
 ]
 
 [[package]]

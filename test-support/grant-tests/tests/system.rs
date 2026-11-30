@@ -585,7 +585,7 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
     let home_org = home_name.parse()?;
     let other_org = OTHER_ORG.parse()?;
     let env = ENV.parse()?;
-    let other_control = create_org_control_login(&mut admin, &other_org, &system.database).await?;
+    let other_control = create_org_control_login(&mut admin, &other_org).await?;
     let home_worker = create_env_worker_login(&mut admin, &home_org, &env, false, None).await?;
     let other_worker = create_env_worker_login(&mut admin, &other_org, &env, false, None).await?;
     let home = Org {

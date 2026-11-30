@@ -26,13 +26,6 @@ pub const CONTROL_AUDIENCE: &str = "wamn-control";
 pub const CONTROL_TOKEN_PATH: &str = "/var/run/secrets/wamn-control/token";
 pub const FIRST_OWNER_PATH: &str = "/internal/first-owner";
 
-pub fn control_login(org: &OrgId, database: &str) -> LoginName {
-    wamn_registry::name::credential_login(
-        wamn_role::CONTROL_ROLE,
-        &wamn_registry::control_identity_hash(org, database),
-    )
-}
-
 /// Provision the org's credentials and record the Job's start and result.
 ///
 /// # Errors
@@ -44,7 +37,6 @@ pub async fn provision_org(
     org: &OrgId,
     setup: anyhow::Result<KubernetesApi>,
 ) -> anyhow::Result<()> {
-    let (_, database_name) = wamn_postgres::identity(database)?;
     let mut connection = connect_system_database(database)
         .await
         .context("connect to the system database for org provisioning")?;
@@ -64,7 +56,7 @@ pub async fn provision_org(
     let job = Some((PLATFORM, PROVISION_JOB));
     record(&mut connection, org, &command, Outcome::Started, job).await?;
     let result = match setup {
-        Ok(secrets) => provision(&mut connection, &database_name, org, &secrets).await,
+        Ok(secrets) => provision(&mut connection, org, &secrets).await,
         Err(error) => Err(error),
     };
     let outcome = if result.is_ok() {
@@ -113,22 +105,19 @@ pub async fn set_activity(
 
 async fn provision(
     connection: &mut sqlx::PgConnection,
-    database: &str,
     org: &OrgId,
     secrets: &KubernetesApi,
 ) -> anyhow::Result<()> {
-    let control = control_login(org, database);
-    crate::platform_database::lock_org_login(connection, &control).await?;
-    let login = create_org_control_login(connection, org, database).await?;
-    secrets
-        .patch_namespaced_secret_data(
-            org.as_str(),
-            CONTROL_SECRET,
-            "password",
-            login.password.as_bytes(),
-        )
-        .await?;
-    Ok(())
+    crate::platform_database::lock_org_login(connection, org).await?;
+    let login = create_org_control_login(connection, org).await?;
+    wamn_kubernetes::env_resources::publish_login(
+        secrets,
+        org.as_str(),
+        CONTROL_SECRET,
+        login.login.as_str(),
+        &login.password,
+    )
+    .await
 }
 
 /// An org control login and its password.
@@ -151,9 +140,13 @@ impl fmt::Debug for OrgLogin {
 pub async fn create_org_control_login(
     connection: &mut sqlx::PgConnection,
     org: &OrgId,
-    database: &str,
 ) -> anyhow::Result<OrgLogin> {
-    let login = control_login(org, database);
+    let login = sqlx::query_scalar::<_, String>("SELECT registry.control_login($1)")
+        .bind(org.as_str())
+        .fetch_one(&mut *connection)
+        .await
+        .context("resolve the org login")?
+        .parse::<LoginName>()?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(connection).await?;
     let password = login_password()?;

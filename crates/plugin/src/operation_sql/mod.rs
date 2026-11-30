@@ -18,6 +18,7 @@ use wamn_package::canonical_name::CanonicalName;
 pub use native::{administration_transaction, begin_administration, executor_write};
 pub(crate) use transaction::Transaction;
 use values::checkout_pg_error;
+pub(super) use wamn_engine::operation::logged::Claim;
 use wamn_postgres::{ConnectionGuard, SessionIdentity, SqlError, WamnPostgres, prepare_identity};
 use wamn_registry::{ProjectEnvKey, ProjectId};
 use write_log::WriteLog;
@@ -69,16 +70,6 @@ impl fmt::Debug for SqlRows {
 pub(super) enum CommitFailure {
     RolledBack(SqlError),
     Uncertain(SqlError),
-}
-
-/// State of the write log entry for one request.
-#[derive(Debug)]
-pub enum Claim {
-    New,
-    Finished(String),
-    InProgress,
-    OutcomeUnknown,
-    Conflict,
 }
 
 pub(crate) async fn begin(

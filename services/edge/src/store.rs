@@ -239,7 +239,7 @@ impl EdgeStore {
     }
 }
 
-fn log_operation(operation: &str) -> &str {
+pub(crate) fn log_operation(operation: &str) -> &str {
     operation
         .split_once('@')
         .map_or(operation, |(operation, _)| operation)
