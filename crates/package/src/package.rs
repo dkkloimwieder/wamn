@@ -29,6 +29,13 @@ crate::text_name::text_name!(PackageName, ParsePackageNameError, |value| {
     }
 });
 
+impl PackageName {
+    /// The package name in WIT's kebab-case spelling.
+    pub fn wit_name(&self) -> String {
+        self.as_str().replace('_', "-")
+    }
+}
+
 impl AsRef<str> for PackageName {
     fn as_ref(&self) -> &str {
         self.as_str()

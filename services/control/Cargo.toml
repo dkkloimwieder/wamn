@@ -39,7 +39,6 @@ wamn-http-client.workspace = true
 wamn-storage.workspace = true
 wamn-identity-client.workspace = true
 wamn-identity-protocol.workspace = true
-wamn-role.workspace = true
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 wamn-postgres.workspace = true
@@ -51,6 +50,7 @@ wamn-authentication = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+wamn-role.workspace = true
 wamn-test-infrastructure.workspace = true
 
 [lints]

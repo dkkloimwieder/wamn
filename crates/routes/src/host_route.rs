@@ -49,8 +49,8 @@ use wamn_package::{operation_token, sealed_operation_reference};
 
 const PACKAGE: &str = "wamn_control";
 const VERSION: &str = "0.10.0";
-const PATH_PREFIX: &str = "/wamn_control";
-const ID_PREFIX: &str = "wamn-control";
+const PATH_PREFIX: &str = "/wamn_control/";
+static PACKAGE_WIT_NAME: LazyLock<String> = LazyLock::new(|| host_route_package().wit_name());
 
 /// The package of every host route. No application package has this id.
 pub fn host_route_package() -> &'static wamn_package::PackageName {
@@ -74,7 +74,7 @@ pub fn host_route_version() -> &'static wamn_package::package_version::PackageVe
 pub fn is_host_route_operation(operation: &str) -> bool {
     operation
         .split_once(':')
-        .is_some_and(|(package, _)| package == ID_PREFIX)
+        .is_some_and(|(package, _)| package == PACKAGE_WIT_NAME.as_str())
 }
 
 /// Whether a stable operation reference or sealed operation id names a host
@@ -92,9 +92,8 @@ pub fn is_granted_host_route_operation(operation: &str) -> bool {
 
 /// The path prefix of JSON host routes, with its closing `/`. Publish
 /// refuses an authored route under it.
-pub fn host_route_path_prefix() -> &'static str {
-    static PREFIX: LazyLock<String> = LazyLock::new(|| format!("{PATH_PREFIX}/"));
-    &PREFIX
+pub const fn host_route_path_prefix() -> &'static str {
+    PATH_PREFIX
 }
 
 /// One fixed contract of host routes.
@@ -763,12 +762,16 @@ pub struct HostAttachment {
     pub operation: wamn_package::registered_operation::RegisteredOperation,
     /// The operation id without its version, as a stored permission names it.
     pub reference: String,
-    /// The JSON route definition. Native-only operations have no JSON route.
-    pub definition: Value,
+    path: Option<String>,
     pub auth_policy: AttachmentAuthPolicy,
 }
 
 impl HostAttachment {
+    /// The path of the JSON endpoint, if the operation has one.
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
     /// The HTTP method accepted at the native ingress.
     pub fn method(&self) -> &'static str {
         self.route.method
@@ -792,58 +795,46 @@ impl HostAttachment {
 /// `user.list` does.
 static ATTACHMENTS: LazyLock<BTreeMap<HostRouteSet, BTreeMap<CanonicalName, HostAttachment>>> =
     LazyLock::new(|| {
-        ROUTES
-            .iter()
-            .map(|route| {
-                let (model, action) = route
+        let mut sets = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let path_prefix = PATH_PREFIX.trim_end_matches('/');
+        for route in ROUTES {
+            let (model, action) = route
+                .operation
+                .name()
+                .split_once('.')
+                .expect("a host route names its model and action");
+            let id = route_attachment_id(PACKAGE_WIT_NAME.as_str(), model, action);
+            let operation = operation_token(
+                host_route_package(),
+                host_route_version(),
+                &route
                     .operation
                     .name()
-                    .split_once('.')
-                    .expect("a host route names its model and action");
-                let id = route_attachment_id(ID_PREFIX, model, action);
-                let operation = operation_token(
-                    host_route_package(),
-                    host_route_version(),
-                    &route
-                        .operation
-                        .name()
-                        .parse()
-                        .expect("fixed local host operation"),
-                )
-                .expect("fixed registered host operation");
-                let auth_policy = match route.operation.set() {
-                    HostRouteSet::App => AttachmentAuthPolicy::PatAndSession,
-                    // A control audience is for browser sessions only.
-                    HostRouteSet::Control => AttachmentAuthPolicy::Session,
-                };
-                let attachment = HostAttachment {
-                    route,
-                    reference: sealed_operation_reference(operation.as_str()).to_owned(),
-                    operation,
-                    definition: if route.is_native_only() {
-                        Value::Null
-                    } else {
-                        json!({
-                            "id": id,
-                            "type": "http",
-                            "route": {
-                                "host": "*",
-                                "method": route.method,
-                                "path": route_path(PATH_PREFIX, model, action),
-                            },
-                        })
-                    },
-                    auth_policy,
-                };
-                ((route.operation.set(), id), attachment)
-            })
-            .fold(
-                BTreeMap::<_, BTreeMap<_, _>>::new(),
-                |mut sets, ((set, id), attachment)| {
-                    sets.entry(set).or_default().insert(id, attachment);
-                    sets
-                },
+                    .parse()
+                    .expect("fixed local host operation"),
             )
+            .expect("fixed registered host operation");
+            let auth_policy = match route.operation.set() {
+                HostRouteSet::App => AttachmentAuthPolicy::PatAndSession,
+                // A control audience is for browser sessions only.
+                HostRouteSet::Control => AttachmentAuthPolicy::Session,
+            };
+            let attachment = HostAttachment {
+                route,
+                reference: sealed_operation_reference(operation.as_str()).to_owned(),
+                operation,
+                path: (!route.is_native_only()).then(|| route_path(path_prefix, model, action)),
+                auth_policy,
+            };
+            let set = route.operation.set();
+            let attachments = sets.entry(set).or_default();
+            assert!(
+                attachments.insert(id, attachment).is_none(),
+                "duplicate {set:?} attachment for {}",
+                route.operation.name()
+            );
+        }
+        sets
     });
 
 impl HostRouteSet {
@@ -864,7 +855,7 @@ impl HostRouteSet {
         let paths = self.attachments().filter_map(|(_, attachment)| {
             let route = attachment.route;
             let schemas = route.schemas?;
-            let path = attachment.definition["route"]["path"].as_str().expect("native route path");
+            let path = attachment.path().expect("JSON route path");
             let method = attachment.method().to_ascii_lowercase();
             let read = attachment.method() == "GET";
             let (input, output) = schemas();
@@ -924,10 +915,7 @@ impl HostRouteSet {
     }
 
     /// One JSON route of this set by its HTTP path.
-    pub fn attachment_by_path(
-        self,
-        path: &str,
-    ) -> Option<(&'static CanonicalName, &'static HostAttachment)> {
+    pub fn by_path(self, path: &str) -> Option<(&'static CanonicalName, &'static HostAttachment)> {
         type Paths = BTreeMap<&'static str, (&'static CanonicalName, &'static HostAttachment)>;
         static BY_PATH: LazyLock<BTreeMap<HostRouteSet, Paths>> = LazyLock::new(|| {
             ATTACHMENTS
@@ -936,7 +924,7 @@ impl HostRouteSet {
                     let paths = attachments
                         .iter()
                         .filter_map(|(id, attachment)| {
-                            let path = attachment.definition["route"]["path"].as_str()?;
+                            let path = attachment.path()?;
                             Some((path, (id, attachment)))
                         })
                         .collect();
@@ -1022,10 +1010,7 @@ mod tests {
         );
         assert_eq!(app.reference, "wamn-control:permission/mine");
         assert_eq!(app.registered_operation(), None);
-        assert_eq!(
-            app.definition["route"]["path"],
-            "/wamn_control/permission/mine"
-        );
+        assert_eq!(app.path(), Some("/wamn_control/permission/mine"));
         assert_eq!(app.auth_policy, AttachmentAuthPolicy::PatAndSession);
 
         let control = HostRouteSet::Control
