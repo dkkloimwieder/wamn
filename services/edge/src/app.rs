@@ -23,7 +23,7 @@ pub struct EdgeApp {
 
 impl EdgeApp {
     /// Load every component of `release` under a new [`EdgePolicy`].
-    pub async fn load(engine: Arc<Engine>, release: &EdgeRelease) -> anyhow::Result<Self> {
+    pub async fn load(engine: Arc<Engine>, release: &mut EdgeRelease) -> anyhow::Result<Self> {
         let policy = Arc::new(EdgePolicy::new(release.components())?);
         let world = policy.world();
         let host_interfaces = world
@@ -42,7 +42,7 @@ impl EdgeApp {
                 id: next_scope("wamn-edge-app").into(),
                 namespace: target.project_env_key.to_string(),
                 name: target.env.to_string(),
-                components: release.native_components(),
+                components: release.take_native_components(),
                 host_interfaces,
             },
             policy,

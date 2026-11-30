@@ -22,6 +22,7 @@ use std::sync::Arc;
 use crate::native_operation::native_workload::NativeComponent;
 use crate::serving_context::{ReleaseTarget, ServingContext};
 use anyhow::Context as _;
+use bytes::Bytes;
 use wamn_component_policy::AdmittedComponent;
 use wamn_digest::bytes_sha256;
 use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
@@ -37,9 +38,9 @@ pub struct EdgeRelease {
     bundle_digest: wamn_digest::Digest,
     release: Arc<ServingContext>,
     /// The verified bytes of each component, in the order of `components`.
-    bodies: Vec<Vec<u8>>,
+    bodies: Vec<Bytes>,
     grants: Grants,
-    ingress: Vec<u8>,
+    ingress: Bytes,
     http_routes: Vec<wamn_routes::http_route_data::RouteDefinition>,
 }
 
@@ -52,7 +53,7 @@ impl fmt::Debug for EdgeRelease {
             .field("release", &self.release)
             .field(
                 "body_bytes",
-                &self.bodies.iter().map(Vec::len).sum::<usize>(),
+                &self.bodies.iter().map(Bytes::len).sum::<usize>(),
             )
             .field("grants", &self.grants)
             .field("ingress_bytes", &self.ingress.len())
@@ -104,12 +105,13 @@ impl EdgeRelease {
         let source = LocalComponentSource::new(directory.to_path_buf());
         let mut bodies = Vec::with_capacity(release.components().len());
         for component in release.components().iter() {
-            bodies.push(source.pull_verified(&component.component_digest).await?);
+            let bytes = source.pull_verified(&component.component_digest).await?;
+            bodies.push(bytes.into());
         }
 
         let grants_bytes = read_pinned(directory, GRANTS_FILE_NAME, &bundle.grants)?;
         let grants = Grants::parse(&grants_bytes, release.manifest())?;
-        let ingress = read_pinned(directory, INGRESS_FILE_NAME, &bundle.ingress)?;
+        let ingress = read_pinned(directory, INGRESS_FILE_NAME, &bundle.ingress)?.into();
 
         let http_routes = wamn_edge_document::http_routes::route_data(
             release.manifest(),
@@ -143,14 +145,20 @@ impl EdgeRelease {
         self.release.components()
     }
 
-    /// Each admitted fact with its verified bytes, for the native loader.
-    pub fn native_components(&self) -> Vec<NativeComponent> {
+    /// Borrow each admitted fact and its verified bytes to size the engine.
+    pub(crate) fn component_bodies(&self) -> impl Iterator<Item = (&AdmittedComponent, &Bytes)> {
+        self.components().iter().zip(&self.bodies)
+    }
+
+    /// Move the verified bytes to the native loader.
+    pub(crate) fn take_native_components(&mut self) -> Vec<NativeComponent> {
+        let bodies = std::mem::take(&mut self.bodies);
         self.components()
             .iter()
-            .zip(&self.bodies)
+            .zip(bodies)
             .map(|(fact, bytes)| NativeComponent {
                 fact: fact.clone(),
-                bytes: bytes.clone(),
+                bytes,
             })
             .collect()
     }
@@ -167,6 +175,11 @@ impl EdgeRelease {
     /// The bytes of the pinned ingress guest.
     pub fn ingress(&self) -> &[u8] {
         &self.ingress
+    }
+
+    /// Move the pinned ingress bytes to their workload.
+    pub(crate) fn take_ingress(&mut self) -> Bytes {
+        std::mem::take(&mut self.ingress)
     }
 }
 
