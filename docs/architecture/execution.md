@@ -377,7 +377,6 @@ Release preparation does not control process readiness.
 Each project deployment, application, and digest has one execution owner.
 Applications can select identical release bytes. They share verified bytes and compiled code, while each keeps its own execution authority.
 The host prepares releases independently and starts each ready queue immediately.
-Each resident release runs file orphan collection. Unloading stops its collector, and host shutdown cancels and joins every collector.
 A release stays resident while selected, while an unfinished run pins it, or while a workload or invocation retains it.
 Native dispatch reuses compiled component bytes. Each call gets a fresh store for guest memory and resources.
 The [application chart](../../deploy/charts/app/templates/workloads.yaml) sets `poolSize: 0` for `ingress` and omits `poolSize` for application components. Both settings use fresh stores.
