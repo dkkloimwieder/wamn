@@ -58,9 +58,7 @@ pub struct HostArgs {
     #[arg(long = "scheduler-nats-tls-ca")]
     pub scheduler_nats_tls_ca: Option<PathBuf>,
 
-    /// NATS URL of the event plane: `wamn:jetstream`, the auth memory and the
-    /// connection memory connect here using its PLATFORM credentials
-    /// (docs/plan/alignment.md R5, R8).
+    /// NATS URL for the workflow service and the host's NATS plugin.
     #[arg(long = "data-nats-url")]
     pub data_nats_url: String,
 
@@ -71,7 +69,7 @@ pub struct HostArgs {
     pub data_nats_creds: Option<PathBuf>,
 
     /// The host configuration file that the operator chart renders for the
-    /// host group's `plugins` entries (docs/plan/alignment.md R6, R9).
+    /// host group's `plugins` entries.
     #[arg(long, default_value = "/etc/wasmcloud/host-config/config.yaml")]
     pub user_config: PathBuf,
 

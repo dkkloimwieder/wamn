@@ -1,5 +1,4 @@
-//! The change feed of a list read: its cursor and one page of changes
-//! (`docs/plan/wamn-sync.md`, "Query feed (host)").
+//! A list read's change feed has a cursor and one page of changes.
 //!
 //! The cursor is opaque to the client: the URL-safe base64 of
 //! `<model>:<transaction>` or `<model>:<transaction>:<id>`. `transaction` is

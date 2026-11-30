@@ -1,5 +1,5 @@
-# The minimal overlay above the platform fixture. The generator compiles this
-# file to generated/wamn.json.
+# The overlay extends the platform fixture.
+# The build writes apps/target/wamn/platform_fixture_overlay/wamn.json.
 import manifest
 
 manifest.Package {

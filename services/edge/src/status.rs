@@ -1,5 +1,4 @@
-//! The status of a running edge: `GET /status` on a Unix socket beside the
-//! run-state file (docs/plan/edge-diagnostics.md).
+//! `GET /status` reports edge status on a Unix socket beside the run-state file.
 //!
 //! The answer is one JSON object with the dropped frame and failed device call
 //! counts. It includes the forward's credential failures and whether the forward

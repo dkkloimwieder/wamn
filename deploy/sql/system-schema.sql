@@ -279,9 +279,8 @@ CREATE TRIGGER wamn_record_history_stamp
 
 -- ---------------------------------------------------------------------------
 
--- A user's membership of one org (docs/plan/platform-ui.md §2.7). The
--- principal stays global, and the membership's active flag is org-local: an
--- inactive member keeps the row and holds no access in the org.
+-- A user's membership in one org. The principal is global.
+-- An inactive member keeps the row and loses access to the org.
 CREATE TABLE identity.org_membership (
     principal_id   uuid NOT NULL,
     principal_type text NOT NULL DEFAULT 'user',
@@ -337,7 +336,7 @@ CREATE TRIGGER check_org_membership
     AFTER INSERT OR UPDATE OF principal_id, org, active ON identity.org_membership
     FOR EACH ROW EXECUTE FUNCTION identity.check_org_membership();
 
--- A user's administrative role in one org (docs/plan/platform-ui.md §4.4).
+-- A user's administrative role in one org.
 -- A role needs the user's membership of the org. Membership deactivation
 -- revokes the role explicitly.
 CREATE TABLE identity.org_role (
@@ -571,7 +570,7 @@ CREATE TRIGGER wamn_record_history_stamp
 -- A value of `true` permits schema reset.
 -- Lifecycle state belongs to registry.env. Project database state belongs to its deployment.
 --
--- The active flag controls admission (docs/plan/platform-ui.md §5.4). Identity
+-- The active flag controls admission. Identity
 -- offers no audience of an inactive environment, and its host serves none of
 -- its routes. Identity revokes the recorded NATS user keys for the environment
 -- and its projects. An issued StreamAdmin credential expires at its Job deadline.

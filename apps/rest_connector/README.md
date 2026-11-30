@@ -25,10 +25,6 @@ Workflow parameters cannot select that source identity.
 The pull runs as the `workflow` user with its execution role. Grant that role the consumer's `item.record` permission.
 The fixture uses `/pages?limit=2`.
 
-The second workflow starts on a consumer item insert.
+The second workflow starts on a change data capture (CDC) event for a consumer item insert.
 It calls the base's `log.append` with the item key and the node context's delivery ID.
 The log primary key prevents duplicate rows for the same delivery and item.
-Change data capture (CDC) includes only the consumer schema because its event registration reads that schema.
-
-Run `cargo test -p wamn-env --test rest_connector_publication` after building all three packages.
-The test admits the components for the release.

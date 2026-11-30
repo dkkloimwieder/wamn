@@ -1433,9 +1433,8 @@ pub(super) fn validate_authored_sources(
     Ok(())
 }
 
-/// Each authored query file implements the match mode that each filter of its
-/// operation declares (wamn-efxf). Filter `n` binds `$n`, as it does in a
-/// generated query.
+/// Each authored query must use the match modes that its operation declares.
+/// Filter `n` binds `$n` in both authored and generated queries.
 fn validate_authored_query_filters(
     manifest: &PackageManifest,
     authored_sql: &[AuthoredSql<'_>],

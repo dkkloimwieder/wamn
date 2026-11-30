@@ -1,15 +1,13 @@
 """
-The schema module of a package manifest (docs/plan/manifest-authoring.md).
+The schema module of a package manifest.
 
-A package's wamn.k imports this module, and the generator compiles wamn.k to
-generated/wamn.json. The manifest reader is in crates/package/src/manifest/.
+A package's wamn.k imports this module. The build writes wamn.json to the
+package's output directory. crates/package/src/manifest.rs defines the Rust model.
 The compiler fills omitted request bounds, including bounds set to None.
 For other optional keys, None omits the key from the compiled JSON.
 
-The author states a fact once (docs/architecture/data-access.md#manifest-declarations). The SQL
-owns what a statement reads and writes, so no schema here has a relations key:
-the generator derives each custom operation's relations from its statements
-and writes them into generated/wamn.json. A command's envelope bounds and
+The generator derives each custom operation's relations from its SQL statements
+and writes them into wamn.json. A command's envelope bounds and
 input bounds are defaults, written only to change them, and the detail of
 idempotency_conflict is derived with the other platform error details. The
 schema owns column constraints and stamps: a model's enum_fields come from its

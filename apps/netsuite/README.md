@@ -51,6 +51,7 @@ Keep it as the last clause so that NetSuite uses a stable order across pages.
 ## Pull and push
 
 Pull reads customer changes from the supplied `last_synced_at` up to `due`.
+The pull workflow reads the checkpoint directly through `wamn-integration:setting/read@0.1.2`.
 The lower bound is inclusive. The upper bound is exclusive.
 Set `last_synced_at` to null to start at `1970-01-01T00:00:00Z`.
 Pull converts query bounds to UTC at second precision.
@@ -115,7 +116,7 @@ See [integration administration](../../docs/operations/deployment.md#project-int
    ```sh
    export WAMN_CONTROL_URL='https://<organization-control-host>'
    export WAMN_TOKEN='<project-administrator-session-token>'
-   NETSUITE_PROJECT=wms
+   NETSUITE_PROJECT=example
    NETSUITE_ENV=dev
    NETSUITE_CREDENTIALS=/private/netsuite/credentials.json
    umask 077
@@ -173,7 +174,7 @@ connections:
   netsuite:
     version: 1
 projects:
-  - name: wms
+  - name: example
     apps:
       netsuite:
         connections:
@@ -218,6 +219,6 @@ Pass the application API base URL with `/<project>/<app>/api`.
 Put a query that ends with `ORDER BY id` in `/private/netsuite/query.sql`.
 
 ```sh
-cargo xtask netsuite-live /private/netsuite/credentials.json wms dev \
-  'https://<app-host>/wms/netsuite/api' 42 /private/netsuite/query.sql
+cargo xtask netsuite-live /private/netsuite/credentials.json example dev \
+  'https://<app-host>/example/netsuite/api' 42 /private/netsuite/query.sql
 ```

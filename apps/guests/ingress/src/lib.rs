@@ -265,8 +265,7 @@ async fn try_handle(
     Ok(response)
 }
 
-/// Whether a read carries the feed part of a list read, which reads the
-/// changes since a cursor in place of a page (`docs/plan/wamn-sync.md`).
+/// Whether a list read requests changes since a cursor.
 fn is_feed_read(input: &Value) -> bool {
     input
         .get(0)

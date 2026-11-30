@@ -1,16 +1,8 @@
--- The per-project SYSTEM SCHEMA v1 (wamn-as5, docs/archive/platform-plan.md §2.4). The
--- application-facing auth/RBAC/config tables that live IN a project database:
--- user, role (+ the user↔role linkage, user_role), permission, and
--- environment, and the platform configuration tables of
--- docs/plan/platform-config.md (PLATFORM CONFIGURATION, at the end).
+-- The project database holds application-facing access and configuration tables.
+-- These include user, role, user_role, permission, and env.
 --
--- This is the AUTH/RBAC half of item 2.4. Package coordinates, immutable
--- migration tables, effective releases, and release membership are already
--- shipped by deploy/sql/catalog-schema.sql and are deliberately not redefined
--- here. A
--- `deployments` table is deferred — a live WorkloadDeployment is a K8s CR, so a
--- registry table would duplicate cluster state until there is a concrete reader
--- (follow-up bead).
+-- deploy/sql/catalog-schema.sql holds package coordinates.
+-- Kubernetes WorkloadDeployment resources hold live deployment state.
 --
 -- DISTINCT FROM the T1 control-plane registry (deploy/sql/system-schema.sql,
 -- wamn-q3n.3): that is the system database, owned by wamn_system. It holds
@@ -251,11 +243,10 @@ CREATE TRIGGER wamn_record_history_stamp
 GRANT SELECT ON platform.user_role TO wamn_app;
 
 -- ---------------------------------------------------------------------------
--- Permissions — the operations an authored role holds
--- (docs/plan/trx-pkg-plan.md, Authorization). `permission` is a stable
--- operation reference `<package>:<interface>/<operation>`, with no package
--- version. A caller holds exactly the rows of its roles; nothing derives
--- into them. A row that the serving release does not serve grants nothing.
+-- Permissions grant operations to an authored role. A permission names an
+-- operation as `<package>:<interface>/<operation>` without its version.
+-- A caller holds the permissions of its roles. A permission grants access
+-- only when the serving release provides the operation.
 -- `admin` has no rows. A permission prevents deletion of its role.
 -- ---------------------------------------------------------------------------
 CREATE TABLE platform.permission (
@@ -348,16 +339,14 @@ CREATE TRIGGER wamn_record_history_log
     EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
 
 -- ---------------------------------------------------------------------------
--- THE WRITE LOG (`docs/architecture/data-access.md#inputs-queries-and-transactions`, wamn-z7uv). One idempotency record
--- for every create and command in this database. For an operation with SQL,
--- the engine inserts the claim in the item's host transaction, the guest does
--- the work in it, and the engine stores the result and commits, so the row
--- commits with its result. A refused item rolls its claim back, so it leaves
--- no row. An operation without SQL claims in two steps
--- (`docs/plan/host-transaction.md` 4.3): the claim commits with a null
--- `result`, the finish stores it, and a refused item deletes its claim. A
--- committed row with a null `result` is a claim that began and never
--- finished, which is uncertain.
+-- THE WRITE LOG. Idempotency records for application writes.
+-- The host stores a transactional operation's claim and result in the same transaction.
+-- If the transaction rolls back, it discards the claim.
+-- Without an operation transaction, the host commits the claim with a null `result` before invocation.
+-- The host stores the result on success and deletes the claim on rollback.
+-- If the host abandons the call, for example on cancellation, the committed claim keeps its null result.
+-- A matching retry of an unfinished claim returns `in-progress` through 35 seconds after the claim began.
+-- After 35 seconds, it returns `outcome-unknown`.
 --
 -- The primary key is the operation and the key. `operation` is the contract
 -- operation without its @version, so a retry across a release answers the
@@ -385,7 +374,7 @@ GRANT UPDATE (result) ON platform.write_log TO wamn_app;
 GRANT DELETE ON platform.write_log TO wamn_app;
 
 -- ---------------------------------------------------------------------------
--- PLATFORM CONFIGURATION (docs/plan/platform-config.md, Tables and Numbering).
+-- PLATFORM CONFIGURATION
 -- The platform writes these rows through its routes and the host, and the
 -- application reads them: wamn_app holds SELECT on each table and EXECUTE on
 -- the three counter functions of NUMBER COUNTERS below, and nothing else. An
@@ -516,9 +505,8 @@ BEGIN
 END $platform_configuration_history$;
 
 -- ---------------------------------------------------------------------------
--- NUMBER COUNTERS (docs/plan/platform-config.md, Numbering and
--- Administration; owner rulings of wamn-83eth.2, wamn-83eth.3 and
--- wamn-83eth.6). The three platform functions that write number_counter.
+-- NUMBER COUNTERS
+-- Three platform functions write number_counter.
 -- Each runs as its owner, the applier, so that wamn_app needs no write on
 -- number_counter. None knows a pattern or parses one; the guest renderer
 -- owns pattern parsing.

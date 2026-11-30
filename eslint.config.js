@@ -15,7 +15,7 @@ export default tseslint.config(
       "web/wfe/**",
       "target/**",
       "apps/target/**",
-      // The generated clients, which `wamn build` writes and Git ignores.
+      // `pnpm generate:clients` in apps/platform_ui writes these clients. Git ignores them.
       "apps/platform_ui/src/generated/**",
     ],
   },

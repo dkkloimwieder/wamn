@@ -1,6 +1,6 @@
 [package]
 name = "wamn-http"
-description = "Pinned HTTP transport, OAuth token exchanges and native HTTP bodies."
+description = "Pinned HTTP transport, OAuth token exchanges, and native JSON routes."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

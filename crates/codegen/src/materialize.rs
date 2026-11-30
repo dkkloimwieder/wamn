@@ -117,9 +117,8 @@ pub(crate) fn write_files(output_root: &Path, expected: &BTreeMap<PathBuf, &[u8]
     }
     for (relative, bytes) in expected {
         let path = output_root.join(relative);
-        // An unchanged file keeps its modification time, so Cargo reuses the
-        // build after a restarted session regenerates (wamn-llst.8). A failed
-        // read falls through to the write, which reports its own error.
+        // Keep the modification time of unchanged files so Cargo can reuse them.
+        // If the read fails, try the write and report any write error.
         if fs::read(&path).is_ok_and(|actual| actual.as_slice() == *bytes) {
             continue;
         }

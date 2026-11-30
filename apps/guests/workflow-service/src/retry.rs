@@ -20,7 +20,7 @@ impl RetryPolicy {
             factor: 2.0,
             cap_ms: 30_000,
         };
-        // Cap author-supplied backoff at one hour, as in the old router.
+        // Cap author-supplied backoff at one hour.
         const CAP_MS_CEILING: u64 = 3_600_000;
 
         let Some(retry) = params.get("retry").and_then(Value::as_object) else {
