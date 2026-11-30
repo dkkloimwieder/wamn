@@ -60,10 +60,6 @@ rules:
     resources: [secrets]
     resourceNames: [{{ .platformLogin | quote }}]
     verbs: [get]
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: [{{ .serverCa | quote }}]
-    verbs: [get]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [roles, rolebindings]
     resourceNames: {{ list .name (printf "%s-login" .name) | toJson }}
@@ -77,7 +73,7 @@ rules:
   {{- end }}
   {{- with $.Values.cluster }}
   {{- $root := printf "%s-login-ca" .name }}
-  {{- $certs := list $root (include "project.replicationCertificate" .name) }}
+  {{- $certs := list $root (include "project.replicationCertificate" .name) (include "project.serverCertificate" .name) }}
   {{- range .roles }}
     {{- $certs = append $certs .certificateSecret }}
   {{- end }}

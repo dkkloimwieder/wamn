@@ -4,7 +4,8 @@ Set `namespace` to the environment namespace from the registry. Helm uses server
 The PostgreSQL container memory limit follows the project memory request.
 
 The chart creates the project's CloudNativePG Cluster, Database, login Secrets, publication, and operation ServiceAccount. The operation Role names project login Secrets and declared application resources. A RoleBinding in the environment's Helm namespace grants access to release records.
-That ServiceAccount reads the named login Secrets, the project CA Secret and the system database CA ConfigMap. It can read each declared application's workload to resolve the live package digest.
+That ServiceAccount reads the named login Secrets and the system database CA ConfigMap. Each project login Secret supplies its own `ca.crt`.
+The account can read each declared application's workload to resolve the live package digest.
 The environment worker uses Helm for environment apply and project deactivation.
 During reset, the project operation Job uses Helm to upgrade the project and host releases.
 CloudNativePG creates the database at bootstrap. The Database resource installs the extensions.
@@ -14,11 +15,11 @@ The environment file provides sizing. The installation values provide the image 
 If backups are configured, Helm creates an ObjectStore and ScheduledBackup for the project generation.
 Helm keeps the live Cluster and ObjectStore unless `env deactivate-project --data` removes them.
 To restore into a separate release, see [Backup and recovery](../../../docs/operations/backup-and-recovery.md).
-The CDC reader projects its client certificate and key from `cdcReader.database.credentials` under `/etc/wamn/db/<login-secret>/`. It projects `ca.crt` from `cdcReader.database.server_ca` into the same directory.
-Operation Jobs fetch the named login and CA objects and stage the same files in their own volume.
+The CDC reader mounts its client certificate, key, and `ca.crt` from its login Secret under `/etc/wamn/db/<login-secret>/`.
+Operation Jobs fetch these files from the project login Secret and stage them in their own volume.
 
-The `credentials` values name the empty Secret for the project release and the control ServiceAccount that can read and patch it. Deactivating a connection removes its credential keys from this shared Secret. `credentials.platformLogin` and `credentials.serverCa` name the platform login certificate Secret and the server CA ConfigMap that the control ServiceAccount can get.
-Control writes data keys after install. Helm uses server-side apply and keeps the Secret on uninstall.
+The `credentials` values name the project Secret and the control ServiceAccount that can read and patch it. Deactivating a connection removes its keys from this Secret. Helm removes the Secret when it uninstalls the project release. `credentials.platformLogin` names the Secret that gives control its client certificate, key, and server CA.
+Control writes data keys after install. Helm uses server-side apply to keep those keys on upgrade.
 The project NetworkPolicies allow its host group, control, the worker Jobs, and its CDC reader to reach the project database.
 Set `networkPolicy.objectStorage` to the CIDR and TCP port pairs that the database and backup process use.
 

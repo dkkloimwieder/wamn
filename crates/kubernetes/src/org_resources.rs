@@ -71,42 +71,21 @@ fn registry_secret(namespace: &str, credentials: &[u8]) -> Value {
     })
 }
 
-pub async fn reload_control(
+/// Wait for the pod template for this credential Job to finish rolling out.
+pub async fn wait_control_rollout(
     target: &Target,
     org: &OrgId,
     sql_job_uid: &str,
     deadline: Duration,
 ) -> anyhow::Result<()> {
     let client = &target.client;
-    // Control loads the mounted credentials at startup.
     let control = wamn_registry::name::control_resource(org);
-    let restart = json!({
-        "spec": {"template": {"metadata": {"annotations": {
-            (CREDENTIAL_JOB): sql_job_uid,
-        }}}},
-    });
     let deployments = Api::<Deployment>::namespaced(client.client(), org.as_str());
-    let patched = deployments
-        .patch(&control, &PatchParams::default(), &Patch::Merge(restart))
-        .await
-        .context("reload the org database logins")?;
-    let generation = patched
-        .metadata
-        .generation
-        .context("control Deployment has no generation")?;
-    let selector = Selector::try_from(
-        patched
-            .spec
-            .context("control Deployment has no spec")?
-            .selector,
-    )
-    .context("read the control Deployment selector")?;
-    let params = ListParams::default().labels_from(&selector);
     let replicas = Api::<ReplicaSet>::namespaced(client.client(), org.as_str());
     let pods = Api::<Pod>::namespaced(client.client(), org.as_str());
     tokio::time::timeout(deadline, async {
         loop {
-            let deployment = wait_named(&deployments, &control, deadline, |object| {
+            let mut deployment = wait_named(&deployments, &control, deadline, |object| {
                 Ok(object.filter(|deployment| {
                     let Some((spec, status)) =
                         deployment.spec.as_ref().zip(deployment.status.as_ref())
@@ -118,9 +97,7 @@ pub async fn reload_control(
                         .metadata
                         .generation
                         .zip(status.observed_generation)
-                        .is_some_and(|(current, observed)| {
-                            current >= generation && observed >= current
-                        })
+                        .is_some_and(|(current, observed)| observed >= current)
                         && spec
                             .template
                             .metadata
@@ -135,6 +112,15 @@ pub async fn reload_control(
                 }))
             })
             .await?;
+            let selector = Selector::try_from(
+                deployment
+                    .spec
+                    .take()
+                    .context("control Deployment has no spec")?
+                    .selector,
+            )
+            .context("read the control Deployment selector")?;
+            let params = ListParams::default().labels_from(&selector);
             let uid = deployment
                 .metadata
                 .uid

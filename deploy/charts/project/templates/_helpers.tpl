@@ -18,3 +18,7 @@
 {{- define "project.replicationCertificate" -}}
 {{- printf "%s-client-repl" . -}}
 {{- end -}}
+
+{{- define "project.serverCertificate" -}}
+{{- printf "%s-server-tls" . -}}
+{{- end -}}

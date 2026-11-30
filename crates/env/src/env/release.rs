@@ -153,14 +153,7 @@ pub(super) async fn wait_database(
     capture: &ConnectionConfig,
 ) -> anyhow::Result<()> {
     let cluster = name::project_cluster(&owner.database);
-    let cluster_uid = target.wait_database_cluster_uid(&cluster).await?;
-    wamn_kubernetes::deployment_components::copy_server_ca(
-        target,
-        &cluster,
-        &owner.server_ca.name,
-        cluster_uid,
-    )
-    .await?;
+    target.wait_database_cluster(&cluster).await?;
     wamn_kubernetes::platform_env::wait_database_applied(
         target,
         &owner.database,

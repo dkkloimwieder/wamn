@@ -19,6 +19,10 @@ pub fn connections(
                 &connection.database,
                 connection.username.as_str(),
             );
+            connection
+                .server_ca
+                .name
+                .clone_from(&connection.credentials.name);
             Ok((family, connection))
         })
         .collect()

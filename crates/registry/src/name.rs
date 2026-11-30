@@ -216,11 +216,6 @@ pub fn project_cluster(database: &str) -> String {
     )
 }
 
-/// The server CA Secret for a project cluster.
-pub fn project_server_ca(cluster: &str) -> String {
-    format!("{cluster}-ca")
-}
-
 /// The project primary service in its environment namespace.
 pub fn project_database_host(database: &str, namespace: &str) -> String {
     format!(
@@ -263,11 +258,6 @@ pub fn project_env_secret_name(
     env: &crate::EnvName,
 ) -> String {
     project_env_database_stem(org, project, env)
-}
-
-/// The ConfigMap that holds only the `ca.crt` of a project cluster's server CA.
-pub fn project_server_ca_copy(cluster: &str) -> String {
-    format!("{cluster}-ca-crt")
 }
 
 /// The namespace stem `wamn-<org>--<env>--<project>` used in coordinate validation.

@@ -163,18 +163,11 @@ Cloud provisioning owns the repository read grants and the environment backup bu
 Helm creates the initial platform and org release namespaces. The infrastructure and org charts apply their labels.
 The platform chart supplies identity's envelope encryption settings.
 
-Charts own persistent Kubernetes objects. Rust creates operation and provisioning Jobs and their input ConfigMaps.
-Rust also makes these changes through the Kubernetes API.
-
-- Org and environment provisioning write registry pull Secrets. Environment provisioning also creates local OAuth key Secrets.
-- SQL Jobs publish database logins. The org installer patches the control Deployment so that control reloads its new login.
-- Identity writes the NATS operator and runtime-operator Secrets. Environment apply creates NATS user Secrets. Environment deactivation removes them.
-- Control writes and removes individual connection credentials in the project Secret. It builds project login configuration from `registry.project_env`.
-- Environment apply copies each project database's public server certificate authority to a ConfigMap. Control reads the copy and its project platform login certificate. Control cannot read the source Secret.
-- Project removal with `--data` deletes the Cluster, ObjectStore, Certificates, Issuers, and NetworkPolicies that Helm keeps.
+Every Kubernetes object comes from a chart. Rust creates only Jobs and their input ConfigMaps.
+Rulings remain open for registry pull, OAuth key, database login, NATS operator, NATS user, and connection credential Secret changes, plus retained project resource deletion.
 
 Use the CLI, control service, and one operation per deployment verb. Control authorizes the deployer for the project. The worker checks the target and package. The worker consumes its input from a Job-owned ConfigMap mount. Do not run a nested Job. Bound the CLI poll.
-Each chart owns its persistent resources and uses one upgrade. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.
+Each chart owns its persistent resources and uses one upgrade per operation. Org creation uses a second upgrade after the SQL Job publishes the login. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.
 Use stock `push_component` for components. A package carries two layers, `wamn.json` and the migrations tar. Workers get the org and platform registry origins. The org repository holds published packages and components, including shared artifacts mirrored by digest. The platform repository holds platform and integration components. Before applying SQL, check that all resolved workload images exist.
 Open installed package manifests by their recorded digest during deploy, environment apply, and schema reset. Use version tags for explicit inspection. The recorded digest identifies the package that migrated the database. Helm records the serving release.
 Keep an org's package and component paths under the same registry origin. Publication, control, and the worker use the same path builder. Mirror pinned shared artifacts during package publication.
