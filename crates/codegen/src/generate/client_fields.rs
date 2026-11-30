@@ -1,5 +1,8 @@
 //! Projects declared field presence, null values and nested shapes.
 
+use serde::Deserialize;
+use wamn_scalar::SqlValueType;
+
 use wamn_package::manifest::{
     ContractFieldDeclaration, CountLimitDeclaration, CustomOperationInputDeclaration, FieldText,
     FilterDeclaration,
@@ -8,10 +11,10 @@ use wamn_package::operation_contract::{
     ExplicitNull, FilterBinding, Omitted, ScalarInput, WritableInput,
 };
 
-fn field(path: String, type_name: String, required: bool, nullable: bool) -> FieldIr {
+fn field(path: String, ty: FieldType, required: bool, nullable: bool) -> FieldIr {
     FieldIr {
         path,
-        type_name,
+        ty,
         required,
         nullable,
         values: Vec::new(),
@@ -38,7 +41,7 @@ fn insert(tree: &mut Vec<FieldIr>, leaf: FieldIr, segments: &[&str], prefix: &st
         // A leaf path ending in `[]` declares repeated scalars: an array
         // whose one child is the element, at the same path.
         let leaf = if segment.ends_with("[]") {
-            let mut array = field(leaf.path.clone(), "array".into(), leaf.required, false);
+            let mut array = field(leaf.path.clone(), FieldType::Array, leaf.required, false);
             array.children.push(leaf);
             array
         } else {
@@ -61,11 +64,10 @@ fn insert(tree: &mut Vec<FieldIr>, leaf: FieldIr, segments: &[&str], prefix: &st
             tree.push(field(
                 path.clone(),
                 if segment.ends_with("[]") {
-                    "array"
+                    FieldType::Array
                 } else {
-                    "object"
-                }
-                .into(),
+                    FieldType::Object
+                },
                 true,
                 false,
             ));
@@ -81,7 +83,7 @@ pub(super) fn fields_of(fields: &[ContractFieldDeclaration]) -> Vec<FieldIr> {
         let path = &declared.path;
         let mut leaf = field(
             path.clone(),
-            declared.ty.as_str().to_owned(),
+            FieldType::Scalar(declared.ty),
             true,
             declared.nullable,
         );
@@ -124,7 +126,12 @@ pub(super) fn scalar_fields(
     inputs
         .iter()
         .map(|(name, member)| {
-            let mut declared = field(name.clone(), member.ty.clone(), member.required, false);
+            let mut declared = field(
+                name.clone(),
+                FieldType::Scalar(scalar_input_type(&member.ty)),
+                member.required,
+                false,
+            );
             declared.label.clone_from(&member.text.label);
             declared.description.clone_from(&member.text.description);
             declared
@@ -136,7 +143,7 @@ pub(super) fn writable_fields(tree: &mut Vec<FieldIr>, columns: &[WritableInput]
     for writable in columns {
         let mut declared = field(
             writable.path.clone(),
-            writable.ty.as_str().to_owned(),
+            FieldType::Scalar(writable.ty),
             writable.omitted == Omitted::InvalidInput,
             writable.explicit_null == ExplicitNull::Accepted,
         );
@@ -153,24 +160,24 @@ pub(super) fn writable_fields(tree: &mut Vec<FieldIr>, columns: &[WritableInput]
 }
 
 pub(super) fn filter_group() -> FieldIr {
-    field("filter".into(), "object".into(), false, false)
+    field("filter".into(), FieldType::Object, false, false)
 }
 
 pub(super) fn add_filter_field(
     group: &mut FieldIr,
     filter: &FilterDeclaration,
-    ty: wamn_scalar::SqlValueType,
+    ty: SqlValueType,
     text: &FieldText,
 ) {
     let name = &filter.field;
-    let type_name = ty.as_str();
+    let ty = FieldType::Scalar(ty);
     let required = filter.required;
     let sent = required && filter.default.is_none();
     let declared = match FilterBinding::from(filter.match_mode) {
         FilterBinding::List => {
             let path = format!("filter.{name}[]");
-            let mut repeated = field(path.clone(), "array".into(), false, false);
-            let mut item = field(path, type_name.into(), true, false);
+            let mut repeated = field(path.clone(), FieldType::Array, false, false);
+            let mut item = field(path, ty, true, false);
             item.label.clone_from(&text.label);
             item.description.clone_from(&text.description);
             repeated.children.push(item);
@@ -178,13 +185,13 @@ pub(super) fn add_filter_field(
         }
         FilterBinding::Range => {
             let path = format!("filter.{name}");
-            let mut range = field(path.clone(), "object".into(), sent, false);
+            let mut range = field(path.clone(), FieldType::Object, sent, false);
             range.label.clone_from(&text.label);
             range.description.clone_from(&text.description);
             for bound in ["max", "min"] {
                 range.children.push(field(
                     format!("{path}.{bound}"),
-                    type_name.into(),
+                    ty,
                     required && bound == "min",
                     false,
                 ));
@@ -193,7 +200,7 @@ pub(super) fn add_filter_field(
         }
         FilterBinding::Boolean => {
             let path = format!("filter.{name}");
-            let mut empty = field(path, "boolean".into(), false, false);
+            let mut empty = field(path, FieldType::Scalar(SqlValueType::Boolean), false, false);
             empty.label.clone_from(&text.label);
             empty.description.clone_from(&text.description);
             empty
@@ -204,7 +211,30 @@ pub(super) fn add_filter_field(
 }
 
 pub(super) fn search_field() -> FieldIr {
-    field("search".into(), "string".into(), false, false)
+    field(
+        "search".into(),
+        FieldType::Scalar(SqlValueType::Text),
+        false,
+        false,
+    )
+}
+
+fn scalar_input_type(name: &str) -> SqlValueType {
+    if name == "string" {
+        // The request ID uses the JSON string type name in the input contract.
+        return SqlValueType::Text;
+    }
+    SqlValueType::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name),
+    )
+    .expect("generated scalar input has a valid SQL value type")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldType {
+    Scalar(SqlValueType),
+    Array,
+    Object,
 }
 
 /// One field descriptor.
@@ -212,8 +242,7 @@ pub(super) fn search_field() -> FieldIr {
 pub(super) struct FieldIr {
     /// Dotted path within its carrier, e.g. `value.purchase_order_id`.
     pub path: String,
-    /// Contract type name, e.g. `uuid`, `text`, `timestamptz`, `int64`.
-    pub type_name: String,
+    pub ty: FieldType,
     /// Whether the contract admits null.
     pub nullable: bool,
     /// Whether the property must be present, independently of its null value.
@@ -234,7 +263,6 @@ pub(super) struct FieldIr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wamn_scalar::SqlValueType;
 
     #[test]
     fn omission_does_not_permit_a_null_writable_value() {

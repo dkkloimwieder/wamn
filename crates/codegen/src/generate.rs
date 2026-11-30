@@ -264,14 +264,29 @@ pub(crate) fn sql_corpus<'a>(
     })
 }
 
+#[derive(Debug)]
+struct GenerationContext<'a> {
+    paths: OutputPaths<'a>,
+    corpus: &'a SqlCorpus<'a>,
+    transactional: &'a StatementTransactionality,
+    catalog: &'a CatalogIr,
+    manifest: &'a PackageManifest,
+}
+
 pub(crate) fn generate_described(
     input: &GenerationInput<'_, '_>,
     manifest: &PackageManifest,
     corpus: &SqlCorpus<'_>,
 ) -> Result<GeneratedPackage, GenerateError> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
-    let sql_corpus = &corpus.statements;
-    for (path, bytes) in sql_corpus {
+    let context = GenerationContext {
+        paths: input.paths,
+        corpus,
+        transactional: input.transactional,
+        catalog: input.catalog,
+        manifest,
+    };
+    for (path, bytes) in &corpus.statements {
         if path.starts_with("generated/") {
             insert_bytes(&mut files, path, bytes.clone())?;
         }
@@ -281,13 +296,9 @@ pub(crate) fn generate_described(
     for (model_name, model) in &manifest.models {
         emit_model(
             &mut files,
-            input.paths,
             &mut operations,
-            corpus,
-            input.transactional,
+            &context,
             &corpus.model_paths[model_name],
-            input.catalog,
-            manifest,
             model_name,
             model,
             &corpus.models[model_name],
@@ -303,12 +314,8 @@ pub(crate) fn generate_described(
         );
         emit_custom_operation(
             &mut files,
-            input.paths,
             &mut operations,
-            corpus,
-            input.transactional,
-            input.catalog,
-            manifest,
+            &context,
             operation_name,
             compiled,
         )?;
@@ -364,10 +371,7 @@ fn custom_operation_constraint_origin(
         {
             continue;
         }
-        let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == relation.schema && table.name() == relation.table)?;
+        let table = catalog.table(relation.schema.as_str(), relation.table.as_str())?;
         if let Some(constraint) = table
             .constraints()
             .iter()
@@ -758,10 +762,7 @@ enum AccessorFetch {
 }
 
 fn relation<'a>(catalog: &'a CatalogIr, model: &ModelDeclaration) -> Option<&'a Table> {
-    catalog
-        .tables()
-        .iter()
-        .find(|table| table.schema() == model.schema && table.name() == model.table)
+    catalog.table(model.schema.as_str(), model.table.as_str())
 }
 
 /// Give each model the value set of every text column whose CHECK has the form

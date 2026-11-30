@@ -546,11 +546,7 @@ pub(crate) fn authored_changes(
         .iter()
         .map(|table| {
             catalog
-                .tables()
-                .iter()
-                .find(|candidate| {
-                    candidate.schema() == table.schema && candidate.name() == table.table
-                })
+                .table(&table.schema, &table.table)
                 .ok_or_else(|| missing_feed_table(table))
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -619,9 +619,7 @@ fn missing_paged_query_indexes(
             .as_ref()
             .with_context(|| format!("{operation} requires keyset pagination"))?;
         let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == model.schema && table.name() == model.table)
+            .table(model.schema.as_str(), model.table.as_str())
             .with_context(|| {
                 format!(
                     "{operation} references unknown {}.{}",

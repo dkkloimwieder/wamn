@@ -6,6 +6,7 @@ use oas3::spec::{
 };
 use oas3::{Map, Spec};
 use serde_json::{Value, json};
+use wamn_scalar::SqlValueType;
 
 pub(crate) fn document(title: String, version: String, paths: Map<String, PathItem>) -> Spec {
     Spec {
@@ -157,18 +158,19 @@ fn parameter(
 /// A canonical hyphenated UUID.
 const UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
-pub(crate) fn scalar(ty: &str) -> Value {
+pub(crate) fn scalar(ty: SqlValueType) -> Value {
     match ty {
-        "uuid" => json!({"type": "string", "pattern": UUID_PATTERN}),
-        "int32" => json!({"type": "integer"}),
-        "float64" => json!({"type": "number"}),
-        "boolean" => json!({"type": "boolean"}),
-        "timestamptz" => json!({"type": "string", "format": "date-time"}),
-        "bytes" => {
+        SqlValueType::Uuid => json!({"type": "string", "pattern": UUID_PATTERN}),
+        SqlValueType::Int32 => json!({"type": "integer"}),
+        SqlValueType::Float64 => json!({"type": "number"}),
+        SqlValueType::Boolean => json!({"type": "boolean"}),
+        SqlValueType::Timestamptz => json!({"type": "string", "format": "date-time"}),
+        SqlValueType::Bytes => {
             json!({"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}})
         }
-        "json" => json!({}),
-        // text, string, numeric, and int64, which a decimal string carries.
-        _ => json!({"type": "string"}),
+        SqlValueType::Json => json!({}),
+        SqlValueType::Text | SqlValueType::Numeric | SqlValueType::Int64 => {
+            json!({"type": "string"})
+        }
     }
 }
