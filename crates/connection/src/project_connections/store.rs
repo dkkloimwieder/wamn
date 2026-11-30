@@ -1,8 +1,28 @@
+//! PostgreSQL reads of connection facts, generations, and credential references.
+
 use serde_json::Value;
 use sqlx::Row as _;
 use std::collections::BTreeMap;
 use uuid::Uuid;
-use wamn_registry::connections::{ConnectionFact, ConnectionGeneration, CredentialReference};
+
+use crate::connection_memory::{ConnectionFact, ConnectionStatus};
+
+/// One generation of a connection, apart from its secret.
+#[derive(Clone, Debug)]
+pub struct ConnectionGeneration {
+    pub name: String,
+    pub integration_type: wamn_registry::integration_code::IntegrationCode,
+    pub auth_type: String,
+    pub external_system: Option<String>,
+    pub parameters: Value,
+}
+
+/// A reference to credential material in the configured secret store.
+#[derive(Debug)]
+pub struct CredentialReference {
+    pub reference: String,
+    pub version: String,
+}
 
 struct ConnectionGenerationRow {
     name: String,
@@ -26,7 +46,11 @@ impl<'a> ConnectionStore<'a> {
         .bind(id).fetch_optional(&mut *self.connection).await? else { return Ok(None); };
         Ok(Some(ConnectionFact {
             active_generation: row.try_get("active_generation")?,
-            active: row.try_get("active")?,
+            status: if row.try_get::<bool, _>("active")? {
+                ConnectionStatus::Active
+            } else {
+                ConnectionStatus::Disabled
+            },
             credential_id: row.try_get("credential_id")?,
             target_id: row.try_get("target_id")?,
             resource_key: row.try_get("resource_key")?,

@@ -61,7 +61,7 @@ pub async fn record_project_env(
         .with_context(|| format!("target {target:?} is not registered"))?;
     deployment::record(
         transaction,
-        &wamn_registry::deployment::Registration {
+        &deployment::Registration {
             triple,
             secret_name,
             secret_namespace: Some(&namespace),

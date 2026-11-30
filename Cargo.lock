@@ -7112,6 +7112,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "wamn-registry",
 ]
 
 [[package]]
@@ -7270,10 +7271,8 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
 ]
 
 [[package]]

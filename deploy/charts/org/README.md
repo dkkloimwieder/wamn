@@ -7,6 +7,10 @@ Set `org` to the registry org slug. The platform, hosts, cert-manager, default, 
 `wamn env create` applies the resource quota and container defaults to each env namespace using the system database settings.
 If the registry marks the env as prod, the command applies `wamn.dev/prod=true` to its workload namespace.
 
+`wamn org create` sets `controlName` and `controlAccount` from the org slug.
+For a direct Helm install, set `controlName` to `c-<org>`.
+Set `controlAccount` to `wamn-control-<org>`.
+
 `wamn org create` finds the API server destinations and sets `networkPolicy.apiServer`.
 It reads the required `registryEgress` list from `wamn-org-inputs` and sets `networkPolicy.registry`.
 For direct Helm installs, set both lists with `cidr` and TCP `port` pairs for this installation.

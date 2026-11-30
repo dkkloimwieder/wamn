@@ -6,7 +6,10 @@ pub(super) mod plan;
 pub use file::{EnvFile, Project, schema_json};
 
 use crate::env_sql_effects;
-use crate::registry::lifecycle_lock::LifecycleLock;
+use crate::registry::{
+    configuration::{AppConfiguration, EnvConfiguration},
+    lifecycle_lock::LifecycleLock,
+};
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, ensure};
@@ -36,8 +39,7 @@ impl EnvDocument {
     }
 
     /// Applied settings exclude package membership, which comes from the selected release.
-    pub fn configuration(&self) -> wamn_registry::configuration::EnvConfiguration {
-        use wamn_registry::configuration::{AppConfiguration, EnvConfiguration};
+    pub fn configuration(&self) -> EnvConfiguration {
         EnvConfiguration {
             settings: self.settings.clone(),
             readiness_budget_seconds: self.readiness_budget_seconds,
@@ -59,7 +61,7 @@ impl EnvDocument {
         }
     }
 
-    fn from_configuration(configuration: wamn_registry::configuration::EnvConfiguration) -> Self {
+    fn from_configuration(configuration: EnvConfiguration) -> Self {
         Self {
             settings: configuration.settings,
             readiness_budget_seconds: configuration.readiness_budget_seconds,

@@ -34,7 +34,7 @@
 //!
 use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
-use wamn_registry::{EnvName, EnvStatus, ProjectId};
+use wamn_registry::{EnvName, ProjectId};
 use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
@@ -778,24 +778,19 @@ impl ControlRoutes<'_> {
                     &routes::ENV_DEACTIVATE
                 };
                 let request = parse_route(route, &payload)?;
-                let status = if active {
-                    EnvStatus::Active
-                } else {
-                    EnvStatus::Inactive
-                };
                 self.set_status(
                     attachment,
                     caller,
                     &request.project,
                     Some(&request.env),
-                    status,
+                    active,
                 )
                 .await?;
                 Ok(route
                     .answer(wamn_routes::host_wire::EnvStatus {
                         project: request.project,
                         env: request.env,
-                        status: status.as_str(),
+                        status: status_literal(active),
                     })
                     .map_err(anyhow::Error::from)?)
             }
@@ -807,17 +802,12 @@ impl ControlRoutes<'_> {
                     &routes::PROJECT_DEACTIVATE
                 };
                 let request = parse_route(route, &payload)?;
-                let status = if active {
-                    EnvStatus::Active
-                } else {
-                    EnvStatus::Inactive
-                };
-                self.set_status(attachment, caller, &request.project, None, status)
+                self.set_status(attachment, caller, &request.project, None, active)
                     .await?;
                 Ok(route
                     .answer(ProjectStatus {
                         project: request.project,
-                        status: status.as_str(),
+                        status: status_literal(active),
                     })
                     .map_err(anyhow::Error::from)?)
             }
@@ -851,7 +841,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         project: &wamn_registry::ProjectId,
         env: Option<&wamn_registry::EnvName>,
-        status: EnvStatus,
+        active: bool,
     ) -> Result<(), Refusal> {
         let mut writer = self.writer.lock().await?;
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
@@ -890,18 +880,18 @@ impl ControlRoutes<'_> {
         .await;
 
         // Finish any pending revocations before a retry can make the project active again.
-        if env.is_none() && status == EnvStatus::Active {
+        if env.is_none() && active {
             self.refresh_nats_revocations(&before).await?;
         }
-        let activation_logins = if status == EnvStatus::Inactive {
+        let activation_logins = if active {
+            Some(logins)
+        } else {
             for mirror in &mut before {
-                mirror.status = EnvStatus::Inactive;
+                mirror.active = false;
             }
             self.write_statuses(attachment, caller, &before, logins?)
                 .await?;
             None
-        } else {
-            Some(logins)
         };
 
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
@@ -909,12 +899,12 @@ impl ControlRoutes<'_> {
             let envs = status_envs(&mut transaction, self.org, project, env)
                 .await
                 .map_err(identity_refusal)?;
-            set_env_status(&mut transaction, self.org, project, &envs, status)
+            set_env_status(&mut transaction, self.org, project, &envs, active)
                 .await
                 .map_err(identity_refusal)?;
         } else {
             let updated =
-                crate::control_sql::set_project_status(&mut transaction, self.org, project, status)
+                crate::control_sql::set_project_status(&mut transaction, self.org, project, active)
                     .await
                     .map_err(anyhow::Error::from)?;
             if !updated {
@@ -971,10 +961,10 @@ impl ControlRoutes<'_> {
             let crate::control_sql::StatusMirror {
                 project,
                 env,
-                status,
+                active,
                 ..
             } = mirror;
-            match write_status(login, attachment, caller, *status).await {
+            match write_status(login, attachment, caller, *active).await {
                 Ok(()) => {}
                 Err(error) => {
                     tracing::warn!(
@@ -1244,13 +1234,17 @@ async fn write_app(
     result
 }
 
+fn status_literal(active: bool) -> &'static str {
+    if active { "active" } else { "inactive" }
+}
+
 /// One project database's admission mirror, in its own transaction on its
 /// administration login.
 async fn write_status(
     login: ConnectionInput<'_>,
     attachment: &HostAttachment,
     caller: &PrincipalId,
-    status: EnvStatus,
+    active: bool,
 ) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(login)
         .await
@@ -1268,7 +1262,7 @@ async fn write_status(
         )
         .await?;
         require_platform_rows(&mut transaction).await?;
-        write_env_status(&mut transaction, status).await?;
+        write_env_status(&mut transaction, active).await?;
         transaction.commit().await?;
         anyhow::Ok(())
     }
