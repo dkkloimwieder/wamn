@@ -56,7 +56,7 @@ pub(crate) mod users;
 use anyhow::Context as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wamn_app::native_routes::{DeliveryError, PermissionDenial};
+use wamn_app::native_routes::{DeliveryError, PermissionDenial, Refusal, parse};
 use wamn_authentication::administration::{AppTarget, require_platform_rows, write_env_status};
 use wamn_authentication::identity_error::{IdentityError, IdentityRefusal};
 use wamn_env::env_org::{create_project, org_project_envs, set_env_status, status_envs};
@@ -78,73 +78,36 @@ use wamn_postgres::ConnectionInput;
 use crate::paging::{ListPage, Order};
 use crate::writer::Writer;
 
-/// Why an org route did not answer.
-#[derive(Debug)]
-pub(crate) enum Refusal {
-    /// A delivery refusal, such as a caller without `org-admin`.
-    Delivery(DeliveryError),
-    /// A refusal declared by the route contract.
-    Declared(Box<DeclaredRefusal>),
-    /// A failure of the host or of a service it calls.
-    Failed(anyhow::Error),
-}
-
-impl From<DeclaredRefusal> for Refusal {
-    fn from(refusal: DeclaredRefusal) -> Self {
-        Self::Declared(Box::new(refusal))
-    }
-}
-
-impl From<anyhow::Error> for Refusal {
-    fn from(error: anyhow::Error) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<sqlx::Error> for Refusal {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Failed(error.into())
-    }
-}
-
 /// A refusal of the identity writes is the declared error of the route, with
 /// the input member it names in `field`. Any other error is a failure.
-impl From<wamn_identity_protocol::ParseIdentityError> for Refusal {
-    fn from(source: wamn_identity_protocol::ParseIdentityError) -> Self {
-        IdentityError::from(source).into()
-    }
-}
-
-impl From<IdentityError> for Refusal {
-    fn from(error: IdentityError) -> Self {
-        Self::from(match error.refusal() {
-            Some(IdentityRefusal::Invalid(field)) => DeclaredRefusal::InvalidInput {
-                field: json!(field),
-            },
-            Some(IdentityRefusal::ProjectNotFound) => DeclaredRefusal::ProjectNotFound {
-                field: json!("project"),
-            },
-            Some(IdentityRefusal::ProjectExists) => DeclaredRefusal::ProjectExists {
-                field: json!("project"),
-            },
-            Some(IdentityRefusal::EnvNotFound) => DeclaredRefusal::EnvNotFound {
-                field: json!("env"),
-            },
-            Some(IdentityRefusal::UserNotActive) => DeclaredRefusal::UserNotActive {
-                field: json!("principal_id"),
-            },
-            Some(IdentityRefusal::UserNotFound) => DeclaredRefusal::UserNotFound {
-                field: json!("principal_id"),
-            },
-            Some(IdentityRefusal::UserInAnotherOrg) => DeclaredRefusal::UserInAnotherOrg {
-                field: json!("principal_id"),
-            },
-            Some(IdentityRefusal::AdminCovered) => DeclaredRefusal::AdminCovered {
-                field: json!("principal_id"),
-            },
-            None => return Self::Failed(error.into()),
-        })
-    }
+pub(super) fn identity_refusal(error: IdentityError) -> Refusal {
+    Refusal::from(match error.refusal() {
+        Some(IdentityRefusal::Invalid(field)) => DeclaredRefusal::InvalidInput {
+            field: json!(field),
+        },
+        Some(IdentityRefusal::ProjectNotFound) => DeclaredRefusal::ProjectNotFound {
+            field: json!("project"),
+        },
+        Some(IdentityRefusal::ProjectExists) => DeclaredRefusal::ProjectExists {
+            field: json!("project"),
+        },
+        Some(IdentityRefusal::EnvNotFound) => DeclaredRefusal::EnvNotFound {
+            field: json!("env"),
+        },
+        Some(IdentityRefusal::UserNotActive) => DeclaredRefusal::UserNotActive {
+            field: json!("principal_id"),
+        },
+        Some(IdentityRefusal::UserNotFound) => DeclaredRefusal::UserNotFound {
+            field: json!("principal_id"),
+        },
+        Some(IdentityRefusal::UserInAnotherOrg) => DeclaredRefusal::UserInAnotherOrg {
+            field: json!("principal_id"),
+        },
+        Some(IdentityRefusal::AdminCovered) => DeclaredRefusal::AdminCovered {
+            field: json!("principal_id"),
+        },
+        None => return Refusal::Failed(error.into()),
+    })
 }
 
 pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
@@ -236,7 +199,8 @@ impl ControlRoutes<'_> {
         self.begin_in(&mut writer, attachment, caller, project)
             .await?
             .commit()
-            .await?;
+            .await
+            .map_err(anyhow::Error::from)?;
         Ok(())
     }
 
@@ -253,7 +217,9 @@ impl ControlRoutes<'_> {
         if let Some(command) = &command {
             let active = self
                 .read(caller, async |connection| {
-                    Ok(crate::control_sql::login_matches_org(connection, self.org).await?)
+                    Ok(crate::control_sql::login_matches_org(connection, self.org)
+                        .await
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await?;
             if !active {
@@ -310,7 +276,7 @@ impl ControlRoutes<'_> {
                 .await?
             }
             HostRouteAuthority::ProjectAdmin => {
-                let project = parse::<ProjectTarget>(payload)?.project;
+                let project = parse::<ProjectTarget, _>(payload)?.project;
                 self.read(caller, async |connection| {
                     self.admits(connection, caller, Some(&project)).await
                 })
@@ -327,7 +293,8 @@ impl ControlRoutes<'_> {
                     self.read(caller, async |connection| {
                         Ok(
                             !control_projects_page(connection, caller, self.org, None, Some(1))
-                                .await?
+                                .await
+                                .map_err(identity_refusal)?
                                 .is_empty(),
                         )
                     }),
@@ -358,14 +325,15 @@ impl ControlRoutes<'_> {
                 let page = control_page(payload, attachment, caller, self.org, None)?;
                 let users = self
                     .read(caller, async |connection| {
-                        Ok(org_users_page(
+                        org_users_page(
                             connection,
                             self.org,
                             page.after(0),
                             page.after_principal(),
                             page.read_limit(),
                         )
-                        .await?)
+                        .await
+                        .map_err(identity_refusal)
                     })
                     .await?;
                 let (users, next_cursor, total) =
@@ -391,13 +359,9 @@ impl ControlRoutes<'_> {
                 let page = control_page(payload, attachment, caller, self.org, None)?;
                 let projects = self
                     .read(caller, async |connection| {
-                        Ok(org_projects_page(
-                            connection,
-                            self.org,
-                            page.after(0),
-                            page.read_limit(),
-                        )
-                        .await?)
+                        org_projects_page(connection, self.org, page.after(0), page.read_limit())
+                            .await
+                            .map_err(identity_refusal)
                     })
                     .await?;
                 let (projects, next_cursor, total) = page.answer(projects, |row| json!([row.name]));
@@ -497,14 +461,15 @@ impl ControlRoutes<'_> {
                 )?;
                 let envs = self
                     .read(caller, async |connection| {
-                        Ok(project_envs_page(
+                        project_envs_page(
                             connection,
                             self.org,
                             &request.project,
                             page.after(0),
                             page.read_limit(),
                         )
-                        .await?)
+                        .await
+                        .map_err(identity_refusal)
                     })
                     .await?;
                 let (envs, next_cursor, total) = page.answer(envs, |row| json!([row.name]));
@@ -522,7 +487,9 @@ impl ControlRoutes<'_> {
                 let request: EnvRequest = parse(payload)?;
                 if !self
                     .read(caller, async |connection| {
-                        Ok(project_envs(connection, self.org, &request.project).await?)
+                        project_envs(connection, self.org, &request.project)
+                            .await
+                            .map_err(identity_refusal)
                     })
                     .await?
                     .iter()
@@ -592,7 +559,7 @@ impl ControlRoutes<'_> {
                     })?;
                 let members = self
                     .read(caller, async |connection| {
-                        Ok(project_members_page(
+                        project_members_page(
                             connection,
                             self.org,
                             &request.project,
@@ -601,7 +568,8 @@ impl ControlRoutes<'_> {
                             page.after_principal(),
                             page.read_limit(),
                         )
-                        .await?)
+                        .await
+                        .map_err(identity_refusal)
                     })
                     .await?;
                 let (members, next_cursor, total) =
@@ -771,8 +739,10 @@ impl ControlRoutes<'_> {
                 })?;
                 let mut writer = self.writer.lock().await?;
                 let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-                create_project(&mut transaction, self.org, &project).await?;
-                transaction.commit().await?;
+                create_project(&mut transaction, self.org, &project)
+                    .await
+                    .map_err(identity_refusal)?;
+                transaction.commit().await.map_err(anyhow::Error::from)?;
                 Ok(
                     serde_json::to_value(ProjectCreated { project })
                         .map_err(anyhow::Error::from)?,
@@ -797,12 +767,15 @@ impl ControlRoutes<'_> {
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
         let project_scope = env.is_none().then_some(project);
         if let Some(env) = env {
-            status_envs(&mut transaction, self.org, project, env).await?;
+            status_envs(&mut transaction, self.org, project, env)
+                .await
+                .map_err(identity_refusal)?;
         }
         let mut before =
             crate::control_sql::status_mirrors(&mut transaction, self.org, project_scope, env)
-                .await?;
-        transaction.commit().await?;
+                .await
+                .map_err(anyhow::Error::from)?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         let logins = async {
             let mut logins = Vec::with_capacity(before.len());
             for mirror in &before {
@@ -843,12 +816,17 @@ impl ControlRoutes<'_> {
 
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
         if let Some(env) = env {
-            let envs = status_envs(&mut transaction, self.org, project, env).await?;
-            set_env_status(&mut transaction, self.org, project, &envs, status).await?;
+            let envs = status_envs(&mut transaction, self.org, project, env)
+                .await
+                .map_err(identity_refusal)?;
+            set_env_status(&mut transaction, self.org, project, &envs, status)
+                .await
+                .map_err(identity_refusal)?;
         } else {
             let updated =
                 crate::control_sql::set_project_status(&mut transaction, self.org, project, status)
-                    .await?;
+                    .await
+                    .map_err(anyhow::Error::from)?;
             if !updated {
                 return Err(Refusal::from(DeclaredRefusal::ProjectNotFound {
                     field: json!("project"),
@@ -857,7 +835,8 @@ impl ControlRoutes<'_> {
         }
         let mirrors =
             crate::control_sql::status_mirrors(&mut transaction, self.org, project_scope, env)
-                .await?;
+                .await
+                .map_err(anyhow::Error::from)?;
         let stable = before.len() == mirrors.len()
             && before.iter().zip(&mirrors).all(|(old, new)| {
                 old.project == new.project && old.env == new.env && old.instance == new.instance
@@ -865,7 +844,7 @@ impl ControlRoutes<'_> {
         if !stable {
             return Err(anyhow::anyhow!("project deployment changed during status update").into());
         }
-        transaction.commit().await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         if let Some(logins) = activation_logins {
             self.write_statuses(attachment, caller, &mirrors, logins?)
                 .await?;
@@ -954,7 +933,11 @@ impl ControlRoutes<'_> {
         &self,
         caller: &PrincipalId,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Refusal> {
-        Ok(wamn_identity::identity::transaction::read_pool(self.control, caller).await?)
+        Ok(
+            wamn_identity::identity::transaction::read_pool(self.control, caller)
+                .await
+                .map_err(anyhow::Error::from)?,
+        )
     }
 
     async fn read<T>(
@@ -964,7 +947,7 @@ impl ControlRoutes<'_> {
     ) -> Result<T, Refusal> {
         let mut transaction = self.read_transaction(caller).await?;
         let value = work(&mut transaction).await?;
-        transaction.commit().await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         Ok(value)
     }
 
@@ -982,8 +965,8 @@ impl ControlRoutes<'_> {
             let mut transaction = self
                 .begin_in(&mut writer, attachment, caller, project)
                 .await?;
-            write(&mut transaction).await?;
-            transaction.commit().await?;
+            write(&mut transaction).await.map_err(identity_refusal)?;
+            transaction.commit().await.map_err(anyhow::Error::from)?;
         }
 
         let project_envs = match projection {
@@ -1004,7 +987,9 @@ impl ControlRoutes<'_> {
         project: Option<&wamn_registry::ProjectId>,
     ) -> Result<Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>, Refusal> {
         self.read(caller, async |connection| {
-            Ok(org_project_envs(connection, self.org, project).await?)
+            org_project_envs(connection, self.org, project)
+                .await
+                .map_err(identity_refusal)
         })
         .await
     }
@@ -1019,7 +1004,7 @@ impl ControlRoutes<'_> {
         project_envs: &[(wamn_registry::ProjectId, wamn_registry::EnvName)],
     ) -> Result<(), Refusal> {
         let logins = self.logins(project_envs).await?;
-        let mut system = writer.begin().await?;
+        let mut system = writer.begin().await.map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
             &mut system,
             caller,
@@ -1028,8 +1013,11 @@ impl ControlRoutes<'_> {
             Some(attachment.operation.as_str()),
             None,
         )
-        .await?;
-        wamn_identity::identity::org::lock_membership(&mut system, principal, self.org).await?;
+        .await
+        .map_err(anyhow::Error::from)?;
+        wamn_identity::identity::org::lock_membership(&mut system, principal, self.org)
+            .await
+            .map_err(identity_refusal)?;
         let mut completed = Vec::new();
         for ((project, env), login) in project_envs.iter().zip(logins) {
             let target = AppTarget {
@@ -1061,7 +1049,7 @@ impl ControlRoutes<'_> {
             }
             completed.push(format!("{project}/{env}"));
         }
-        system.commit().await?;
+        system.commit().await.map_err(anyhow::Error::from)?;
         Ok(())
     }
 
@@ -1084,7 +1072,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         project: Option<&wamn_registry::ProjectId>,
     ) -> Result<sqlx::Transaction<'c, sqlx::Postgres>, Refusal> {
-        let mut transaction = writer.begin().await?;
+        let mut transaction = writer.begin().await.map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
             &mut transaction,
             caller,
@@ -1093,7 +1081,8 @@ impl ControlRoutes<'_> {
             Some(attachment.operation.as_str()),
             None,
         )
-        .await?;
+        .await
+        .map_err(anyhow::Error::from)?;
         if !self.admits(&mut transaction, caller, project).await? {
             return Err(denied(attachment));
         }
@@ -1109,8 +1098,12 @@ impl ControlRoutes<'_> {
         project: Option<&wamn_registry::ProjectId>,
     ) -> Result<bool, Refusal> {
         match project {
-            Some(project) => Ok(is_project_admin(client, caller, self.org, project).await?),
-            None => Ok(is_org_admin(client, caller, self.org).await?),
+            Some(project) => is_project_admin(client, caller, self.org, project)
+                .await
+                .map_err(identity_refusal),
+            None => is_org_admin(client, caller, self.org)
+                .await
+                .map_err(identity_refusal),
         }
     }
 }
@@ -1238,18 +1231,13 @@ pub(crate) fn control_page(
         };
         target["env"] = env;
     }
-    Ok(ListPage::new(
+    ListPage::new(
         &input,
         attachment.operation.as_str(),
         target,
         page_order(attachment.route.handler),
-    )?)
-}
-
-/// The request of a route, or the delivery refusal of a payload that is not
-/// one.
-pub(crate) fn parse<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, Refusal> {
-    serde_json::from_str(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+    )
+    .map_err(identity_refusal)
 }
 
 /// The principal a write route names.

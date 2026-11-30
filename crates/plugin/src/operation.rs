@@ -9,7 +9,7 @@ use crate::invocation::{AuthorizedInvocation, InvocationRequest};
 use anyhow::Context as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppOperation, AppOperationType};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{DeliveryClass, OperationRefusal};
+use wamn_app::native_routes::{DeliveryClass, EXECUTION_FAILED, OperationRefusal};
 use wamn_app::result_signing::{ResultSigning, ResultSigningError};
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_engine::entry_operation::operation::{self as wit, Refusal};
@@ -684,7 +684,7 @@ async fn invoke_http_write(
         Err(error) => {
             tracing::warn!(%error, %operation, "operation execution failed");
             Ok(Err(NodeError::Retryable(ErrorDetail {
-                code: Some("execution-failed".into()),
+                code: Some(EXECUTION_FAILED.into()),
                 message: "operation execution failed".into(),
             })))
         }

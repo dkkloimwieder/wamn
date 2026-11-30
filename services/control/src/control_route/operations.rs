@@ -9,8 +9,7 @@ use wamn_routes::host_wire::DeclaredRefusal;
 
 use super::{ControlRoutes, Refusal};
 
-const TARGET: &str = "wamn.dev/operation-target";
-const OPERATION: &str = "wamn.dev/operation";
+use crate::platform::worker_job;
 
 fn invalid(field: &'static str) -> Refusal {
     Refusal::from(DeclaredRefusal::InvalidInput {
@@ -54,7 +53,8 @@ impl ControlRoutes<'_> {
         );
         if operation.is_some()
             && wamn_env::registry::configuration::read(&mut transaction, &triple)
-                .await?
+                .await
+                .map_err(anyhow::Error::from)?
                 .is_none()
         {
             return Err(Refusal::from(DeclaredRefusal::EnvNotFound {
@@ -63,13 +63,14 @@ impl ControlRoutes<'_> {
         }
         let namespace =
             wamn_env::registry::deployment::namespace(&mut transaction, self.org, &request.env)
-                .await?
+                .await
+                .map_err(anyhow::Error::from)?
                 .ok_or_else(|| {
                     Refusal::from(DeclaredRefusal::EnvNotFound {
                         field: json!("env"),
                     })
                 })?;
-        transaction.commit().await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         drop(writer);
 
         let mut api = self.execution.handlers.operation_jobs.clone();
@@ -83,21 +84,24 @@ impl ControlRoutes<'_> {
                 &api,
                 name,
                 &coordinate,
-                &[
-                    "deploy", "rollback", "stop", "diff", "apply", "reset", "recover", "close",
-                ],
+                &Operation::ALL.map(Operation::command),
             )
             .await
             .map_err(super::operation_refusal);
         };
         let name = format!("op-{}", uuid::Uuid::new_v4());
-        let mut job = manifest(
+        let account = wamn_registry::name::project_operation_account(
+            &triple.org,
+            &triple.project,
+            &triple.env,
+        );
+        let mut job = worker_job(
             &name,
-            operation,
-            &triple,
+            &self.execution.handlers.worker,
             &api.namespace,
             &coordinate,
-            &self.execution.handlers.worker,
+            operation.command(),
+            &account,
             self.execution.handlers.registry_token_metadata,
         );
         let input = json!(wamn_env::env::worker::Task::ProjectOperation { operation, request });
@@ -140,54 +144,9 @@ fn validate(operation: Operation, request: &Request) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn manifest(
-    name: &str,
-    operation: Operation,
-    triple: &wamn_registry::Triple,
-    namespace: &str,
-    coordinate: &str,
-    worker: &wamn_kubernetes::job::Worker,
-    metadata: bool,
-) -> Value {
-    let mut job = wamn_kubernetes::job::manifest(
-        name,
-        &worker.image,
-        &["/usr/local/bin/wamn-control"],
-        &["worker"],
-    );
-    job["metadata"]["namespace"] = namespace.into();
-    job["metadata"]["annotations"] = json!({TARGET:coordinate,OPERATION:operation.command()});
-    job["spec"]["ttlSecondsAfterFinished"] = 3600.into();
-    job["spec"]["template"]["spec"]["serviceAccountName"] =
-        wamn_registry::name::project_operation_account(&triple.org, &triple.project, &triple.env)
-            .into();
-    job["spec"]["template"]["spec"]["automountServiceAccountToken"] = true.into();
-    job["spec"]["template"]["spec"]["volumes"] = json!([
-        {"name":"configuration","configMap":{"name":worker.configuration}},
-        {"name":"work","emptyDir":{}}
-    ]);
-    let container = wamn_kubernetes::job::container(&mut job);
-    container["volumeMounts"] = json!([
-        {"name":"configuration","mountPath":"/etc/wamn/control","readOnly":true},
-        {"name":"work","mountPath":"/work"}
-    ]);
-    container["resources"]["limits"]["cpu"] = "2".into();
-    if matches!(operation, Operation::Recover) {
-        wamn_kubernetes::worker_mounts::mount_broker_ca(&mut job);
-        wamn_kubernetes::worker_mounts::mount_identity_worker_token(
-            &mut job,
-            std::path::Path::new(wamn_identity_client::TOKEN_PATH),
-            wamn_identity_client::TOKEN_AUDIENCE,
-        );
-    }
-    wamn_platform_install::worker_mounts::mount_database_files(&mut job);
-    wamn_kubernetes::worker_mounts::mount_registry(&mut job, metadata);
-    job
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Operation, manifest};
+    use super::{Operation, worker_job};
     use wamn_kubernetes::job::Worker;
     use wamn_postgres::database::DATABASE_DIR;
     use wamn_registry::Triple;
@@ -201,13 +160,18 @@ mod tests {
             service_account: "worker".into(),
         };
         let namespace = wamn_registry::name::env_key(&triple.org, &triple.env);
-        let job = manifest(
+        let account = wamn_registry::name::project_operation_account(
+            &triple.org,
+            &triple.project,
+            &triple.env,
+        );
+        let job = worker_job(
             "op-test",
-            Operation::Deploy,
-            &triple,
+            &worker,
             &namespace,
             "billing-dev",
-            &worker,
+            Operation::Deploy.command(),
+            &account,
             false,
         );
         assert_eq!(job["metadata"]["namespace"], namespace);
@@ -241,13 +205,18 @@ mod tests {
             service_account: "worker".into(),
         };
         let namespace = wamn_registry::name::env_key(&triple.org, &triple.env);
-        let job = manifest(
+        let account = wamn_registry::name::project_operation_account(
+            &triple.org,
+            &triple.project,
+            &triple.env,
+        );
+        let job = worker_job(
             "op-test",
-            Operation::Deploy,
-            &triple,
+            &worker,
             &namespace,
             "billing-dev",
-            &worker,
+            Operation::Deploy.command(),
+            &account,
             false,
         );
         let containers = job["spec"]["template"]["spec"]["containers"]

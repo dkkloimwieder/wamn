@@ -66,20 +66,19 @@ Set `podRegistry` to override the address that pods use. [Kind values](../../dep
 Prepare the artifacts as [building](building.md#platform-artifacts) describes.
 
 Select the `kind-wamn-local` Kubernetes context.
-On a fresh cluster, create the `platform` namespace before you create the Secret.
-`wamn platform deploy` sets Pod Security enforcement and warnings to `restricted` on that namespace before installing either chart.
+Install the infrastructure release to create and label the `platform` namespace.
+
+```bash
+kubectl config use-context kind-wamn-local
+wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only infrastructure
+```
+
 Identity uses the `key` entry in `platform/wamn-oauth` to encrypt its signing keys.
-Create the Secret with a random 32-byte key if it is missing.
+If the Secret is missing, create it with a random 32-byte key.
 
 ```bash
 (
   set -e
-  kubectl config use-context kind-wamn-local
-  namespace=$(kubectl get namespace platform --ignore-not-found -o name)
-  if [ -z "$namespace" ]; then
-    kubectl create namespace platform
-  fi
-
   secret=$(kubectl -n platform get secret wamn-oauth --ignore-not-found -o name)
   if [ -z "$secret" ]; then
     key_file=$(mktemp)
@@ -93,7 +92,7 @@ Create the Secret with a random 32-byte key if it is missing.
 Install the platform.
 
 ```bash
-wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart
+wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only platform
 ```
 
 `cargo xtask build-platform` writes the bundle's digest reference to `chart.ref` in the bundle folder.
@@ -101,7 +100,7 @@ wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart
 
 If the chart registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths for preflight and deploy.
 
-The published application bundle includes the infrastructure, platform, org, environment, and project charts.
+The published application bundle includes the infrastructure, platform, org, environment boundary, environment host, and project charts.
 Helm installs cert-manager, trust-manager, CloudNativePG, and the ingress controller before the platform.
 On a fresh cluster, `wamn platform deploy` starts cert-manager before it adds trust-manager to the infrastructure release.
 It waits for the trust-manager webhook before it installs the platform chart.
@@ -133,13 +132,22 @@ On kind, run `wamn env create <org>/<env>` with the same admin kubeconfig and re
 Add `--prod` to mark the environment as prod. An org can have one prod environment or none.
 The first commit of the environment fixes its choice in `registry.env.prod`.
 The command checks that the names fit and commits the env and quota through a SQL Job in `platform`.
-It then creates the namespaces and adds `wamn.dev/prod=true` to the prod workload namespace.
-After the command prepares the worker Secret, a second Job creates the login in SQL and publishes its credentials after commit.
+The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
+The chart creates both environment namespaces and adds `wamn.dev/prod=true` to the prod workload namespace.
+The chart prepares the worker Secret. A second Job creates the login in SQL and publishes its credentials after commit.
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
-The command applies the env account, worker configuration, network policies, quotas, and local registry credentials.
+The chart supplies the environment account, worker configuration, network policies, and quotas.
+The command writes the local registry credentials directly to the environment Secret.
 Local OAuth encryption uses a separate `wamn-oauth` key in each env namespace. Control reads that key for authorize and callback. A retry keeps the key and publishes the worker’s new password.
-If provisioning fails partway through, retry with the original `--prod` choice.
+If provisioning fails, retry with the original `--prod` choice.
+If Helm reports a pending boundary release, make sure that no installer is active.
+Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
+If the first install stopped, use `helm uninstall` on that release.
+If an upgrade stopped, run `helm history env-boundary-<env> --namespace wamn-helm-<org>`.
+Find the highest revision number with status `deployed`.
+Pass that number to `helm rollback env-boundary-<env> <revision> --namespace wamn-helm-<org>`.
+Retry the environment command with the original `--prod` choice.
 If the quota changes in the system database, run the command again to apply it.
 
 The system database stores each environment's NATS limits in `registry.env`.

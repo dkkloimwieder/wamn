@@ -132,11 +132,11 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result<()> {
-    use crate::body::json_response;
     use hyper::{Method, service::service_fn};
     use hyper_util::rt::TokioIo;
     use serde_json::json;
     use std::convert::Infallible;
+    use wamn_http::native_routes::json_response;
     use wamn_kubernetes_client::client::KubernetesApi;
     use wamn_platform_install::provision_org::provision_org;
 
@@ -154,7 +154,7 @@ async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result
         loop {
             let (stream, _) = listener.accept().await?;
             let fixture = service_fn(|request: hyper::Request<hyper::body::Incoming>| async move {
-                let response = if request.method() == Method::PATCH {
+                let response: hyper::Response<crate::body::HttpBody> = if request.method() == Method::PATCH {
                     json_response(200, &json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"fixture"}}))
                 } else {
                     json_response(403, &json!({"kind":"Status","status":"Failure","reason":"Forbidden","code":403}))

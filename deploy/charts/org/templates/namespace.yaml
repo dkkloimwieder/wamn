@@ -9,3 +9,14 @@ metadata:
     wamn.dev/org-name: {{ .Values.org | quote }}
     wamn.dev/org-workloads: "true"
     wamn.dev/identity-trust: "true"
+{{- if hasPrefix "wamn-helm-" .Release.Namespace }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/part-of: wamn
+{{- end }}

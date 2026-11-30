@@ -25,16 +25,15 @@ use serde_json::{Value, json};
 use sqlx::PgConnection as Client;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
+use wamn_app::native_routes::{Refusal, parse};
 use wamn_authentication::administration::{
-    AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, GrantError,
-    activate_role, app_users, create_role, deactivate_role, mutate_grant, permission_is_grantable,
+    AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
+    app_users, create_role, deactivate_role, mutate_grant, permission_is_grantable,
     permission_rows, role_names,
 };
 use wamn_plugin::OperationHost;
 use wamn_plugin::number_counter::{CounterSet, CounterSetRefusal};
 use wamn_plugin::operation_sql::administration_transaction;
-
-use super::route_refusal::{Refusal, parse};
 
 /// What the application routes of one host use.
 pub(crate) struct AppRoutes<'a> {
@@ -79,24 +78,16 @@ struct UserRoleRequest {
     role: String,
 }
 
-impl From<GrantError> for Refusal {
-    fn from(error: GrantError) -> Self {
-        AdministrationError::from(error).into()
-    }
-}
-
-impl From<AdministrationError> for Refusal {
-    fn from(error: AdministrationError) -> Self {
-        match error {
-            AdministrationError::Refused(refusal) => declared(&refusal),
-            AdministrationError::Failed(error) => Self::Failed(error.into()),
-        }
+fn administration_refusal(error: AdministrationError) -> Refusal<Value> {
+    match error {
+        AdministrationError::Refused(refusal) => declared(&refusal),
+        AdministrationError::Failed(error) => Refusal::Failed(error.into()),
     }
 }
 
 /// The code and detail that the contract of the route declares for one
 /// refusal. `field` names the input member the refusal is about.
-fn declared(refusal: &AdministrationRefusal) -> Refusal {
+fn declared(refusal: &AdministrationRefusal) -> Refusal<Value> {
     let (code, field) = match refusal {
         AdministrationRefusal::AdminTakesNoPermission
         | AdministrationRefusal::AdminCreated
@@ -108,15 +99,12 @@ fn declared(refusal: &AdministrationRefusal) -> Refusal {
         AdministrationRefusal::UserNotFound { .. } => ("user_not_found", "user_id"),
         AdministrationRefusal::AdminCovered { .. } => ("admin_covered", "user_id"),
     };
-    Refusal::Declared {
-        code,
-        detail: json!({ "field": field }),
-    }
+    Refusal::declared(code, json!({ "field": field }))
 }
 
 /// The code and detail that the contract of `number_counter.set` declares
 /// for one refused set.
-fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal {
+fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal<Value> {
     let (code, field) = match refusal {
         CounterSetRefusal::InvalidInput { field } => ("invalid_input", *field),
         CounterSetRefusal::SequenceNotFound => ("sequence_not_found", "sequence"),
@@ -124,10 +112,7 @@ fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal {
         CounterSetRefusal::AssignedPerKey => ("counter_assigned_per_key", "counter"),
         CounterSetRefusal::IdempotencyConflict => ("idempotency_conflict", "request_id"),
     };
-    Refusal::Declared {
-        code,
-        detail: json!({ "field": field }),
-    }
+    Refusal::declared(code, json!({ "field": field }))
 }
 
 impl AppRoutes<'_> {
@@ -139,7 +124,7 @@ impl AppRoutes<'_> {
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
         payload: &str,
-    ) -> Result<Value, Refusal> {
+    ) -> Result<Value, Refusal<Value>> {
         if attachment.route.handler == HostHandler::NumberCounterSet {
             let request: CounterSetRequest = parse(payload)?;
             return self
@@ -157,13 +142,13 @@ impl AppRoutes<'_> {
         principal: &PrincipalId,
         payload: &str,
         project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> Result<Value, Refusal> {
+    ) -> Result<Value, Refusal<Value>> {
         match attachment.route.handler {
             HostHandler::AppUserList => {
                 let Empty {} = parse(payload)?;
                 self.run(attachment, principal, false, async |client| {
                     let mut listed = Vec::new();
-                    for user in app_users(client).await? {
+                    for user in app_users(client).await.map_err(administration_refusal)? {
                         let admin_covered = user.roles.iter().any(|role| role == ADMIN_ROLE);
                         listed.push(json!({
                             "id": user.id,
@@ -180,14 +165,16 @@ impl AppRoutes<'_> {
             HostHandler::RoleList => {
                 let Empty {} = parse(payload)?;
                 self.run(attachment, principal, false, async |client| {
-                    Ok(json!({ "roles": role_names(client).await? }))
+                    Ok(json!({ "roles": role_names(client).await.map_err(administration_refusal)? }))
                 })
                 .await
             }
             HostHandler::RoleCreate => {
                 let request: RoleRequest = parse(payload)?;
                 self.run(attachment, principal, true, async |client| {
-                    let created = create_role(client, &request.role).await?;
+                    let created = create_role(client, &request.role)
+                        .await
+                        .map_err(administration_refusal)?;
                     Ok(json!({ "created": created }))
                 })
                 .await
@@ -195,7 +182,9 @@ impl AppRoutes<'_> {
             HostHandler::RoleDeactivate => {
                 let request: RoleRequest = parse(payload)?;
                 self.run(attachment, principal, true, async |client| {
-                    let deactivated = deactivate_role(client, &request.role).await?;
+                    let deactivated = deactivate_role(client, &request.role)
+                        .await
+                        .map_err(administration_refusal)?;
                     Ok(json!({ "deactivated": deactivated }))
                 })
                 .await
@@ -203,7 +192,9 @@ impl AppRoutes<'_> {
             HostHandler::RoleActivate => {
                 let request: RoleRequest = parse(payload)?;
                 self.run(attachment, principal, true, async |client| {
-                    let activated = activate_role(client, &request.role).await?;
+                    let activated = activate_role(client, &request.role)
+                        .await
+                        .map_err(administration_refusal)?;
                     Ok(json!({ "activated": activated }))
                 })
                 .await
@@ -214,10 +205,13 @@ impl AppRoutes<'_> {
                     let rows = if request.role == ADMIN_ROLE {
                         Vec::new()
                     } else {
-                        permission_rows(client, &request.role).await?
+                        permission_rows(client, &request.role)
+                            .await
+                            .map_err(administration_refusal)?
                     };
-                    let workflows =
-                        super::workflow::lifecycle::permissions(client, self.config).await?;
+                    let workflows = super::workflow::lifecycle::permissions(client, self.config)
+                        .await
+                        .map_err(anyhow::Error::from)?;
                     Ok(self.permission_list(&request.role, &rows, &workflows))
                 })
                 .await
@@ -235,7 +229,8 @@ impl AppRoutes<'_> {
                             grant: true,
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| administration_refusal(error.into()))?;
                     Ok(json!({ "rows_added": outcome.rows_added }))
                 })
                 .await
@@ -253,7 +248,8 @@ impl AppRoutes<'_> {
                             grant: false,
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| administration_refusal(error.into()))?;
                     Ok(json!({}))
                 })
                 .await
@@ -273,7 +269,8 @@ impl AppRoutes<'_> {
                             grant: true,
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| administration_refusal(error.into()))?;
                     Ok(json!({ "granted": granted.changed }))
                 })
                 .await
@@ -293,7 +290,8 @@ impl AppRoutes<'_> {
                             grant: false,
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| administration_refusal(error.into()))?;
                     Ok(json!({ "revoked": revoked.changed }))
                 })
                 .await
@@ -315,7 +313,7 @@ impl AppRoutes<'_> {
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
         request: CounterSetRequest,
-    ) -> Result<Value, Refusal> {
+    ) -> Result<Value, Refusal<Value>> {
         require_counter_app(&self.config.app, &request.app)
             .map_err(|refusal| counter_set_refusal(&refusal))?;
         let set = CounterSet {
@@ -349,8 +347,8 @@ impl AppRoutes<'_> {
         attachment: &HostAttachment,
         principal: &PrincipalId,
         lock: bool,
-        work: impl AsyncFnOnce(&mut Client) -> Result<Value, Refusal>,
-    ) -> Result<Value, Refusal> {
+        work: impl AsyncFnOnce(&mut Client) -> Result<Value, Refusal<Value>>,
+    ) -> Result<Value, Refusal<Value>> {
         let project_env_key = self.project_env_key;
         administration_transaction(
             self.pools,
@@ -359,7 +357,9 @@ impl AppRoutes<'_> {
             &attachment.operation.clone().into(),
             async |client| {
                 if lock {
-                    lock_operation_grants(client, project_env_key).await?;
+                    lock_operation_grants(client, project_env_key)
+                        .await
+                        .map_err(anyhow::Error::from)?;
                 }
                 work(client).await
             },

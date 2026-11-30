@@ -2,7 +2,7 @@
 
 This chart installs shared services in `platform` and the edge in `hosts`. Use `wamn platform deploy` to install the infrastructure chart first. The platform Helm release is `wamn` in namespace `platform`.
 The edge account lists and watches Service and Namespace metadata for web routes.
-The deploy command sets Pod Security enforcement and warnings to `restricted` in `platform`. This chart sets the same policy in `hosts`.
+The infrastructure chart sets Pod Security enforcement and warnings to `restricted` in `platform`. This chart sets the same policy in `hosts`.
 
 Use `values-kind.yaml` or `values-gcp.yaml` for the installation. The schema validates WAMN inputs. Vendored charts accept their upstream values.
 
@@ -18,7 +18,8 @@ The full resolver has a separate 1 GiB volume. The NATS init container waits for
 
 The SQL Job runs `provision-system` from the `wamn-control` image. Platform artifact stamping pins that image through `systemSql.image`.
 It initializes the system database and records `platformDomain` for application hosts and platform principal email addresses.
-Each `wamn platform deploy` waits for the previous SQL Job, removes it, and runs a new Job through Helm.
+Each deploy waits for the previous SQL Job to finish and deletes it.
+Helm waits for the new Job and the platform resources before it marks the release as deployed.
 The kind values file sets `envDefaultCpuMillicores` to `10` for new environments. The env SQL Job reads it from `wamn-system-sql`.
 If the value is absent, PostgreSQL supplies the default of 100 millicores. An existing environment keeps its stored quota.
 

@@ -21,7 +21,7 @@ use super::{
     RunAs, RunNow, Workflow, Workload,
     broker::{Broker, Consumer},
 };
-use crate::host::route_refusal::{Refusal, parse};
+use wamn_app::native_routes::{Refusal, parse};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +53,7 @@ impl Workflow {
         attachment: &HostAttachment,
         caller: &AuthenticatedCaller,
         payload: &str,
-    ) -> Result<Value, Refusal> {
+    ) -> Result<Value, Refusal<Value>> {
         let state = self
             .workload(workload)
             .map_err(|error| entry_refusal(&error))?;
@@ -71,9 +71,8 @@ impl Workflow {
                 })
                 .await
                 .map_err(|error| entry_refusal(&error))?
-                .ok_or_else(|| Refusal::Declared {
-                    code: "workflow_not_enabled",
-                    detail: json!({"field": "workflow_id"}),
+                .ok_or_else(|| {
+                    Refusal::declared("workflow_not_enabled", json!({"field": "workflow_id"}))
                 })?;
             return Ok(json!({"run_id": id}));
         }
@@ -110,9 +109,15 @@ impl Workflow {
             &operation,
             async |connection| {
                 let result = match handler {
-                    HostHandler::WorkflowList => workflow::list(connection, app).await?,
+                    HostHandler::WorkflowList => workflow::list(connection, app)
+                        .await
+                        .map_err(anyhow::Error::from)?,
                     HostHandler::WorkflowAuthor => {
-                        require_lock(workflow::try_author_lock(connection, app).await?)?;
+                        require_lock(
+                            workflow::try_author_lock(connection, app)
+                                .await
+                                .map_err(anyhow::Error::from)?,
+                        )?;
                         author(connection, app, caller, parse(payload)?).await?
                     }
                     _ => return Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
@@ -124,14 +129,11 @@ impl Workflow {
     }
 }
 
-fn require_lock(held: bool) -> Result<(), Refusal> {
+fn require_lock(held: bool) -> Result<(), Refusal<Value>> {
     if held {
         Ok(())
     } else {
-        Err(Refusal::Declared {
-            code: "apply_in_progress",
-            detail: json!({}),
-        })
+        Err(Refusal::declared("apply_in_progress", json!({})))
     }
 }
 
@@ -149,14 +151,18 @@ async fn change(
     operation: &CanonicalName,
     handler: HostHandler,
     version: Version,
-) -> Result<Value, Refusal> {
+) -> Result<Value, Refusal<Value>> {
     let app = &workload.app;
     let mut session = begin_administration(pools, &app.project, principal, operation).await?;
     let connection = session.connection();
     // Keep the same key through commit and broker settlement so another host
     // cannot enable a replacement while this host deletes its predecessor.
     let outcome = async {
-        require_lock(advisory_lock::try_env_lock(connection, &app.org, &app.env).await?)?;
+        require_lock(
+            advisory_lock::try_env_lock(connection, &app.org, &app.env)
+                .await
+                .map_err(anyhow::Error::from)?,
+        )?;
         match handler {
             HostHandler::WorkflowEnable => enable(connection, broker, workload, &version).await,
             HostHandler::WorkflowDisable => disable(connection, broker, workload, &version).await,
@@ -182,7 +188,9 @@ async fn change(
             anyhow::Error::from(error).context("end the workflow lifecycle transaction"),
         ));
     }
-    advisory_lock::unlock_all_advisory_locks(connection).await?;
+    advisory_lock::unlock_all_advisory_locks(connection)
+        .await
+        .map_err(anyhow::Error::from)?;
     session.repool();
     cleanup?;
     outcome?;
@@ -194,7 +202,7 @@ async fn author(
     app: &AppConfig,
     caller: &AuthenticatedCaller,
     request: Author,
-) -> Result<Value, Refusal> {
+) -> Result<Value, Refusal<Value>> {
     let graph = WorkflowGraph::parse(&request.graph).map_err(invalid_graph)?;
     let version = i32::try_from(graph.version).map_err(invalid_graph)?;
     let role = request.execution_role.as_deref();
@@ -211,12 +219,10 @@ async fn author(
         role,
         caller.principal_id(),
     )
-    .await?
+    .await
+    .map_err(anyhow::Error::from)?
     else {
-        return Err(Refusal::Declared {
-            code: "workflow_version_exists",
-            detail: json!({}),
-        });
+        return Err(Refusal::declared("workflow_version_exists", json!({})));
     };
     Ok(json!({"workflow_id": graph.graph_id, "version": version, "graph_hash": hash}))
 }
@@ -226,12 +232,15 @@ async fn check_path(
     app: &AppConfig,
     id: &CanonicalName,
     path: &str,
-) -> Result<(), Refusal> {
-    if workflow::path_taken(connection, app, id, path).await? {
-        Err(Refusal::Declared {
-            code: "workflow_path_taken",
-            detail: json!({"path": path}),
-        })
+) -> Result<(), Refusal<Value>> {
+    if workflow::path_taken(connection, app, id, path)
+        .await
+        .map_err(anyhow::Error::from)?
+    {
+        Err(Refusal::declared(
+            "workflow_path_taken",
+            json!({"path": path}),
+        ))
     } else {
         Ok(())
     }
@@ -242,26 +251,30 @@ async fn enable(
     broker: &Broker,
     workload: &Workload,
     version: &Version,
-) -> Result<ConsumerChange, Refusal> {
+) -> Result<ConsumerChange, Refusal<Value>> {
     let app = &workload.app;
     let row = workflow::load_version(connection, app, &version.workflow_id, version.version)
-        .await?
+        .await
+        .map_err(anyhow::Error::from)?
         .ok_or_else(unknown_version)?;
-    let value = row.graph()?;
+    let value = row.graph().map_err(anyhow::Error::from)?;
     let graph = WorkflowGraph::parse(&value).map_err(invalid_graph)?;
-    let hash = row.hash()?;
+    let hash = row.hash().map_err(anyhow::Error::from)?;
     if graph.graph_hash() != hash {
         return Err(invalid_graph("workflow graph hash does not match"));
     }
-    let role = row.role()?;
+    let role = row.role().map_err(anyhow::Error::from)?;
     let checked = check_authored_workflow(app, &graph, role).map_err(invalid_graph)?;
     if let GraphTrigger::Request { path } = checked.entry {
         check_path(connection, app, &version.workflow_id, path).await?;
     }
-    if row.enabled()? {
+    if row.enabled().map_err(anyhow::Error::from)? {
         if !matches!(checked.entry, GraphTrigger::DataChange { .. }) {
             // A retry of a trigger change must finish any post-commit deletion.
-            if workflow::previously_had_consumer(connection, app, &version.workflow_id).await? {
+            if workflow::previously_had_consumer(connection, app, &version.workflow_id)
+                .await
+                .map_err(anyhow::Error::from)?
+            {
                 return Ok(ConsumerChange::DeleteAfterCommit(
                     broker.consumer(workload, &version.workflow_id).await?,
                 ));
@@ -281,7 +294,9 @@ async fn enable(
         None
     };
     let had_data_change =
-        workflow::enable_version(connection, app, &version.workflow_id, version.version).await?;
+        workflow::enable_version(connection, app, &version.workflow_id, version.version)
+            .await
+            .map_err(anyhow::Error::from)?;
     if let Some((consumer, start, entity, ops)) = data_change {
         let already_owned = had_data_change && consumer.exists().await?;
         let filters = ops
@@ -315,15 +330,19 @@ async fn disable(
     broker: &Broker,
     workload: &Workload,
     version: &Version,
-) -> Result<ConsumerChange, Refusal> {
+) -> Result<ConsumerChange, Refusal<Value>> {
     let app = &workload.app;
     let trigger = workflow::disable_version(connection, app, &version.workflow_id, version.version)
-        .await?
+        .await
+        .map_err(anyhow::Error::from)?
         .ok_or_else(unknown_version)?;
     if trigger != "data_change" {
         return Ok(ConsumerChange::Keep);
     }
-    if workflow::has_enabled_data_change(connection, app, &version.workflow_id).await? {
+    if workflow::has_enabled_data_change(connection, app, &version.workflow_id)
+        .await
+        .map_err(anyhow::Error::from)?
+    {
         return Ok(ConsumerChange::Keep);
     }
     Ok(ConsumerChange::DeleteAfterCommit(
@@ -335,21 +354,18 @@ fn version_result(version: Version) -> Value {
     json!({"workflow_id": String::from(version.workflow_id), "version": version.version})
 }
 
-fn invalid_graph(error: impl std::fmt::Display) -> Refusal {
-    Refusal::Declared {
-        code: "invalid_input",
-        detail: json!({"field": "graph", "message": error.to_string()}),
-    }
+fn invalid_graph(error: impl std::fmt::Display) -> Refusal<Value> {
+    Refusal::declared(
+        "invalid_input",
+        json!({"field": "graph", "message": error.to_string()}),
+    )
 }
 
-fn unknown_version() -> Refusal {
-    Refusal::Declared {
-        code: "workflow_version_not_found",
-        detail: json!({}),
-    }
+fn unknown_version() -> Refusal<Value> {
+    Refusal::declared("workflow_version_not_found", json!({}))
 }
 
-fn entry_refusal(error: &super::Refusal) -> Refusal {
+fn entry_refusal(error: &super::Refusal) -> Refusal<Value> {
     use super::Refusal as Entry;
     let (code, field) = match error {
         Entry::InvalidInput(_) => ("invalid_input", "run_as"),
@@ -357,10 +373,7 @@ fn entry_refusal(error: &super::Refusal) -> Refusal {
         Entry::IdempotencyConflict => ("idempotency_conflict", "idempotency_key"),
         _ => return Refusal::Delivery(DeliveryError::ExecutionFailed),
     };
-    Refusal::Declared {
-        code,
-        detail: json!({"field": field}),
-    }
+    Refusal::declared(code, json!({"field": field}))
 }
 
 /// Return the grant references of the enabled Request workflows of this application.

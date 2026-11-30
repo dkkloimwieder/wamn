@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
-use wamn_app::ingress::{AuthenticatedCaller, CredentialType, Header, RoutePolicy};
+use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, RoutePolicy};
+use wamn_app::native_routes::{FILE_UNAVAILABLE, refusal_body};
 use wamn_blobstore::client::ObjectStorage;
 use wamn_blobstore::files::{
     FileStorageError, FileStorageErrorType, MAX_URL_LIFETIME, StoredFiles,
@@ -585,7 +586,7 @@ impl FileRoutes {
         let action = match (&route, request.method().as_str()) {
             (NativeRoute::Upload { .. }, "POST") => "put",
             (NativeRoute::Get { .. }, "GET") => "get",
-            _ => return Ok(response(405, &json!({"error":"method_not_allowed"}))),
+            _ => return Ok(response(405, &refusal_body("method_not_allowed"))),
         };
         let id = format!("wamn-control-file-{action}-http")
             .parse()
@@ -617,8 +618,10 @@ impl FileRoutes {
             .await
         {
             Ok(Some(caller)) => caller,
-            Ok(None) => return Ok(response(401, &json!({"error":"unauthorized"}))),
-            Err(error) => return Ok(response(error.status, &json!({"error":error.code}))),
+            result => {
+                let error = result.err().unwrap_or_else(ingress::unauthorized);
+                return Ok(response(error.status, &refusal_body(&error.code)));
+            }
         };
         principal(&caller, action)?;
         let response = match route {
@@ -790,7 +793,7 @@ fn error_response(error: &FileError) -> hyper::Response<WasiBody> {
         )
     } else {
         tracing::warn!(%error,"native file route failed");
-        response(503, &json!({"error":"file_unavailable"}))
+        response(503, &refusal_body(FILE_UNAVAILABLE))
     }
 }
 

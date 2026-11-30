@@ -6534,7 +6534,6 @@ dependencies = [
  "wamn-key",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
- "wamn-package",
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
@@ -6871,8 +6870,10 @@ dependencies = [
  "wamn-engine",
  "wamn-http-client",
  "wamn-identity-protocol",
+ "wamn-package",
  "wamn-plugin",
  "wamn-postgres",
+ "wamn-routes",
  "wash-runtime",
  "zeroize",
 ]

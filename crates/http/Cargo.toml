@@ -38,6 +38,8 @@ wamn-connection = { workspace = true }
 wamn-connection-type.workspace = true
 wamn-identity-protocol.workspace = true
 wamn-http-client.workspace = true
+wamn-package.workspace = true
+wamn-routes.workspace = true
 wash-runtime = { workspace = true }
 zeroize = { workspace = true }
 

@@ -14,6 +14,7 @@ use wamn_connection_type::http_auth::{AuthType, OAuth, reserved_header};
 mod authentication;
 mod dns;
 mod jwt;
+pub mod native_routes;
 mod network_policy;
 pub mod transport;
 pub mod wasm_authority;

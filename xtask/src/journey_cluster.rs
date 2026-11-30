@@ -95,7 +95,6 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         &registry_auth_file,
         serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY_ADDRESS: {}}}))?,
     )?;
-    ensure_platform_inputs(&client, &oauth_secret).await?;
 
     process::run(root, "cargo", &["build", "--locked", "-p", "wamn-cli"]).await?;
     let wamn = cargo_metadata::MetadataCommand::new()
@@ -124,17 +123,22 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     if installed.as_deref() == Some(reference.trim()) && denies {
         println!("The platform is installed at {}.", reference.trim());
     } else {
-        process::execute(
-            tokio::process::Command::new(&wamn)
+        let deploy = |chart| {
+            let mut command = tokio::process::Command::new(&wamn);
+            command
                 .current_dir(root)
                 .args(["platform", "deploy"])
                 .arg(&values)
                 .arg("--chart")
                 .arg(&bundle)
+                .args(["--only", chart])
                 .env("KUBECONFIG", &kubeconfig)
-                .env("WAMN_REGISTRY_AUTH_FILE", &registry_auth_file),
-        )
-        .await?;
+                .env("WAMN_REGISTRY_AUTH_FILE", &registry_auth_file);
+            command
+        };
+        process::execute(&mut deploy("infrastructure")).await?;
+        ensure_platform_key(&client, &oauth_secret).await?;
+        process::execute(&mut deploy("platform")).await?;
     }
     check_startup(&client).await?;
     let observer_password = create_observer(&client).await?;
@@ -207,16 +211,8 @@ fn platform_values(
     Ok((path, base_domain, oauth_secret))
 }
 
-/// Create the platform namespace and the identity encryption key if they are absent.
-async fn ensure_platform_inputs(client: &kube::Client, oauth_secret: &str) -> anyhow::Result<()> {
-    let namespaces = Api::<Namespace>::all(client.clone());
-    if namespaces.get_opt(PLATFORM).await?.is_none() {
-        let namespace =
-            serde_json::from_value(serde_json::json!({"metadata": {"name": PLATFORM}}))?;
-        namespaces
-            .create(&PostParams::default(), &namespace)
-            .await?;
-    }
+/// Create the identity encryption key if it is absent.
+async fn ensure_platform_key(client: &kube::Client, oauth_secret: &str) -> anyhow::Result<()> {
     let secrets = Api::<Secret>::namespaced(client.clone(), PLATFORM);
     if secrets.get_opt(oauth_secret).await?.is_none() {
         let mut key = [0_u8; 32];
