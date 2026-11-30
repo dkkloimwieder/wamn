@@ -422,15 +422,10 @@ pub fn normalize_component_fact(
     })
 }
 
-/// Refuse a stored component fact whose effects its own imports do not derive.
+/// Check that a stored component's effects match its audited imports.
 ///
-/// `effects` is a total function of the audited imports, and `imports` is the
-/// half the OCI artifact config digest attests, so re-running the admission
-/// rules over a stored pair decides whether a validator ever derived that
-/// projection — without the component bytes. A row that fails here was written
-/// by something other than the validator (wamn-0h0g.21.10: the converge ALTER
-/// that defaulted pre-existing rows to `'[]'`, the positive assertion of purity)
-/// and its component is unpublishable until it is re-admitted.
+/// This check also requires each import package to appear in the platform
+/// registry. The byte admission path applies the full project import policy.
 pub fn verify_stored_effect_projection(
     component: &AdmittedComponent,
 ) -> Result<(), ComponentFactError> {
@@ -501,42 +496,22 @@ fn validate_registered_operation_target(
 
 /// Refuse an application operation import. A declared dependency composes
 /// into the component bytes at build, so no application operation remains an
-/// import.
+/// import. Component facts also require each platform package to be registered.
 fn refuse_app_operation_imports(imports: &[String]) -> Result<(), ComponentFactError> {
     let extra = imports
         .iter()
         .map(String::as_str)
-        .filter(|import| is_app_operation_import(import))
+        .filter(|import| {
+            crate::is_app_operation_import(import) || !crate::is_registered_package(import)
+        })
         .collect::<Vec<_>>();
     if !extra.is_empty() {
         return Err(ComponentFactError::new(
             ComponentFactErrorType::OperationDependencyMismatch,
-            format!(
-                "declared operation dependencies differ from audited imports: missing=[], extra={extra:?}"
-            ),
+            format!("declared operation dependencies differ from audited imports: extra={extra:?}"),
         ));
     }
     Ok(())
-}
-
-/// Whether an import is a cross-package APPLICATION call rather than a
-/// platform import.
-///
-/// Keyed on the platform import registry, not on a namespace. This was the LAST
-/// namespace heuristic in the tree, and §2a missed it while deleting
-/// `is_effect_package`: it read "not `wasi` and not `wamn` ⇒ an application
-/// call", which silently misclassified `wasmcloud:blobstore` as a cross-package
-/// operation dependency and made every blobstore-effect component fail its
-/// stored projection with `OperationDependencyMismatch`. §2a's assertion that
-/// interfaces carry name, shape AND posture with no second classifier was not
-/// true until this moved.
-///
-/// Matching is on the registered PACKAGE, at any version, because this asks
-/// what TYPE of import it is and type does not change with version. A
-/// `wasi:clocks` import at an unregistered version is still a platform
-/// import; refusing the version is admission's job, not this classifier's.
-fn is_app_operation_import(name: &str) -> bool {
-    !crate::is_registered_package(name)
 }
 
 /// Sort and deduplicate derived effects, pinning them to platform imports.
