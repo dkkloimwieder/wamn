@@ -12,7 +12,7 @@ use kube::Api;
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use wamn_http_client::HttpClient;
+use wamn_http_client::{HttpClient, HttpResponse};
 
 use super::{Env, Org, PLATFORM, PortForward, identity_pods, identity_port, run};
 
@@ -200,6 +200,24 @@ pub async fn control(org: &Org, operation: &str, value: Value) -> anyhow::Result
 
 /// Call the control route and keep its structured result or refusal.
 pub async fn control_reply(org: &Org, operation: &str, value: Value) -> anyhow::Result<Value> {
+    let response = control_response(org, operation, value).await?;
+    let status = response.status();
+    let body = super::response_body(response).await?;
+    let text = String::from_utf8_lossy(&body);
+    ensure!(
+        status == hyper::StatusCode::OK,
+        "{operation} answered {status}: {text}"
+    );
+    let [answer] = serde_json::from_slice::<[Value; 1]>(&body)?;
+    Ok(answer)
+}
+
+/// Call the control route and keep its HTTP status and body.
+pub async fn control_response(
+    org: &Org,
+    operation: &str,
+    value: Value,
+) -> anyhow::Result<HttpResponse> {
     let (_, attachment) = wamn_routes::HostRouteSet::Control
         .attachments()
         .find(|(_, attachment)| attachment.route.operation == operation)
@@ -225,20 +243,11 @@ pub async fn control_reply(org: &Org, operation: &str, value: Value) -> anyhow::
             .post(url)
             .json(&json!([{"request_id": operation, "value": value}]))
     };
-    let response = request
+    Ok(request
         .header("Host", format!("{}.{}", org.name, outputs.base_domain))
         .bearer_auth(&org.token)
         .send()
-        .await?;
-    let status = response.status();
-    let body = super::response_body(response).await?;
-    let text = String::from_utf8_lossy(&body);
-    ensure!(
-        status == hyper::StatusCode::OK,
-        "{operation} answered {status}: {text}"
-    );
-    let [answer] = serde_json::from_slice::<[Value; 1]>(&body)?;
-    Ok(answer)
+        .await?)
 }
 
 /// Read the application route `operation` of `app` with `token`, and return the status.

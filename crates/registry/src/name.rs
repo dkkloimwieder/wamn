@@ -422,15 +422,6 @@ pub fn host_status(org: &crate::OrgId, project: &crate::ProjectId, env: &crate::
 pub fn resource_suffix(resource: &str, purpose: &str) -> String {
     format!("{resource}-{purpose}")
 }
-/// A login name derived from its credential identity.
-///
-/// # Panics
-/// Panics if the prefix and hash cannot form a PostgreSQL login name.
-pub fn credential_login(prefix: &str, identity_hash: &str) -> wamn_role::LoginName {
-    format!("{prefix}_{identity_hash}")
-        .parse()
-        .expect("derived login fits PostgreSQL identifiers")
-}
 /// The prefix of every org audience.
 pub const ORG_AUDIENCE_PREFIX: &str = "urn:wamn:org:";
 
