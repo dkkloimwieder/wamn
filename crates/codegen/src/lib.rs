@@ -18,6 +18,7 @@ mod authoring;
 pub mod build;
 mod build_database;
 mod catalog;
+mod command;
 mod describe;
 mod describe_cache;
 /// Catalog facts for authored query feeds.

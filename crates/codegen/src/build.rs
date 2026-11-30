@@ -42,6 +42,10 @@ pub enum DescribeMode<'a> {
 impl<'a> DescribeMode<'a> {
     /// Select the requested describe operation, requiring a URL for live operations.
     pub fn from_options(url: Option<&'a str>, refresh: bool, check: bool) -> Result<Self> {
+        ensure!(
+            !(refresh && check),
+            "--refresh-describe and --check-describe cannot be used together"
+        );
         if !refresh && !check {
             return Ok(Self::Cached);
         }

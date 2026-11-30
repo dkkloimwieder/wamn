@@ -20,12 +20,6 @@ fn rust_name(name: &str) -> String {
     rust_identifier(&name).unwrap_or_else(|| [name.as_str(), "_"].concat())
 }
 
-pub(super) fn check_column_name(model: &str, column: &str) -> Result<(), GenerateError> {
-    syn::parse_str::<Ident>(&rust_name(column))
-        .map(drop)
-        .map_err(|error| syntax_error(&format!("model {model} column {column}"), &error))
-}
-
 pub(super) fn insert_rust(
     files: &mut BTreeMap<String, Vec<u8>>,
     path: &str,

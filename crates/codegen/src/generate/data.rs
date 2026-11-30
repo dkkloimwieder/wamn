@@ -44,7 +44,9 @@ pub(super) fn parse(ty: SqlValueType, value: &TokenStream, path: &str) -> Option
         SqlValueType::Json => quote!(json),
         _ => return None,
     };
-    Some(quote!(scalar::#parser(&#value).map_err(|Invalid| Error::invalid(#path))))
+    Some(
+        quote!(wamn_guest::data_access::scalar::#parser(&#value).map_err(|_| Error::invalid(#path))),
+    )
 }
 
 /// The Rust type a cursor carries for a sort field.
@@ -148,11 +150,26 @@ pub(super) fn emit_model_data(
             }
         })
         .collect::<Result<Vec<_>, GenerateError>>()?;
+    let query = compiled.operations.get(&CrudAction::Query).map(|facts| {
+        let scalar = (!facts.validated.declaration.filters.is_empty()).then(|| {
+            quote!(
+                use wamn_guest::data_access::scalar;
+            )
+        });
+        let feed = compiled.feed.then(|| {
+            quote!(
+                use wamn_guest::data_access::feed;
+            )
+        });
+        quote! {
+            use wamn_guest::data_access::{Direction, Invalid, Page, cursor};
+            #scalar
+            #feed
+        }
+    });
     let source = quote! {
-        #[allow(unused_imports)]
-        use wamn_guest::data_access::{Direction, Invalid, Page, cursor, feed, scalar};
+        #query
         #connection
-        #[allow(unused_imports)]
         use super::error::{Constraints, Error};
         /// The statement accessors of the model.
         pub mod sql { include!(#include); }
@@ -181,7 +198,7 @@ fn key_request(
     match table.key {
         KeyType::Uuid => (
             quote!(&str),
-            quote!(let id = scalar::uuid(id).map_err(|Invalid| Error::invalid("id"))?;),
+            quote!(let id = wamn_guest::data_access::scalar::uuid(id).map_err(|_| Error::invalid("id"))?;),
             quote!(id.clone()),
             quote!(Error::not_found(&id)),
         ),
@@ -236,8 +253,9 @@ fn emit_create(
     let client_id = !table.generated_id;
     let id_parameter = client_id.then(|| quote!(id: &str,));
     let id_argument = client_id.then(|| quote!(id,));
-    let parse_id = client_id
-        .then(|| quote!(let id = scalar::uuid(id).map_err(|Invalid| Error::invalid("id"))?;));
+    let parse_id = client_id.then(|| {
+        quote!(let id = wamn_guest::data_access::scalar::uuid(id).map_err(|_| Error::invalid("id"))?;)
+    });
     let parameters = operation
         .writable_fields
         .iter()
@@ -281,6 +299,10 @@ fn emit_create(
         None
     };
     let doc = format!(" `{model}.create`: create one row in the transaction the host began");
+    let arity = super::rust::argument_count_lint(
+        1 + usize::from(client_id) + parameters.len(),
+        "the parameters are the transaction, any supplied key, and writable fields",
+    );
     Ok(quote! {
         #[doc = #doc]
         /// for the operation.
@@ -288,7 +310,7 @@ fn emit_create(
         /// # Errors
         ///
         /// [`Error`] carrying the literal the operation contract declares.
-        #[allow(clippy::too_many_arguments)]
+        #arity
         pub async fn create(transaction: &mut wamn_guest::postgres_statements::Transaction, #id_parameter #(#parameters),*) -> Result<#row, Error> {
             #parse_id
             #(#values)*
@@ -388,13 +410,17 @@ fn emit_update(
     let success = quote!(Ok(#row { #(#members),* }));
     let (revision_rust, expected, outcome) =
         revision_outcome(revision, sql::OUTCOME_UPDATED, &success, &not_found);
+    let arity = super::rust::argument_count_lint(
+        3 + operation.writable_fields.len(),
+        "the parameters are the transaction, key, revision, and writable fields",
+    );
     Ok(quote! {
         #[doc = #doc]
         ///
         /// # Errors
         ///
         /// [`Error`] carrying the literal the operation contract declares.
-        #[allow(clippy::too_many_arguments)]
+        #arity
         pub async fn update(transaction: &mut wamn_guest::postgres_statements::Transaction, id: #id_type, #expected: #revision_rust #parameters) -> Result<#row, Error> {
             #parse_id
             #body
