@@ -989,12 +989,8 @@ No file byte transfer changes WIT.
 Uploads stream to `<env>/_wamn_files/staging/<uuid>` under the binding prefix.
 The host commits metadata, copies staging to `<env>/_wamn_files/live/<uuid>`, and deletes staging.
 Reads repair a missing live object from staging.
-The host collector reconciles staged objects before applying the one-day age rule to live objects.
-It reads exact file keys through its application login and promotes staged bytes when their metadata row exists.
-It removes staged bytes without a row after the 30-second invocation limit plus a 60-second margin.
-The collector matches connection identities to the same physical store before reconciliation.
-Each storage request uses the client timeout. The scan has no overall deadline.
-The bucket lifecycle rule aborts incomplete multipart uploads after one day.
+If the metadata insert fails, staged bytes can remain in the bucket.
+If object deletion fails after the metadata deletion commits, the host logs the failure and the bytes can remain.
 Unlinked metadata and live objects never expire by age alone.
 Raw blobstore operations reserve the `_wamn_files` path segment anywhere in the bucket.
 List and clear apply only to author objects.

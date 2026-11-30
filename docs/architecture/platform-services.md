@@ -42,7 +42,7 @@ Each project deployment owns one `ConnectionFacts` instance across its loaded re
 Its generation, secret, and storage client maps stay separate from those of other projects.
 Each release keeps its own binding facts under its digest.
 A missing or revoked scope refuses the call before an external effect.
-Native file handlers and file collection use the same trusted deployment context.
+Native file handlers use the trusted deployment context.
 Nested calls retain their original caller and require the destination's authority.
 
 The environment owns concrete endpoints, schemas, container names, prefixes, and credentials.
@@ -270,15 +270,10 @@ Key construction does not double a separator.
 A write commits only after bounded intake establishes a complete body.
 Guest writes and native file uploads accept at most 64 MiB.
 Native uploads stream through multipart storage and cancel upload tasks on cancellation or deadline expiry.
-Remote abort attempts share the original invocation deadline. Bucket lifecycle cleanup removes remaining incomplete uploads.
+Remote abort attempts share the original invocation deadline.
 Guest effects and native file operations share their caller's absolute deadline.
 Native HTTP file requests use the host's 30-second limit.
 Storage clients cap requests and retries at that limit. The caller timeout enforces any earlier invocation deadline.
-The collector lists live and staged objects beneath the environment's file prefix.
-Collection has no invocation deadline. Client request and retry limits bound each maintenance request.
-Its storage API promotes staging with a metadata row and removes staging without a row after 90 seconds.
-The host must supply the catalog lookup before it calls that API.
-Bucket creation installs a [one-day rule for incomplete multipart uploads](../operations/gcp.md#2-project-resources).
 A storage handle retains its connection generation.
 Each operation reads the connection status before calling storage. It refuses an inactive connection or a changed generation.
 The blobstore plugin shares storage clients by connection and generation in a bounded cache.

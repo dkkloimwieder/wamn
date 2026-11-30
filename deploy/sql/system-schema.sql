@@ -1042,8 +1042,8 @@ CREATE TABLE registry.event_reader (
 );
 
 -- ---------------------------------------------------------------------------
--- Capture gaps (wamn-59z6, docs/operations/gcp.md#57-cdc-slot-lost): one row
--- per lost slot of a CDC reader registration. `wamn recover-capture-gap`
+-- Capture gaps (wamn-59z6). See docs/operations/backup-and-recovery.md#recover-a-lost-cdc-slot.
+-- The table keeps one row per lost slot of a CDC reader registration. `wamn recover-capture-gap`
 -- writes it, and `wamn close-capture-gap` sets `resync_at`. The reader
 -- exits on a lost slot. Control stops its Deployment before recovery and
 -- restarts it after the operator closes the gap. `slot` keeps the lost slot's name. A null `start_lsn`
