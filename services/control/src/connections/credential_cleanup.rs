@@ -1,6 +1,6 @@
 //! Remove retired values after their replacement generation ages.
 
-use wamn_registry::connections::CredentialReference;
+use wamn_connection::project_connections::store::CredentialReference;
 
 use super::credentials::WriteCredentials;
 

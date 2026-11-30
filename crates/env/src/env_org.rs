@@ -6,7 +6,6 @@
 use wamn_authentication::identity_error::database_error;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
 use wamn_identity::identity::org::{lock_org_memberships, require_env_in_project};
-use wamn_registry::EnvStatus;
 
 /// Create an org-level project definition. An existing project is refused.
 pub async fn create_project(
@@ -85,7 +84,7 @@ pub async fn set_env_status(
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
     envs: &[wamn_registry::EnvName],
-    status: EnvStatus,
+    active: bool,
 ) -> Result<(), IdentityError> {
     sqlx::query("UPDATE registry.env SET active = $4 \
     WHERE org = $1 AND env = ANY($3) AND EXISTS (SELECT FROM registry.project_env p WHERE p.org=$1 AND p.env=registry.env.env AND p.project=$2 AND p.active)")
@@ -96,7 +95,7 @@ pub async fn set_env_status(
                 .map(wamn_registry::EnvName::as_str)
                 .collect::<Vec<_>>(),
         )
-        .bind(status == EnvStatus::Active)
+        .bind(active)
         .execute(&mut *client)
         .await
         .map(|result| result.rows_affected())

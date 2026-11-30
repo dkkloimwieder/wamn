@@ -1,5 +1,5 @@
 {{- $org := .Values.org -}}
-{{- $control := printf "wamn-control-%s" $org -}}
+{{- $control := required "Set controlAccount." .Values.controlAccount -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:

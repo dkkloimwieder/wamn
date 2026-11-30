@@ -43,6 +43,7 @@ impl ConnectionHealth {
                     parameters,
                     credential,
                     wamn_app::MAX_HOST_CALL_DURATION,
+                    wamn_http::permits_cloud_address,
                 )
                 .await
                 .map_err(|_| "storage health failed".to_owned()),

@@ -180,6 +180,12 @@ pub struct BoundIdentity {
 }
 
 impl BoundIdentity {
+    /// Add a statement to run after identity setup in the same batch.
+    pub fn append_statement(&mut self, statement: impl sqlx::SqlSafeStr) {
+        self.batch.push_str(statement.into_sql_str().as_str());
+        self.batch.push(';');
+    }
+
     /// Start the transaction, bind the caller, and return its transaction ID.
     pub async fn bind(&self, conn: &mut sqlx::PgConnection) -> Result<String, SqlError> {
         async {

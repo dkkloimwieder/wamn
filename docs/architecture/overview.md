@@ -162,9 +162,9 @@ A component digest shares code only. It grants no access to another project or e
 ## Registry hierarchy
 
 The hierarchy is org, environment, project, application.
-`wamn-registry` defines the values that registry readers return.
-`wamn-env` owns SQL for deployment records, applied configuration, and lifecycle locks.
-`wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` reads them for the host.
+`wamn-registry` defines org, environment, and project coordinates.
+`wamn-env` defines `EnvConfiguration` and owns SQL for deployment records, applied configuration, and lifecycle locks.
+`wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` defines `ConnectionFact` and reads those records for the host.
 `registry.env` stores each environment's active flag, disposable setting, target, readiness budget, drain bound, and project fact cache lifetime.
 `registry.project` holds org-level project definitions.
 `registry.project_env` records whether a project deployment is active, along with its database Secret and instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.

@@ -1,17 +1,30 @@
 //! Address rules for administrator-bound HTTP destinations.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use wash_runtime::host::egress_policy::EgressAddressPolicy;
 
 use wamn_connection::bound_http::Target;
 
+const CLOUD: EgressAddressPolicy = EgressAddressPolicy {
+    deny_special: true,
+    allow_private: false,
+};
+
+/// Allow public destinations for cloud connection probes.
+pub fn permits_cloud_address(address: IpAddr) -> bool {
+    CLOUD.permits(address)
+}
+
 pub(crate) fn allows(target: Target, address: SocketAddr) -> bool {
-    EgressAddressPolicy {
-        deny_special: true,
-        allow_private: target == Target::Local,
+    match target {
+        Target::Cloud => permits_cloud_address(address.ip()),
+        Target::Local => EgressAddressPolicy {
+            allow_private: true,
+            ..CLOUD
+        }
+        .permits(address.ip()),
     }
-    .permits(address.ip())
 }
 
 #[cfg(test)]

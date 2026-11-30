@@ -49,10 +49,10 @@ pub async fn require_platform_rows(client: &mut sqlx::PgConnection) -> Result<()
 /// Write the combined project and env status that the host reads for admission.
 pub async fn write_env_status(
     client: &mut sqlx::PgConnection,
-    status: wamn_registry::EnvStatus,
+    active: bool,
 ) -> Result<(), IdentityError> {
     sqlx::query(ENV_STATUS_ROW_SQL)
-        .bind(status == wamn_registry::EnvStatus::Active)
+        .bind(active)
         .execute(&mut *client)
         .await
         .map(|result| result.rows_affected())

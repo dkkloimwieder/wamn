@@ -3,16 +3,14 @@
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{
-    EnvName, EnvStatus, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix,
-};
+use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
 
 /// The admission value a status command writes to one project database.
 #[derive(Debug)]
 pub(crate) struct StatusMirror {
     pub(crate) project: ProjectId,
     pub(crate) env: EnvName,
-    pub(crate) status: EnvStatus,
+    pub(crate) active: bool,
     pub(crate) instance: InstanceSuffix,
 }
 
@@ -55,11 +53,7 @@ pub(crate) async fn status_mirrors(
             project: wamn_postgres::decode_text(project, 0)?,
             env: wamn_postgres::decode_text(env, 1)?,
             instance: wamn_postgres::decode_text(instance, 3)?,
-            status: if active {
-                EnvStatus::Active
-            } else {
-                EnvStatus::Inactive
-            },
+            active,
         })
     })
     .collect()
@@ -133,12 +127,12 @@ pub(crate) async fn set_project_status(
     connection: &mut PgConnection,
     org: &OrgId,
     project: &ProjectId,
-    status: EnvStatus,
+    active: bool,
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query("UPDATE registry.project SET active=$3 WHERE org=$1 AND id=$2")
         .bind(org.as_str())
         .bind(project.as_str())
-        .bind(status == EnvStatus::Active)
+        .bind(active)
         .execute(connection)
         .await?;
     Ok(result.rows_affected() != 0)

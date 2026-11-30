@@ -7113,6 +7113,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "wamn-registry",
 ]
 
 [[package]]
@@ -7271,10 +7272,8 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
 ]
 
 [[package]]
@@ -7355,11 +7354,14 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "humantime",
  "object_store",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "url",
  "wamn-connection-type",
  "wamn-gcp-metadata",
  "wamn-registry",

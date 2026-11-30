@@ -1,4 +1,6 @@
 org: ""
+controlName: ""
+controlAccount: ""
 base: ""
 provider: ""
 networkPolicy:

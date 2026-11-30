@@ -1,5 +1,5 @@
 {{- $org := .Values.org -}}
-{{- $control := dict "app.kubernetes.io/name" (printf "c-%s" $org) -}}
+{{- $control := dict "app.kubernetes.io/name" (required "Set controlName." .Values.controlName) -}}
 {{- $identity := dict "app.kubernetes.io/name" "wamn-identity" -}}
 {{- $postgres := dict "matchExpressions" (list (dict "key" "cnpg.io/cluster" "operator" "Exists")) -}}
 {{- $edge := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "hosts")) "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "wamn-edge")) -}}

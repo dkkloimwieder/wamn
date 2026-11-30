@@ -46,8 +46,10 @@ pub(crate) async fn respond(
         }
     }
 
-    let Ok(body) = crate::body::read_limited(request.into_body(), 4096).await else {
-        return StatusCode::BAD_REQUEST;
+    let body = match crate::body::read_limited(request.into_body(), 4096).await {
+        Ok(body) => body,
+        Err(crate::body::ReadError::Timeout) => return StatusCode::REQUEST_TIMEOUT,
+        Err(_) => return StatusCode::BAD_REQUEST,
     };
     let Ok(invitation) = serde_json::from_slice::<Invitation<'_>>(&body) else {
         return StatusCode::BAD_REQUEST;
