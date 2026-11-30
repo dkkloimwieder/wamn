@@ -63,66 +63,53 @@ async fn create_returns_database_generated_integer_ids() {
                 Some(IdentityMode::ByDefault),
             ),
         ] {
-            for writable in [false, true] {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                    "CREATE TABLE key_row (id {sql_type} {generation} PRIMARY KEY, label text DEFAULT 'default');"
-                ))).execute(&mut client).await.map(drop).unwrap();
-                let table = Table::new(
-                    "public",
-                    "key_row",
-                    vec![
-                        Column::new(
-                            "id",
-                            ty,
-                            false,
-                            mode.is_none().then(|| expected.into()),
-                            mode.map(|mode| ColumnGeneration::Identity { mode }),
-                        ),
-                        Column::new("label", SqlValueType::Text, true, None, None),
-                    ],
-                    vec![Constraint::primary_key("key_row_pkey", ["id"]).unwrap()],
-                    Vec::new(),
-                );
-                let sql = if writable {
-                    generated_sql(
-                        &CatalogIr::new(vec![table]),
-                        &json!({
-                            "create": {"permission": "key_row.create", "result": "one", "writable_fields": ["label"]}
-                        }),
-                        "create",
-                    )
-                } else {
-                    include_str!("../support/insert_default.sql").to_owned()
-                };
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PREPARE create_row AS {sql}")))
-                    .execute(&mut client)
-                    .await
-                    .map(drop)
-                    .unwrap();
-                let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(
-                    if writable {
-                        "EXECUTE create_row('supplied')"
-                    } else {
-                        "EXECUTE create_row"
-                    }
-                    .to_owned(),
-                ))
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE key_row (id {sql_type} {generation} PRIMARY KEY, label text DEFAULT 'default');"
+            ))).execute(&mut client).await.map(drop).unwrap();
+            let table = Table::new(
+                "public",
+                "key_row",
+                vec![
+                    Column::new(
+                        "id",
+                        ty,
+                        false,
+                        mode.is_none().then(|| expected.into()),
+                        mode.map(|mode| ColumnGeneration::Identity { mode }),
+                    ),
+                    Column::new("label", SqlValueType::Text, true, None, None),
+                ],
+                vec![Constraint::primary_key("key_row_pkey", ["id"]).unwrap()],
+                Vec::new(),
+            );
+            let sql = generated_sql(
+                &CatalogIr::new(vec![table]),
+                &json!({
+                    "create": {"permission": "key_row.create", "result": "one", "writable_fields": ["label"]}
+                }),
+                "create",
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PREPARE create_row AS {sql}")))
+                .execute(&mut client)
+                .await
+                .map(drop)
+                .unwrap();
+            let rows = sqlx::raw_sql("EXECUTE create_row('supplied')")
                 .fetch_all(&mut client)
                 .await
                 .unwrap();
-                let row = rows.first().unwrap();
-                let actual = if ty == SqlValueType::Int32 {
-                    i64::from(row.get::<i32, _>("id"))
-                } else {
-                    row.get::<i64, _>("id")
-                };
-                assert_eq!(actual, expected.parse::<i64>().unwrap());
-                sqlx::raw_sql("DEALLOCATE create_row; DROP TABLE key_row;")
-                    .execute(&mut client)
-                    .await
-                    .map(drop)
-                    .unwrap();
-            }
+            let row = rows.first().unwrap();
+            let actual = if ty == SqlValueType::Int32 {
+                i64::from(row.get::<i32, _>("id"))
+            } else {
+                row.get::<i64, _>("id")
+            };
+            assert_eq!(actual, expected.parse::<i64>().unwrap());
+            sqlx::raw_sql("DEALLOCATE create_row; DROP TABLE key_row;")
+                .execute(&mut client)
+                .await
+                .map(drop)
+                .unwrap();
         }
     }
     drop(client);

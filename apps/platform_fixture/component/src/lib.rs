@@ -43,6 +43,10 @@ impl generated::counter::create::Action for Component {}
 impl generated::counter::update::Action for Component {}
 impl generated::counter::delete::Action for Component {}
 impl generated::numbered_label::create::Action for Component {}
+impl generated::small_counter::get::Action for Component {}
+impl generated::small_counter::create::Action for Component {}
+impl generated::small_counter::update::Action for Component {}
+impl generated::small_counter::delete::Action for Component {}
 impl generated::widget::get::Action for Component {}
 impl generated::widget::query::Action for Component {}
 impl generated::widget::create::Action for Component {}

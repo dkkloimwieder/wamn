@@ -32,7 +32,6 @@ use wamn_oci::package_artifact::{
 };
 
 const TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
-const CREATED_FILE: &str = "artifact-created-at";
 const PACKAGE_ID_ANNOTATION: &str = "wamn.package.id";
 const PACKAGE_VERSION_ANNOTATION: &str = "wamn.package.version";
 const MIGRATIONS_TITLE: &str = "migrations";
@@ -651,7 +650,6 @@ fn unpack_artifact(
             .get(CREATED_ANNOTATION)
             .context("dev package has no publication time")?;
         chrono::DateTime::parse_from_rfc3339(created).context("invalid dev publication time")?;
-        write_file(&opened.root().join(CREATED_FILE), created.as_bytes())?;
     }
     Ok(opened)
 }
@@ -716,36 +714,4 @@ fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::File::create_new(path)
         .and_then(|mut file| file.write_all(bytes))
         .with_context(|| format!("write {}", path.display()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn dev_artifact_keeps_its_publication_time_when_opened() -> anyhow::Result<()> {
-        use wamn_test_infrastructure::publish::{Server, fixture_registry};
-
-        let scratch = tempfile::tempdir()?;
-        let created = "2026-11-01T00:00:00Z";
-        let mut packed = pack_layers(
-            wamn_digest::canonical_json_bytes(&serde_json::json!({
-                "package": {"id": "orders", "version": "1.0.0-dev.h0123456789ab"},
-                "models": {}, "connections": {}, "components": {}, "deploy": {"routes": {}}
-            })),
-            migrations_layer(&BTreeMap::new())?,
-        )?;
-        stamp_created(&mut packed, created)?;
-        let responses = std::iter::once((200, packed.manifest))
-            .chain(packed.layers.into_iter().map(|layer| (200, layer.bytes)))
-            .collect();
-        let server = Server::start(responses).await;
-        let registry = fixture_registry(scratch.path(), &server);
-        let (opened, _) = open_package_digest(&registry, &packed.digest).await?;
-        assert_eq!(
-            std::fs::read_to_string(opened.root().join(CREATED_FILE))?,
-            created
-        );
-        Ok(())
-    }
 }

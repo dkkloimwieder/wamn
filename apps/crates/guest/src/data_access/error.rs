@@ -131,7 +131,7 @@ impl Error {
         Self::from_parts(error.type_(), error.constraint(), constraints, operation)
     }
     /// Translate a statement failure with its declared constraint names.
-    pub fn from_parts(
+    fn from_parts(
         type_: StatementErrorType,
         constraint: Option<&str>,
         constraints: &Constraints,

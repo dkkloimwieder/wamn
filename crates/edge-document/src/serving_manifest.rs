@@ -22,8 +22,8 @@ use wamn_component_policy::{AdmittedComponent, ComponentDescriptor};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::package_version::PackageVersion;
 use wamn_package::{
-    AttachmentAuthPolicy, ComponentConnection, OperationType, PackageCoordinate, PackageName,
-    ServingAttachment, parse_attachment_auth_policy, validate_canonical_operation_for_package,
+    AttachmentAuthPolicy, OperationType, PackageCoordinate, PackageName,
+    parse_attachment_auth_policy, validate_canonical_operation_for_package,
 };
 use wamn_routes::{HostAttachment, HostRouteSet};
 
@@ -95,21 +95,6 @@ impl PartialOrd for ServingComponent {
     }
 }
 
-impl ServingComponent {
-    /// Project one admitted component.
-    ///
-    /// An application's components compose at build into one component, so a
-    /// call to a base is a component-model call inside these bytes. The host
-    /// lends every member the same operation transaction. The descriptor is
-    /// `fact` with its `connections`.
-    pub fn project(fact: &AdmittedComponent, connections: Vec<ComponentConnection>) -> Self {
-        Self {
-            package_id: fact.target.package_id.clone(),
-            descriptor: ComponentDescriptor::new(fact.clone(), connections),
-        }
-    }
-}
-
 /// One component export that a route calls once, with no graph walk.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -142,28 +127,6 @@ pub struct ServingRoute {
 pub struct ServingRelation {
     pub schema: String,
     pub relation: String,
-}
-
-/// Project authored route attachments into the manifest.
-pub fn route_attachments(
-    authored: BTreeMap<CanonicalName, ServingAttachment>,
-) -> BTreeMap<CanonicalName, RouteAttachment> {
-    authored
-        .into_iter()
-        .map(|(id, attachment)| {
-            (
-                id,
-                RouteAttachment {
-                    package_id: attachment.package_id,
-                    component: attachment.component,
-                    operation: attachment.operation,
-                    definition: attachment.definition,
-                    auth_policy: attachment.auth_policy,
-                    registered_operation: attachment.registered_operation,
-                },
-            )
-        })
-        .collect()
 }
 
 /// One release attachment that calls one component export through a route.
@@ -631,7 +594,7 @@ fn within_delivery_limit(bytes: usize) -> Result<(), CatalogIdentityError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wamn_package::{PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE};
+    use wamn_package::{PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE, ServingAttachment};
 
     const COMPONENT_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -692,7 +655,10 @@ mod tests {
                 imports_fingerprint: wamn_digest::canonical_json_sha256(&serde_json::json!([])),
                 effects: Vec::new(),
             };
-            ServingComponent::project(&fact, Vec::new())
+            ServingComponent {
+                package_id: fact.target.package_id.clone(),
+                descriptor: ComponentDescriptor::new(fact, Vec::new()),
+            }
         })
         .collect()
     }
@@ -725,6 +691,27 @@ mod tests {
             auth_policy: serde_json::json!({"modes": ["pat"]}),
             registered_operation: Some("base:widget/get@1.0.0".parse().unwrap()),
         }
+    }
+
+    fn route_attachments(
+        authored: BTreeMap<CanonicalName, ServingAttachment>,
+    ) -> BTreeMap<CanonicalName, RouteAttachment> {
+        authored
+            .into_iter()
+            .map(|(id, attachment)| {
+                (
+                    id,
+                    RouteAttachment {
+                        package_id: attachment.package_id,
+                        component: attachment.component,
+                        operation: attachment.operation,
+                        definition: attachment.definition,
+                        auth_policy: attachment.auth_policy,
+                        registered_operation: attachment.registered_operation,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// The document of these facts, admitted through its canonical bytes as a

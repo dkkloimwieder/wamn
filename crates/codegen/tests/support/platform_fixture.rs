@@ -301,7 +301,39 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
         vec![Constraint::primary_key("counter_id_pkey", ["id"]).expect("valid primary key")],
         Vec::new(),
     );
-    let mut tables = vec![widget, widget_maker, widget_tag, numbered_label, counter];
+    let small_counter = Table::new(
+        "inventory",
+        "small_counter",
+        vec![
+            Column::new(
+                "id",
+                SqlValueType::Int32,
+                false,
+                None,
+                Some(wamn_schema::ir::ColumnGeneration::Identity {
+                    mode: wamn_schema::ir::IdentityMode::Always,
+                }),
+            ),
+            Column::new("label", SqlValueType::Text, false, None, None),
+            Column::new(
+                "edit_version",
+                SqlValueType::Int32,
+                false,
+                Some("1".into()),
+                None,
+            ),
+        ],
+        vec![Constraint::primary_key("small_counter_id_pkey", ["id"]).unwrap()],
+        Vec::new(),
+    );
+    let mut tables = vec![
+        widget,
+        widget_maker,
+        widget_tag,
+        numbered_label,
+        counter,
+        small_counter,
+    ];
     for name in ["feed_order", "feed_item"] {
         tables.push(Table::new(
             "inventory",

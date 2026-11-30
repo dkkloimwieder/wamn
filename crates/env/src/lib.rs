@@ -2,7 +2,6 @@
 
 pub mod app_chart;
 pub mod apply_package;
-pub mod audit_retention;
 pub mod capture_sql;
 pub mod configuration;
 pub mod database_files;
@@ -22,6 +21,7 @@ pub mod provision_project_env;
 pub mod prune_record_history;
 pub mod registry;
 pub mod release_requirements;
+pub mod retention;
 mod roles;
 pub mod schema;
 pub mod sql;

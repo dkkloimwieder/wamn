@@ -136,7 +136,7 @@ async fn apply(
     .await?;
     wamn_postgres::migrations::lock_session(
         &mut executor,
-        crate::audit_retention::AUDIT_RETENTION_LOCK_KEY,
+        crate::retention::RETENTION_LOCK_KEY,
         deadline,
     )
     .await?;

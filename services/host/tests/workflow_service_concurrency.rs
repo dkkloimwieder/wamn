@@ -11,7 +11,7 @@ use wash_runtime::engine::dispatch::{DispatchTarget, GuestCall, GuestCallFuture}
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::host::{HostApi, HostBuilder};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
-use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartRequest};
+use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartRequest, WorkloadState};
 use wash_runtime::wasmtime::component::types::ComponentItem;
 use wash_runtime::wasmtime::component::{Accessor, Instance, ResourceType};
 use wash_runtime::wasmtime::format_err;
@@ -160,6 +160,7 @@ impl GuestCall for Call {
 }
 
 #[tokio::test]
+#[ignore = "requires: env:WAMN_WORKFLOW_SERVICE_COMPONENT"]
 async fn entry_call_returns_while_cli_run_waits() {
     let path = std::env::var_os("WAMN_WORKFLOW_SERVICE_COMPONENT")
         .expect("set WAMN_WORKFLOW_SERVICE_COMPONENT to the built workflow service");
@@ -175,25 +176,32 @@ async fn entry_call_returns_while_cli_run_waits() {
         .start()
         .await
         .expect("start the host");
-    host.workload_start(WorkloadStartRequest {
-        workload_id: "workflow".to_owned(),
-        workload: Workload {
-            namespace: "test".to_owned(),
-            name: "workflow".to_owned(),
-            annotations: HashMap::new(),
-            service: Some(Service {
-                bytes: bytes.into(),
-                digest: None,
-                local_resources: LocalResources::default(),
-                max_restarts: 0,
-            }),
-            components: Vec::new(),
-            host_interfaces: vec![WitInterface::from("wamn:workflow/run,node@0.1.0")],
-            volumes: Vec::new(),
-        },
-    })
-    .await
-    .expect("start the workflow service");
+    let started = host
+        .workload_start(WorkloadStartRequest {
+            workload_id: "workflow".to_owned(),
+            workload: Workload {
+                namespace: "test".to_owned(),
+                name: "workflow".to_owned(),
+                annotations: HashMap::new(),
+                service: Some(Service {
+                    bytes: bytes.into(),
+                    digest: None,
+                    local_resources: LocalResources::default(),
+                    max_restarts: 0,
+                }),
+                components: Vec::new(),
+                host_interfaces: vec![WitInterface::from("wamn:workflow/run,node@0.1.0")],
+                volumes: Vec::new(),
+            },
+        })
+        .await
+        .expect("start the workflow service");
+    assert_eq!(
+        started.workload_status.workload_state,
+        WorkloadState::Running,
+        "{}",
+        started.workload_status.message
+    );
     timeout(DEADLINE, imports.waiting.notified())
         .await
         .expect("cli/run reaches its first waiting import");

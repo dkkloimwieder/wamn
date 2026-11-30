@@ -62,6 +62,13 @@ async fn control_portable_store_enforces_the_current_record_on_postgres() {
     );
     script.push_str("SET ROLE wamn_system;\n");
     script.push_str(&wamn_postgres::record_history_sql());
+    script.push_str(
+        "\nCREATE SCHEMA catalog AUTHORIZATION wamn_system;\n\
+         CREATE TABLE catalog.grant_test (id integer);\n\
+         ALTER TABLE catalog.grant_test ENABLE ROW LEVEL SECURITY;\n\
+         ALTER TABLE catalog.grant_test FORCE ROW LEVEL SECURITY;\n\
+         GRANT SELECT ON catalog.grant_test TO PUBLIC;\n",
+    );
     script.push_str(STORE_SQL);
     script.push_str("\nRESET ROLE;\n");
     psql_ok(&url, "apply the control portable store", &script);
@@ -76,6 +83,11 @@ DECLARE
   rls_gap text;
   public_acl text;
 BEGIN
+  ASSERT EXISTS (
+    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname IN ('catalog', 'wamn_run') AND c.relkind = 'r'
+  ), 'expected a portable-store relation';
+
   SELECT string_agg(n.nspname || '.' || c.relname, ', ' ORDER BY 1) INTO rls_gap
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
    WHERE n.nspname IN ('catalog', 'wamn_run') AND c.relkind = 'r'

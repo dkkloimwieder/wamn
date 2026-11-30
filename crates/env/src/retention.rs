@@ -5,16 +5,14 @@
 //! retention source. Pruning reads it to find the history tables to prune.
 //! The maintenance loop also expires write log claims after 30 days.
 
-/// The shared transaction advisory lock of the retention verb and of the
-/// apply-package trigger reconciliation.
+/// The advisory lock shared by pruning and package apply.
 ///
 /// PostgreSQL keys an advisory lock by database, so one name serves every
-/// database. A retention change cannot land between the read of the verb and
-/// its delete.
-pub(crate) const AUDIT_RETENTION_LOCK_KEY: &str = "wamn.audit-retention";
+/// database. Package apply waits while pruning reads the policy and deletes entries.
+pub(crate) const RETENTION_LOCK_KEY: &str = "wamn.audit-retention";
 
 /// Take the lock named by `$1` for the current retention transaction.
-pub const AUDIT_RETENTION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+pub const RETENTION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
 
 /// Expire up to `$1` claims older than 30 days in UTC.
 pub const WRITE_LOG_RETENTION_SQL: &str = "DELETE FROM platform.write_log AS claim \
@@ -36,7 +34,7 @@ pub const WRITE_LOG_RETENTION_TARGET_SQL: &str = "SELECT 'platform'::text AS sch
 /// function. The query uses byte order for the schema and relation names.
 /// An `unlimited` argument returns no row. The query reads catalogs only, so it
 /// runs in a database that has no `wamn_history` schema.
-pub const AUDIT_RETENTION_TARGETS_SQL: &str = r#"
+pub const RECORD_HISTORY_RETENTION_TARGET_SQL: &str = r#"
 SELECT log.schema_name, log.relation_name, log.history_name, log.days
   FROM (
         SELECT namespace.nspname::text AS schema_name,

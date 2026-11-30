@@ -419,7 +419,7 @@ The [native alignment page](native-alignment.md) names the conditions for replac
 
 - The kind clusters keep the projected docker configuration file for their in-cluster registry. Only the GKE host changes.
 
-- The operator verbs of `wamn` (`push-package`, `publish-release`, the delivery verbs) keep `--registry-auth-file`. They run by hand, outside the cluster.
+- `wamn publish` and source-based `wamn deploy` read `WAMN_REGISTRY_AUTH_FILE`. Operators run these commands outside the cluster.
 
 - A host that is set up for the metadata server and cannot get a token refuses the pull with a named outcome. It never falls back to an anonymous pull.
 

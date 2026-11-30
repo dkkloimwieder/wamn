@@ -4,21 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 use wamn_component_policy::{
-    AdmittedComponent, AdmittedComponentOperation, ComponentPackageCoordinate,
+    AdmittedComponent, AdmittedComponentOperation, ComponentDescriptor, ComponentPackageCoordinate,
 };
 use wamn_edge_document::{
-    CatalogIdentityError, SERVING_MANIFEST_FORMAT_VERSION, ServingComponent, ServingManifest,
-    ServingRelease, ServingRoute, route_attachments,
+    CatalogIdentityError, RouteAttachment, SERVING_MANIFEST_FORMAT_VERSION, ServingComponent,
+    ServingManifest, ServingRelease, ServingRoute,
 };
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::{
-    AttachmentAuthPolicy, OperationType, PackageCoordinate, ServingAttachment,
-    parse_attachment_auth_policy,
+    AttachmentAuthPolicy, OperationType, PackageCoordinate, parse_attachment_auth_policy,
 };
 
 const COMPONENT_A: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const COMPONENT_B: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-const DEFINITION: &str = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
 
 fn release() -> ServingRelease {
     ServingRelease {
@@ -58,7 +56,10 @@ fn project(
         imports_fingerprint: wamn_digest::canonical_json_sha256(&json!([])),
         effects: Vec::new(),
     };
-    ServingComponent::project(&fact, Vec::new())
+    ServingComponent {
+        package_id: fact.target.package_id.clone(),
+        descriptor: ComponentDescriptor::new(fact, Vec::new()),
+    }
 }
 
 fn components() -> BTreeSet<ServingComponent> {
@@ -122,14 +123,14 @@ fn admit(
     release: ServingRelease,
     components: BTreeSet<ServingComponent>,
     routes: BTreeSet<ServingRoute>,
-    attachments: BTreeMap<CanonicalName, ServingAttachment>,
+    attachments: BTreeMap<CanonicalName, RouteAttachment>,
 ) -> Result<ServingManifest, CatalogIdentityError> {
     let document = ServingManifest {
         format_version: SERVING_MANIFEST_FORMAT_VERSION,
         release,
         components,
         routes,
-        attachments: route_attachments(attachments),
+        attachments,
         host_routes: BTreeSet::new(),
     };
     ServingManifest::from_canonical_bytes(&document.canonical_bytes())?;
@@ -143,13 +144,10 @@ fn manifest() -> ServingManifest {
         routes(),
         BTreeMap::from([(
             "widget-get-http".parse().unwrap(),
-            ServingAttachment {
+            RouteAttachment {
                 package_id: "platform_fixture_overlay".parse().unwrap(),
                 component: "http-request".parse().unwrap(),
                 operation: "platform-fixture-overlay:widget/get@3.0.0".parse().unwrap(),
-                definition_hash: DEFINITION
-                    .parse()
-                    .expect("fixture definition hash is canonical"),
                 definition: json!({
                     "id": "widget-get-http",
                     "type": "http",
