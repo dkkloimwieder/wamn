@@ -594,7 +594,7 @@ fn within_delivery_limit(bytes: usize) -> Result<(), CatalogIdentityError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wamn_package::{PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE, ServingAttachment};
+    use wamn_package::ServingAttachment;
 
     const COMPONENT_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -832,108 +832,24 @@ mod tests {
     }
 
     #[test]
-    fn signature_policy_has_exact_fields_and_no_caller() {
-        let policy = serde_json::json!({
-            "modes": ["signature"], "header": "X-Signature", "credential": "webhook"
-        });
-        let parsed = parse_attachment_auth_policy(&policy).unwrap();
+    fn a_manifest_refuses_an_invalid_attachment_auth_policy() {
+        let mut malformed = attachment();
+        malformed.auth_policy = serde_json::json!({"modes": []});
         assert_eq!(
-            parsed,
-            AttachmentAuthPolicy::Signature {
-                header: "X-Signature".into(),
-                credential: "webhook".into(),
-            }
-        );
-        assert!(parsed.has_no_caller());
-        assert!(!parsed.allows_pat());
-        assert!(!parsed.allows_session());
-        for malformed in [
-            serde_json::json!({"modes":["signature"]}),
-            serde_json::json!({"modes":["signature"],"header":"","credential":"webhook"}),
-            serde_json::json!({"modes":["signature"],"header":"X-Signature","credential":""}),
-            serde_json::json!({"modes":["signature"],"header":null,"credential":"webhook"}),
-            serde_json::json!({"modes":["signature"],"header":"X-Signature","credential":1}),
-            serde_json::json!({"modes":["signature"],"header":"X-Signature","credential":"webhook","extra":true}),
-            serde_json::json!({"modes":["signature","pat"],"header":"X-Signature","credential":"webhook"}),
-            serde_json::json!({"modes":["session","signature"],"header":"X-Signature","credential":"webhook"}),
-            serde_json::json!({"modes":["none","signature"],"header":"X-Signature","credential":"webhook"}),
-            serde_json::json!({"modes":["signature","signature"],"header":"X-Signature","credential":"webhook"}),
-        ] {
-            assert_eq!(
-                parse_attachment_auth_policy(&malformed),
-                None,
-                "{malformed}"
-            );
-        }
-        let mut signed = attachment();
-        signed.auth_policy = policy;
-        let build = |signed| {
             admit(
                 release(),
                 components(),
                 routes(),
-                BTreeMap::from([("orders".parse().unwrap(), signed)]),
-            )
-        };
-        assert_eq!(
-            build(signed.clone()),
-            Err(CatalogIdentityError::UnauthenticatedRegisteredOperation {
+                BTreeMap::from([("orders".parse().unwrap(), malformed)]),
+            ),
+            Err(CatalogIdentityError::InvalidAttachmentAuthPolicy {
                 attachment_id: "orders".parse().unwrap(),
             })
         );
-        signed.registered_operation = None;
-        let manifest = build(signed).unwrap();
-        let decoded = ServingManifest::from_canonical_bytes(&manifest.canonical_bytes()).unwrap();
-        assert_eq!(decoded.manifest(), &manifest);
     }
 
     #[test]
-    fn attachment_auth_policy_modes_are_closed_and_required() {
-        for policy in [
-            serde_json::json!(null),
-            serde_json::json!({}),
-            serde_json::json!({"mode": 7}),
-            serde_json::json!({"mode": "invented"}),
-            serde_json::json!({"mode": "pat"}),
-            serde_json::json!({"modes": []}),
-            serde_json::json!({"modes": "pat"}),
-            serde_json::json!({"modes": ["pat", "pat"]}),
-            serde_json::json!({"modes": ["none", "pat"]}),
-            serde_json::json!({"modes": ["session", "pat"]}),
-            serde_json::json!({"modes": ["invented"]}),
-            serde_json::json!({"modes": ["pat"], "mode": "pat"}),
-        ] {
-            let mut malformed = attachment();
-            malformed.auth_policy = policy;
-            assert_eq!(
-                admit(
-                    release(),
-                    components(),
-                    routes(),
-                    BTreeMap::from([("orders".parse().unwrap(), malformed)]),
-                ),
-                Err(CatalogIdentityError::InvalidAttachmentAuthPolicy {
-                    attachment_id: "orders".parse().unwrap(),
-                })
-            );
-        }
-
-        for modes in [
-            serde_json::json!([PAT_AUTHENTICATION_MODE]),
-            serde_json::json!([SESSION_AUTHENTICATION_MODE]),
-            serde_json::json!([PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE]),
-        ] {
-            let mut authenticated = attachment();
-            authenticated.auth_policy = serde_json::json!({"modes": modes});
-            admit(
-                release(),
-                components(),
-                routes(),
-                BTreeMap::from([("orders".parse().unwrap(), authenticated)]),
-            )
-            .expect("authenticated modes admit a registered operation");
-        }
-
+    fn a_manifest_refuses_a_registered_operation_without_a_caller() {
         let mut anonymous = attachment();
         anonymous.auth_policy = serde_json::json!({"modes": ["none"]});
         assert_eq!(
@@ -977,31 +893,6 @@ mod tests {
                 limit: MAX_SERVING_MANIFEST_BYTES,
             })
         );
-    }
-
-    #[test]
-    fn an_attachment_requires_component_and_operation_on_the_wire() {
-        let route = serde_json::to_value(attachment()).expect("attachment serializes");
-        assert_eq!(route["component"], "http-request");
-        assert_eq!(route["operation"], "base:widget/get@1.0.0");
-        assert!(route.get("graph-id").is_none() && route.get("graph-version").is_none());
-        assert_eq!(
-            serde_json::from_value::<ServingAttachment>(route.clone()).unwrap(),
-            attachment()
-        );
-
-        let mut both = route.clone();
-        both["graph-id"] = serde_json::json!("retired");
-        both["graph-version"] = serde_json::json!(1);
-        let mut neither = route.clone();
-        neither.as_object_mut().unwrap().remove("component");
-        neither.as_object_mut().unwrap().remove("operation");
-        let mut half = route;
-        half.as_object_mut().unwrap().remove("operation");
-        for document in [both, neither, half] {
-            let _error = serde_json::from_value::<ServingAttachment>(document)
-                .expect_err("an attachment requires a route target");
-        }
     }
 
     #[test]

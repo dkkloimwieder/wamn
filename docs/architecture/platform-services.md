@@ -6,33 +6,17 @@ The guest names its requirement and logical input. The host owns endpoints, cred
 
 ## Import admission
 
-The code-owned [platform import registry](../../crates/component-policy/src/lib.rs) defines the closed project import set.
-It admits package and version pairs.
-A `wamn:*`, `wasmcloud:*` or `wasi:logging` row names an exact version.
-A `wasi:io`, `wasi:clocks` or `wasi:random` row names the family `0.2`.
-The family admits every `0.2.N` patch.
+[`PLATFORM_IMPORT_REGISTRY`](../../crates/component-policy/src/lib.rs) lists the package and version pairs that a project component can import.
 The host checks whether it implements the imported functions when it loads the component.
 An absent pair refuses, without other version ranges, normalization, or namespace guesses.
 An application component can import `wamn:postgres/statements@0.4.0` with the Postgres grant.
 Each query uses the operation transaction.
 The platform's own native workloads use their separate publication authority.
 
-| Package | Version | Security class |
-| --- | --- | --- |
-| `wamn:node` | `0.2.0` | Ambient |
-| `wamn:postgres` | `0.1.0` | Effect |
-| `wamn:postgres` | `0.4.0` | Effect |
-| `wamn:connection` | `0.1.0` | Effect |
-| `wasmcloud:blobstore` | `0.1.0` | Effect |
-| `wasi:logging` | `0.1.0-draft` | Ambient |
-| `wasi:io` | family `0.2` | Ambient |
-| `wasi:clocks` | family `0.2` | Ambient |
-| `wasi:random` | family `0.2` | Ambient |
-
 Ambient interfaces support execution without a declared external effect.
 Effect interfaces require the admitted effect and binding facts.
 Both admission and component modeling classify platform packages from this same declaration.
-They classify the package independently of version, then enforce the admitted version or family.
+They classify the package before they enforce the admitted version.
 A foreign namespace alone does not make an import an application dependency.
 
 A guest-visible host service requires one pinned WIT contract and its corresponding host world.

@@ -92,7 +92,7 @@ impl HostPlugin for IntegrationBound {
         });
         self.states
             .write()
-            .expect("integration states lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(component.id().to_owned(), Arc::clone(&state));
         item.add_plugin(ID, state);
         bound::add_to_linker::<_, SharedCtx>(
@@ -109,7 +109,7 @@ impl HostPlugin for IntegrationBound {
         let state = self
             .states
             .read()
-            .expect("integration states lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(component_id)
             .map(Arc::clone)
             .context("integration state missing")?;
@@ -123,7 +123,7 @@ impl HostPlugin for IntegrationBound {
     async fn on_workload_unbind(&self, workload: &str, _: WitInterfaces<'_>) -> anyhow::Result<()> {
         self.states
             .write()
-            .expect("integration states lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, state| state.workload != workload);
         Ok(())
     }

@@ -473,9 +473,8 @@ The deployment sequence below requires the Epic 10 `platform` chart and the exte
 
 Use the existing infrastructure and platform owners in this order.
 
-1. Render `deploy/gcp/project.k` with `cargo xtask project render FILE --state-bucket BUCKET --state-prefix PREFIX DIRECTORY`.
+1. Initialize OpenTofu in the directory that contains the project's `main.tf.json`.
    Use the existing state bucket and prefix for this project.
-   Initialize OpenTofu in that directory.
    For a fresh cluster, target the node pool resource addresses from `main.tf.json`.
    Their dependencies include the cluster.
    Save the plan and apply it after approval.

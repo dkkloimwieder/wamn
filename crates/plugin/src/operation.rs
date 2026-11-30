@@ -168,14 +168,16 @@ impl OpenOperation {
         scope_registry::operation_transaction_for(&self.postgres.scopes, self.scope())
     }
     fn end_execution(&self) {
-        self.postgres
+        let transaction = self
+            .postgres
             .scopes
             .update_existing::<crate::scope_registry::Authority, _>(self.scope(), |record| {
                 record.identity = SessionIdentity::default();
                 record.causation = None;
-                record.transaction = None;
                 record.read = false;
+                record.transaction.take()
             });
+        drop(transaction);
     }
 
     fn record(&self, class: DeliveryClass) {

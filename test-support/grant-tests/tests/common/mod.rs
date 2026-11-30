@@ -90,7 +90,7 @@ SELECT format('CREATE TRIGGER wamn_grant_probe BEFORE UPDATE ON %s FOR EACH ROW 
   FROM relation WHERE relkind IN ('r', 'p') AND NOT has_table_privilege($1::name, oid, 'TRIGGER')
 UNION ALL
 SELECT format('SELECT nextval(%L::regclass)', name) FROM relation
- -- CASE orders the checks: has_sequence_privilege refuses a relation of another kind.
+ -- CASE calls has_sequence_privilege only for sequences.
  WHERE CASE WHEN relkind = 'S' THEN NOT has_sequence_privilege($1::name, oid, 'USAGE')
                                      AND NOT has_sequence_privilege($1::name, oid, 'UPDATE') END
 UNION ALL
@@ -411,20 +411,32 @@ pub async fn assert_mapped_logins_are_platform_components(admin: &mut PgConnecti
 }
 
 /// A role with only PUBLIC access executes no security definer.
+/// The database owner owns each product definer, which uses only pg_catalog
+/// in its search path and gives no other role a grant option.
 pub async fn assert_public_executes_no_definer(admin: &mut PgConnection) -> Result<usize> {
     const PUBLIC_ONLY: &str = "wamn_public_probe";
     execute(admin, &format!("CREATE ROLE {PUBLIC_ONLY} NOLOGIN")).await?;
-    let executable: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p
+    let sql = "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p
            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-          WHERE {USER_SCHEMA} AND p.prosecdef AND has_function_privilege($1::name, p.oid, 'EXECUTE')"
-    )))
-    .bind(PUBLIC_ONLY)
-    .fetch_all(&mut *admin)
-    .await?;
+          WHERE USER_SCHEMA AND p.prosecdef
+            AND (has_function_privilege($1::name, p.oid, 'EXECUTE')
+                 OR (SCHEMA_FUNCTION
+                    AND (p.proowner <> (SELECT datdba FROM pg_catalog.pg_database
+                                         WHERE datname = current_database())
+                         OR NOT EXISTS (SELECT FROM pg_catalog.pg_options_to_table(p.proconfig)
+                                         WHERE option_name = 'search_path'
+                                           AND option_value = 'pg_catalog')
+                         OR EXISTS (SELECT FROM pg_catalog.aclexplode(p.proacl) a
+                                     WHERE a.grantee <> p.proowner AND a.is_grantable))))"
+        .replace("SCHEMA_FUNCTION", SCHEMA_FUNCTION)
+        .replace("USER_SCHEMA", USER_SCHEMA);
+    let violations: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(PUBLIC_ONLY)
+        .fetch_all(&mut *admin)
+        .await?;
     ensure!(
-        executable.is_empty(),
-        "PUBLIC executes security definers: {executable:?}"
+        violations.is_empty(),
+        "security definers expose authority: {violations:?}"
     );
     let actions = refused_actions(admin, PUBLIC_ONLY).await?;
     execute(admin, &format!("SET ROLE {PUBLIC_ONLY}")).await?;

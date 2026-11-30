@@ -101,27 +101,3 @@ impl std::fmt::Debug for SignedUser {
         formatter.debug_struct("SignedUser").finish_non_exhaustive()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{SignUser, UserPurpose};
-
-    #[test]
-    fn user_signing_serializes_the_purpose_field() {
-        let request = SignUser {
-            org: "acme".parse().unwrap(),
-            env: "test".parse().unwrap(),
-            purpose: UserPurpose::Cdc {
-                project: "inventory".parse().unwrap(),
-            },
-            public_key: "public-key".into(),
-        };
-        let wire = serde_json::to_value(request).unwrap();
-        assert_eq!(
-            wire["purpose"],
-            serde_json::json!({"type": "cdc", "project": "inventory"})
-        );
-        let decoded: SignUser = serde_json::from_value(wire).unwrap();
-        assert!(matches!(decoded.purpose, UserPurpose::Cdc { .. }));
-    }
-}

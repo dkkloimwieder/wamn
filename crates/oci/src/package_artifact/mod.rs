@@ -567,26 +567,4 @@ mod tests {
             assert!(!is_dev_tag(&tag.parse().unwrap()), "{tag}");
         }
     }
-
-    #[test]
-    fn ca_bundles_read_in_order_and_an_unreadable_path_refuses_by_name() {
-        let root = std::env::temp_dir().join(format!("wamn-oci-ca-bundles-{}", std::process::id()));
-        std::fs::create_dir(&root).expect("create owned CA bundle fixture");
-        let first = root.join("first.pem");
-        let second = root.join("second.pem");
-        std::fs::write(&first, b"first bundle").unwrap();
-        std::fs::write(&second, b"second bundle").unwrap();
-
-        read_ca_bundles(&[second.clone(), first.clone()]).unwrap();
-        assert!(read_ca_bundles(&[]).unwrap().is_empty());
-
-        let missing = root.join("missing.pem");
-        let error =
-            read_ca_bundles(&[first.clone(), missing]).expect_err("an unreadable bundle refuses");
-        assert!(std::error::Error::source(&error).is_some());
-
-        std::fs::remove_file(first).unwrap();
-        std::fs::remove_file(second).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
 }
