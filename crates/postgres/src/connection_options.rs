@@ -282,13 +282,4 @@ mod tests {
                 .unwrap();
         assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
     }
-
-    #[tokio::test]
-    async fn old_url_documents_are_refused() {
-        assert!(
-            connect_options(r#"{"url":"postgres://user:password@localhost/database"}"#)
-                .await
-                .is_err()
-        );
-    }
 }

@@ -549,14 +549,17 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
             .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
             .await
             .unwrap();
-        let first = uuid::Uuid::from(PlatformComponent::ApplyPackage.principal_id());
-        let second = uuid::Uuid::from(PlatformComponent::Executor.principal_id());
+        let first = PlatformComponent::ApplyPackage.principal_id();
+        let second = PlatformComponent::Executor.principal_id();
+        let bind_first = wamn_postgres::transaction_identity_sql(&first, "", "fixture", None, None);
+        let bind_second =
+            wamn_postgres::transaction_identity_sql(&second, "", "fixture", None, None);
         let stock = "00000000-0000-4000-8000-000000000003";
         let id = "00000000-0000-4000-8000-000000000004";
         let create = text(&package, "generated/sql/gadget/create.sql");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "SET ROLE wamn_app; SET search_path TO inventory, pg_catalog;
-            INSERT INTO platform.tx_identity(principal_id,role,app) VALUES('{first}','','fixture'); PREPARE create_gadget AS {create}
+            {bind_first}; PREPARE create_gadget AS {create}
             EXECUTE create_gadget('{id}', '{stock}', 'G-1');"
         )))
         .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
@@ -575,6 +578,8 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
                 .await
                 .unwrap()
         };
+        let first = uuid::Uuid::from(first);
+        let second = uuid::Uuid::from(second);
         assert_eq!(actors().await, (first, first));
         // Both an omitted field and the same supplied value leave the actor alone.
         let other_stock = "00000000-0000-4000-8000-000000000002";
@@ -585,7 +590,7 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
                 .unwrap();
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "SET ROLE wamn_app; SET search_path TO inventory, pg_catalog;
-                INSERT INTO platform.tx_identity(principal_id,role,app) VALUES('{second}','','fixture'); PREPARE update_gadget AS {update}
+                {bind_second}; PREPARE update_gadget AS {update}
                 EXECUTE update_gadget('{id}', {revision}, {present}, '{value}');"
             )))
             .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())

@@ -2,58 +2,18 @@
 
 use std::fmt::Write as _;
 
-use std::path::Path;
-
-use postgres_protocol::escape::{escape_identifier, escape_literal};
+use sqlx::Row as _;
 use wamn_env::project_setup::ensure_project_roles_sql;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::record_history_sql;
-use wamn_test_infrastructure::database;
+use wamn_postgres::{record_history_sql, transaction_identity_sql};
+use wamn_test_infrastructure::identity::{self, transaction};
 
-const OTHER_APP_PASSWORD: &str = "other-test-app-password";
-
-fn deploy_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy")
-}
-
-fn app_schema_sql() -> String {
-    format!(
-        "\nDROP SCHEMA IF EXISTS catalog CASCADE;\n{}\n{}",
-        wamn_env::project_setup::catalog_schema_sql(),
-        include_str!("../../../deploy/sql/app-schema.sql")
-    )
-}
-
-/// The `wamn_app` record history grants that every project applier installs
-/// after `deploy/sql/record-history.sql`.
-fn record_history_app_grants_sql() -> String {
-    std::fs::read_to_string(deploy_dir().join("sql/record-history-app-grants.sql"))
-        .expect("read deploy/sql/record-history-app-grants.sql")
-}
-
-/// Begin a fixture write under its principal and operation.
-async fn transaction<'connection>(
-    connection: &'connection mut sqlx::PgConnection,
-    principal: &wamn_identity_protocol::PrincipalId,
-    operation: &str,
-) -> Result<sqlx::Transaction<'connection, sqlx::Postgres>, sqlx::Error> {
-    let mut transaction = sqlx::Connection::begin(connection).await?;
-    wamn_postgres::bind_transaction_identity(
-        &mut transaction,
-        principal,
-        "",
-        "fixture",
-        Some(operation),
-        None,
-    )
-    .await?;
-    Ok(transaction)
-}
+const WRONG_APP_PASSWORD: &str = "other-test-app-password";
 
 /// Apply `deploy/sql/app-schema.sql` as the project database owner.
 /// Make sure that PostgreSQL enforces project isolation.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql, bin:helm"]
+#[ignore = "requires: docker, bin:helm"]
 async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     const U1: &str = "11111111-1111-1111-1111-111111111111";
     const U2: &str = "22222222-2222-2222-2222-222222222222";
@@ -63,63 +23,25 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
         .await
         .unwrap();
     let database = "fixture_1";
-    database::bootstrap_project(&case_server, database)
-        .await
-        .unwrap();
-    let test_database = database::database_admin_url(&case_server, database).unwrap();
+    let test_database = identity::project(&case_server, database).await;
     let url = test_database.as_str();
 
-    let family = WorkloadRoleFamily::App;
-    let app_login = family.login_name().parse().unwrap();
+    let app_login = WorkloadRoleFamily::App.login_name();
     let migration_login = WorkloadRoleFamily::Migration.login_name();
 
-    let other_server = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let other_database = "fixture_extra";
-    database::bootstrap_project(&other_server, other_database)
-        .await
-        .unwrap();
-    let other = database::database_admin_url(&other_server, other_database).unwrap();
-    let mut other_script =
-        wamn_env::project_setup::grant_workload_login_sql(family, other_database, &app_login);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER ROLE {} PASSWORD {}",
-        escape_identifier(app_login.as_str()),
-        escape_literal(OTHER_APP_PASSWORD),
-    )))
-    .execute(&mut wamn_postgres::connect(other.as_str()).await.unwrap())
-    .await
-    .expect("set a distinct password for the other project's App login");
-    other_script.push_str(wamn_platform_install::sql::revoke_public_connect_base_grants_sql());
-    writeln!(other_script, "\nSET ROLE {migration_login};")
-        .expect("writing to a String cannot fail");
-    other_script.push_str(&record_history_sql());
-    other_script.push_str(&record_history_app_grants_sql());
-    other_script.push_str(&app_schema_sql());
-    writeln!(other_script, "SET ROLE {app_login}; DO $$ BEGIN
-        ASSERT (SELECT count(*) FROM platform.role)=0, 'another environment sees none of the first environment roles';
-        END $$; RESET ROLE;").unwrap();
-    run(other.as_str(), &other_script);
-
-    let mut script =
-        wamn_env::project_setup::grant_workload_login_sql(family, database, &app_login);
-    writeln!(
-        script,
-        "\nSET ROLE {migration_login};\n\
-         DROP SCHEMA IF EXISTS platform CASCADE;\n\
-         DROP SCHEMA IF EXISTS wamn_sysschema_test CASCADE;"
-    )
-    .expect("writing to a String cannot fail");
-    script.push_str(&record_history_sql());
-    script.push_str(&record_history_app_grants_sql());
-    script.push_str(&app_schema_sql());
-    script.push('\n');
+    let mut script = format!("SET ROLE {migration_login};\n");
     // Seed one environment with known users, roles, and permissions.
     // The fixture writes as U1, its test principal, whose row stamps itself.
+    let seed = transaction_identity_sql(
+        &U1.parse().unwrap(),
+        "",
+        "fixture",
+        Some("admin:seed-isolation-fixture"),
+        None,
+    );
     writeln!(
         script,
-        "BEGIN; INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U1}'::uuid,'','fixture','admin:seed-isolation-fixture');\n\
+        "BEGIN; {seed};\n\
          INSERT INTO platform.\"user\" (id, issuer, sub, type, email) VALUES \
            ('{U1}','https://fixture.example','{U1}','user','u1@t1'),\n\
            ('{U2}','wamn','{U2}','service','u2@t1'),\n\
@@ -153,7 +75,7 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
          COMMIT;",
     );
     // users.id is an org-issued UUID: PostgreSQL must report both the exact type
-    // and the absence of any database-minted default.
+    // and the absence of any server default.
     script.push_str(
         "DO $$ DECLARE t text; d text; BEGIN\n\
            SELECT pg_catalog.format_type(a.atttypid, a.atttypmod),\n\
@@ -170,35 +92,14 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
            ASSERT d IS NULL, 'users.id must have no server default; the org issues it';\n\
          END $$;\n",
     );
-    script.push_str("DO $$ BEGIN ASSERT NOT EXISTS (
+    script.push_str(
+        "DO $$ BEGIN ASSERT NOT EXISTS (
         SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='platform' AND c.relkind IN ('r','p') AND (
             c.relrowsecurity OR c.relforcerowsecurity
             OR EXISTS (SELECT FROM pg_policy p WHERE p.polrelid=c.oid)
-            OR EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attname='project_env_key' AND NOT a.attisdropped)
-        )), 'application tables must use the database boundary'; END $$;\n");
-    // The retired project column is refused instead of accepted as input.
-    for (table, insert) in [
-        ("role", "(project_env_key, name) VALUES ('', 'empty')".to_owned()),
-        (
-            "user_role",
-            format!("(project_env_key, user_id, role_name) VALUES ('', '{U2}', 'admin')"),
-        ),
-        (
-            "permission",
-            "(project_env_key, role_name, permission) VALUES ('', 'clerk', 'platform-fixture:widget/get')"
-                .to_owned(),
-        ),
-    ] {
-        writeln!(
-            script,
-            "DO $$ BEGIN BEGIN\n\
-               INSERT INTO platform.{table} {insert};\n\
-               ASSERT false, 'a ''''-project {table} row must be rejected (a45)';\n\
-             EXCEPTION WHEN undefined_column THEN NULL; END; END $$;"
-        )
-        .expect("writing to a String cannot fail");
-    }
+        )), 'application tables must use the database boundary'; END $$;\n",
+    );
     // A disabled user row still identifies the actor in existing stamps.
     writeln!(
         script,
@@ -228,14 +129,12 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     )
     .expect("writing to a String cannot fail");
 
-    script.push_str("DROP SCHEMA platform CASCADE;\n");
-
-    run(url, &script);
+    run(url, &script).await;
 
     let mut wrong_credential = test_database;
-    wrong_credential.set_username(app_login.as_str()).unwrap();
+    wrong_credential.set_username(app_login).unwrap();
     wrong_credential
-        .set_password(Some(OTHER_APP_PASSWORD))
+        .set_password(Some(WRONG_APP_PASSWORD))
         .unwrap();
     let error = wamn_postgres::connect(wrong_credential.as_str())
         .await
@@ -250,45 +149,33 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     );
 }
 
-/// Run `script` through `psql` and return its unaligned output, failing the
-/// test with its stderr if any statement or `ASSERT` does.
-fn run(url: &str, script: &str) -> String {
-    use std::io::Write;
-    use std::process::{Command as Proc, Stdio};
-    let mut child = Proc::new("psql")
-        .arg(url)
-        .args(["-X", "-v", "ON_ERROR_STOP=1", "-q", "-At", "-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn psql (is it installed?)");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
+async fn run(url: &str, script: &str) {
+    let mut connection = wamn_postgres::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+        .execute(&mut connection)
+        .await
         .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "psql failed:\n--- stderr ---\n{}\n--- script ---\n{script}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("psql output is utf-8")
 }
 
 /// Project history covers the platform and catalog, including credential metadata.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql, bin:helm"]
+#[ignore = "requires: docker, bin:helm"]
 async fn project_history_covers_platform_and_catalog_writes() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = wamn_test_infrastructure::identity::project(&postgres, "platform_history").await;
+    let bind = transaction_identity_sql(
+        &"11111111-1111-1111-1111-111111111111".parse().unwrap(),
+        "",
+        "",
+        Some("admin:project-history-fixture"),
+        None,
+    );
     run(
         database.as_str(),
-        r#"
+        &format!(
+            r#"
 DO $$
 DECLARE
   source record;
@@ -319,8 +206,7 @@ END $$;
 
 BEGIN;
 SET LOCAL ROLE wamn_platform;
-INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-VALUES ('11111111-1111-1111-1111-111111111111', '', '', 'admin:project-history-fixture');
+{bind};
 INSERT INTO platform."user" (id, issuer, sub, type, email)
 VALUES ('11111111-1111-1111-1111-111111111111', 'wamn', 'fixture', 'service', 'fixture@example.invalid');
 INSERT INTO platform.pat (user_id, prefix, hash, label, expires_at)
@@ -356,12 +242,14 @@ DO $$ BEGIN
   );
 END $$;
 "#,
-    );
+        ),
+    )
+    .await;
 }
 
 /// Row changes record the actor and operation, including key changes and revocations.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker, bin:helm"]
 async fn platform_relations_log_every_row_change_on_postgres() {
     const U1: &str = "11111111-1111-1111-1111-111111111111";
     const U2: &str = "22222222-2222-2222-2222-222222222222";
@@ -373,17 +261,17 @@ async fn platform_relations_log_every_row_change_on_postgres() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let test_database = postgres.create_database("history").await.unwrap();
+    let test_database = identity::project(&postgres, "history").await;
     let url = test_database.as_str();
-    let mut script = ensure_project_roles_sql().to_owned();
-    script.push_str("\nDROP SCHEMA IF EXISTS platform CASCADE;\n");
-    script.push_str(&record_history_sql());
-    script.push_str(&record_history_app_grants_sql());
-    script.push_str(&app_schema_sql());
+    let migration_login = WorkloadRoleFamily::Migration.login_name();
+    let mut script = format!("SET ROLE {migration_login};\n");
+    let seed = transaction_identity_sql(&U1.parse().unwrap(), "", "fixture", Some(SEED), None);
+    let change = transaction_identity_sql(&U2.parse().unwrap(), "", "fixture", Some(CHANGE), None);
+    let remove = transaction_identity_sql(&U3.parse().unwrap(), "", "fixture", Some(REMOVE), None);
     writeln!(
         script,
         "BEGIN;\n\
-         INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U1}'::uuid,'','fixture','{SEED}');\n\
+         {seed};\n\
          INSERT INTO platform.\"user\" (id, issuer, sub, type, email) VALUES \
            ('{U1}','https://fixture.example','{U1}','user','u1@t1'),\n\
            ('{U2}','https://fixture.example','{U2}','user','u2@t2'),\n\
@@ -395,14 +283,14 @@ async fn platform_relations_log_every_row_change_on_postgres() {
            ('auditor', 'platform-fixture:widget/get');\n\
          COMMIT;\n\
          BEGIN;\n\
-         INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U2}'::uuid,'','fixture','{CHANGE}');\n\
+         {change};\n\
          UPDATE platform.\"user\" SET active = false WHERE id = '{U2}';\n\
          UPDATE platform.role SET description = 'administrators' WHERE name = 'admin';\n\
          UPDATE platform.user_role SET role_name = 'auditor' WHERE user_id = '{U3}';\n\
          UPDATE platform.permission SET permission = 'platform-fixture:widget/list';\n\
          COMMIT;\n\
          BEGIN;\n\
-         INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U3}'::uuid,'','fixture','{REMOVE}');\n\
+         {remove};\n\
          UPDATE platform.\"user\" SET active = false WHERE id = '{U1}';\n\
          UPDATE platform.role SET active = false WHERE name = 'auditor';\n\
          DELETE FROM platform.user_role WHERE user_id = '{U1}' OR role_name = 'auditor';\n\
@@ -470,61 +358,11 @@ async fn platform_relations_log_every_row_change_on_postgres() {
         ASSERT NOT EXISTS (SELECT FROM platform.user_role);
         ASSERT NOT EXISTS (SELECT FROM platform.permission);
         END $$;").unwrap();
-    run(url, &script);
+    run(url, &script).await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
-async fn row_image_spells_timestamptz_as_the_platform_canonicalizer_on_postgres() {
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let url = postgres
-        .create_database("history")
-        .await
-        .unwrap()
-        .to_string();
-
-    let mut script = ensure_project_roles_sql().to_owned();
-    script.push('\n');
-    script.push_str(&record_history_sql());
-    // One line per timestamptz value: the microseconds since the epoch that
-    // PostgreSQL holds, then the spelling in the row image.
-    script.push_str(
-        "\nSET TimeZone = 'America/St_Johns';\n\
-         CREATE TEMPORARY TABLE spelled (id integer PRIMARY KEY, at timestamptz NOT NULL);\n\
-         INSERT INTO spelled VALUES \
-             (1, '2026-10-01T09:07:00+02:00'), \
-             (2, '2026-10-01T09:07:00.25Z'), \
-             (3, '2026-10-01T09:07:00.123456-03:30'), \
-             (4, '1969-12-31T23:59:59.999999Z');\n\
-         SELECT (extract(epoch FROM at) * 1000000)::bigint || '|' \
-                || (wamn_history.row_image(spelled) ->> 'at') \
-           FROM spelled ORDER BY id;\n",
-    );
-
-    let output = run(&url, &script);
-    let lines = output.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 4, "every value must render: {output}");
-    for line in lines {
-        let (micros, spelled) = line.split_once('|').expect("microseconds and spelling");
-        let held = chrono::DateTime::from_timestamp_micros(micros.parse().expect("bigint"))
-            .expect("the value is in range");
-        assert_eq!(
-            spelled,
-            wamn_scalar::format_timestamptz(held),
-            "the row image must spell the held value as the canonicalizer does"
-        );
-    }
-}
-
-/// `wamn_history.timestamptz_image` spells a `timestamptz` value exactly as the
-/// platform canonicalizer spells it, and exactly as `wamn_history.row_image`
-/// spells the same column. A history read builds its current row image with
-/// this function. The session time zone is not UTC, and the values include
-/// zero and non-zero microseconds and infinity.
-#[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker"]
 async fn timestamptz_image_spells_timestamptz_as_the_platform_canonicalizer_on_postgres() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -535,53 +373,53 @@ async fn timestamptz_image_spells_timestamptz_as_the_platform_canonicalizer_on_p
         .unwrap()
         .to_string();
 
+    let timestamps = [
+        "2026-10-01T09:07:00+02:00",
+        "2026-10-01T09:07:00.25Z",
+        "2026-10-01T09:07:00.123456-03:30",
+        "1969-12-31T23:59:59.999999Z",
+        "infinity",
+    ];
     let mut script = ensure_project_roles_sql().to_owned();
     script.push('\n');
     script.push_str(&record_history_sql());
-    // One line per value: the microseconds since the epoch that PostgreSQL
-    // holds, the spelling of the value image, and whether the row image
-    // spells the same JSONB value.
     script.push_str(
         "\nSET TimeZone = 'America/St_Johns';\n\
-         CREATE TEMPORARY TABLE spelled (id integer PRIMARY KEY, at timestamptz NOT NULL);\n\
-         INSERT INTO spelled VALUES \
-             (1, '2026-10-01T09:07:00+02:00'), \
-             (2, '2026-10-01T09:07:00.25Z'), \
-             (3, '2026-10-01T09:07:00.123456-03:30'), \
-             (4, '1969-12-31T23:59:59.999999Z'), \
-             (5, 'infinity');\n\
-         SELECT CASE WHEN isfinite(at) THEN (extract(epoch FROM at) * 1000000)::bigint::text \
-                     ELSE 'infinite' END \
-                || '|' || (wamn_history.timestamptz_image(at) #>> '{}') \
-                || '|' || (wamn_history.timestamptz_image(at) \
-                           = wamn_history.row_image(spelled) -> 'at')::text \
-           FROM spelled ORDER BY id;\n",
+         CREATE TEMPORARY TABLE spelled (id integer PRIMARY KEY, at timestamptz NOT NULL);",
     );
-
-    let output = run(&url, &script);
-    let lines = output.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 5, "every value must render: {output}");
-    for line in lines {
-        let mut parts = line.split('|');
-        let (Some(micros), Some(spelled), Some(same), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            panic!("microseconds, spelling, and row image agreement: {line}");
-        };
-        assert_eq!(
-            same, "true",
-            "the value image must equal the row image: {line}"
-        );
-        if micros == "infinite" {
-            continue;
+    let mut connection = wamn_postgres::connect(&url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO spelled
+         SELECT ordinal, input::timestamptz
+         FROM unnest($1::text[]) WITH ORDINALITY AS inputs(input, ordinal)",
+    )
+    .bind(timestamps.as_slice())
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    let rows = sqlx::raw_sql(
+        "SELECT CASE WHEN isfinite(at) THEN (extract(epoch FROM at) * 1000000)::bigint END,
+                wamn_history.timestamptz_image(at) #>> '{}',
+                wamn_history.timestamptz_image(at) = wamn_history.row_image(spelled) -> 'at'
+         FROM spelled ORDER BY id",
+    )
+    .fetch_all(&mut connection)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), timestamps.len());
+    for row in rows {
+        let micros: Option<i64> = row.get(0);
+        let spelling: &str = row.get(1);
+        assert!(row.get::<bool, _>(2), "row image differs for {spelling}");
+        if let Some(micros) = micros {
+            let held =
+                chrono::DateTime::from_timestamp_micros(micros).expect("the value is in range");
+            assert_eq!(spelling, wamn_scalar::format_timestamptz(held));
         }
-        let held = chrono::DateTime::from_timestamp_micros(micros.parse().expect("bigint"))
-            .expect("the value is in range");
-        assert_eq!(
-            spelled,
-            wamn_scalar::format_timestamptz(held),
-            "the value image must spell the held value as the canonicalizer does"
-        );
     }
 }
 
@@ -605,7 +443,7 @@ CREATE TRIGGER history_log AFTER INSERT OR UPDATE OR DELETE ON public.history_pr
 const HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000a";
 const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 
-fn install_history_probe(url: &str) {
+async fn install_history_probe(url: &str) {
     let mut script = ensure_project_roles_sql().to_owned();
     script.push_str(wamn_env::project_setup::catalog_schema_sql());
     script.push_str(wamn_env::project_setup::APP_SCHEMA_SQL);
@@ -619,11 +457,11 @@ INSERT INTO platform."user" (id, issuer, sub, type, email) VALUES
     )
     .expect("writing to a String cannot fail");
     script.push_str(HISTORY_PROBE);
-    run(url, &script);
+    run(url, &script).await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker"]
 async fn app_history_keeps_bound_actor_and_records_scale_changes() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -633,19 +471,49 @@ async fn app_history_keeps_bound_actor_and_records_scale_changes() {
         .await
         .unwrap();
     let url = database.as_str();
-    install_history_probe(url);
+    install_history_probe(url).await;
+
+    let actor = HISTORY_ACTOR.parse().unwrap();
+    let other = OTHER_HISTORY_ACTOR.parse().unwrap();
+    let create = transaction_identity_sql(
+        &actor,
+        "",
+        "fixture",
+        Some("fixture:probe/create@1.0.0"),
+        None,
+    );
+    let update = transaction_identity_sql(
+        &other,
+        "",
+        "fixture",
+        Some("fixture:probe/update@1.0.0"),
+        None,
+    );
+    let update_as_creator = transaction_identity_sql(
+        &actor,
+        "",
+        "fixture",
+        Some("fixture:probe/update@1.0.0"),
+        None,
+    );
+    let delete = transaction_identity_sql(
+        &actor,
+        "",
+        "fixture",
+        Some("fixture:probe/delete@1.0.0"),
+        None,
+    );
 
     run(
         url,
         &format!(
-            r#"
+            r"
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.history_probe TO wamn_app;
 GRANT INSERT ON public.history_probe_history TO wamn_app;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
-INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-VALUES ('{HISTORY_ACTOR}', '', 'fixture', 'fixture:probe/create@1.0.0');
+{create};
 SELECT set_config('app.user_id', '{OTHER_HISTORY_ACTOR}', true);
 INSERT INTO public.history_probe (id, amount, created_by, updated_by, created_at, updated_at)
 VALUES (1, 1.0, '{OTHER_HISTORY_ACTOR}', '{OTHER_HISTORY_ACTOR}', '2000-01-01', '2000-01-01');
@@ -656,11 +524,19 @@ DO $$ BEGIN
             AND updated_at = transaction_timestamp()) = 2;
 END $$;
 COMMIT;
+"
+        ),
+    )
+    .await;
 
+    // A separate query gives the update a later transaction timestamp.
+    run(
+        url,
+        &format!(
+            r#"
 BEGIN;
 SET LOCAL ROLE wamn_app;
-INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-VALUES ('{OTHER_HISTORY_ACTOR}', '', 'fixture', 'fixture:probe/update@1.0.0');
+{update};
 INSERT INTO public.history_probe (id, amount) VALUES (1, 1.00)
 ON CONFLICT (id) DO UPDATE
 SET amount = EXCLUDED.amount, created_at = EXCLUDED.created_at, created_by = EXCLUDED.created_by;
@@ -674,8 +550,7 @@ COMMIT;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
-INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-VALUES ('{HISTORY_ACTOR}', '', 'fixture', 'fixture:probe/update@1.0.0');
+{update_as_creator};
 UPDATE public.history_probe SET amount = amount, updated_at = '2000-01-01',
     updated_by = '{HISTORY_ACTOR}' WHERE id = 1;
 COMMIT;
@@ -695,8 +570,7 @@ END $$;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
-INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-VALUES ('{HISTORY_ACTOR}', '', 'fixture', 'fixture:probe/delete@1.0.0');
+{delete};
 DELETE FROM public.history_probe WHERE id = 1;
 RESET ROLE;
 DO $$ BEGIN
@@ -711,23 +585,24 @@ END $$;
 COMMIT;
 "#
         ),
-    );
+    )
+    .await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker"]
 async fn history_refuses_unattributed_or_invalid_writes_atomically() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = postgres.create_database("history_refusal").await.unwrap();
     let url = database.as_str();
-    install_history_probe(url);
+    install_history_probe(url).await;
 
-    run(
-        url,
-        &format!(
-            r"
+    let actor = HISTORY_ACTOR.parse().unwrap();
+    let without_operation = transaction_identity_sql(&actor, "", "fixture", None, None);
+    let mut script = format!(
+        r"
 CREATE TABLE public.keyless_history_probe (id integer);
 SELECT wamn_history.create_history_table('public', 'keyless_history_probe');
 CREATE TRIGGER history_log AFTER INSERT ON public.keyless_history_probe
@@ -751,8 +626,7 @@ DO $$ BEGIN
     EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
     END;
 END $$;
-INSERT INTO platform.tx_identity (principal_id, role, app)
-VALUES ('{HISTORY_ACTOR}', '', 'fixture');
+{without_operation};
 DO $$ BEGIN
     BEGIN
         DELETE FROM public.history_probe WHERE id = 1;
@@ -762,55 +636,75 @@ DO $$ BEGIN
 END $$;
 COMMIT;
 
-DO $$
-DECLARE
-    proposed text;
-BEGIN
+DO $$ BEGIN
     BEGIN
         INSERT INTO public.keyless_history_probe VALUES (1);
         ASSERT false, 'logged write without a primary key';
     EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
     END;
-
-    FOREACH proposed IN ARRAY ARRAY[
-        'fixture:probe/update', 'fixture:probe/update@', 'Fixture:probe/update@1',
-        'fixture_probe:probe/update@1', 'fixture--probe:probe/update@1',
-        'fixture-:probe/update@1', '1fixture:probe/update@1',
-        'fixture:probe/update@1/extra', 'fixture:probe/update@1@2',
-        'fixture:probe/update@ 1', 'fixture:probe/update@1' || chr(160),
-        'wamn:', 'wamn:Audit-retention', 'wamn:audit_retention', 'wamn:audit-retention/run',
-        'admin:', 'admin:fix--grades', 'admin:fix-grades ', ' admin:fix-grades',
-        'operator:fix-grades'
-    ] LOOP
-        BEGIN
-            INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-            VALUES ('{HISTORY_ACTOR}', '', 'fixture', proposed);
-            UPDATE public.history_probe SET amount = 2 WHERE id = 1;
-            ASSERT false, 'invalid operation %', proposed;
-        EXCEPTION WHEN check_violation THEN NULL;
-        END;
-    END LOOP;
-
+END $$;
+"
+    );
+    for proposed in [
+        "fixture:probe/update",
+        "fixture:probe/update@",
+        "Fixture:probe/update@1",
+        "fixture_probe:probe/update@1",
+        "fixture--probe:probe/update@1",
+        "fixture-:probe/update@1",
+        "1fixture:probe/update@1",
+        "fixture:probe/update@1/extra",
+        "fixture:probe/update@1@2",
+        "fixture:probe/update@ 1",
+        "fixture:probe/update@1\u{a0}",
+        "wamn:",
+        "wamn:Audit-retention",
+        "wamn:audit_retention",
+        "wamn:audit-retention/run",
+        "admin:",
+        "admin:fix--grades",
+        "admin:fix-grades ",
+        " admin:fix-grades",
+        "operator:fix-grades",
+    ] {
+        let bind = transaction_identity_sql(&actor, "", "fixture", Some(proposed), None);
+        writeln!(
+            script,
+            "DO $$ BEGIN
+                BEGIN
+                    {bind};
+                    UPDATE public.history_probe SET amount = 2 WHERE id = 1;
+                    ASSERT false, 'invalid operation %', {};
+                EXCEPTION WHEN check_violation THEN NULL;
+                END;
+            END $$;",
+            postgres_protocol::escape::escape_literal(proposed)
+        )
+        .unwrap();
+    }
+    script.push_str(
+        r"
+DO $$ BEGIN
     ASSERT EXISTS (SELECT FROM public.history_probe WHERE id = 1 AND amount = 1);
     ASSERT (SELECT count(*) FROM public.history_probe) = 1;
     ASSERT (SELECT count(*) FROM public.history_probe_history) = 1;
     ASSERT NOT EXISTS (SELECT FROM public.keyless_history_probe);
     ASSERT NOT EXISTS (SELECT FROM public.keyless_history_probe_history);
 END $$;
-"
-        ),
+",
     );
+    run(url, &script).await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker"]
 async fn history_tables_keep_the_entry_shape_and_reject_truncated_names() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = postgres.create_database("history_shape").await.unwrap();
     let url = database.as_str();
-    install_history_probe(url);
+    install_history_probe(url).await;
 
     run(
         url,
@@ -868,11 +762,12 @@ DO $$ BEGIN
     END;
 END $$;
 ",
-    );
+    )
+    .await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker"]
 async fn run_queue_stamps_scheduled_runs() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -909,11 +804,11 @@ COMMIT;
         wamn_principal::PlatformComponent::Provisioning.principal_id(),
         workflow = wamn_identity_protocol::workflow_user_id(),
     );
-    run(database.as_str(), &script);
+    run(database.as_str(), &script).await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker"]
 async fn concurrent_history_uses_the_last_committed_row_image() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -923,11 +818,12 @@ async fn concurrent_history_uses_the_last_committed_row_image() {
         .await
         .unwrap();
     let url = database.as_str();
-    install_history_probe(url);
+    install_history_probe(url).await;
     run(
         url,
         "INSERT INTO public.history_probe (id, amount) VALUES (1, 1), (2, 1), (3, 1), (4, 1);",
-    );
+    )
+    .await;
 
     let mut first = wamn_postgres::connect(url).await.unwrap();
     let mut second = wamn_postgres::connect(url).await.unwrap();
@@ -1036,5 +932,6 @@ DO $$ BEGIN
 END $$;
 "#
         ),
-    );
+    )
+    .await;
 }

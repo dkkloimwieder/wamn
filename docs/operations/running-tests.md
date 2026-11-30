@@ -164,7 +164,6 @@ A target sits in the tier of its strongest resource.
 | Name | Need |
 | --- | --- |
 | `docker` | A running Docker daemon. The test starts its own containers. |
-| `bin:psql` | `psql` on `PATH`. The test runs the client on the host. |
 | `bin:helm` | `helm` on `PATH`. The test renders chart templates with `helm template`. |
 | `bin:cargo` | `cargo` on `PATH`. The test builds a guest workspace. |
 | `bin:docker` | The `docker` command on `PATH`. |

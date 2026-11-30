@@ -1,26 +1,14 @@
-//! The live write-authority condition for `deploy/sql/app-schema.sql` (R11).
-//!
-//! `tests/schema.rs` pins the GRANT lines as TEXT. This suite tests that PostgreSQL
-//! actually enforces them: every revoke lands with its positive assertion — this
-//! principal, on this relation, denied — rather than as a paper narrowing.
-//!
-//! One test per adjudicated class (docs/architecture/data-access.md#actors):
-//! - `users` / `role` / `user_role` / `permission` are the rows the trust
-//!   chain reads as authorization INPUT, `env` is the status the host
-//!   admits a request by, and the platform configuration tables are the rows
-//!   the platform writes for the application. An App generation may inherit
-//!   their stable `wamn_app` reads and nothing more, so a project or an
-//!   application cannot create a platform row or a `wamn:` name.
-//! - the history tables take no read and no direct write from an App
-//!   generation.
+//! The App login can read platform authorization and configuration rows.
+//! It cannot write those rows or access platform history.
 //!
 //! Each test uses its own PostgreSQL server. The project chart supplies the
-//! migration login for setup and the App login for the authority probes.
+//! migration login for setup and the App login for the authorization tests.
 
 use std::fmt::Write as _;
 
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_test_infrastructure::database;
+use wamn_postgres::transaction_identity_sql;
+use wamn_test_infrastructure::identity;
 
 /// The user the seeded rows belong to.
 const U1: &str = "11111111-1111-1111-1111-111111111111";
@@ -32,35 +20,24 @@ const SEQUENCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const APP: &str = "receiving";
 /// The pinned `wamn:provisioning` id, the row a project must not create.
 const PROVISIONING: &str = "770df186-ac15-579e-b46b-c297cae2011b";
-/// `deploy/sql/record-history.sql`, `deploy/sql/record-history-app-grants.sql`,
-/// and `deploy/sql/app-schema.sql`, the order every project applier uses.
-fn app_schema_sql() -> String {
-    format!(
-        "\nDROP SCHEMA IF EXISTS catalog CASCADE;\n{}\n{}",
-        wamn_env::project_setup::catalog_schema_sql(),
-        include_str!("../../../deploy/sql/app-schema.sql")
-    )
-}
 
-/// Grant the App login database access. Set up and seed the schema as its owner.
-/// Return the App login name for the authority probes.
-fn prelude(database: &str) -> (wamn_role::LoginName, String) {
-    let family = WorkloadRoleFamily::App;
-    let app_generation = family.login_name().parse().unwrap();
-    let mut script =
-        wamn_env::project_setup::grant_workload_login_sql(family, database, &app_generation);
+/// Seed the project as its database owner and return the App login name.
+fn prelude() -> (&'static str, String) {
+    let app_generation = WorkloadRoleFamily::App.login_name();
     let migration_login = WorkloadRoleFamily::Migration.login_name();
-    writeln!(
-        script,
-        "\nSET ROLE {migration_login};\nDROP SCHEMA IF EXISTS platform CASCADE;"
-    )
-    .expect("writing to a String cannot fail");
-    script.push_str(&app_schema_sql());
+    let mut script = format!("SET ROLE {migration_login};\n");
+    let bind = transaction_identity_sql(
+        &U1.parse().unwrap(),
+        "",
+        "fixture",
+        Some("admin:seed-authority-fixture"),
+        None,
+    );
     writeln!(
         script,
         r#"
 BEGIN;
-INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U1}'::text::uuid,'','fixture','admin:seed-authority-fixture');
+{bind};
 INSERT INTO platform."user" (id, issuer, sub, type, email)
   VALUES ('{U1}','https://fixture.example','{U1}','user','u1@t1');
 INSERT INTO platform.role (name) VALUES ('admin'),('auditor');
@@ -74,60 +51,31 @@ COMMIT;"#
     (app_generation, script)
 }
 
-const TEARDOWN: &str = "\nDROP SCHEMA platform CASCADE;\n";
-
-/// Run `script` through `psql`, failing the test with its stderr if any statement
-/// or `ASSERT` does.
-fn run(url: &str, script: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new("psql")
-        .arg(url)
-        .args(["-v", "ON_ERROR_STOP=1", "-q", "-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn psql (is it installed?)");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "psql failed:\n--- stderr ---\n{}\n--- script ---\n{script}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// The relations the trust chain resolves `app.user_id` / `app.role` from, the
 /// environment status, and the platform configuration tables are readable
 /// through `wamn_app` and writable by nobody through it: author SQL that could
-/// insert its own `user_role` row would be minting the input its own
-/// generated policies are then evaluated against, and author SQL that could
+/// insert its own `user_role` row could change the input to its own
+/// generated policies, and author SQL that could
 /// write `number_counter` would break gapless numbering.
 ///
-/// Each denied statement is RLS-LEGAL for the probe project — same generation,
-/// FKs satisfied, no key collision — so `42501` here is the revoked privilege and
-/// not a `WITH CHECK` rejection, which shares the SQLSTATE. That the project base grants
-/// does admit such a row under the App generation is what the counter test shows.
+/// One insert reuses the provisioning principal ID that the schema seeds.
+/// The test checks that PostgreSQL refuses all of these writes with `42501`.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql, bin:helm"]
+#[ignore = "requires: docker, bin:helm"]
 async fn author_sql_cannot_write_the_relations_that_authorize_it() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = "project_authority";
-    database::bootstrap_project(&postgres, database)
-        .await
-        .unwrap();
-    let url = database::database_admin_url(&postgres, database).unwrap();
+    let url = identity::project(&postgres, "project_authority").await;
 
-    let (app_generation, mut script) = prelude(database);
+    let (app_generation, mut script) = prelude();
+    let bind = transaction_identity_sql(
+        &U1.parse().unwrap(),
+        "",
+        "fixture",
+        Some("admin:authority-fixture"),
+        None,
+    );
     writeln!(
         script,
         r#"
@@ -140,13 +88,13 @@ BEGIN
       format('%s must stay readable — the platform revokes writes, not reads', relation);
     FOREACH operation IN ARRAY ARRAY['INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
       ASSERT NOT has_table_privilege('wamn_app'::name, ('platform.'||relation)::text, operation),
-        format('wamn_app holds %s on %s — author SQL can mint its own authorization', operation, relation);
+        format('wamn_app holds %s on %s — author SQL can change its own authorization', operation, relation);
     END LOOP;
   END LOOP;
 END $$;
 
 BEGIN;
-INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U1}'::uuid,'','fixture','admin:authority-fixture');
+{bind};
 UPDATE platform."user" SET active = false WHERE id = '{U1}';
 SET LOCAL ROLE {app_generation};
 
@@ -199,8 +147,10 @@ END $$;
 ROLLBACK;"#
     )
     .expect("writing to a String cannot fail");
-    script.push_str(TEARDOWN);
-    run(url.as_str(), &script);
+    let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
+    wamn_test_infrastructure::database::execute(&mut connection, &script)
+        .await
+        .unwrap();
 }
 
 /// An App generation cannot read or write history tables of `platform`.
@@ -208,23 +158,26 @@ ROLLBACK;"#
 /// These history tables have no row security, so `42501` here means that
 /// the caller lacks the privilege to write an entry.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql, bin:helm"]
+#[ignore = "requires: docker, bin:helm"]
 async fn author_sql_reads_and_writes_no_history_table() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = "project_history";
-    database::bootstrap_project(&postgres, database)
-        .await
-        .unwrap();
-    let url = database::database_admin_url(&postgres, database).unwrap();
+    let url = identity::project(&postgres, "project_history").await;
 
-    let (app_generation, mut script) = prelude(database);
+    let (app_generation, mut script) = prelude();
+    let bind = transaction_identity_sql(
+        &U1.parse().unwrap(),
+        "",
+        "fixture",
+        Some("admin:authority-fixture"),
+        None,
+    );
     writeln!(
         script,
         r"
 BEGIN;
-INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{U1}'::uuid,'','fixture','admin:authority-fixture');
+{bind};
 SET LOCAL ROLE {app_generation};
 
 DO $$
@@ -265,6 +218,8 @@ END $$;
 ROLLBACK;"
     )
     .expect("writing to a String cannot fail");
-    script.push_str(TEARDOWN);
-    run(url.as_str(), &script);
+    let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
+    wamn_test_infrastructure::database::execute(&mut connection, &script)
+        .await
+        .unwrap();
 }
