@@ -45,4 +45,4 @@ The edge trusts the public identity CA. On kind, the platform owns the `wamn-edg
 It signs each org's public certificate. The platform Ingress serves local HTTP.
 GCP terminates TLS at the external load balancer.
 
-The platform chart installs admission rules for project operation accounts in environment namespaces. Set `projectOperationAdmission: Deny` to refuse invalid workload, Service, and egress policy requests. The kind default is `Warn`.
+The platform chart installs admission rules for project operation accounts in environment namespaces.

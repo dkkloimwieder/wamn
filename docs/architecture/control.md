@@ -20,6 +20,7 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | `database`, `apply_database` | Public connection objects for control SQL and worker lifecycle locks |
 | `apply_transaction_host` | Worker endpoint for SQL that needs no session state. It uses the port, login, and TLS settings from `apply_database`. |
 | `identity_issuer` | Shared identity endpoint for token verification and user administration |
+| `identity_ca` | Mounted CA file for the control service |
 | `nats_url` | Shared in-cluster NATS endpoint |
 | `worker_image` | Pinned control image for operation Jobs |
 | `chart` | Installed immutable chart reference |

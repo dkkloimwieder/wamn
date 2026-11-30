@@ -188,7 +188,6 @@ fn platform_values(
             "port": endpoint.port,
         }))?,
     );
-    values.insert("projectOperationAdmission".into(), "Deny".into());
     let mut defaults: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(charts.join("values.yaml"))?)?;
     defaults.apply_merge()?;

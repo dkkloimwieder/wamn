@@ -4,6 +4,7 @@
 -- tables are the facts its host-owned production driver writes.
 --
 -- Project provisioning installs the shared roles before applying this schema.
+-- It also creates the project users in app-schema.sql.
 --
 -- The database isolates the project. FORCE RLS requires a protected caller identity.
 --
@@ -89,7 +90,7 @@ CREATE TABLE wamn_run.run (
                           'infrastructure-failure')),
     trigger_source  text,
     -- The principal and active role used when dispatching nodes.
-    execution_principal_id uuid,
+    execution_principal_id uuid REFERENCES platform."user" (id) ON DELETE RESTRICT,
     execution_role  text,
     invoked_by      text,
     invoked_by_user_id uuid,

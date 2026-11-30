@@ -2,7 +2,7 @@
 use crate::{
     WamnPostgres,
     connection_options::read_password,
-    database::{DATABASE_DIR, credential_directory},
+    database::credential_directory,
     pool::{
         ClassCredentials, CredentialProvider, HOST_GUEST_POOL_MAX_SIZE,
         HOST_PLATFORM_POOL_MAX_SIZE, ProjectConfig, ResolvedCredential, StaticCredentialProvider,
@@ -11,6 +11,7 @@ use crate::{
 use anyhow::Context as _;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use wamn_identity_protocol::AuthorityClass;
 
@@ -29,6 +30,7 @@ pub struct HostProject {
 
 pub(super) struct HostCredentials {
     provider: RwLock<StaticCredentialProvider>,
+    credential_root: PathBuf,
     max_timeout_ms: u64,
 }
 
@@ -56,6 +58,7 @@ impl WamnPostgres {
     /// Returns an error if a project has invalid login configuration.
     pub fn from_host_config(
         projects: BTreeMap<wamn_registry::ProjectId, HostProject>,
+        credential_root: PathBuf,
         max_timeout_ms: u64,
     ) -> anyhow::Result<Self> {
         for config in projects.values() {
@@ -67,11 +70,12 @@ impl WamnPostgres {
                         .any(|entry| entry.as_str() == class),
                     "unknown database authority class"
                 );
-                credential_directory(std::path::Path::new(DATABASE_DIR), secret)?;
+                credential_directory(&credential_root, secret)?;
             }
         }
         let credentials = Arc::new(HostCredentials {
             provider: RwLock::default(),
+            credential_root,
             max_timeout_ms: max_timeout_ms.max(1),
         });
         let mut postgres =
@@ -99,7 +103,7 @@ impl WamnPostgres {
             let Some(secret) = config.logins.get(class.as_str()) else {
                 continue;
             };
-            let directory = credential_directory(std::path::Path::new(DATABASE_DIR), secret)?;
+            let directory = credential_directory(&credentials.credential_root, secret)?;
             let username: wamn_role::LoginName = match class {
                 AuthorityClass::GuestSql => wamn_role::APP_LOGIN,
                 AuthorityClass::Platform => wamn_role::PLATFORM_LOGIN,
