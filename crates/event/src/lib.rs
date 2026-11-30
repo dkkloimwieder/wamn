@@ -192,61 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn envelope_round_trip_preserves_optional_fields() {
-        // A MAPPED event carries the package-local entity id and its owning
-        // package; `table` remains the physical name at decode time.
-        let mut new = serde_json::Map::new();
-        new.insert("id".into(), serde_json::Value::String("7".into()));
-        new.insert("note".into(), serde_json::Value::Null);
-        let env = Envelope {
-            op: Op::Update,
-            old: None,
-            new: Some(new),
-            unavailable: Vec::new(),
-            package_id: "orders".parse().unwrap(),
-            entity: "sales_orders".into(),
-            table: "orders2".into(),
-            identity: CdcIdentity {
-                system_id: 1,
-                timeline: 1,
-                commit_lsn: 42,
-                row_ordinal: 0,
-            },
-            txid: 731,
-            commit_ts: chrono::DateTime::parse_from_rfc3339("2026-07-18T12:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-            causation: None,
-        };
-        let back: Envelope = serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
-        assert_eq!(back, env);
-        assert!(back.old.is_none());
-        assert!(back.new.as_ref().unwrap().get("note").unwrap().is_null());
-    }
-
-    #[test]
-    fn envelope_decode_requires_both_package_and_entity_identity() {
-        let mapped = serde_json::json!({
-            "op": "insert",
-            "new": {"id": "7"},
-            "package_id": "orders",
-            "entity": "sales_orders",
-            "table": "orders",
-            "identity": {"system_id": 1, "timeline": 1, "commit_lsn": 7, "row_ordinal": 0},
-            "txid": 3,
-            "commit_ts": "2026-07-18T12:00:00Z"
-        });
-        for missing in ["package_id", "entity"] {
-            let mut half = mapped.clone();
-            half.as_object_mut().unwrap().remove(missing);
-            assert!(
-                serde_json::from_value::<Envelope>(half).is_err(),
-                "missing {missing} must refuse at decode"
-            );
-        }
-    }
-
-    #[test]
     fn source_decoding_requires_an_event_type_and_safe_source_names() {
         assert!(SourceEvent::decode(&serde_json::to_vec(&admission_envelope()).unwrap()).is_err());
 

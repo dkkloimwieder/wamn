@@ -66,9 +66,8 @@ fn isolated(name: &str, case: Case) {
         }
     });
     // Native epoch yields wake the guest task again. Poll timers after each
-    // scheduled task so that Tokio's default 61-task batch cannot defer the
-    // enclosing deadline by about six seconds. This is an embedder setting,
-    // not a change to the guest deadline or to the upstream runtime.
+    // scheduled task. Tokio's default batch of 61 tasks can delay the
+    // enclosing deadline by about six seconds.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .event_interval(1)
         .enable_all()
@@ -220,14 +219,14 @@ async fn target(engine: &Engine, components: Vec<Component>) -> DispatchTarget {
 }
 
 async fn assert_deadline(case: Case) {
-    let slots = if matches!(case, Case::LinkedStart) {
+    let core_instances = if matches!(case, Case::LinkedStart) {
         2
     } else {
         1
     };
     let budgets = host_memory_budgets(
         4 * usize::try_from(PAGE).expect("one Wasm page fits usize"),
-        slots,
+        core_instances,
     )
     .expect("bounded native budgets");
     let engine =
@@ -252,8 +251,7 @@ async fn assert_deadline(case: Case) {
     let entered = Arc::new(AtomicBool::new(false));
     let (answer, reply) = oneshot::channel();
     if matches!(case, Case::NativeDeadline) {
-        // Since wash-runtime 2.10 the call's own deadline bounds instantiation
-        // too, so no enclosing deadline is needed to stop a looping start.
+        // The call's own deadline can stop a loop during instantiation.
         let started = Instant::now();
         let _error = timeout_at(
             started + CALL_BUDGET + CLEANUP_BUDGET,
