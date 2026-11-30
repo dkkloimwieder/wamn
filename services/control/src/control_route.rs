@@ -1126,7 +1126,7 @@ impl ControlRoutes<'_> {
                 &mut system,
                 login,
                 target,
-                attachment,
+                attachment.operation.as_str(),
                 caller,
                 principal,
                 self.issuer,
@@ -1223,7 +1223,7 @@ async fn write_app(
     system: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     login: ConnectionInput<'_>,
     target: AppTarget<'_>,
-    attachment: &HostAttachment,
+    operation: &str,
     caller: &PrincipalId,
     principal: &PrincipalId,
     issuer: &str,
@@ -1237,7 +1237,7 @@ async fn write_app(
             caller,
             "",
             "",
-            Some(attachment.operation.as_str()),
+            Some(operation),
             None,
         )
         .await?;

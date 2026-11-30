@@ -597,6 +597,7 @@ The host reads that role's grants directly. Enable grants no role to the `workfl
 An administrator can run an enabled workflow as themselves or as the `workflow` user if the workflow declares a role.
 
 The run stores its workflow version, graph hash, execution principal and role.
+The execution and invoker IDs reference `platform."user"(id)`.
 Before each node call, the host reads the current grants of the selected role.
 Removing an operation grant refuses the next call that needs it.
 

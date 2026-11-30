@@ -1,6 +1,6 @@
 //! Project connection events are append-only and private to the platform login.
 
-use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_identity_protocol::{PlatformComponent, workload_role::WorkloadRoleFamily};
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_test_infrastructure::database;
 
@@ -29,9 +29,12 @@ async fn project_connection_event_grants_and_immutability() -> anyhow::Result<()
     let mut platform = wamn_postgres::connect(url.as_str()).await?;
     sqlx::query(
         "INSERT INTO platform.connection_event (connection_id,generation,principal_id,event_type,outcome)
-         VALUES ($1,1,uuidv7(),'activate','succeeded')",
+         VALUES ($1,1,$2,'activate','succeeded')",
     )
     .bind(connection)
+    .bind(sqlx::types::Uuid::from(
+        PlatformComponent::Executor.principal_id(),
+    ))
     .execute(&mut platform)
     .await?;
     let outcome: String =
@@ -44,9 +47,10 @@ async fn project_connection_event_grants_and_immutability() -> anyhow::Result<()
     let relations: Vec<String> = sqlx::query_scalar(
         "SELECT 'platform.connection_event'
          UNION ALL
-         SELECT confrelid::regclass::text FROM pg_constraint
-         WHERE contype='f' AND conrelid='platform.connection_event'::regclass
-           AND confrelid<>'platform.connection'::regclass",
+         SELECT c.confrelid::regclass::text FROM pg_constraint c
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+         WHERE c.contype = 'f' AND c.conrelid = 'platform.connection_event'::regclass
+           AND a.attname IN ('event_type', 'outcome')",
     )
     .fetch_all(&mut admin)
     .await?;

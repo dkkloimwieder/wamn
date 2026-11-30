@@ -155,6 +155,9 @@ ALTER TABLE platform.oauth_authorization
 ALTER TABLE platform.connection_generation
     ADD CONSTRAINT connection_generation_created_by_fkey FOREIGN KEY (created_by)
         REFERENCES platform."user" (id) ON DELETE RESTRICT;
+ALTER TABLE platform.connection_event
+    ADD CONSTRAINT connection_event_principal_id_fkey FOREIGN KEY (principal_id)
+        REFERENCES platform."user" (id) ON DELETE RESTRICT;
 ALTER TABLE catalog.workflow
     ADD CONSTRAINT workflow_created_by_fkey FOREIGN KEY (created_by)
         REFERENCES platform."user" (id) ON DELETE RESTRICT;

@@ -64,6 +64,7 @@ The project database retains an immutable history in `platform.connection_event`
 The platform login can append events and read the history and its lookup tables.
 Project administrators read the history through `connection.events`.
 An event contains connection and actor IDs, generation, time, a type code, and an outcome code.
+The actor ID references `platform."user"(id)`.
 
 Each entity map records its relation OID, package, and entity.
 Package apply refuses rebinding an existing relation OID to another package or entity.

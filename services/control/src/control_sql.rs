@@ -73,6 +73,28 @@ pub(crate) async fn project_deployments(
     .bind(org.as_str())
     .fetch_all(pool)
     .await?;
+    deployment_coordinates(org, rows)
+}
+
+/// List active project databases with applied configuration.
+pub(crate) async fn configured_project_deployments(
+    pool: &PgPool,
+    org: &OrgId,
+) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT project, env, instance_suffix FROM registry.project_env
+         WHERE org=$1 AND active AND schema_mode IS NOT NULL ORDER BY project, env",
+    )
+    .bind(org.as_str())
+    .fetch_all(pool)
+    .await?;
+    deployment_coordinates(org, rows)
+}
+
+fn deployment_coordinates(
+    org: &OrgId,
+    rows: Vec<(String, String, String)>,
+) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
     rows.into_iter()
         .map(|(project, env, instance)| {
             let project = wamn_postgres::decode_text(project, 0)?;
