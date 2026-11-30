@@ -63,15 +63,14 @@ $stamp$;"
 /// The entry keys the row by its primary key columns. A relation with no
 /// primary key raises `history-key-required`. An update under the same key
 /// records the old and the new value of each changed column. An insert, a
-/// delete, and a primary key change record the full row. The images keep the
-/// `to_jsonb` spelling, and the readers canonicalize it. A key column of type
-/// `timestamptz` keeps the canonical spelling, so every entry of a row carries
-/// one key text.
-pub fn log_function_sql(name: &str, history: &str, columns: &[RelationColumn]) -> String {
-    let all = columns
-        .iter()
-        .map(|column| column.name.as_str())
-        .collect::<Vec<_>>();
+/// delete, and a primary key change record the full row. The shared history
+/// functions render full rows and format `timestamptz` values in images and keys.
+pub(super) fn log_function_sql(
+    name: &str,
+    history: &str,
+    columns: &[RelationColumn<'_>],
+) -> String {
+    let all = columns.iter().map(|column| column.name).collect::<Vec<_>>();
     let keys = columns
         .iter()
         .filter(|column| column.primary_key)
@@ -81,17 +80,20 @@ pub fn log_function_sql(name: &str, history: &str, columns: &[RelationColumn]) -
     } else {
         ""
     };
+    let image_value = |row: &str, column: &RelationColumn<'_>| {
+        let value = format!("{row}.{}", escape_identifier(column.name));
+        if column.timestamptz {
+            format!("wamn_history.timestamptz_image({value})")
+        } else {
+            value
+        }
+    };
     let key = |row: &str| {
         let members = keys
             .iter()
             .map(|column| {
-                let value = format!("{row}.{}", escape_identifier(&column.name));
-                let value = if column.timestamptz {
-                    format!("wamn_history.timestamptz_image({value})")
-                } else {
-                    value
-                };
-                format!("{}, {value}", escape_literal(&column.name))
+                let value = image_value(row, column);
+                format!("{}, {value}", escape_literal(column.name))
             })
             .collect::<Vec<_>>();
         format!("jsonb_build_object({})", members.join(", "))
@@ -101,20 +103,22 @@ pub fn log_function_sql(name: &str, history: &str, columns: &[RelationColumn]) -
     } else {
         keys.iter()
             .map(|column| {
-                let column = escape_identifier(&column.name);
+                let column = escape_identifier(column.name);
                 format!("to_jsonb(OLD.{column}) = to_jsonb(NEW.{column})")
             })
             .collect::<Vec<_>>()
             .join(" AND ")
     };
-    let diff = all.iter().fold(String::new(), |mut text, column| {
-        let name = escape_literal(column);
-        let column = escape_identifier(column);
+    let diff = columns.iter().fold(String::new(), |mut text, column| {
+        let name = escape_literal(column.name);
+        let before = image_value("OLD", column);
+        let after = image_value("NEW", column);
+        let column = escape_identifier(column.name);
         writeln!(
             text,
             "            IF NEW.{column}::text IS DISTINCT FROM OLD.{column}::text THEN
-                changed_before := changed_before || jsonb_build_object({name}, OLD.{column});
-                changed_after := changed_after || jsonb_build_object({name}, NEW.{column});
+                changed_before := changed_before || jsonb_build_object({name}, {before});
+                changed_after := changed_after || jsonb_build_object({name}, {after});
             END IF;"
         )
         .expect("writing to a String cannot fail");
@@ -159,12 +163,12 @@ BEGIN
     IF TG_OP <> 'INSERT' THEN
         {insert}
         VALUES ({old_key}, 'delete', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, to_jsonb(OLD), '{{}}');
+                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{{}}');
     END IF;
     IF TG_OP <> 'DELETE' THEN
         {insert}
         VALUES ({new_key}, 'insert', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, '{{}}', to_jsonb(NEW));
+                pg_current_xact_id()::text::bigint, '{{}}', wamn_history.row_image(NEW));
     END IF;
     RETURN NULL;
 END
