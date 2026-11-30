@@ -13,29 +13,6 @@ use wamn_registry::{
     name::{cdc_object_name, project_env_database_name},
 };
 
-/// Inputs of one capture gap recovery.
-#[derive(Debug)]
-pub struct RecoverCaptureGapRequest {
-    pub org: wamn_registry::OrgId,
-    pub project: wamn_registry::ProjectId,
-    pub env: wamn_registry::EnvName,
-
-    /// Apply connection of the system database: the instance suffix, the reader
-    /// registration, and the gap row.
-    pub system_transaction_url: String,
-}
-
-/// Inputs of one capture gap close.
-#[derive(Debug)]
-pub struct CloseCaptureGapRequest {
-    pub org: wamn_registry::OrgId,
-    pub project: wamn_registry::ProjectId,
-    pub env: wamn_registry::EnvName,
-
-    /// Apply connection of the system database.
-    pub system_transaction_url: String,
-}
-
 /// The gap row `recover-capture-gap` wrote.
 #[derive(Debug)]
 pub struct RecoveredCaptureGap {
@@ -59,23 +36,21 @@ pub struct ClosedCaptureGap {
 
 /// Recreate the lost capture position under the same name, and record the gap.
 pub(super) async fn recover_capture_gap(
-    args: &RecoverCaptureGapRequest,
+    triple: &Triple,
     instance: &wamn_registry::instance_suffix::InstanceSuffix,
     admin_database_url: &str,
     platform: &super::super::Platform,
     system: &LifecycleLock,
-    phase: &crate::env::operation_phase::Phase<'_>,
 ) -> anyhow::Result<RecoveredCaptureGap> {
-    validate_project_env_cdc(&args.org, &args.project, &args.env)
+    validate_project_env_cdc(&triple.org, &triple.project, &triple.env)
         .map_err(|e| anyhow::anyhow!("cdc names: {e}"))?;
-    let triple = Triple::new(args.org.clone(), args.env.clone(), args.project.clone());
-    let replication_name = cdc_object_name(&args.org, &args.project, &args.env, instance);
-    let database = project_env_database_name(&args.org, &args.project, &args.env, instance);
+    let replication_name = cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    let database = project_env_database_name(&triple.org, &triple.project, &triple.env, instance);
 
-    let registered_at = env_sql_effects::capture_registration(system, &triple).await?;
+    let registered_at = env_sql_effects::capture_registration(system, triple).await?;
     let stream = wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
     let (status, mut admin) =
-        env_sql_effects::inspect_capture(admin_database_url, &database, &replication_name, &triple)
+        env_sql_effects::inspect_capture(admin_database_url, &database, &replication_name, triple)
             .await?;
     let reason = status.reason;
     let credentials = super::super::broker::job_user(
@@ -91,7 +66,7 @@ pub(super) async fn recover_capture_gap(
         &platform.nats_url,
         &credentials,
         &stream,
-        &triple,
+        triple,
     )
     .await?;
     let start_lsn = if reason == MISSING_CAPTURE_REASON {
@@ -103,15 +78,14 @@ pub(super) async fn recover_capture_gap(
 
     // Refusals leave a healthy Deployment running. Stop it before the repaired
     // capture position can become visible to a restarting reader.
-    phase
-        .request(crate::env::operation_phase::Step::PauseCapture)
-        .await?;
+    super::set_paused(platform, triple, true).await?;
+    platform.cluster.wait_reader_stopped(triple).await?;
 
     let end_lsn = env_sql_effects::repair_capture(&mut admin, &replication_name).await?;
     let created_at = env_sql_effects::record_capture_gap(
         system,
         &PendingCaptureGap {
-            triple: &triple,
+            triple,
             name: &replication_name,
             reason: &reason,
             start_lsn: start_lsn.as_deref(),
@@ -122,7 +96,7 @@ pub(super) async fn recover_capture_gap(
     .await?;
 
     Ok(RecoveredCaptureGap {
-        triple,
+        triple: triple.clone(),
         replication_name,
         reason,
         start_lsn,

@@ -56,7 +56,7 @@ See [Isolation and access](../structure.md#isolation-and-access) for the current
 | 14 | Medium | A guest `COMMIT; BEGIN; INSERT` can forge `platform.tx_identity` inside its own project database. | Detected, not prevented (T14). | No change needed. |
 | 15 | Low | Single-instance project clusters block node drain. | `enablePDB: false` when `instances` is 1. | Open. |
 
-Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is set; default-deny covers ingress and egress in each org namespace; no wildcard, `escalate`, `bind` or `impersonate` in wamn Roles; database logins use certificates with one CA per project cluster; TokenReview checks audience, service account and namespace; NATS has one inbox prefix per user and no imports or exports; no cross-org path was found through control; each host pod has its own scheduler user limited to its own subjects (`services/identity-service/src/nats.rs::sign_host_user`); the default data user cannot publish; NATS and Postgres images are pinned by digest.
+Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is set; default-deny covers ingress and egress in each org namespace; no wildcard or `impersonate` in wamn Roles, with `bind` limited by name and `escalate` limited to the host Role; database logins use certificates with one CA per project cluster; TokenReview checks audience, service account and namespace; NATS has one inbox prefix per user and no imports or exports; no cross-org path was found through control; each host pod has its own scheduler user limited to its own subjects (`services/identity-service/src/nats.rs::sign_host_user`); the default data user cannot publish; NATS and Postgres images are pinned by digest.
 
 ### T6. System database and key custody
 
@@ -235,7 +235,7 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 
 ### Accepted risks
 
-- The environment account reads and writes every Secret in its environment namespace. It runs environment apply, `project_env.deactivate`, and the environment phase of project operations.
+- The environment account reads and writes every Secret in its environment namespace. It runs environment apply and `project_env.deactivate`.
 - A project account can change another project's release records in the same env's Helm namespace (owner ruling 2026-11-26).
 - A project can claim another project's application mount in the same env through its Service's route annotation. It cannot claim another env's host, another org's host or prod (owner ruling 2026-11-27). Future option: a project key in the admission policy.
 - Applications on one origin share a browser session. A script fault in one application can act in another application on that origin.

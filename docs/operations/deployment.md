@@ -309,7 +309,7 @@ SQL steps run inside the authorized operation Job with their owning role credent
 The control image runs workers and reads the installed chart reference.
 The installed control configuration names the pinned worker image and its configuration.
 Project operations use the project operation ServiceAccount. It can read declared application workloads and stage named database credentials and CAs in the Job's database volume.
-Deploy, schema apply, reset, and capture-gap recovery and close use a companion Job under the environment worker ServiceAccount for project and host chart changes.
+The project operation Job makes project and host chart changes under its own environment lifecycle lock.
 Configure creates the CDC reader's ServiceAccount from `operations.capture`. The Deployment mounts the replication login and the project's database CA certificate. Delete removes the account with the reader.
 
 
@@ -455,7 +455,7 @@ Application workloads and file Services select that host. Database credentials a
 Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
-Both forms submit one operation. The project Job resolves the package closure and environment bindings. The environment Job holds the lifecycle lock and updates the project chart.
+Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
 Before deployment or explicit rollback, the worker checks that the deployed Helm revision is serving. If it is unready, the worker restores the newest earlier successful Helm revision before it proceeds. The worker uninstalls an interrupted first install.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.

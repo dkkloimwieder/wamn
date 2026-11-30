@@ -96,7 +96,13 @@ pub fn sql_prerequisites(namespace: &str) -> [Value; 4] {
     ]
 }
 
-pub(super) fn boundary(org: &OrgId, namespace: &str, storage: &str, quota: &Quota) -> Vec<Value> {
+pub(super) fn boundary(
+    org: &OrgId,
+    env: &EnvName,
+    namespace: &str,
+    storage: &str,
+    quota: &Quota,
+) -> Vec<Value> {
     let worker = json!({"kind":"ServiceAccount","name":ENV_ACCOUNT,"namespace":namespace});
     let control =
         json!({"kind":"ServiceAccount","name":name::control_service_account(org),"namespace":org});
@@ -120,6 +126,10 @@ pub(super) fn boundary(org: &OrgId, namespace: &str, storage: &str, quota: &Quot
             &["roles", "rolebindings"],
             &manage,
         ),
+        json!({
+            "apiGroups":["rbac.authorization.k8s.io"], "resources":["roles"],
+            "resourceNames":[name::env_service_account(org, env)], "verbs":["bind","escalate"],
+        }),
         rule(
             "postgresql.cnpg.io",
             &["clusters", "databases", "publications", "scheduledbackups"],
@@ -209,11 +219,14 @@ pub(super) fn boundary(org: &OrgId, namespace: &str, storage: &str, quota: &Quot
     objects.extend(bind_role(
         storage,
         "wamn-helm-project-bindings",
-        &[rule(
-            "rbac.authorization.k8s.io",
-            &["rolebindings"],
-            &manage,
-        )],
+        &[
+            rule("rbac.authorization.k8s.io", &["rolebindings"], &manage),
+            rule(
+                "rbac.authorization.k8s.io",
+                &["roles"],
+                &["get", "create", "patch", "delete"],
+            ),
+        ],
         &worker,
     ));
     objects

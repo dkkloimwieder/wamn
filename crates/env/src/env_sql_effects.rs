@@ -414,6 +414,18 @@ pub(crate) async fn reset_database(
     let database: String = sqlx::query_scalar("SELECT current_database()::text")
         .fetch_one(&mut client)
         .await?;
+    let login = {
+        let mut migration = wamn_postgres::connect(migration_url).await?;
+        let login = wamn_postgres::migration_scope::require_project_login(&mut migration).await?;
+        let migration_database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&mut migration)
+            .await?;
+        ensure!(
+            migration_database == database,
+            "migration and owner connections name different databases"
+        );
+        login
+    };
     let mut tx = client.begin().await?;
     sqlx::raw_sql(wamn_postgres::PACKAGE_LOCK_SQL)
         .execute(&mut *tx)
@@ -423,15 +435,6 @@ pub(crate) async fn reset_database(
         wamn_principal::PlatformComponent::Provisioning,
     )
     .await?;
-    let mut migration = wamn_postgres::connect(migration_url).await?;
-    let login = wamn_postgres::migration_scope::require_project_login(&mut migration).await?;
-    let migration_database: String = sqlx::query_scalar("SELECT current_database()::text")
-        .fetch_one(&mut migration)
-        .await?;
-    ensure!(
-        migration_database == database,
-        "migration and owner connections name different databases"
-    );
     let schemas: Vec<String> = sqlx::query_scalar(
         "SELECT nspname::text FROM pg_namespace WHERE nspowner = (SELECT datdba FROM pg_database WHERE datname = current_database()) AND nspname NOT LIKE 'pg_%' AND nspname NOT IN ('public','information_schema','platform','wamn_authority','wamn_history','catalog','wamn_run') AND NOT EXISTS (SELECT FROM pg_depend WHERE classid='pg_namespace'::regclass AND objid=pg_namespace.oid AND deptype='e')",
     )
@@ -1005,13 +1008,6 @@ pub(crate) async fn integration_binding(
         })
     })
     .transpose()
-}
-
-pub(crate) async fn read_env_configuration(
-    input: &str,
-    triple: &Triple,
-) -> anyhow::Result<Option<EnvConfiguration>> {
-    Ok(read_configuration(&mut connect(input).await?, triple).await?)
 }
 
 pub(crate) async fn unfinished_in_database(

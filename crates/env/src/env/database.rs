@@ -6,16 +6,8 @@ use wamn_registry::Triple;
 #[derive(Debug)]
 pub(crate) enum DatabaseConnection<'a> {
     Direct(&'a str),
-    /// Use a transaction Pooler while the companion Job holds the lock.
-    EnvPhase(&'a str),
-    Wait {
-        input: &'a str,
-        database: &'a str,
-    },
-    Delete {
-        input: &'a str,
-        data: bool,
-    },
+    Wait { input: &'a str, database: &'a str },
+    Delete { input: &'a str, data: bool },
 }
 
 #[derive(Debug)]

@@ -125,7 +125,7 @@ impl Configuration {
                 namespace.to_owned(),
             )?),
             chart: self.chart.clone(),
-            chart_download: None,
+            selected_chart: None,
             pod_registry: self.pod_registry.clone(),
             packages: std::sync::Arc::new(wamn_release::deploy_packages::DeployPackages {
                 registry_token_metadata: self.registry_token_metadata,

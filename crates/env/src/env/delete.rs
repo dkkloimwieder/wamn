@@ -47,7 +47,7 @@ pub(crate) async fn deactivate(
     triple: &Triple,
     data: bool,
 ) -> anyhow::Result<Vec<String>> {
-    super::runtime::resolve_platform(platform)?;
+    super::runtime::resolve_platform(platform).await?;
     LifecycleLock::hold(
         DatabaseConnection::Direct(&platform.system_database_url),
         triple,

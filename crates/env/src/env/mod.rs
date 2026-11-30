@@ -12,7 +12,6 @@ pub mod drain;
 pub mod ensure;
 pub mod lifecycle;
 pub mod operation;
-mod operation_phase;
 pub mod release;
 pub mod runtime;
 pub mod sql;
@@ -42,8 +41,8 @@ pub struct Platform {
     pub cluster: Arc<Target>,
     /// A stamped release chart directory.
     pub chart: PathBuf,
-    /// Keep fetched chart files alive for this operation.
-    pub chart_download: Option<SelectedChart>,
+    /// The selected chart and its temporary files for this operation.
+    pub selected_chart: Option<SelectedChart>,
     /// The registry address that pods use on kind.
     pub pod_registry: Option<PodRegistry>,
     pub packages: Arc<wamn_release::deploy_packages::DeployPackages>,

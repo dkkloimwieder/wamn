@@ -39,13 +39,14 @@ pub fn set_operation_values<'a>(
         "name":name,"cluster":cluster,
         "capture":capture,
         "hostGroup":wamn_registry::name::env_host_name(&triple.org, &triple.env),
+        "hostAccount":name::env_service_account(&triple.org, &triple.env),
+        "workflowSecret":name::env_nats_secret(&triple.org, &triple.env, "workflow"),
         "controlNamespace":triple.org,
         "controlDeployment":wamn_registry::name::control_resource(&triple.org),
         "workloads":workloads,
         "appNetworkPolicies":policies,
         "loginSecrets":login_secrets,
         "systemCa":SYSTEM_DATABASE_CA,
-        "phaseConfigMap":super::operation_phase::config_map_name(&name),
         "publication":database,
     });
     values["credentials"] = json!({

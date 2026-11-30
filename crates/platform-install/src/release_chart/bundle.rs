@@ -16,7 +16,7 @@ use crate::platform_registry::require_image_digest;
 #[derive(Debug)]
 pub struct SelectedChart {
     directory: PathBuf,
-    download: Option<tempfile::TempDir>,
+    _download: Option<tempfile::TempDir>,
     /// The version declared by the selected release chart.
     pub version: String,
     values: Value,
@@ -24,10 +24,6 @@ pub struct SelectedChart {
 }
 
 impl SelectedChart {
-    pub fn is_downloaded(&self) -> bool {
-        self.download.is_some()
-    }
-
     /// Borrow the parsed chart defaults.
     pub fn values(&self) -> &Value {
         &self.values
@@ -161,7 +157,7 @@ pub fn select(
     }
     Ok(SelectedChart {
         directory,
-        download,
+        _download: download,
         version,
         values,
         host,

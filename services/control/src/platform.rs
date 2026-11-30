@@ -3,7 +3,10 @@
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wamn_env::env::worker::{self, Task};
+use wamn_env::env::{
+    document::WorkloadRelease,
+    worker::{self, Task},
+};
 use wamn_kubernetes::helm::UpgradeRolledBack;
 use wamn_kubernetes::job::observe;
 use wamn_kubernetes_client::client::KubernetesApi;
@@ -120,7 +123,7 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
         Plain(Task),
     }
 
-    let (task, journal) = match serde_json::from_str(payload)? {
+    let (task, mut journal) = match serde_json::from_str(payload)? {
         Request::Journaled {
             task,
             command,
@@ -141,7 +144,6 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
         "worker database credentials must belong to its pod namespace"
     );
     files.materialize_system(database).await?;
-    let mut release = None;
     let result = async {
         let platform = config.platform(database, &api.namespace, files)?;
         crate::write_kubeconfig(
@@ -154,37 +156,52 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
             &config.registry,
             &config.platform_registry,
             task,
-            &mut release,
+            async |result, release| {
+                record_worker_result(config, database, &mut journal, result, release).await
+            },
         )
         .await
     }
     .await;
-    if let Some((mut command, job_namespace, job_name)) = journal {
+    record_worker_result(config, database, &mut journal, &result, None).await?;
+    result
+}
+
+async fn record_worker_result(
+    config: &Configuration,
+    database: &wamn_postgres::database::ConnectionConfig,
+    journal: &mut Option<(Command, String, String)>,
+    result: &anyhow::Result<Value>,
+    release: Option<WorkloadRelease>,
+) -> anyhow::Result<()> {
+    if let Some((command, job_namespace, job_name)) = journal.as_mut() {
         if let Some(release) = release {
             command.package_digest = Some(release.package_digest);
             command.helm_revision = i32::try_from(release.revision).ok();
         }
-        let outcome = worker_outcome(&result);
+        let outcome = worker_outcome(result);
         let recorded = async {
             let mut connection =
                 wamn_postgres::connect(&config.apply_transaction_database(database)?).await?;
             platform_event::record(
                 &mut connection,
                 &config.org,
-                &command,
+                command,
                 outcome,
-                Some((&job_namespace, &job_name)),
+                Some((job_namespace, job_name)),
             )
             .await
         }
         .await;
+        let command_id = command.id;
+        *journal = None;
         if result.is_ok() {
             recorded?;
         } else if let Err(error) = recorded {
-            tracing::error!(%error, command_id = %command.id, "record the worker command outcome");
+            tracing::error!(%error, %command_id, "record the worker command outcome");
         }
     }
-    result
+    Ok(())
 }
 
 fn worker_outcome(result: &anyhow::Result<Value>) -> Outcome {
