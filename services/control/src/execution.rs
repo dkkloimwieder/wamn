@@ -3,7 +3,7 @@
 use serde::Deserialize as _;
 use serde_json::Value;
 use wamn_app::native_routes::DeliveryError;
-use wamn_env::env::worker::Task;
+use wamn_env::env::worker::{EnvOperation, Task};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::ProjectId;
 use wamn_routes::host_wire::{
@@ -130,7 +130,7 @@ impl Execution<'_> {
                     .transpose()
                     .map_err(anyhow::Error::from)?;
                 let task = Task::Env {
-                    operation: operation.name().into(),
+                    operation: EnvOperation::Configure,
                     project,
                     env,
                     document: Some(request.document),
@@ -150,7 +150,7 @@ impl Execution<'_> {
             }
             Request::Deactivate(request) => {
                 let task = Task::Env {
-                    operation: operation.name().into(),
+                    operation: EnvOperation::Deactivate,
                     project,
                     env,
                     document: None,

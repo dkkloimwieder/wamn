@@ -5,22 +5,21 @@
 //! memory, and a restart continues where the store says. The forward sends
 //! one sample per request, as the request element `{"request_id": sample_key, "value":
 //! body}`, and writes the sample key into the configured `key_field` too, so
-//! the platform's idempotency makes a repeated forward harmless. The outcome
-//! of each attempt is written to the sample's row:
+//! the platform's idempotency makes a repeated forward harmless.
 //!
-//! - A request element with a value: the sample is forwarded.
-//! - A request element error or another 4xx status: the sample is refused with the
-//!   platform's reason, and the forward never sends it again. An operator
-//!   resolves it (owner ruling, `wamn-e5in.9`).
-//! - No answer, a timeout, a 5xx status, or a 408 or 429 status: the sample
-//!   stays pending, and the forward waits a backoff before the next attempt.
-//!   Those answers concern the moment, not the sample.
-//! - A 401 or 403 status: a credential failure. The sample stays pending and
-//!   the forward waits a backoff, as above. The forward counts each credential
-//!   failure and logs the first. After `credential_bound` failures in a row it
-//!   stops sending until the edge restarts, because an expired or revoked PAT
-//!   needs an operator, and the edge reads the PAT only at start (owner
-//!   ruling, `wamn-e5in.9`).
+//! - A request element with a value deletes the sample and its claim.
+//! - A 5xx, 408, or 429 status counts toward the attempt limit even if reading
+//!   the body fails. A 200 response without the sample's request element also
+//!   counts. At the limit, the forward stores a refusal and sends the next sample.
+//! - A timeout or connection error alone records the last error and schedules
+//!   a retry.
+//! - A 401 or 403 status signals a credential failure. The sample stays pending.
+//!   The forward counts each credential failure and logs the first. After
+//!   `credential_bound` failures in a row, it stops until the edge restarts.
+//! - A 404 or 405 status stops the forward until the edge restarts. Credential
+//!   and route failures record the last error and leave the sample's count alone.
+//! - A request element error or another 4xx status refuses the sample with
+//!   the platform's reason. An operator resolves the refusal.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
@@ -56,6 +55,8 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const LAST_BACKOFF: Duration = Duration::from_mins(15);
 /// The samples that one pass reads from the store.
 const PASS_SIZE: u32 = 16;
+/// The limit on retryable replies for a sample.
+const SAMPLE_ATTEMPT_LIMIT: u32 = 20;
 /// The most bytes of a platform answer that a refusal keeps.
 const REASON_BYTES: usize = 1024;
 
@@ -64,15 +65,15 @@ const REASON_BYTES: usize = 1024;
 pub struct Forward {
     task: JoinHandle<()>,
     credential_failures: Arc<AtomicU64>,
-    credential_stop: Arc<AtomicBool>,
+    sending_stopped: Arc<AtomicBool>,
 }
 
 impl Forward {
-    /// The credential failure count and stop flag for the status socket.
+    /// The credential failure count and forwarding stop flag for the status socket.
     pub(crate) fn status_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicBool>) {
         (
             Arc::clone(&self.credential_failures),
-            Arc::clone(&self.credential_stop),
+            Arc::clone(&self.sending_stopped),
         )
     }
 
@@ -89,8 +90,10 @@ impl Forward {
 enum Answer {
     Accepted,
     Refused(String),
+    RetryableResponse(String),
     Unreachable(String),
     Credential(String),
+    Route(StatusCode),
 }
 
 /// How a pass over the pending samples ended.
@@ -102,6 +105,8 @@ enum Pass {
     Unreachable,
     /// The platform did not accept the PAT.
     Credential,
+    /// The platform refused the route or method.
+    Route(StatusCode),
 }
 
 /// The client and the request parts of every forward.
@@ -134,18 +139,18 @@ pub fn start(
         credential_bound: config.credential_bound.get(),
     };
     let credential_failures = Arc::new(AtomicU64::new(0));
-    let credential_stop = Arc::new(AtomicBool::new(false));
+    let sending_stopped = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(run(
         forwarder,
         samples,
         Arc::clone(&credential_failures),
-        Arc::clone(&credential_stop),
+        Arc::clone(&sending_stopped),
         stopped,
     ));
     Ok(Forward {
         task,
         credential_failures,
-        credential_stop,
+        sending_stopped,
     })
 }
 
@@ -209,7 +214,7 @@ async fn run(
     forwarder: Forwarder,
     samples: SampleStore,
     credential_failures: Arc<AtomicU64>,
-    credential_stop: Arc<AtomicBool>,
+    sending_stopped: Arc<AtomicBool>,
     mut stopped: watch::Receiver<bool>,
 ) {
     let mut backoff = FIRST_BACKOFF;
@@ -219,8 +224,13 @@ async fn run(
             pass = forward_pending(&forwarder, &samples, &credential_failures) => pass,
             _ = stopped.wait_for(|stopped| *stopped) => return,
         };
+        if let Pass::Route(status) = pass {
+            sending_stopped.store(true, Ordering::Relaxed);
+            tracing::error!(%status, "the forward stopped because the platform refused the route or method");
+            return;
+        }
         if stops_at_bound(&pass, &mut in_a_row, forwarder.credential_bound) {
-            credential_stop.store(true, Ordering::Relaxed);
+            sending_stopped.store(true, Ordering::Relaxed);
             tracing::error!(
                 failures = in_a_row,
                 "the forward stopped: the platform refused the PAT; \
@@ -256,14 +266,13 @@ async fn run(
 fn stops_at_bound(pass: &Pass, in_a_row: &mut u32, bound: u32) -> bool {
     match pass {
         Pass::Done => *in_a_row = 0,
-        Pass::Unreachable => {}
+        Pass::Unreachable | Pass::Route(_) => {}
         Pass::Credential => *in_a_row += 1,
     }
     *pass == Pass::Credential && *in_a_row >= bound
 }
 
-/// Send every pending sample in order. A sample that does not reach the
-/// platform, or a store error, ends the pass.
+/// Send pending samples in order. A retry or a store error ends the pass.
 async fn forward_pending(
     forwarder: &Forwarder,
     samples: &SampleStore,
@@ -286,10 +295,7 @@ async fn forward_pending(
                 Answer::Accepted => {
                     let recorded = samples.forwarded(key).await;
                     if recorded.is_ok() {
-                        tracing::debug!(
-                            sample_key = key,
-                            "the platform accepted a sample; it is stored as forwarded"
-                        );
+                        tracing::debug!(sample_key = key, "the platform accepted a sample");
                     }
                     recorded
                 }
@@ -299,15 +305,32 @@ async fn forward_pending(
                         tracing::warn!(
                             sample_key = key,
                             %reason,
-                            "the platform refused a sample; it is stored as refused"
+                            "the platform refused a sample"
                         );
                     }
                     recorded
                 }
+                Answer::RetryableResponse(error) => {
+                    let reason = bounded_reason(error);
+                    match samples
+                        .retryable_failure(key, &reason, SAMPLE_ATTEMPT_LIMIT)
+                        .await
+                    {
+                        Ok(true) => {
+                            tracing::warn!(sample_key = key, %reason, "the sample reached the attempt limit");
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            tracing::warn!(sample_key = key, %reason, "the platform returned a retryable sample error");
+                            return Pass::Unreachable;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 Answer::Unreachable(error) => {
                     tracing::warn!(sample_key = key, %error, "the forward did not reach the platform");
-                    if let Err(error) = samples.attempt_failed(key, &error).await {
-                        tracing::warn!(%error, "the forward cannot record an attempt");
+                    if let Err(error) = samples.record_error(key, &error).await {
+                        tracing::warn!(%error, "the forward cannot record the last error");
                     }
                     return Pass::Unreachable;
                 }
@@ -317,10 +340,16 @@ async fn forward_pending(
                     } else {
                         tracing::debug!(sample_key = key, %error, "the platform refused the forward's PAT");
                     }
-                    if let Err(error) = samples.attempt_failed(key, &error).await {
-                        tracing::warn!(%error, "the forward cannot record an attempt");
+                    if let Err(error) = samples.record_error(key, &error).await {
+                        tracing::warn!(%error, "the forward cannot record the last error");
                     }
                     return Pass::Credential;
+                }
+                Answer::Route(status) => {
+                    if let Err(error) = samples.record_error(key, &status.to_string()).await {
+                        tracing::warn!(%error, "the forward cannot record the last error");
+                    }
+                    return Pass::Route(status);
                 }
             };
             if let Err(error) = recorded {
@@ -350,9 +379,17 @@ impl Forwarder {
             Ok(request) => request,
             Err(error) => return Answer::Unreachable(format!("build the request: {error}")),
         };
+        let mut response_status = None;
         let exchange = async {
             let response = self.client.request(request).await?;
             let status = response.status();
+            if matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                return anyhow::Ok(Answer::Route(status));
+            }
+            response_status = Some(status);
             let body = match Limited::new(response.into_body(), ANSWER_BYTES)
                 .collect()
                 .await
@@ -367,15 +404,22 @@ impl Forwarder {
                     );
                 }
             };
-            anyhow::Ok((status, body))
+            anyhow::Ok(answer(status, &body, key))
         };
-        match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
-            Ok(Ok((status, body))) => answer(status, &body, key),
-            Ok(Err(error)) => Answer::Unreachable(format!("{error:#}")),
-            Err(_) => Answer::Unreachable(format!(
-                "no answer in {} seconds",
+        let error = match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
+            Ok(Ok(answer)) => return answer,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => format!(
+                "request timed out after {} seconds",
                 REQUEST_TIMEOUT.as_secs()
-            )),
+            ),
+        };
+        match response_status {
+            Some(status) if is_credential_failure(status) => Answer::Credential(status.to_string()),
+            Some(status) if is_retryable_status(status) => {
+                Answer::RetryableResponse(format!("{status}: {error}"))
+            }
+            _ => Answer::Unreachable(error),
         }
     }
 }
@@ -400,23 +444,30 @@ fn write_field(request_element: &mut Value, field: &str, key: &str) -> Result<()
     Ok(())
 }
 
-/// What the platform did with the sample `key`, read from its answer.
+fn is_credential_failure(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// What the platform did with the sample `key`, read from the remaining answers.
 fn answer(status: StatusCode, body: &[u8], key: &str) -> Answer {
     let text = || {
         let text = String::from_utf8_lossy(body);
         let end = text.floor_char_boundary(REASON_BYTES);
         format!("status {}: {}", status.as_u16(), &text[..end])
     };
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+    if is_credential_failure(status) {
         return Answer::Credential(text());
     }
-    if status.is_server_error()
-        || matches!(
-            status,
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-        )
-    {
-        return Answer::Unreachable(text());
+    if is_retryable_status(status) {
+        return Answer::RetryableResponse(text());
     }
     if !status.is_success() {
         return Answer::Refused(text());
@@ -432,10 +483,14 @@ fn answer(status: StatusCode, body: &[u8], key: &str) -> Answer {
             Answer::Refused(bounded_reason(request_element["error"].to_string()))
         }
         Some(request_element) if request_element.get("value").is_some() => Answer::Accepted,
-        _ => Answer::Unreachable(format!(
-            "the platform answered no request element: {}",
-            text()
-        )),
+        _ => {
+            let error = format!("the platform answered no request element: {}", text());
+            if status == StatusCode::OK {
+                Answer::RetryableResponse(error)
+            } else {
+                Answer::Unreachable(error)
+            }
+        }
     }
 }
 
@@ -503,14 +558,20 @@ mod tests {
             StatusCode::REQUEST_TIMEOUT,
             StatusCode::TOO_MANY_REQUESTS,
         ] {
-            assert!(matches!(answer(status, b"", "k"), Answer::Unreachable(_)));
+            assert!(matches!(
+                answer(status, b"", "k"),
+                Answer::RetryableResponse(_)
+            ));
         }
         for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
-            assert!(matches!(answer(status, b"", "k"), Answer::Credential(_)));
+            assert!(matches!(
+                answer(status, b"expired", "k"),
+                Answer::Credential(reason) if reason.ends_with("expired")
+            ));
         }
         assert!(matches!(
             answer(StatusCode::OK, b"not json", "k"),
-            Answer::Unreachable(_)
+            Answer::RetryableResponse(_)
         ));
     }
 }

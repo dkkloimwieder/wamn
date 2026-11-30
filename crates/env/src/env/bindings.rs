@@ -55,11 +55,18 @@ pub(super) async fn analyse(
     let apps: Vec<_> = document
         .apps
         .iter()
-        .filter(|(_, definition)| {
-            definition.current.is_some()
-                && packages
-                    .iter()
-                    .any(|package| definition.packages.contains(&package.package.id))
+        .filter(|(_, definition)| definition.current.is_some())
+        .filter_map(|(app, definition)| {
+            let app_packages = packages
+                .iter()
+                .copied()
+                .filter(|package| definition.packages.contains(&package.package.id))
+                .collect::<Vec<_>>();
+            if app_packages.is_empty() {
+                None
+            } else {
+                Some((app, definition, app_packages))
+            }
         })
         .collect();
     let env_target = env_sql_effects::env_target(system, &document.triple()).await?;
@@ -74,7 +81,7 @@ pub(super) async fn analyse(
     }
     let env_target = env_target.flatten();
     for (name, version) in document.settings.integrations.iter().filter(|(name, _)| {
-        apps.iter().any(|(_, definition)| {
+        apps.iter().any(|(_, definition, _)| {
             definition
                 .connections
                 .values()
@@ -122,7 +129,12 @@ pub(super) async fn analyse(
             .as_deref()
             .map(str::parse::<wamn_digest::Digest>)
             .transpose()
-            .map_err(anyhow::Error::from)?;
+            .map_err(|error| {
+                refuse(
+                    "integration_digest_invalid",
+                    format!("connection {name}: {error}"),
+                )
+            })?;
         if (runtime == "host" && version.version != 1)
             || (runtime == "wasm" && digest.is_none())
             || runtime == "native"
@@ -140,15 +152,12 @@ pub(super) async fn analyse(
         selected.insert(name.as_str(), (row, connection, digest));
     }
     let mut bindings = Vec::new();
-    for (app, definition) in apps {
+    for (app, definition, app_packages) in apps {
         let mut declarations: BTreeMap<
             wamn_package::canonical_name::CanonicalName,
             ConnectionDeclaration,
         > = BTreeMap::new();
-        for package in packages
-            .iter()
-            .filter(|p| definition.packages.contains(&p.package.id))
-        {
+        for package in &app_packages {
             for (name, declaration) in &package.connections {
                 if let Some(previous) = declarations.insert(name.clone(), declaration.clone())
                     && previous != *declaration
@@ -174,8 +183,10 @@ pub(super) async fn analyse(
             let (row, connection, digest) = selected
                 .get(integration.as_str())
                 .ok_or_else(|| refuse("integration_version_missing", &at))?;
-            let integration_type: wamn_registry::integration_code::IntegrationCode =
-                row.integration_type.parse().map_err(anyhow::Error::from)?;
+            let integration_type: wamn_registry::integration_code::IntegrationCode = row
+                .integration_type
+                .parse()
+                .map_err(|error| refuse("integration_code_invalid", format!("{at}: {error}")))?;
             let exports = &row.exports;
             if !exports_satisfy(exports, std::slice::from_ref(&declaration.interface)) {
                 return Err(refuse("integration_import_unsatisfied", at));
@@ -200,9 +211,8 @@ pub(super) async fn analyse(
                 app: app.clone(),
                 alias: name.to_string(),
                 interface: declaration.interface,
-                components: packages
+                components: app_packages
                     .iter()
-                    .filter(|p| definition.packages.contains(&p.package.id))
                     .flat_map(|p| {
                         p.components
                             .iter()

@@ -1060,7 +1060,7 @@ CREATE TABLE registry.capture_gap (
     start_lsn  pg_lsn,
     start_at   timestamptz NOT NULL,
     reason     text NOT NULL,
-    end_lsn    pg_lsn NOT NULL,
+    end_lsn    pg_lsn,
     resync_at  timestamptz,
     created_at timestamptz NOT NULL,
     created_by uuid NOT NULL,

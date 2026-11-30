@@ -1,10 +1,9 @@
 //! `wamn-edge samples`: list and resolve refused samples while the edge is
 //! stopped.
 //!
-//! The platform refused these samples, and the forward never sends them again.
-//! An operator reads the platform's reason, acts on the platform or the
-//! device, and closes each sample with an operator decision.
-//! A resolved sample is never forwarded.
+//! The forward stores each refused sample with its last error. An operator
+//! reads the error and resolves the refusal with an operator decision.
+//! Resolution deletes the sample and its claim.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -58,7 +57,7 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
             }
             [command, sample_key, basis] if command == "resolve" => {
                 let basis: OperatorDecision = basis.parse()?;
-                samples.resolve(sample_key, basis).await?;
+                samples.resolve(sample_key).await?;
                 Ok(format!("resolved sample {sample_key} by {basis}\n"))
             }
             _ => bail!(USAGE.as_str()),

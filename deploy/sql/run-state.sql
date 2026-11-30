@@ -18,9 +18,8 @@
 CREATE SCHEMA IF NOT EXISTS wamn_run AUTHORIZATION CURRENT_USER;
 
 REVOKE ALL PRIVILEGES ON SCHEMA wamn_run
-    FROM PUBLIC, wamn_platform;
+    FROM PUBLIC;
 GRANT USAGE ON SCHEMA wamn_run TO wamn_app;
-GRANT USAGE ON SCHEMA wamn_run TO wamn_platform;
 
 -- Causation is fixed by the admission transaction. Normal run-state updates
 -- may advance status/checkpoints, but cannot rewrite event ancestry.
@@ -181,6 +180,5 @@ ON wamn_run.run
 FOR EACH ROW EXECUTE FUNCTION wamn_run.guard_run_admission_pins_immutable();
 -- Application SQL reads run history.
 REVOKE ALL PRIVILEGES ON TABLE wamn_run.run
-    FROM PUBLIC, wamn_app, wamn_platform;
+    FROM PUBLIC, wamn_app;
 GRANT SELECT ON wamn_run.run TO wamn_app;
-GRANT SELECT, INSERT, UPDATE ON wamn_run.run TO wamn_platform;

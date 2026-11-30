@@ -165,6 +165,15 @@ async fn execute(
     .await
 }
 
+/// Environment operations that a worker can execute.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum EnvOperation {
+    #[serde(rename = "env.configure")]
+    Configure,
+    #[serde(rename = "project_env.deactivate")]
+    Deactivate,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
@@ -173,7 +182,7 @@ pub enum Task {
         request: Request,
     },
     Env {
-        operation: String,
+        operation: EnvOperation,
         project: wamn_registry::ProjectId,
         env: wamn_registry::EnvName,
         document: Option<Value>,
@@ -225,23 +234,26 @@ pub async fn execute_task(
             .await
         }
         Task::Env {
-            operation,
+            operation: EnvOperation::Deactivate,
+            project,
+            env,
+            data,
+            ..
+        } => {
+            let triple = Triple::new(org.clone(), env, project);
+            let messages = super::delete::deactivate(&mut platform, &triple, data).await?;
+            Ok(json!({"messages":messages}))
+        }
+        Task::Env {
+            operation: EnvOperation::Configure,
             project,
             env,
             document,
             app,
             disposable,
-            data,
+            ..
         } => {
-            let triple = wamn_registry::Triple::new(org.clone(), env, project);
-            if operation == "project_env.deactivate" {
-                let messages = super::delete::deactivate(&mut platform, &triple, data).await?;
-                return Ok(json!({"messages":messages}));
-            }
-            ensure!(
-                operation == "env.configure",
-                "unknown environment lifecycle operation"
-            );
+            let triple = Triple::new(org.clone(), env, project);
             let document: EnvFile =
                 serde_json::from_value(document.context("environment document is absent")?)?;
             document.require_valid()?;

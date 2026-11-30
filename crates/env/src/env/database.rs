@@ -1,7 +1,6 @@
 //! Database operations and guarded sessions used by deployment.
 
 use chrono::{DateTime, Utc};
-use wamn_registry::Triple;
 
 #[derive(Debug)]
 pub(crate) enum DatabaseConnection<'a> {
@@ -10,20 +9,24 @@ pub(crate) enum DatabaseConnection<'a> {
     Delete { input: &'a str, data: bool },
 }
 
-#[derive(Debug)]
-pub struct PendingCaptureGap<'a> {
-    pub triple: &'a Triple,
-    pub name: &'a str,
-    pub reason: &'a str,
-    pub start_lsn: Option<&'a str>,
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct PendingCaptureGap {
+    pub created_at: DateTime<Utc>,
+    pub reason: String,
+    pub start_lsn: Option<String>,
     pub start_at: DateTime<Utc>,
-    pub end_lsn: &'a str,
 }
 
 #[derive(Debug)]
-pub struct CaptureStatus {
-    pub reason: String,
-    pub confirmed: Option<String>,
+pub(crate) enum CaptureStatus {
+    NewGap {
+        reason: String,
+        confirmed: Option<String>,
+    },
+    PendingGap {
+        gap: PendingCaptureGap,
+        repaired_position: Option<String>,
+    },
 }
 
 #[derive(Debug)]
