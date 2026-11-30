@@ -25,29 +25,31 @@ pub(crate) struct Outputs {
     pub context: String,
     pub bundle: PathBuf,
     pub wamn: PathBuf,
+    pub xtask: PathBuf,
     pub registry_auth_file: PathBuf,
     pub registry: String,
     pub web_address: SocketAddr,
     pub base_domain: String,
     pub observer_role: String,
-    pub observer_password: String,
+    pub observer_password_file: PathBuf,
 }
 
-/// Create or reset the read-only login that journeys use to observe database state.
-pub(crate) fn observer_role_sql(role: &str, password: &str, database: &str) -> String {
-    // The caller supplies fixed names or chart names and a URL-safe base64 password.
-    format!(
-        r#"DO $$ BEGIN
-             IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN
-               CREATE ROLE "{role}";
-             END IF;
-           END $$;
-           ALTER ROLE "{role}" LOGIN BYPASSRLS PASSWORD '{password}';
-           ALTER ROLE "{role}" SET default_transaction_read_only = on;
-           GRANT pg_read_all_data, pg_read_all_stats TO "{role}";
-           GRANT CONNECT ON DATABASE "{database}" TO "{role}";"#
-    )
-}
+/// Create or reset the read-only observer from transaction-local login inputs.
+pub(crate) const OBSERVER_ROLE_SQL: &str = "DO $observer$
+DECLARE
+  login_name text := current_setting('wamn.observer_role');
+  login_verifier text := current_setting('wamn.observer_verifier');
+  database_name text := current_setting('wamn.observer_database');
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = login_name) THEN
+    EXECUTE format('CREATE ROLE %I', login_name);
+  END IF;
+  EXECUTE format('ALTER ROLE %I LOGIN BYPASSRLS PASSWORD %L', login_name, login_verifier);
+  EXECUTE format('ALTER ROLE %I SET default_transaction_read_only = on', login_name);
+  EXECUTE format('GRANT pg_read_all_data, pg_read_all_stats TO %I', login_name);
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', database_name, login_name);
+END
+$observer$";
 
 /// Find the primary pod in the system database Cluster.
 pub(crate) async fn system_primary_pod(pods: &Api<Pod>) -> anyhow::Result<String> {
