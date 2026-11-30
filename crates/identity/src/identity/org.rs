@@ -277,6 +277,7 @@ const ORG_USERS_SQL: &str = "SELECT p.id, p.email, p.display_name, m.active, p.a
         WHERE o.principal_id = p.id AND o.org = $1 AND o.role = $2) \
     FROM identity.org_membership m JOIN identity.principal p ON p.id = m.principal_id \
     WHERE m.org = $1 AND ($3::text IS NULL OR (p.email, p.id) > ($3, $4)) \
+    AND ($6::uuid IS NULL OR p.id = $6) \
     ORDER BY p.email, p.id LIMIT $5";
 
 /// Write the active org membership of an invited user, then each requested
@@ -427,13 +428,14 @@ pub async fn revoke_org_admin(
     Ok(())
 }
 
-/// Read a keyset page, or all rows when the limit is absent.
+/// Read a keyset page of org users, optionally limited to one principal.
 pub async fn org_users_page(
     client: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     after: Option<&str>,
     after_id: Option<&PrincipalId>,
     limit: Option<i64>,
+    principal: Option<&PrincipalId>,
 ) -> Result<Vec<OrgUser>, IdentityError> {
     sqlx::query(ORG_USERS_SQL)
         .bind(org.as_str())
@@ -441,6 +443,7 @@ pub async fn org_users_page(
         .bind(after)
         .bind(after_id.copied().map(Uuid::from))
         .bind(limit)
+        .bind(principal.copied().map(Uuid::from))
         .fetch_all(&mut *client)
         .await
         .map_err(|error| database_error(&error))?

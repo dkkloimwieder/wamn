@@ -293,6 +293,7 @@ The `smoke` and `waits` targets deploy the platform fixture.
 Each test has the marker `requires: cluster, bin:helm`.
 Read stored results through a read-only login and a port-forward.
 The `control_logins` target uses that login to observe the deployment worker's environment lock.
+The `control_logins` target needs a kind node that reaches `https://example.com/`.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.
 

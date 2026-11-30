@@ -1,21 +1,76 @@
 //! Control user routes and their identity adapter calls.
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use wamn_app::native_routes::parse_route;
 use wamn_authentication::identity_error::IdentityRefusal;
-use wamn_identity::identity::org::invite_member;
+use wamn_identity::identity::org::{invite_member, org_users_page};
 use wamn_identity::principal::require_user_contact;
 use wamn_identity_client::users::{DisableOutcome, UserClient, UserRefused};
-use wamn_identity_protocol::records::MemberGrants;
+use wamn_identity_protocol::records::{MemberGrants, OrgUser};
 use wamn_identity_protocol::{PrincipalId, wire::UserResponse};
 use wamn_routes::host_wire::DeclaredRefusal;
-use wamn_routes::host_wire::{UserActivateResult, UserCreateResult, UserInviteResult};
+use wamn_routes::host_wire::{
+    UserAccessResult, UserActivateResult, UserCreateResult, UserInviteResult, UserListResultUser,
+};
 use wamn_routes::{HostAttachment, host_operations as routes};
 
-use super::{ControlRoutes, Refusal, identity_refusal, parse_principal};
+use super::{
+    ControlRoutes, Refusal, decode_route, identity_refusal, parse_principal, user_access_page,
+};
 
 impl ControlRoutes<'_> {
+    pub(super) async fn user_access(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        payload: &Value,
+    ) -> Result<Value, Refusal> {
+        let result = self
+            .read(caller, async |connection| {
+                let org_admin = self.org_admin_scope(connection, attachment, caller).await?;
+                let request = decode_route(&routes::USER_ACCESS, payload)?;
+                let (page, restarted) =
+                    user_access_page(&request, attachment, caller, self.org, org_admin)?;
+                let user = org_users_page(
+                    connection,
+                    self.org,
+                    None,
+                    None,
+                    None,
+                    Some(&request.principal_id),
+                )
+                .await
+                .map_err(identity_refusal)?
+                .into_iter()
+                .next()
+                .map(user_result);
+                let projects = if user.is_some() {
+                    crate::control_sql::user_access_projects(
+                        connection, self.org, caller, &request, org_admin, &page,
+                    )
+                    .await
+                    .context("read projects for the selected user")?
+                } else {
+                    Vec::new()
+                };
+                let (projects, next_cursor, total) =
+                    page.answer(projects, |row| json!([row.project]));
+                Ok(UserAccessResult {
+                    user,
+                    projects,
+                    next_cursor,
+                    total,
+                    restarted,
+                })
+            })
+            .await?;
+        Ok(routes::USER_ACCESS
+            .answer(result)
+            .map_err(anyhow::Error::from)?)
+    }
+
     pub(super) async fn create_user(
         &self,
         attachment: &HostAttachment,
@@ -142,6 +197,17 @@ impl ControlRoutes<'_> {
                 invited: !user.enrolled,
             })
             .map_err(anyhow::Error::from)?)
+    }
+}
+
+pub(super) fn user_result(row: OrgUser) -> UserListResultUser {
+    UserListResultUser {
+        principal_id: row.principal_id.to_string(),
+        email: row.email,
+        display_name: row.display_name,
+        status: row.status,
+        principal_status: row.principal_status,
+        org_admin: row.org_admin,
     }
 }
 

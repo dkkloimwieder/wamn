@@ -144,6 +144,9 @@ The command upgrades the org release and waits for control to restart before it 
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
 
+If the Job fails to update the Secret, the control login stays unusable until the Job succeeds.
+To run the Job again, repeat `wamn org create <org> --owner <email>` with the same owner email.
+
 If the owner email belongs to another org, control refuses the invitation with HTTP 409.
 The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. The invitation Job's log shows the HTTP 409.
 
@@ -190,8 +193,8 @@ For each new environment on kind, the chart sets the default container CPU reque
 If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
 Control reads the environment OAuth key for authorize and callback.
-A retry publishes the worker’s new password.
-If provisioning fails, retry with the original `prod` value in the environment file.
+If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
+If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
 If Helm reports a pending boundary release, make sure that no installer is active.
 Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
 If the first install stopped, use `helm uninstall` on that release.
@@ -1046,7 +1049,7 @@ Control membership routes project committed authority into affected application 
 
 The identity Deployment in `platform` reads its database connection from the mounted settings file at startup.
 The chart rolls the Deployment when the settings file changes.
-The readiness probe checks that the database answers and that the issuer has an active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 
 ## Platform database initialization
 

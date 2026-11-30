@@ -1071,7 +1071,7 @@ These system database paths pin a backend across statements or transactions.
 
 Control's serialized writer, the worker's environment mapping read, its final settings write, and its outcome journal use transaction poolers. Transaction-local settings and transaction advisory locks stay within the owning transaction. The install Job runs bootstrap and password lookup setup using its direct admin certificate.
 
-A connection write in control checks the env lock with a transaction advisory lock inside its authorization transaction. It holds no lock after that transaction ends, so a worker operation that starts during a connection write does not wait for it.
+Within its project database transaction, a connection write tries the env lock shared with deploy and deactivation and returns `deployment_in_progress` if busy.
 
 The worker takes the lifecycle lock in `lifecycle.rs::configure`, `delete.rs::deactivate`, and `worker.rs::execute`. The project operation Job uses the locked session for its lifecycle SQL. It holds the lock until it records the outcome.
 
@@ -1093,7 +1093,7 @@ The operator command reads the public quota from the Job result and applies the 
 Row policies restrict environment data to that worker's environment. Control still spans its org's environments.
 Only provisioning can add a mapping. Environment apply requires an existing mapping.
 Identity uses this mapping after Kubernetes TokenReview to authorize NATS credentials.
-It records project user public keys in `identity.nats_user` so it can revoke them after deactivation.
+It records revocable public keys in `identity.nats_user`, including shared host user keys.
 Account publication runs after its database transaction commits.
 
 The system database (`wamn_system`) stamps its identity authority relations.

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-lib
 import { describe, expect, it, vi } from "vitest";
 import { Shell } from "../src/shell";
 import { controlSections } from "../src/projects";
+import { user } from "../src/control-client";
 import { userSections } from "../src/users";
 import { CONTROL, identity } from "./fixtures";
 
@@ -20,6 +21,25 @@ function mount(path: string, missing = false) {
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const route = new URL(String(url), "http://localhost").pathname;
     calls.push(route);
+    if (route.endsWith(user.access.route.template)) {
+      const value = {
+        user: missing ? null : { ...member, status: "active", principal_status: "active" },
+        projects: missing
+          ? []
+          : [
+              {
+                project: "widgets",
+                state: "active",
+                project_admin: false,
+                envs: [{ name: "dev", state: "active", member: true }],
+              },
+            ],
+        next_cursor: null,
+        total: null,
+        restarted: false,
+      };
+      return new Response(JSON.stringify([{ value }]));
+    }
     const value = route.endsWith("/project/list")
       ? { projects: missing ? [] : [{ name: "widgets", state: "active" }] }
       : route.endsWith("/user/list")
@@ -49,9 +69,9 @@ describe("uniform record screens", () => {
     ["projects/widgets/envs", "Environments", "/env/list"],
     ["projects/widgets/members", "Members", "/member/list"],
     [`projects/widgets/members/${principal}`, "Memberships for alex@example.invalid", "/member/list"],
-    [`users/${principal}/projects`, "Project access", "/member/list"],
-    [`users/${principal}/memberships`, "Memberships", "/member/list"],
-    [`users/${principal}/projects/widgets`, "Memberships", "/member/list"],
+    [`users/${principal}/projects`, "Project access", user.access.route.template],
+    [`users/${principal}/memberships`, "Memberships", user.access.route.template],
+    [`users/${principal}/projects/widgets`, "Memberships", user.access.route.template],
   ])("reloads the data for %s through the shared refresh control", async (path, title, route) => {
     const calls = mount(path);
     await screen.findByRole("table", { name: title }, { timeout: 5000 });
@@ -68,7 +88,7 @@ describe("uniform record screens", () => {
     await waitFor(() => expect(calls.filter((call) => call.endsWith(route))).toHaveLength(before + 1));
   });
 
-  it.each(["projects/missing", `users/${principal}`, "projects/widgets/missing"])(
+  it.each(["projects/missing", `users/${principal}/memberships/grant`, "projects/widgets/missing"])(
     "replaces missing record %s with the standalone page",
     async (path) => {
       mount(path, true);

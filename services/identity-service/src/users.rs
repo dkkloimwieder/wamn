@@ -47,7 +47,7 @@ pub(super) async fn respond(
         Ok(permit) => {
             if let Ok(reply) = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                handle(inner, request, source, &mut event, permit),
+                handle(inner, request, &mut event, permit),
             )
             .await
             {
@@ -77,7 +77,6 @@ fn set_outcome(event: &mut Option<Event>, outcome: Outcome) {
 async fn handle(
     inner: &Inner,
     request: Request<Incoming>,
-    source: ClientAddress,
     event: &mut Option<Event>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<Full<Bytes>> {
@@ -184,7 +183,7 @@ async fn handle(
             &password_requests::admit(
                 &mut Issuer(&mut db.client),
                 &inner.issuer,
-                Attempt::Source(source.ip()),
+                Attempt::Control(&org),
             )
             .await,
             event.as_mut(),
