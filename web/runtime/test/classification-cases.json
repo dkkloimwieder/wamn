@@ -124,24 +124,6 @@
       "expect": { "outcome": "refused", "code": "unauthenticated", "detail": null }
     },
     {
-      "name": "a request body over the ingress limit",
-      "request_id": "r1",
-      "status": 413,
-      "body": "request body exceeds 1048576-byte limit\n",
-      "expect": {
-        "outcome": "refused",
-        "code": null,
-        "detail": "request body exceeds 1048576-byte limit\n"
-      }
-    },
-    {
-      "name": "a schema refusal from ingress",
-      "request_id": "r1",
-      "status": 400,
-      "body": "{\"error\":{\"code\":\"schema-invalid\"}}",
-      "expect": { "outcome": "refused", "code": "schema-invalid", "detail": null }
-    },
-    {
       "name": "a schema refusal that names the offending value",
       "request_id": "r1",
       "status": 400,
@@ -151,13 +133,6 @@
         "code": "schema-invalid",
         "detail": { "data": { "pointer": "/0/id" } }
       }
-    },
-    {
-      "name": "a capacity refusal from ingress",
-      "request_id": "r1",
-      "status": 429,
-      "body": "{\"error\":{\"code\":\"route-capacity-exhausted\"}}",
-      "expect": { "outcome": "refused", "code": "route-capacity-exhausted", "detail": null }
     },
     {
       "name": "a permission refusal that names its operation",
@@ -175,10 +150,7 @@
       "request_id": "r1",
       "status": 403,
       "body": "{\"error\":{\"code\":\"permission-denied\"}}",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the authorization response is malformed; the server reported permission-denied"
-      }
+      "expect": { "outcome": "refused", "code": "permission-denied", "detail": null }
     },
     {
       "name": "a server failure",

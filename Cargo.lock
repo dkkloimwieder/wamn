@@ -4596,6 +4596,7 @@ dependencies = [
  "schemars_derive",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -7323,9 +7324,12 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+ "uuid",
  "wamn-digest",
  "wamn-package",
+ "wamn-principal",
  "wamn-registry",
+ "wamn-role",
 ]
 
 [[package]]

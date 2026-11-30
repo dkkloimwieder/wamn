@@ -18,7 +18,6 @@ pub async fn configure(
     platform: &mut Platform,
     document: EnvFile,
     app: Option<&wamn_registry::AppName>,
-    disposable: Option<bool>,
 ) -> anyhow::Result<()> {
     super::runtime::resolve_platform(platform).await?;
     let lock = LifecycleLock::open(
@@ -33,6 +32,8 @@ pub async fn configure(
             let readiness_budget_seconds = document.readiness_budget_seconds;
             let drain_bound_seconds = document.drain_bound_seconds;
             let revocation_seconds = document.revocation_seconds;
+            let prod = document.prod;
+            let disposable = document.disposable;
             let settings = platform.cluster.postgres_settings().await?;
             let projects: Vec<_> = match app {
                 Some(app) => vec![document.into_app(app)?],
@@ -45,7 +46,7 @@ pub async fn configure(
                 .iter()
                 .map(|project| project.settings.project.as_str())
                 .collect();
-            let reserved = env_sql_effects::reserve(&lock, &projects, disposable).await?;
+            let reserved = env_sql_effects::reserve(&lock, &projects, prod, disposable).await?;
             let count =
                 env_sql_effects::project_count(&lock, &first.settings.org, &first.settings.env)
                     .await?;

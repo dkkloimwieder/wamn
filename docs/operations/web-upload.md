@@ -63,14 +63,14 @@ The [wamn binary](../../services/cli/src/bin/wamn.rs) exposes these two forms:
 
 ```text
 wamn web upload --web sha256:<64 lowercase hex digits> --bucket <bucket URL>
-wamn web upload --platform-ui sha256:<64 lowercase hex digits> [--bucket <bucket URL>]
+wamn web upload --platform-ui sha256:<64 lowercase hex digits> --bucket <bucket URL>
 ```
 
 | Input | Package clients | Platform UI |
 | --- | --- | --- |
 | `--web` | Required digest of the web artifact | Refused |
 | `WAMN_REGISTRY` | Org registry origin | Platform registry origin |
-| `--bucket` | Required | Defaults to `gs://wamn-dev-web` |
+| `--bucket` | Required | Required |
 | `--platform-ui` | Omit | Required digest of the platform UI artifact |
 
 A bucket URL uses `s3://<bucket>[/<prefix>]` or `gs://<bucket>[/<prefix>]`.
@@ -92,11 +92,11 @@ Supply registry credentials and bucket credentials to the upload process.
 The upload needs no checkout, chart directory, pnpm installation, or local build output.
 
 ```bash
-wamn web upload --platform-ui sha256:<64 lowercase hex digits>
+wamn web upload --platform-ui sha256:<64 lowercase hex digits> --bucket gs://example-web
 ```
 
-The default bucket is `gs://wamn-dev-web`.
-For another bucket or prefix, pass `--bucket gs://example-web/prefix`.
+Use the bucket from your installation values.
+For a prefix, pass a bucket URL such as `gs://example-web/prefix`.
 The destination is `<prefix>/platform-ui/sha256-<hex>/`.
 The artifact contains UI files and UI metadata only.
 The uploader makes sure that the manifest and tar layer match their digests before any bucket write.

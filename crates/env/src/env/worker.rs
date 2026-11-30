@@ -187,7 +187,6 @@ pub enum Task {
         env: wamn_registry::EnvName,
         document: Option<Value>,
         app: Option<wamn_registry::AppName>,
-        disposable: Option<bool>,
         #[serde(default)]
         data: bool,
     },
@@ -250,7 +249,6 @@ pub async fn execute_task(
             env,
             document,
             app,
-            disposable,
             ..
         } => {
             let triple = Triple::new(org.clone(), env, project);
@@ -267,7 +265,7 @@ pub async fn execute_task(
                     && triple.env == document.env,
                 "environment document differs from its authorized coordinate"
             );
-            super::lifecycle::configure(&mut platform, document, app.as_ref(), disposable).await?;
+            super::lifecycle::configure(&mut platform, document, app.as_ref()).await?;
             Ok(json!({"configured":true}))
         }
     }

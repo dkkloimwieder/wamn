@@ -39,14 +39,16 @@ common::journey! {
         timeout(OBSERVE, check_org(&org))
             .await
             .context("read the control rollout after org create")??;
-        let env_name = common::ENV.parse()?;
-        timeout(COMMAND, org.create_prod_env()).await.context("create the waits environment")??;
-        let namespace = name::env_key(&org.name, &env_name);
-        let mut watches = timeout(OBSERVE, Watches::start(&org, &namespace))
+        let env = org.prepare_env(FIXTURE)?;
+        timeout(COMMAND, env.org.create_env(&env.file))
+            .await
+            .context("create the waits environment")??;
+        let namespace = env.namespace();
+        let mut watches = timeout(OBSERVE, Watches::start(&env.org, &namespace))
             .await
             .context("start the rollout watches")??;
 
-        let env = timeout(COMMAND, org.apply_created(FIXTURE))
+        timeout(COMMAND, env.apply())
             .await
             .context("initial env apply")??;
         watches.check(&env, Stage::Apply).await?;

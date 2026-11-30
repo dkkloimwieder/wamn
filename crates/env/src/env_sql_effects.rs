@@ -563,7 +563,8 @@ pub(crate) async fn deactivate_registry_row(
 pub(crate) async fn reserve(
     system: &LifecycleLock,
     projects: &[EnvDocument],
-    disposable: Option<bool>,
+    prod: bool,
+    disposable: bool,
 ) -> anyhow::Result<Vec<InstanceSuffix>> {
     ensure!(!projects.is_empty(), "environment has no selected projects");
     let mut reserved = Vec::with_capacity(projects.len());
@@ -571,7 +572,7 @@ pub(crate) async fn reserve(
     let mut transaction = provision_project_env::provisioning_transaction(&mut client).await?;
     for project in projects {
         reserved.push(
-            reserve_project(&mut transaction, project, disposable)
+            reserve_project(&mut transaction, project, prod, disposable)
                 .await
                 .with_context(|| format!("reserve project {}", project.settings.project))?,
         );
@@ -586,7 +587,8 @@ pub(crate) async fn reserve(
 async fn reserve_project(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     document: &EnvDocument,
-    disposable: Option<bool>,
+    prod: bool,
+    disposable: bool,
 ) -> anyhow::Result<wamn_registry::instance_suffix::InstanceSuffix> {
     wamn_registry::name::validate_project_env_cdc(
         &document.settings.org,
@@ -604,6 +606,7 @@ async fn reserve_project(
             &document.settings.env,
         ),
         &instance,
+        prod,
         disposable,
     )
     .await

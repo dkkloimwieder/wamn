@@ -151,13 +151,14 @@ describe("the session calls", () => {
  * A reply whose body reads in one microtask.
  *
  * A real `Response` reads its body through the platform stream, whose timing
- * depends on the runtime. The keeper reads only these three members.
+ * depends on the runtime.
  */
 function reply(status: number, document?: unknown): () => Response {
   return () =>
     ({
       ok: status >= 200 && status < 300,
       status,
+      headers: new Headers(),
       json: () => Promise.resolve(document),
     }) as Response;
 }
@@ -213,10 +214,12 @@ describe("the session keeper", () => {
     expect(stub.seen).toHaveLength(3);
   });
 
-  it("renews at once when less than a minute is left", async () => {
+  it("waits at least five seconds to renew when less than a minute is left", async () => {
     vi.setSystemTime(990_000);
     const stub = stubFetch([times(1_000), reply(401)]);
     keepSession({ aud: "aud-1", fetch: stub.fetch, onState: () => undefined });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(stub.seen).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(stub.seen).toHaveLength(2);
   });

@@ -228,7 +228,7 @@ The evidence contains SQLx statement descriptions and catalog facts.
 An ordinary build needs no database. It refuses missing or stale evidence.
 
 If SQL, the verification schema, or the evidence format changes, refresh the evidence with PostgreSQL 18.
-Set `DATABASE_URL` or pass `--database-url` with a superuser URL.
+Set `DATABASE_URL` to a PostgreSQL superuser URL.
 The build creates and drops a verification database on the server.
 The server keeps the platform roles that the build creates.
 
@@ -366,7 +366,7 @@ A web source or output edit leaves the package digest unchanged. [Web artifacts]
 The OCI manifest records `wamn.package.id` and `wamn.package.version`.
 Dev manifests also carry `org.opencontainers.image.created`. A retry keeps the original timestamp and digest.
 Unpacking places the package document at `generated/wamn.json` and extracts the SQL files at the package root.
-Unpacked dev artifacts keep the timestamp in `artifact-created-at` so that an offline repack reproduces the published digest.
+Unpacking copies the dev artifact's publication timestamp to `artifact-created-at`.
 
 
 ## The edge device binary

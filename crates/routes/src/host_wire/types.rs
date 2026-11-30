@@ -34,7 +34,7 @@ pub struct FilePutResult {
 pub struct FileDeleteRequest {
     #[schemars(with = "String")]
     pub app: wamn_registry::AppName,
-    pub file_id: String,
+    pub file_id: uuid::Uuid,
     #[schemars(with = "String")]
     pub binding: wamn_package::canonical_name::CanonicalName,
 }
@@ -46,12 +46,10 @@ pub struct FileDeleteResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum FileExposeRequestExposure {
-    #[serde(rename = "private")]
     Private,
-    #[serde(rename = "app")]
     App,
-    #[serde(rename = "public")]
     Public,
 }
 
@@ -66,29 +64,14 @@ impl FileExposeRequestExposure {
     }
 }
 
-fn file_expose_request_schema(
-    generator: &mut schemars::r#gen::SchemaGenerator,
-) -> schemars::schema::Schema {
-    let mut schema = FileExposeRequestExposure::json_schema(generator).into_object();
-    if let Some(values) = &mut schema.enum_values {
-        for value in values {
-            if *value == "app" {
-                *value = Value::String("App".into());
-            }
-        }
-    }
-    schemars::schema::Schema::Object(schema)
-}
-
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileExposeRequest {
     #[schemars(with = "String")]
     pub app: wamn_registry::AppName,
-    pub file_id: String,
+    pub file_id: uuid::Uuid,
     #[schemars(with = "String")]
     pub binding: wamn_package::canonical_name::CanonicalName,
-    #[schemars(schema_with = "file_expose_request_schema")]
     pub exposure: FileExposeRequestExposure,
 }
 
@@ -106,7 +89,7 @@ pub struct FileExposeResult {
 pub struct FileGetRequest {
     #[schemars(with = "String")]
     pub app: wamn_registry::AppName,
-    pub file_id: String,
+    pub file_id: uuid::Uuid,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -117,7 +100,6 @@ pub struct NumberCounterSetRequest {
     pub sequence: String,
     pub counter: String,
     pub key: String,
-    #[schemars(with = "String")]
     pub value: i64,
 }
 
@@ -240,7 +222,8 @@ pub struct UserRoleGrantRequest {
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     ))]
     #[schemars(title = "User")]
-    pub user_id: String,
+    #[schemars(with = "String")]
+    pub user_id: wamn_principal::PrincipalId,
     #[schemars(title = "Role")]
     pub role: String,
 }
@@ -311,8 +294,8 @@ pub struct ApiServiceCreateRequest {
     pub env: String,
     pub name: String,
     pub display_name: String,
-    #[schemars(with = "Value")]
-    pub roles: Vec<String>,
+    #[schemars(with = "Vec<String>")]
+    pub roles: Vec<wamn_role::RoleName>,
     pub lifetime_seconds: u64,
 }
 
@@ -549,8 +532,6 @@ pub struct EnvConfigureRequest {
     pub project: String,
     pub env: String,
     pub document: Value,
-    #[schemars(schema_with = "nullable::<bool>")]
-    pub disposable: Option<bool>,
     #[schemars(schema_with = "nullable::<String>")]
     pub app: Option<String>,
 }
@@ -644,9 +625,9 @@ pub struct EnvStatusResultRollout {
 #[serde(deny_unknown_fields)]
 pub struct EnvStatusResultWorkloadCondition {
     #[schemars(title = "Condition")]
-    pub r#type: Value,
+    pub r#type: String,
     #[schemars(title = "State")]
-    pub status: Value,
+    pub status: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -819,7 +800,8 @@ pub struct OrgAdminGrantResult {
 pub struct PatIssueRequest {
     pub project: String,
     pub env: String,
-    pub principal_id: String,
+    #[schemars(with = "String")]
+    pub principal_id: wamn_principal::PrincipalId,
     pub label: String,
     pub lifetime_seconds: u64,
 }
@@ -829,7 +811,8 @@ pub struct PatIssueRequest {
 pub struct PatListRequest {
     pub project: String,
     pub env: String,
-    pub principal_id: String,
+    #[schemars(with = "String")]
+    pub principal_id: wamn_principal::PrincipalId,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
