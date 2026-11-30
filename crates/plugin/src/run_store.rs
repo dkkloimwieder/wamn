@@ -227,8 +227,7 @@ impl PostgresRunStore<'_> {
     ) -> Result<CompletionResult, LeaseError> {
         let connection = &mut *self.connection;
         validate_generation(lease_generation)?;
-        // D2b: the transitions take their instant from this host, not from the
-        // database server. Settlement stamps the instant chosen by this host.
+        // The host supplies the completion time.
         let completed_at = SystemTime::now();
         let result_json = completion.result().to_string();
         let fail_type = completion.fail_type().map(FailType::as_sql);
@@ -356,7 +355,7 @@ impl PostgresRunStore<'_> {
             },
         })
         .to_string();
-        // D2b: this host owns the instant the reap stamps.
+        // The host supplies the failure time.
         let reaped_at = SystemTime::now();
         let row = sqlx::query(sqlx::AssertSqlSafe(TERMINALIZE_EXHAUSTED_SQL.as_str()))
             .bind(&run_id)
@@ -401,7 +400,7 @@ impl PostgresRunStore<'_> {
             .fetch_one(connection)
             .await
             .map_err(|error| postgres_error("store Response checkpoint", &error))?;
-        let code: String = row_value(&row, 0, "Response checkpoint result")?;
+        let code: String = row_value(&row, 0, "Response checkpoint stored")?;
         match code.as_str() {
             "recorded" => Ok(CheckpointResult::Recorded),
             "run-terminal" => Ok(CheckpointResult::AlreadyTerminal),
