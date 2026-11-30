@@ -265,9 +265,7 @@ pub async fn app_get(
 }
 
 fn web() -> anyhow::Result<HttpClient> {
-    HttpClient::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
+    HttpClient::builder(Duration::from_secs(60)).build()
 }
 
 /// Invite a member without grants through control, enroll its password and open its session.

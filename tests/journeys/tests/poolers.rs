@@ -163,7 +163,7 @@ async fn assert_queue(
     .await
     .context("start the Pooler metrics port-forward")??;
     let url = format!("http://{}/metrics", metrics.address);
-    let http = HttpClient::builder().timeout(REQUEST_DEADLINE).build()?;
+    let http = HttpClient::builder(REQUEST_DEADLINE).build()?;
     let mut connection = timeout(REQUEST_DEADLINE, waiter.options.connect()).await??;
     timeout(
         REQUEST_DEADLINE,

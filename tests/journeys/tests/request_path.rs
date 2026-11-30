@@ -116,8 +116,7 @@ common::journey! {
             endpoint: app.routes.endpoint.clone(),
             host: app.routes.host.clone(),
             bearer,
-            client: HttpClient::builder()
-                .timeout(Duration::from_secs(60))
+            client: HttpClient::builder(Duration::from_secs(60))
                 .build()?,
         };
         let callers = [

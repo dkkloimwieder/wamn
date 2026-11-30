@@ -164,9 +164,7 @@ common::journey! {
         let v1 = rollback_source("WAMN_ROLLBACK_FIXTURE_V1_SOURCE")?;
         let v2 = rollback_source("WAMN_ROLLBACK_FIXTURE_V2_SOURCE")?;
         let mut app = App::prepare(&v1, FIXTURE).await.context("prepare rollback fixture version 1")?;
-        app.routes.client = HttpClient::builder()
-            .timeout(CALL_DEADLINE)
-            .build()?;
+        app.routes.client = HttpClient::builder(CALL_DEADLINE).build()?;
         let env = &app.env;
         let routes = &app.routes;
         let widget = create_widget(routes).await?;

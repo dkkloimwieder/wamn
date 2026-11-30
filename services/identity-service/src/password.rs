@@ -624,10 +624,7 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let client = HttpClient::builder(Duration::from_secs(5)).build().unwrap();
         let reply = client
             .post(format!("http://{address}/password/session"))
             .header("x-forwarded-for", "192.0.2.42")
@@ -808,8 +805,7 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
+        let client = HttpClient::builder(Duration::from_secs(10))
             .build()
             .unwrap();
         let reply = client

@@ -70,9 +70,7 @@ pub async fn invite(org: &OrgId, email: &str) -> anyhow::Result<()> {
         .await
         .context("read the projected control token")?;
     let endpoint = format!("http://c-{org}-http.{org}.svc.cluster.local{FIRST_OWNER_PATH}");
-    let client = HttpClient::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let client = HttpClient::builder(Duration::from_secs(30)).build()?;
     let response = client
         .post(endpoint)
         .bearer_auth(token.trim())

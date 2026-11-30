@@ -92,7 +92,7 @@ CREATE TABLE wamn_run.run (
     execution_principal_id uuid REFERENCES platform."user" (id) ON DELETE RESTRICT,
     execution_role  text,
     invoked_by      text,
-    invoked_by_user_id uuid,
+    invoked_by_user_id uuid REFERENCES platform."user" (id) ON DELETE RESTRICT,
     -- The admission transaction freezes the execution identity.
     graph_id       text,
     graph_version  int,

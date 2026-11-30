@@ -409,9 +409,7 @@ impl App {
             endpoint: format!("http://{}{mount}api", outputs.web_address),
             host,
             bearer,
-            client: HttpClient::builder()
-                .timeout(Duration::from_secs(60))
-                .build()?,
+            client: HttpClient::builder(Duration::from_secs(60)).build()?,
         };
         Ok(Self {
             routes,
