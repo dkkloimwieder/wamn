@@ -1115,19 +1115,9 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2",
  "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
- "wamn-role",
-]
-
-[[package]]
-name = "wamn-role"
-version = "0.1.0"
-dependencies = [
- "serde",
  "wamn-principal",
 ]
 
