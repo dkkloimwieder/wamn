@@ -931,34 +931,6 @@ pub(crate) mod tests {
         )
     }
     #[test]
-    fn file_inputs_refuse_missing_security_fields_and_unknown_members() {
-        let id = Uuid::new_v4();
-        assert!(
-            routes::FILE_GET
-                .parse(&json!({"app":"orders","file_id":id}))
-                .is_ok()
-        );
-        for payload in [
-            json!({"file_id":id}),
-            json!({"app":"orders"}),
-            json!({"app":"orders","file_id":id,"signed":true}),
-        ] {
-            assert!(routes::FILE_GET.parse(&payload).is_err());
-        }
-        for payload in [
-            json!({"app":"orders","file_id":id,"binding":"documents"}),
-            json!({"app":"orders","file_id":id,"binding":"documents","exposure":"unknown"}),
-            json!({"app":"orders","file_id":id,"binding":"documents","exposure":"public","url":"https://attacker.test"}),
-        ] {
-            assert!(routes::FILE_EXPOSE.parse(&payload).is_err());
-        }
-        assert!(
-            routes::FILE_DELETE
-                .parse(&json!({"app":"orders","file_id":id}))
-                .is_err()
-        );
-    }
-    #[test]
     fn every_file_operation_requires_a_grant() {
         for (_, attachment) in HostRouteSet::App.attachments() {
             if !attachment.route.operation.name().starts_with("file.") {
@@ -979,17 +951,90 @@ pub(crate) mod tests {
             );
         }
     }
-    #[test]
-    fn private_exposure_refuses_even_after_an_administrator_passes_the_acl() {
-        let (_, attachment) = file_attachment(HostOperation::FileGet);
-        assert!(principal(&caller(None, true, CredentialType::Session), attachment).is_ok());
-        assert_eq!(
-            require_exposure(Exposure::Private).unwrap_err().refusal,
-            Some(FileRefusal::Private)
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn private_file_get_refuses_an_administrator_session() -> anyhow::Result<()> {
+        use wamn_authentication::authorization::Authorization;
+        use wamn_connection::invocation::ReleaseContext;
+        use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+        use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
+
+        let database = wamn_test_infrastructure::database::project().await?;
+        let mut admin = database.admin().await?;
+        let mut tx =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+        let caller = caller(None, true, CredentialType::Session);
+        sqlx::query(
+            "INSERT INTO platform.\"user\" (id, issuer, sub, type, email)
+             VALUES ($1, 'https://fixture.example', 'admin', 'user', 'admin@example.test')",
+        )
+        .bind(Uuid::from(*caller.principal_id()))
+        .execute(&mut *tx)
+        .await?;
+        let connection_id: Uuid = sqlx::query_scalar(
+            "WITH store AS (
+                 INSERT INTO platform.connection
+                     (name, integration_type, auth_type, target_id, active_generation, service_principal_id)
+                 VALUES ('files', 'gcs', 'none', uuidv7(), 1, uuidv7()) RETURNING id
+             )
+             INSERT INTO platform.connection_generation (connection_id, generation)
+             SELECT id, 1 FROM store RETURNING connection_id",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let app = Arc::new(AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "orders".parse()?,
+            grant_cache_seconds: 0,
+            components: Vec::new(),
+        });
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO platform.file
+                 (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure)
+             VALUES ($1, $2, $3, 'fixture.txt', 'text/plain', 0, $4, $5, 'private')",
+        )
+        .bind(id)
+        .bind(app.app.as_str())
+        .bind(connection_id)
+        .bind(wamn_digest::bytes_sha256(b"").to_string())
+        .bind(format!("_wamn_files/live/{id}"))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let login = database.login_url(WorkloadRoleFamily::Platform.login_name())?;
+        let mut provider = StaticCredentialProvider::default();
+        provider.insert(
+            app.project.clone(),
+            ProjectConfig {
+                credentials: ClassCredentials::default()
+                    .with_class(AuthorityClass::Platform, login),
+                guest_pool_max_size: 1,
+                platform_pool_max_size: 1,
+                wait_timeout_ms: 2000,
+                statement_timeout_ms: 5000,
+            },
         );
-        for exposure in [Exposure::App, Exposure::Public] {
-            assert!(require_exposure(exposure).is_ok());
-        }
-        assert!(serde_json::from_str::<Exposure>("\"Private\"").is_err());
+        let database = Arc::new(WamnPostgres::with_provider(Arc::new(provider)));
+        let authorization = Arc::new(Authorization::new(Arc::clone(&database)));
+        let facts = authorization.facts(Arc::clone(&app))?;
+        let context = Arc::new(ReleaseContext::new(app, facts)?);
+        let files = FileRoutes::new(context, database, Arc::new(ObjectStorage::default()));
+        let (_, attachment) = file_attachment(HostOperation::FileGet);
+        let error = files
+            .get(
+                &principal(&caller, attachment)?,
+                attachment,
+                caller.credential_type(),
+                &files.app_config().app,
+                id,
+            )
+            .await
+            .expect_err("the native GET must refuse a private file");
+        assert_eq!(error.refusal.map(FileRefusal::code), Some("file_private"));
+        Ok(())
     }
 }

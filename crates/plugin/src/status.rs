@@ -1,6 +1,6 @@
 //! Run statuses and failure types stored in PostgreSQL.
 //!
-//! The SQL literals match `deploy/sql/run-state.sql`.
+//! `deploy/sql/run-state.sql` defines the stored values.
 
 /// A run starts in `Running` at admission. The run store marks it
 /// `InfrastructureFailure` if it spends its retry budget without reporting back.

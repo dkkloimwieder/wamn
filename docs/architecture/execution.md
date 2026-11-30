@@ -336,7 +336,7 @@ Connection requests share the invocation deadline and stop when the invocation e
 A late completion records its result, and the next retry returns it.
 Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
-Sample refusals have their own local operator decision. The generic intent resolution commands are removed.
+Sample refusals have their own local operator decision.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
 Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
@@ -902,8 +902,6 @@ platform.permission
 
 No guest component writes an authorization relation. No guest component receives a `wamn_system` connection.
 
-`operator` is removed.
-
 `permission.grant X` requires an active authored role and an operation `X` that the current serving release serves. It inserts one row. The operation is idempotent.
 
 `permission.revoke X` deletes that row.
@@ -1074,8 +1072,6 @@ The terminal supports recovery through the same endpoints and requires normal lo
 The web shell does the same at `/recover` and `/reset#<secret>`, and then opens sign in.
 For mailbox loss, an authorized administrator updates the existing principal's email through the [operator procedure](../operations/deployment.md#mailbox-loss-recovery).
 That transaction consumes outstanding email secrets and revokes renewal families. The user then uses normal recovery at the replacement address.
-
-`/password/environments` and the session target declarations are removed.
 
 The issuer never supplies application addresses.
 

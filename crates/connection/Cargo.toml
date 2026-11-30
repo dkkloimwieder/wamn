@@ -26,5 +26,10 @@ wamn-authority = { workspace = true }
 wamn-digest.workspace = true
 wamn-registry = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+wamn-key.workspace = true
+wamn-test-infrastructure.workspace = true
+
 [lints]
 workspace = true

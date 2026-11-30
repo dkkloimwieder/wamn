@@ -32,15 +32,15 @@ The [generated CRUD test](../../crates/codegen/tests/statement_admission_live.rs
 
 ## Record history
 
-Record-history tests bind `app.user_id` to a test principal before each write.
-Log tests also bind `app.operation`.
+Record-history tests insert a row into `platform.tx_identity` before the writes in each transaction.
+The row names the test principal and, for log tests, the operation.
 They compare stamp times by order and by equality inside one transaction, not by exact value.
 Stamp writes run as the production `wamn_app` guest role where the role is the subject.
 The [stamp rules](../architecture/data-access.md#record-history) define the expected results.
 
 - The [history retention test](../../crates/env/tests/history_retention_live.rs) checks that history table creation waits for an active prune.
 - The [introspection test](../../crates/codegen/tests/internal/catalog_live.rs) installs a history table and both record history triggers. It makes sure that the schema description bytes do not change.
-- The [platform schema test](../../crates/env/tests/project_schema.rs) tests the platform rows, their pinned ids, and the provisioning stamps. It makes sure that each `platform` relation except `number_counter` logs every row change, including a key change, a cascaded delete, and `api_key.key_hash`. It makes sure that `wamn_history.row_image` spells each `timestamptz` as the platform canonicalizer spells it.
+- The [platform schema tests](../../crates/env/tests/project_schema.rs) check row IDs, provisioning stamps, and which relations log changes. They check history entries for key changes and for a row inserted with a value in `platform.pat.hash`. They also compare how `wamn_history.row_image` and the platform canonicalizer write each `timestamptz` value.
 - A numeric scale-only update, such as `1.0` to `1.00`, updates the stamps and writes a history entry. A missing actor or operation, an invalid operation, or a missing primary key causes the write to fail without changing business rows or history. The tests check the history table's primary key, required columns and types, and refusal of overlong names. Competing writers on the same row wait for the first writer, and each history entry starts from the last committed row. A rolled-back writer leaves no entry, and writers on different rows can commit out of position order. [Project schema history tests](../../crates/env/tests/project_schema.rs)
 - The [platform authority test](../../crates/env/tests/project_authority.rs) makes sure that an App generation reads no `platform` history table and writes none, and that it writes no `platform` table. It writes `number_counter` only through `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter`, which refuse an id that is not a sequence. The numbering tests of the `wamn:postgres` plugin make sure that a caller reaches no sequence of another application, even when the `app.app` identity is rewritten.
 - Project databases hold no system-owned relations, and `wamn_app` cannot access credentials. [Platform grant tests](../../crates/platform-install/tests/platform_grants_live.rs)

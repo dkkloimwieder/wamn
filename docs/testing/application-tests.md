@@ -30,7 +30,7 @@ The installed-schema observer does not assert production schema-admission enforc
 ## Committed events
 
 Deliver a routable poison event that blocks its handler, followed by an independent valid event.
-The materializer acknowledges each event after it admits the run, so the poison retries happen in the workflow queue, not in the broker.
+The workflow service acknowledges an event after it admits the run. It retries eligible handler errors within the same run.
 Observe the blocked handler and the result of the valid event within the time bound.
 Inspect the actual source, registration, consumer drainage, business state, and resource restoration.
 Payload recovery is limited by source retention.
