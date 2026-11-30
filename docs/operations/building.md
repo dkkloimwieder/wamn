@@ -254,9 +254,9 @@ The compiler checks each accessor's parameters and selected columns against thos
 One type table in `wamn-scalar` maps PostgreSQL names for build and runtime.
 
 The compiler writes history changes as SQLx migrations under `history/` in the package source and build output.
-Keep these files in source control. Each file remains unchanged after release.
+Keep these files in source control.
 Authored `migrations/` and generated `history/` share one version sequence.
-Choose each new authored version above every existing version in both directories.
+Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) for file changes and version numbers.
 The build refuses duplicate versions, including collisions between the two directories.
 The build compares new versions with the committed migration sources and refuses an insertion below their highest version.
 Each generated history migration records the authored versions it follows.
@@ -329,8 +329,8 @@ Run `wamn publish <build directory>` to publish that build output.
 Publication writes packages under `<org-origin>/wamn/packages` and components under `<org-origin>/wamn/components`.
 The command prints the top package OCI digest. An OCI digest is the SHA-256 hash of an image manifest.
 Publication checks the built bytes before pushing.
-A new tag starts a migration history. A replacement keeps every existing migration name and byte, including `history/`.
-New migrations must use higher numbers. Repeating the exact digest leaves the tag alone.
+Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) when you publish a package.
+Repeating the exact digest leaves the tag alone.
 SQLx checks migration checksums during apply.
 If a tag points to the older artifact format, publish under a new tag.
 

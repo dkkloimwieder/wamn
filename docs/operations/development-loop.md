@@ -46,7 +46,7 @@ The package SQL step applies pending migrations and keeps the SQLx checksum of e
 The deploy worker applies SQL before it installs the new code, so a separate schema apply is optional.
 
 Package tags point to the latest digest published under each version.
-A replacement must preserve every migration and use higher numbers for additions.
+Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) when you replace a tag.
 The development builder assigns each source snapshot a content-derived prerelease tag.
 For example, `0.1.0-dev.h0123456789ab` uses the first 12 hexadecimal digits of its content digest.
 The prefix `h` keeps all-digit digests valid in semantic versions.

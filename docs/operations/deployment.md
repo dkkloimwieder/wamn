@@ -535,9 +535,6 @@ It applies pending SQL and creates the application principals before running `he
 The worker starts the Helm upgrade only if at least 120 seconds remain in the Job.
 The upgrade and annotation check share at most half of the remaining time. Helm uses the same timeout for rollback.
 The worker sets a separate process deadline that allows time for Helm to start, upgrade, roll back, and exit.
-If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
-If Helm reports success, the worker checks each current replica set for the selected package digest and content revision. If an annotation differs, the worker reports a deployment failure.
-Committed migrations remain installed. Application developers choose schema compatibility and migrate forward if the restored code cannot use the migrated schema. See [Application schema changes](../application-schema-changes.md).
 Environment apply refuses unfinished runs in the selected application.
 When the env file omits an app, `wamn env apply` stops its release and marks the app inactive.
 The app keeps its data. Add it back to the file and apply again to reactivate it.
@@ -547,6 +544,14 @@ When the worker deletes a Kubernetes object directly, the request has a 10-secon
 If the worker waits for the object to disappear, it waits up to two minutes.
 Both steps end early if the Job needs time to report its result.
 If the lifecycle lock session fails, the operation stops and returns an error.
+
+### Recover after a failed deploy
+
+If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
+If Helm reports success, the worker checks each current replica set for the selected package digest and content revision.
+If an annotation differs, the worker reports a deployment failure.
+Committed migrations remain installed.
+If the restored code cannot use the migrated schema, publish and deploy a corrective migration. [Application schema changes](../application-schema-changes.md)
 
 ### Select SQL independently
 
@@ -1069,6 +1074,7 @@ It reads the target package digest from the saved workload manifest, checks enab
 Before reporting success, the worker checks the current replica set annotations against the saved manifest.
 The annotation check uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.
+Choose a revision that works with the installed schema.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
 Helm restores the saved manifest when it creates a rollback revision.

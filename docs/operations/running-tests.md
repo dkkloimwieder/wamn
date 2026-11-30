@@ -374,6 +374,30 @@ No test replaces their combinations of command histories, delivery, materializat
 The workflow journey covers a Data change workflow.
 Native application, identity, and session tests run at their own tiers.
 
+## Deployed queue recovery on wamn-dev
+
+Use the deployed wamn-dev environment for this manual case.
+Run a published workflow with a final Cloud Storage write and no SQL steps.
+Wait until the run shows `running`.
+Before the host writes the object, send SIGKILL to the `wamn-host` process from a node debug pod.
+Keep the pod in place so that Kubernetes can restart its container.
+
+Run this query once a second with a read-only login to observe the run and its queue row.
+
+```sql
+SELECT r.status, r.fail_type, r.updated_at,
+       q.lease_generation, q.attempts, q.lease_owner, q.lease_expires_at
+  FROM wamn_run.run AS r
+  LEFT JOIN wamn_run.run_queue AS q USING (run_id)
+ WHERE r.run_id = '<run id>';
+```
+
+The container restarts in the same pod. The run waits for its 30-second lease to expire.
+The restarted host leases the run with the next lease generation.
+Make sure that the run status is `completed` and that it has no failure type.
+Make sure that the queue row is gone and that the bucket holds one object for that run.
+The stopped attempt writes no object. Recovery needs no operator action.
+
 ## Capture a run
 
 Ordinary tests need no result directory.

@@ -46,10 +46,6 @@ Admission derives effects from the actual imports and compares the declared oper
 Admission matches each platform import row by its exact package and version.
 The standard WASI rows admit `0.2.12` only. A different patch is refused.
 The component's complete admitted facts remain separate from its compiled bytes.
-After native resolution, the host replaces each application's linker with one built from its declared imports.
-It then binds declared host services before preparing dispatch, including components that match no native plugin interface.
-An undeclared import refuses at instantiation, and the error names that import.
-Platform workloads and the separate HTTP route component use their native linkers.
 Synchronous palette nodes export `wamn:node/handler`.
 Asynchronous palette nodes export `wamn:node/async-handler@0.2.0`.
 Application operations use their package interfaces and can await asynchronous host services.
