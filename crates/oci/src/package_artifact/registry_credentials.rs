@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use wamn_gcp_metadata::{InvalidToken, Metadata};
 
 #[derive(Debug)]
@@ -161,19 +161,11 @@ struct DockerConfig {
     auths: BTreeMap<String, DockerCredential>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct DockerCredential {
-    #[serde(
-        default,
-        deserialize_with = "present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present_string")]
     username: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present_string",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present_string")]
     password: Option<String>,
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
@@ -201,20 +193,6 @@ pub fn read_registry_credentials(
             password: password.into(),
         }),
     )
-}
-
-/// Project the installed registry entry under both its original and pod authorities.
-///
-/// The entry keeps its Docker fields. An explicit empty entry stays empty.
-pub fn project_registry_credentials(
-    path: &Path,
-    registry: &str,
-    pod_registry: &str,
-) -> Result<serde_json::Value, RegistryCredentialsError> {
-    let credential = read_registry_entry(path, registry)?;
-    basic_auth(&credential, path, registry)?;
-    let auths = BTreeMap::from([(registry, &credential), (pod_registry, &credential)]);
-    Ok(serde_json::json!({ "auths": auths }))
 }
 
 fn read_registry_entry(

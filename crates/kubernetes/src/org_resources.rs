@@ -1,22 +1,17 @@
 //! Kubernetes operations for platform and org installation.
 
 use anyhow::Context as _;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use k8s_openapi::api::{
     admissionregistration::v1::ValidatingWebhookConfiguration,
     apps::v1::{Deployment, ReplicaSet},
-    core::v1::{ConfigMap, Namespace, Pod, Secret, Service},
+    core::v1::{ConfigMap, Namespace, Pod, Service},
     discovery::v1::EndpointSlice,
 };
-use kube::{
-    Api, ResourceExt as _,
-    api::{ListParams, Patch, PatchParams},
-    core::Selector,
-};
-use serde_json::{Value, json};
+use kube::{Api, ResourceExt as _, api::ListParams, core::Selector};
+use serde_json::Value;
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
-use wamn_kubernetes_client::client::{APPLY_MANAGER, wait_named};
-use wamn_registry::{OrgId, name::REGISTRY_PULL};
+use wamn_kubernetes_client::client::wait_named;
+use wamn_registry::OrgId;
 
 use crate::Target;
 
@@ -28,45 +23,6 @@ pub async fn namespace_exists(target: &Target, name: &str) -> anyhow::Result<boo
     let namespaces = Api::<Namespace>::all(target.client.client());
     let namespace = namespaces.get_opt(name).await?;
     Ok(namespace.is_some())
-}
-
-pub async fn write_registry_credentials(
-    target: &Target,
-    org: &OrgId,
-    credentials: &[u8],
-) -> anyhow::Result<()> {
-    write_registry_credentials_in(target, org.as_str(), credentials).await
-}
-
-/// Apply the local image-pull Secret in the supplied namespace.
-pub async fn write_registry_credentials_in(
-    target: &Target,
-    namespace: &str,
-    credentials: &[u8],
-) -> anyhow::Result<()> {
-    let secrets = Api::<Secret>::namespaced(target.client.client(), namespace);
-    secrets
-        .patch(
-            REGISTRY_PULL,
-            &PatchParams::apply(APPLY_MANAGER),
-            &Patch::Apply(registry_secret(namespace, credentials)),
-        )
-        .await
-        .with_context(|| format!("apply {REGISTRY_PULL} in {namespace}"))?;
-    Ok(())
-}
-
-/// Build the org's image-pull Secret from its Docker configuration bytes.
-pub fn registry_credentials(org: &OrgId, credentials: &[u8]) -> Value {
-    registry_secret(org.as_str(), credentials)
-}
-
-fn registry_secret(namespace: &str, credentials: &[u8]) -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
-        "metadata": {"name": REGISTRY_PULL, "namespace": namespace},
-        "data": {".dockerconfigjson": STANDARD.encode(credentials)},
-    })
 }
 
 /// Wait for the pod template for this credential Job to finish rolling out.

@@ -23,6 +23,7 @@ pub(crate) mod pooler;
 pub(crate) struct Cluster {
     pub outputs: Outputs,
     pub client: kube::Client,
+    pub observer_password: String,
 }
 
 impl Cluster {
@@ -38,7 +39,9 @@ impl Cluster {
             &outputs.kubeconfig,
             &outputs.bundle,
             &outputs.wamn,
+            &outputs.xtask,
             &outputs.registry_auth_file,
+            &outputs.observer_password_file,
         ] {
             ensure!(
                 file.exists(),
@@ -61,7 +64,17 @@ impl Cluster {
         )
         .await?;
         let client = kube::Client::try_from(config)?;
-        Ok(Self { outputs, client })
+        let observer_password = std::fs::read_to_string(&outputs.observer_password_file)
+            .with_context(|| format!("read {}", outputs.observer_password_file.display()))?;
+        ensure!(
+            !observer_password.is_empty(),
+            "the journey observer password file is empty"
+        );
+        Ok(Self {
+            outputs,
+            client,
+            observer_password,
+        })
     }
 
     /// A `wamn` child with the cluster inputs and no control session.
@@ -76,6 +89,15 @@ impl Cluster {
             .env_remove("WAMN_TOKEN")
             .env_remove("WAMN_RELEASE_CHART");
         command
+    }
+
+    /// Prepare operator inputs before the product creates the org or environment.
+    pub async fn prepare_inputs(&self, target: &str) -> anyhow::Result<()> {
+        let mut command = std::process::Command::new(&self.outputs.xtask);
+        command
+            .args(["journey-inputs", target])
+            .env("KUBECONFIG", &self.outputs.kubeconfig);
+        run(command).await.map(drop)
     }
 
     /// Prepare the org creation command and return the unique owner's email.
@@ -111,7 +133,7 @@ impl Cluster {
             SYSTEM_DATABASE,
             &ca,
             &outputs.observer_role,
-            &outputs.observer_password,
+            &self.observer_password,
         )
         .await
     }

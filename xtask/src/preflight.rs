@@ -50,6 +50,7 @@ use wamn_platform_install::{env_install, org_install, platform_install};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{OrgId, name};
 
+use crate::journey_cluster::registry_secret;
 use crate::journey_support::PLATFORM;
 use crate::kind::{self, REGISTRY_ADDRESS, RegistryEndpoint};
 
@@ -287,7 +288,8 @@ async fn render(
     let image = control["worker_image"]
         .as_str()
         .context("org values have no control image")?;
-    let org_objects = org_create_objects(directory, &org, image, &database, inputs, &org_values)?;
+    let org_objects =
+        org_create_objects(directory, &org, image, &database, provider, &pod_registry)?;
     rendered.push(org_chart);
     rendered.push(Rendered {
         label: "org create".into(),
@@ -340,7 +342,11 @@ async fn render(
             .context("worker PostgreSQL configuration")?,
     )?;
     rendered.push(boundary_chart);
-    let mut env_objects = Vec::new();
+    let mut env_objects = vec![serde_json::to_value(registry_secret(
+        &env_namespace,
+        &pod_registry.publishing,
+        &pod_registry.address,
+    )?)?];
     env_objects.extend(
         [
             env_install::EnvSqlStep::Record,
@@ -539,31 +545,22 @@ async fn render(
     ))
 }
 
-/// The objects that wamn org create applies outside the chart.
+/// The operator's pull Secret on kind and the two Jobs that `wamn org create` starts.
 fn org_create_objects(
     directory: &Path,
     org: &OrgId,
     image: &str,
     database: &wamn_postgres::database::ConnectionConfig,
-    inputs: &Value,
-    org_values: &Value,
+    provider: Provider,
+    pod_registry: &PodRegistry,
 ) -> anyhow::Result<Vec<Value>> {
-    use wamn_platform_install::org::{field, registry_configuration};
-
     let mut objects = Vec::new();
-    if org_values["control"]["configuration"]["registry_token_metadata"] == false {
-        // The registry auth file that docs/operations/deployment.md writes on kind.
-        let auth = write_json(
-            directory,
-            "registry-auth.json",
-            &json!({"auths": {REGISTRY_ADDRESS: {}}}),
-        )?;
-        let config = registry_configuration(
-            &auth,
-            field(inputs, "registry")?,
-            field(org_values, "registry")?,
-        )?;
-        objects.push(org_resources::registry_credentials(org, &config));
+    if provider == Provider::Kind {
+        objects.push(serde_json::to_value(registry_secret(
+            org.as_str(),
+            &pod_registry.publishing,
+            &pod_registry.address,
+        )?)?);
     }
     let mut sql = org_install::provision_job(org, image, database);
     let mut invitation = org_install::invitation_job(org, image, OWNER);

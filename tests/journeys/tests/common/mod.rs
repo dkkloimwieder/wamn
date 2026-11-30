@@ -219,6 +219,7 @@ impl Org {
         let name: OrgId =
             format!("j{}", &uuid::Uuid::new_v4().simple().to_string()[..10]).parse()?;
         failure::org(&name);
+        cluster.prepare_inputs(name.as_str()).await?;
         let (command, email) = cluster.org_create_command(&name);
         run(command).await?;
         let (owner, invitation) = invitation(&cluster.client, &email).await?;
@@ -248,6 +249,9 @@ impl Org {
 
     /// Provision an env through the operator command.
     pub async fn create_env(&self, env: &wamn_registry::EnvName) -> anyhow::Result<()> {
+        self.cluster
+            .prepare_inputs(&format!("{}/{env}", self.name))
+            .await?;
         run(self.cluster.env_create_command(&self.name, env))
             .await
             .map(drop)
@@ -255,6 +259,9 @@ impl Org {
 
     /// Provision the primary environment at the org apex.
     pub async fn create_prod_env(&self) -> anyhow::Result<()> {
+        self.cluster
+            .prepare_inputs(&format!("{}/{ENV}", self.name))
+            .await?;
         let mut command = self.cluster.env_create_command(&self.name, &ENV.parse()?);
         command.arg("--prod");
         run(command).await.map(drop)
@@ -573,9 +580,20 @@ pub async fn observe_project_cluster(
         .into_iter()
         .find_map(|pod| pod.metadata.name)
         .with_context(|| format!("the project Cluster {name} has no primary pod"))?;
-    let password = &outputs.observer_password;
-    let sql = cluster_support::observer_role_sql(role, password, &database);
-    // psql diagnostics can include the script, which contains the password.
+    let password = &cluster.observer_password;
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
+    let literal = postgres_protocol::escape::escape_literal;
+    let sql = format!(
+        "SELECT set_config('wamn.observer_role', {}, true),
+                set_config('wamn.observer_verifier', {}, true),
+                set_config('wamn.observer_database', {}, true);
+         {};",
+        literal(role),
+        literal(&verifier),
+        literal(&database),
+        cluster_support::OBSERVER_ROLE_SQL,
+    );
+    // psql diagnostics can include the script and its verifier.
     let params = AttachParams::default()
         .container("postgres")
         .stdin(true)
