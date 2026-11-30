@@ -84,7 +84,7 @@ spec:
           secret:
             secretName: {{ required "Set cdcReader.natsSecret" .natsSecret | quote }}
             defaultMode: 0400
-            items: [{key: user.creds, path: user.creds}]
+            items: [{key: {{ required "Set cdcReader.natsCredentialKey" .natsCredentialKey | quote }}, path: user.creds}]
         - name: nats-ca
           configMap: {name: nats-ca}
 {{- end }}

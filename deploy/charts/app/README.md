@@ -9,10 +9,12 @@ The workload uses the HTTP Service DNS name as its Host binding.
 Each application release records its top package OCI digest in the WorkloadDeployment annotation `wamn.package-digest`.
 The annotation `wamn.release-revision` records the revision that rendered the live content.
 The workload template includes the content revision so that the operator selects a replica set for that revision.
-When Helm rolls back to revision N, it restores N's saved manifest and annotations.
-Status reports N after that rollback. Use the same number with `wamn rollback --revision N`.
+When Helm rolls back to a revision, it restores the saved manifest and its annotations.
+Status reports the content revision from the restored annotation.
+If revision 3 restored revision 1, a rollback to revision 3 makes status report revision 1.
 
-Without an explicit revision, the worker selects the newest earlier revision whose manifest contains its own revision number.
+Without `--revision`, the worker selects the revision immediately before the latest Helm revision.
+The selected revision can be a rollback entry.
 The worker reads the package digest and `wamn.app` configuration from the WorkloadDeployment in the saved manifest.
 It uses that configuration to check enabled workflows before it runs Helm rollback.
 Application upgrades and rollbacks use `--wait=watcher`. The environment worker Role grants `list` and `watch` on the non-Secret resources the watcher observes.

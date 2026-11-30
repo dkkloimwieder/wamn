@@ -59,6 +59,10 @@ pub const ENV_LOCK_SQL: &str =
 pub const ENV_TRANSACTION_LOCK_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtextextended('wamn-env/' || $1 || '/' || $2, 0))";
 
-/// Exclusion for package and project schema changes.
-pub const PACKAGE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
-     'wamn.package.data-access:' || current_database(), 0))";
+/// Exclude package and project schema changes using [`package_lock_key`] as `$1`.
+pub const PACKAGE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+
+/// Text key for package and project schema changes in this database.
+pub fn package_lock_key(database: &str) -> String {
+    format!("wamn.package.data-access:{database}")
+}

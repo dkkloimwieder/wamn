@@ -22,9 +22,6 @@ pub(super) async fn record_package_schema(
     Ok(())
 }
 
-pub const LOCK_PACKAGE_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
-     'wamn.package.lineage:' || $1 || ':' || $2, 0))";
-
 pub async fn load_applied_package(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     package_id: &wamn_package::PackageName,

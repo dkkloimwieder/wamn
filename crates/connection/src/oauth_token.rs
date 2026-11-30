@@ -1,10 +1,15 @@
 //! Shared OAuth token refresh with per-connection leases.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::connection_credentials::ConnectionCredentials;
 use wamn_envelope::encryption::Envelope;
+
+/// Token lifetime when the provider omits `expires_in`.
+pub const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 
 /// JSON encrypted in oauth_token.ciphertext, also used by authorization callbacks.
 #[derive(Serialize, Deserialize)]

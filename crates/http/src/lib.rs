@@ -24,6 +24,60 @@ use crate::oauth::Request as Oauth2Request;
 use dns::TokioDnsResolver;
 use transport::HttpTransport;
 
+/// The part of the HTTP authentication input that failed validation.
+#[derive(Debug)]
+pub enum CredentialValidationError {
+    Parameters,
+    Credential,
+}
+
+impl std::fmt::Display for CredentialValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parameters => formatter.write_str("invalid HTTP authentication parameters"),
+            Self::Credential => formatter.write_str("invalid HTTP credential"),
+        }
+    }
+}
+
+impl std::error::Error for CredentialValidationError {}
+
+/// Apply the HTTP authentication rules before control writes a connection.
+pub fn validate_credential(
+    auth_type: &str,
+    parameters: Option<&serde_json::Value>,
+    material: Option<&str>,
+) -> Result<(), CredentialValidationError> {
+    use CredentialValidationError::{Credential, Parameters};
+
+    let auth = AuthType::parse(auth_type, parameters).map_err(|_| Parameters)?;
+    if let AuthType::AwsSigv4 { region, service } = &auth {
+        authentication::validate_aws_parameters(region, service).map_err(|_| Parameters)?;
+    }
+    match auth {
+        AuthType::OAuth(
+            OAuth::ClientCredentials(parameters) | OAuth::AuthorizationCode(parameters),
+        ) => {
+            let parameters = parameters.map_err(|_| Parameters)?;
+            oauth::token_url(&parameters.client_id, parameters.token_url)
+                .map_err(|_| Parameters)?;
+            material.map_or(Ok(()), |value| oauth::parse_credential(value).map(drop))
+        }
+        AuthType::OAuth(OAuth::ClientAssertion(parameters)) => {
+            let parameters = parameters.map_err(|_| Parameters)?;
+            oauth::token_url(&parameters.client_id, parameters.token_url)
+                .map_err(|_| Parameters)?;
+            material.map_or(Ok(()), |value| {
+                jwt::validate_credential(&parameters.algorithm, value)
+            })
+        }
+        auth => material.map_or(Ok(()), |value| {
+            authentication::validate_credential(&auth, value)
+        }),
+    }
+    .map_err(|_| Credential)
+}
+
 #[async_trait::async_trait]
 impl BoundHttp for HttpTransport {
     async fn attempt(
@@ -354,14 +408,42 @@ pub fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
     });
 }
 
+/// A refusal from a candidate HTTP connection test.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HealthError {
+    NeedsAuthorizedToken,
+    Status(u16),
+    Unavailable,
+}
+
+impl std::fmt::Display for HealthError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsAuthorizedToken => formatter.write_str("needs an authorized token"),
+            Self::Status(status) => write!(formatter, "{status}"),
+            Self::Unavailable => formatter.write_str("HTTP health failed"),
+        }
+    }
+}
+
+impl std::error::Error for HealthError {}
+
+/// Refuse tests that require a token from an authorization callback.
+pub fn check_health_authentication(auth_type: &str) -> Result<(), HealthError> {
+    if auth_type == "oauth2_authorization_code" {
+        return Err(HealthError::NeedsAuthorizedToken);
+    }
+    Ok(())
+}
+
 /// Test candidate HTTP parameters without writing connection facts.
-/// A refused status is returned with its number. Other failures have no status.
 pub async fn health(
     transport: &HttpTransport,
     parameters: &serde_json::Value,
     auth_type: &str,
     credential: Option<&str>,
-) -> Result<(), Option<u16>> {
+) -> Result<(), HealthError> {
+    check_health_authentication(auth_type)?;
     async {
         let authority =
             wamn_authority::connection_authority::parse_http_definition(parameters).ok()?;
@@ -419,13 +501,13 @@ pub async fn health(
         Some(response.status().as_u16())
     }
     .await
-    .ok_or(None)
+    .ok_or(HealthError::Unavailable)
     .and_then(health_status)
 }
 
-fn health_status(status: u16) -> Result<(), Option<u16>> {
+fn health_status(status: u16) -> Result<(), HealthError> {
     if matches!(status, 401 | 403 | 500..=599) {
-        Err(Some(status))
+        Err(HealthError::Status(status))
     } else {
         Ok(())
     }
@@ -552,7 +634,10 @@ mod connection_mode_tests {
             super::health_status(status).unwrap();
         }
         for status in [401, 403, 500, 503, 599] {
-            assert_eq!(super::health_status(status), Err(Some(status)));
+            assert_eq!(
+                super::health_status(status),
+                Err(super::HealthError::Status(status))
+            );
         }
     }
 }

@@ -254,13 +254,15 @@ pub fn reader_values(
 ) -> Value {
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
     let capture_name = wamn_registry::name::cdc_reader_name(org, project, env);
+    let (nats_secret, nats_credential_key) = super::broker::cdc_secret_entry(triple);
     json!({
         "name":capture_name,
         "key": name::project_env_key(org, project, env),
         "coordinate": triple.to_string(),
         "image": image,
         "registrySecret": (!registry_token_metadata).then_some(name::REGISTRY_PULL),
-        "natsSecret": name::project_nats_secret(triple, "cdc"),
+        "natsSecret": nats_secret,
+        "natsCredentialKey": nats_credential_key,
         "database": capture,
         "natsUrl": nats_url,
     })

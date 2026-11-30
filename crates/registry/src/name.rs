@@ -70,17 +70,9 @@ pub fn nats_user_inbox(public_key: &str) -> String {
     format!("_INBOX_wamn.{public_key}")
 }
 
-/// The Secret in the environment namespace holding an environment-scoped NATS user.
+/// The Secret in the environment namespace for a NATS user purpose.
 pub fn env_nats_secret(org: &crate::OrgId, env: &crate::EnvName, purpose: &str) -> String {
     format!("wamn-nats-{purpose}-{}", env_host_name(org, env))
-}
-
-/// The Secret in the environment namespace holding a project-scoped NATS user.
-pub fn project_nats_secret(target: &crate::Triple, purpose: &str) -> String {
-    format!(
-        "wamn-nats-{purpose}-{}",
-        project_env_resource_name(&target.org, &target.project, &target.env)
-    )
 }
 
 /// The ServiceAccount of the org control service.
