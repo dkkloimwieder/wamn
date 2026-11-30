@@ -331,7 +331,6 @@ The host owns begin, commit, rollback, and connection cleanup.
 An error, trap, cancellation, or deadline destroys unfinished transaction state before another request can acquire the connection.
 Queue lease renewal keeps a connection guard from the start of its transaction through commit or rollback.
 Shutdown cancellation destroys that connection, so the pool cannot retain its open transaction or row locks.
-The shared `finish_queue_transaction` function also guards the connection while commit or rollback awaits PostgreSQL.
 OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before network I/O. A separate transaction verifies the claim and commits the token and event together.
 Serialization and deadlock errors reach the caller without an automatic transaction retry.
 
@@ -368,7 +367,7 @@ The claim stays open until host commit, including when its result is known in ad
 The delete result is `{"value":{"outcome":"deleted"}}`.
 A refusal still rolls back the work and the claim.
 
-The component reaches that transaction with `wamn_postgres_statements::operation_transaction()` of `wamn:postgres` 0.4.0, and its data access takes the `Transaction`.
+The component calls `wamn_guest::postgres_statements::operation_transaction()` to borrow the host transaction through `wamn:postgres` 0.4.0.
 An operation without SQL claims in two steps on a host connection of its own: begin before the call, and finish after it.
 An external-only claim command omits `transaction: explicit_per_input`.
 Keep external calls outside SQL transactions as a development practice. Split SQL work and external calls into separate operations.
@@ -463,8 +462,8 @@ Unbounded JSON materialization is not a streaming or export interface.
 Arbitrary project SQL remains subject to runtime authority and execution limits.
 Compile-time validation for arbitrary project components remains enabled on demand.
 
-1. Mutating base-owned business state goes through the base's exports (`data-access.md:61-62`). A member can read or lock base relations through SQL.
-2. Exports test again their preconditions from the database. A sibling in the same store can forge any record it passes (separate memories, shared data), so typestate from a sibling is not proof.
+1. Call a base export to change base-owned state. A member can read or lock base relations through SQL. [Inputs, queries, and transactions](#inputs-queries-and-transactions)
+2. Exports read the database to make sure that their preconditions hold. A sibling shares data but keeps separate memory and can forge any record it passes.
 3. Authorization is the ACL row for the entry, on both sides: required = {entry}, held = the role's rows. The call graph never adds to or subtracts from either. What the entry reaches is the author's responsibility and the admin's information.
 
 Two ways to do it wrong: define the linker per request instead of per digest; or let members import different `wamn:postgres` versions, which would mean N ABIs. One version per release is the rule.
@@ -477,7 +476,7 @@ An overlay that calls a base export routes callers to the overlay entry.
 The request hash covers the canonical item without its request ID or caller key.
 The write log stores the operation without its version, so a retry across releases of the same operation returns the stored result.
 
-The database is the project, so the log carries no `project_id` and no row policy. `wamn_app` gets `INSERT`, `SELECT` and `UPDATE (result)`, nothing else. No `user_id`: record history stamps the rows the work writes.
+The project database owns the log. Its columns, grants, and audit behavior are described in [The write log](#the-write-log).
 
 A second caller waits at step 2 for the whole of the first caller's work. A lock or statement timeout there ends the second caller's transaction; its item outcome is the platform's timeout refusal, and the client retries.
 
@@ -546,7 +545,7 @@ For example, `B{seq:batch,per=batch_id,width=4}-{seq:line,reset=batch,width=3}` 
 
 ### Rendering
 
-The generated guest accessors call `wamn_postgres_statements::next_number` or `peek_number` with the existing operation transaction.
+The generated guest accessors call `wamn_guest::postgres_statements::next_number` or `peek_number` with the existing operation transaction.
 These library functions run SQL through that transaction. They have no host numbering import.
 The SQL resolves the sequence through `wamn_authority.current_app()` and the sequence name.
 The host stores the application's name from `env.yaml` in `platform.tx_identity.app`.
@@ -589,7 +588,7 @@ Two packages of one application can declare one sequence name only with one defa
 If the patterns differ, env apply refuses before it writes anything, and the refusal names the application, the sequence, and the two packages.
 The `apps` map of `env.yaml` decides which packages form one application.
 The test reads only the package declarations, so a row with an edited pattern does not refuse.
-`wamn dev --env env.yaml` deploys through the same control routes.
+`wamn dev --env env.yaml --overlay-root apps/platform_fixture` deploys through the same control routes.
 Environment apply creates the number sequence rows.
 
 ### Setting a counter
@@ -602,11 +601,9 @@ The value is 1 or more.
 The route runs in one operation transaction under the caller, claims the request id in the write log, and writes through `platform.set_counter` under the row lock.
 A retry of a committed set returns the stored `value`.
 
-Before it commits, the route renders the number that the next call would give.
-It refuses when a record of the application already carries that number.
-The records are the single-column unique text columns of the application's schemas.
-It also refuses a `per=` counter, whose values never change.
-The route answers `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live`, or `idempotency_conflict`.
+The route refuses a `per=` counter, whose values never change.
+The route declares `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`.
+The host uses HTTP 403 `permission-denied` when it refuses the route grant. [Host-run routes](execution.md#host-run-routes)
 
 On Postgres the three platform functions, `bump_counter`, `assign_counter` and `set_counter`, are the only writers of `number_counter`.
 The application role keeps no `UPDATE` on `number_counter`.
@@ -775,9 +772,8 @@ A primary key column of type `timestamptz` keeps the canonical spelling in `row_
 Such a change moves the stamps and writes an entry. A true no-op moves no stamp and writes no entry.
 
 The log function calls `row_image` with the authority of the writer.
-`record-history.sql` therefore grants `USAGE` on `wamn_history` and `EXECUTE` on `row_image` and `timestamptz_image` to `wamn_db_owner`.
-Package provisioning grants the same history privileges and schema `CREATE` to the restricted migration login, which owns its generated functions.
-[`deploy/sql/record-history-app-grants.sql`](../../deploy/sql/record-history-app-grants.sql) grants the same three privileges to `wamn_app`.
+The migration login owns its generated functions.
+[`deploy/sql/record-history-app-grants.sql`](../../deploy/sql/record-history-app-grants.sql) grants `wamn_app` schema access and permission to run `row_image` and `timestamptz_image`.
 The catalog bootstrap applies it after the record history schema and its transaction identity grants.
 Project initialization installs these shared helpers and grants before package migrations run.
 Package apply uses the installed helpers.
@@ -892,7 +888,7 @@ The actor is the `platform."user"` id of the executing principal, never the cred
 The [execution page](execution.md#native-dispatch) lists the principal that the host binds for each type of delivery.
 A writer outside the host inserts its caller into `platform.tx_identity` in its own transaction.
 Migrations insert no identity row. Their platform login uses the protected `platform.login_principal` lookup.
-The migration and build verification logins map to `ApplyPackage`. `wamn_db_owner` and the control owner `wamn_system` map to `Provisioning`.
+The migration and build verification logins map to `ApplyPackage`. The system database owner `wamn_system` maps to `Provisioning`.
 An arbitrary installer login receives no fallback identity.
 The platform owner owns this lookup. Application logins have no privileges on it.
 Provisioning binds `wamn:provisioning`.
@@ -916,23 +912,20 @@ It refuses a platform domain that is not a valid domain name.
 Its SQL binds `wamn:provisioning` first, so the `wamn:provisioning` row stamps itself.
 The development environment, the verification world, and the Rust identity journey apply that SQL.
 
-The [platform configuration writer](../../crates/env/src/configuration.rs) writes the platform configuration rows of one environment.
-The writer runs on the environment's `wamn_administration` login, in one transaction that binds the caller and the operation, so each row write appends its history entry.
-The writer keeps a row that already holds the given values, and it removes no row.
+Environment apply inserts missing number sequence rows in a transaction under `wamn:provisioning`. Each insert adds a history entry. [Counters](#counters)
 
 The stamped relations in [`deploy/sql/app-schema.sql`](../../deploy/sql/app-schema.sql) carry four stamp columns as `NOT NULL` and a `wamn_record_history_stamp` trigger.
-The account relations are `user`, `role`, `user_role`, `permission`, `api_key`, and `env`.
+The account relations are `user`, `role`, `user_role`, `permission`, `pat`, and `env`.
 The configuration relations are `file`, `number_sequence`, and `number_counter`.
 `env` holds at most one row. The host reads its boolean `active` flag. No row means active.
-An integration selects a published type and authentication scheme for one project.
-A connection holds that integration's configuration for one environment.
+A connection selects a published integration type and an authentication scheme for one project environment.
 An external system identifies the external account that records come from.
 Each relation except `number_counter` also has a `wamn_record_history_log` trigger with the retention `unlimited`, and a history table.
 `number_counter` has no history table, because one entry per counter advance doubles the writes of every create.
 The database separates environments. The platform account and configuration tables and their history tables have no `project_id`, row policy, or project key index.
 `role` keys on `name`. `user_role` keys on `(user_id, role_name)`, and `permission` keys on `(role_name, permission)`.
 `role.active` controls whether its assignments and permissions grant authority. Deactivation keeps both sets of rows.
-Their foreign keys reference one column. `api_key` keys on `id`, and `key_hash` is unique in the database.
+Their foreign keys reference one column. `platform.pat` uses `id` as its primary key, stores a unique `prefix`, and stores the token `hash`.
 `env` uses a boolean `id` primary key constrained to `true`. Its default is `true`, so it holds at most one status row.
 No status row means active. The application login reads that row from its selected environment database.
 History keys contain no `project_id`. Environment history uses the key `{"id": true}`.
@@ -943,27 +936,23 @@ Event fields and workload identity use `project_env_key`. Credential hashes fram
 The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
-`wamn_app` holds `USAGE` on `platform`, `SELECT` on `user`, `role`, `user_role`, `permission`, `env` and the platform configuration tables, `EXECUTE` on `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter`, and the write log grants. It holds nothing else in `platform`: no grant on `api_key` or on a history table.
+`wamn_app` can use the `platform` schema and read `user`, `role`, `user_role`, `permission`, `env`, and the platform configuration tables.
+It can run the counter functions and use the write log. The role has no grant on `platform.pat`.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`. It inserts the counter row at 1 when the row is absent, returns the value, and increments it, under the row lock. It tests no project and reads no claim. It refuses an id that is not a sequence with `undefined_object`. Guest numbering SQL resolves the sequence by `wamn_authority.current_app()` and the sequence name.
 The guest calls the counter functions in the host operation transaction.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It is the write of the `number_counter.set` host route: under the row lock, it inserts the counter row with the value or sets the value of the row. It refuses a value below 1 with `invalid_parameter_value`.
-The administration family role `wamn_administration` holds `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on `user`, `user_role`, `permission`, and `env`.
-It holds the same grants on `external_system`, `integration`, `connection`, `file`, and `number_sequence`.
-It holds no grant on `number_counter`: only `platform.bump_counter`, `platform.assign_counter` and `platform.set_counter` write it.
-It holds `INSERT` on the entry columns of their history tables, `USAGE` on `wamn_history`, and `EXECUTE` on `wamn_history.row_image`.
-The `external_system`, `integration`, and `connection` projections have no history tables.
-No entry column names a project, and administration holds no project derivation grant.
-It holds `USAGE` on `catalog` and `SELECT` on `catalog.releases`.
+The `wamn_platform` role holds project administration grants, including the grants to append history entries. [Project grants](../../deploy/sql/project-platform-grants.sql)
 Role commands use the application host's `wamn_platform` grants of `SELECT`, `INSERT`, and `UPDATE` on `role`. The next authorization read sees changes to role activity.
 Identity password login reads active org membership in the system database and needs no project role reader.
 The retention task skips these history tables because their retention is `unlimited`.
 Foreign keys refuse deletion of a referenced user or role. Explicit grant revocations record the actor and operation in history.
-The log copies full rows, including `api_key.key_hash`.
+For `platform.pat`, inserts and deletes record the full row, including `prefix` and `hash`.
+Updates that keep the same primary key record only the changed columns.
 A column that is secret at rest does not belong in a stamped relation.
 Project initialization installs `record-history.sql` and then `record-history-app-grants.sql` before `app-schema.sql`.
 `platform.write_log` is the one exception: it has no stamps and no trigger.
-It is the idempotency record, and the rows that the work writes carry the actor ([app-schema.sql](../../deploy/sql/app-schema.sql#L412)).
+The rows that the work writes carry the actor. [The write log](#the-write-log)
 
 The run plane stamps `run_queue`.
 The three effect tables still have no production append writer.
@@ -1057,9 +1046,9 @@ The full schema files own the platform schemas and build fresh installations.
 
 The system PostgreSQL connection budget is fixed at 320. Each endpoint uses one PgBouncer pod. The caps for connections to `wamn_system` default to 50 for control transactions, 80 for worker sessions, and 20 for worker transactions. The chart keeps their combined cap at or below 150. Each endpoint can also open up to 20 connections to `postgres` for password lookup.
 
-PgBouncer queues clients until it can assign a server connection or the login or query times out. An unused connection closes after five seconds so another login can use that slot. The chart defaults to a 120-second wait for control and 900 seconds for workers. A client can set a shorter deadline.
+PgBouncer queues clients until it can assign a server connection or the login or query times out. An unused connection closes after five seconds so another login can open one. The chart defaults to a 120-second wait for control and 900 seconds for workers. A client can set a shorter deadline.
 
-Identity connects directly with its certificate. Each replica can use eight pooled connections for password routes and event writes, and eight direct connections for workload routes. An invitation holds its workload slot until its delivery writes finish, even if the HTTP request times out. Each replica also keeps one dedicated connection for JWKS and health, and can open one maintenance connection for rotation or pruning. The fixed budget leaves room for identity during rollout, install Jobs, CNPG, and reserved PostgreSQL connections.
+Identity connects directly with its certificate. Each replica can use eight pooled connections for password routes and event writes, and eight direct connections for workload routes. An invitation holds its workload permit until its delivery writes finish, even if the HTTP request times out. Each replica also keeps one dedicated connection for JWKS and health, and can open one maintenance connection for rotation or pruning. The fixed budget leaves room for identity during rollout, install Jobs, CNPG, and reserved PostgreSQL connections.
 
 These system database paths pin a backend across statements or transactions.
 
@@ -1102,7 +1091,6 @@ These relations are `identity.principal`, `identity.org_membership`, `identity.o
 Each relation carries the four stamp columns as `NOT NULL` with no default, and a static `wamn_record_history_stamp` trigger.
 The full system schema also stamps `registry.meta`, `registry.org`, `registry.env`, `registry.env_quota`, `registry.project`, `registry.project_env`, and `registry.capture_gap`.
 It stamps `identity.session_key`, `identity.session_signing_state`, and `identity.password_attempt` too.
-The full control schema stamps registry declarations and `wamn_authority.author_login_projects`.
 The system operations tables carry no stamps. The append-only `provisioning.platform_event` journal records each lifecycle event with its own timestamp, caller, and command ID.
 In the system database, the actor is an `identity.principal` id.
 Registry rows, including app connection bindings, keep unlimited history.
@@ -1151,7 +1139,7 @@ An overlay can add columns to a shared relation, and the images of the log carry
 A history read on such a relation can limit the current row to the columns that it declares.
 
 - Its SQL builds the current row with `jsonb_build_object` from the declared columns, so the read needs no grant on an overlay column.
-- `wamn_history.timestamptz_image` spells each `timestamptz` column as `wamn_history.row_image` spells it. `record-history.sql` grants `EXECUTE` on it to `wamn_db_owner`, and `record-history-app-grants.sql` grants it to `wamn_app`.
+- `wamn_history.timestamptz_image` formats each `timestamptz` column as `wamn_history.row_image` formats it. `record-history-app-grants.sql` grants `EXECUTE` on it to `wamn_app`.
 
 An overlay history read uses the same rule with its own columns.
 
@@ -1196,15 +1184,10 @@ Runtime privileges remain the database's responsibility.
 
 ## Event capture
 
-An environment release can hold applications whose models use different schemas.
-Apply resolves each event registration through its `source_package` and model key `entity`.
-It selects only the schemas of those source models, for both workflow and handler registrations.
-
-CDC is change data capture.
-No registration means no CDC setup.
-One registered schema enables capture of that schema.
-Two registered schemas refuse with `one environment captures one schema`.
-A schema whose models have no registration is not captured.
+Change data capture (CDC) uses the model schemas in package manifests.
+When WAMN applies package SQL, it uses the selected manifests and the installed manifests for packages outside that selection.
+Environment apply uses the installed package manifests.
+These rules include model schemas with no event registrations.
 
 ## Model versions
 
@@ -1257,20 +1240,16 @@ The host refuses a project or digest mismatch before it resolves a connection bi
 Credential generations and revocation still apply to every call and open blob handle.
 Several loaded releases of one project share its reader, while each release retains its own binding facts.
 
-The control role keeps its existing table grants. Connection administration uses `registry.configure_connection` and the targeted `registry.connection_*` read functions.
-These functions return only non-secret authority. The write function creates a service principal only with its connection and returns its id for `AuthDrops`.
-The upgrade import reads retained bindings through `catalog.connection_upgrade_bindings(text,text)`, without reading the catalog tables.
-Catalog bootstrap installs this function after its tables. Application schema installation does not require the catalog schema.
-Provisioning grants execution to `wamn_administration`.
-The database owner owns each `SECURITY DEFINER` function: `wamn_system` in the system database and `wamn_db_owner` in a project database.
+The control service administers connections in the project database with the `wamn_platform` role.
+The database owner owns each `SECURITY DEFINER` function. The system database owner is `wamn_system`. The project database owner is `wamn_migration`.
 Each function pins `search_path` to `pg_catalog`.
-PUBLIC holds no execute grant. Only the control or administration role receives the execute grant that it needs.
-Control logins can read hierarchy rows and write their declared identity and lifecycle fields. Postgres row security limits these operations to the authenticated login’s org. Its control policy helpers grant execution to each role with access to the protected relations and grant none to `PUBLIC`. Connection writes still use the restricted functions.
+The required roles receive execute grants. `PUBLIC` has no execute grant.
+Control logins can read hierarchy rows and write their declared identity and lifecycle fields. Postgres row security limits these operations to the authenticated login's org.
 
 ### Application connection bindings
 
-Environment apply reads connection projections through targeted system functions.
-They do not add table grants to the control or administration roles.
+The system database stores each application's aliases and their connection names in `registry.env_app_connection`.
+During deployment, the worker resolves those names against active `platform.connection` records in the project database.
 
 ### Record provenance
 

@@ -25,12 +25,15 @@ The platform build publishes shared palette components separately from applicati
 
 ## Directory owners
 
-Each library has one concern. Directory names follow crate names without the `wamn-` prefix.
+Each library has one concern.
 
 | Directory | Owner and responsibility |
 | --- | --- |
 | `crates/codegen` | `wamn-codegen`: authored model, document rules, SQL descriptions, and generated outputs |
 | `crates/schema` | `wamn-schema`: normalized catalog records |
+| `crates/package` | `wamn-package`: authored declarations, compiled contracts, and package identities |
+| `crates/app` | `wamn-app`: application route, delivery, and operation session contracts |
+| `crates/routes` | `wamn-routes`: host route contracts and ingress route data |
 | `crates/digest` | `wamn-digest`: canonical JSON and SHA-256 identities |
 | `crates/scalar` | `wamn-scalar`: scalar formats and SQL value types |
 | `crates/number-pattern` | `wamn-number-pattern`: document number pattern parsing |
@@ -45,23 +48,27 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/broker` | `wamn-broker`: NATS connections and event streams |
 | `crates/event` | `wamn-event`: event records, source identity, and CDC reader configuration |
 | `crates/component-policy` | `wamn-component-policy`: import admission and platform import declarations |
-| `crates/build` | `wamn-build` owns package builds, overlay and base composition, source publication, and watched deployment |
+| `crates/build` | `wamn-build`: package and guest builds, overlay and base composition, source publication, and watched deployment |
 | `crates/engine` | `wamn-engine`: native loading, dispatch, and the invocation scope registry |
 | `crates/workflow-graph` | `wamn-workflow-graph` owns authored graphs, validation, and canonical identity |
 | `crates/authority` | `wamn-authority`: shared invocation identity and effect tracing |
-| `crates/postgres` | `wamn-postgres`: PostgreSQL connection configuration and transport |
+| `crates/postgres` | `wamn-postgres`: connection configuration and transport, migration runner, and transaction identity binding |
+| `crates/role` | `wamn-role`: PostgreSQL role and login names |
 | `crates/plugin` | `wamn-plugin`: host operation transactions, workflow runs, and file catalogue access |
 | `crates/http` | `wamn-http`: authorized outbound HTTP and OAuth |
+| `crates/http-client` | `wamn-http-client`: shared HTTP transport, TLS trust, and request deadlines |
 | `crates/envelope` | `wamn-envelope` owns envelope encryption and the wrapping key interface |
 | `crates/gcp-metadata` | `wamn-gcp-metadata` reads access tokens and account email from the Google Cloud metadata server |
 | `crates/key` | `wamn-key` wraps data keys with a local key or through Cloud KMS |
 | `crates/connection` | `wamn-connection`: connection facts, credential reads, OAuth token refresh, resource leases, invocation context, and bound Wasm import dispatch |
+| `crates/connection-type` | `wamn-connection-type`: portable connection definitions and runtime type identifiers |
 | `crates/blobstore` | `wamn-blobstore`: connection-authorized file and object storage |
 | `crates/storage` | `wamn-storage`: S3 and Google Cloud Storage transport |
 | `crates/authentication` | `wamn-authentication`: token verification, route authentication, authorization reads, and project administration |
 | `crates/identity` | `wamn-identity`: platform identities, sessions, passwords, and NATS signing |
 | `crates/identity-client` | `wamn-identity-client`: HTTPS client for identity administration |
-| `crates/identity-protocol` | `wamn-identity-protocol`: principal IDs, database login names, roles, credential formats, and public key documents |
+| `crates/identity-protocol` | `wamn-identity-protocol`: identity wire types, credential formats, public key documents, and workload role mappings |
+| `crates/principal` | `wamn-principal`: principal identifiers and reserved platform principals |
 | `apps/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
 | `apps/guests/ingress` | HTTP adaptation and JSON invocation of typed application operations |
 | `apps/guests/blob-put` | Palette node that writes one object |
@@ -72,19 +79,19 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `apps/guests/label-render` | Palette node that renders label text |
 | `apps/guests/modbus` | Bound Modbus register operations |
 | `apps/guests/transform` | Palette node that transforms its input |
+| `apps/guests/workflow-service` | Application service that walks workflows and admits runs |
 | `services/host` | `wamn-host`: shared environment host for HTTP, workflow lifecycle and workflow dispatch |
-| `services/control` | `wamn-control`: authenticated org control service and connection administration |
+| `services/control` | `wamn-control`: org control service and its operation Job worker |
 | `services/identity-service` | `wamn-identity-service` (binary `wamn-identity`): session issuer, passwords, user management, and public verification keys |
 | `services/web` | `wamn-web`: browser files, runtime configuration, and password proxy |
 | `services/edge` | `wamn-edge`: local application host and device loop |
 | `services/cdc-reader` | `wamn-cdc-reader`: PostgreSQL change capture and broker acknowledgement |
-| `services/cli` | `wamn-cli`: user CLI and internal operation worker; binary `wamn` |
+| `services/cli` | `wamn-cli`: user CLI with binary `wamn` |
 | `test-support/infrastructure` | Temporary external resources, HTTP fixtures, and shared test adapters |
 | `test-support/grant-tests` | `wamn-grant-tests`: grant refusal tests of every restricted deployed login |
 | `test-support/fixture-package` | Platform fixture application paths and inputs |
 | `tests/journeys` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
-| `crates/build` | `wamn-build`: shared package and guest build implementation |
 | `deploy/charts/infrastructure` | Cluster operators and system PostgreSQL |
 | `deploy/charts/platform` | Shared identity, edge, NATS, database Poolers, and runtime operator |
 | `deploy/charts/org` | Org resources |
