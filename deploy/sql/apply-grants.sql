@@ -19,7 +19,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON registry.env_app_connection, registry.en
 GRANT INSERT (principal_id, org, project, env) ON identity.project_env_membership TO wamn_apply;
 GRANT DELETE ON identity.project_env_membership TO wamn_apply;
 GRANT SELECT, INSERT, DELETE ON registry.event_reader TO wamn_apply;
-GRANT SELECT, INSERT, UPDATE (resync_at), DELETE ON registry.capture_gap TO wamn_apply;
+GRANT SELECT, INSERT, UPDATE (end_lsn, resync_at), DELETE ON registry.capture_gap TO wamn_apply;
 
 -- The grant projection locks the org membership row (wamn-ms1sn.2).
 GRANT SELECT (principal_id, org, active), UPDATE (active)

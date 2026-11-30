@@ -241,13 +241,6 @@ GRANT SELECT ON platform.external_system, platform.connection, platform.connecti
 REVOKE ALL ON platform.credential, platform.oauth_token, platform.oauth_authorization FROM wamn_app;
 REVOKE ALL ON platform.connection_event, platform.connection_event_type,
     platform.connection_event_outcome FROM wamn_app;
-GRANT SELECT ON platform.connection_event, platform.connection_event_type,
-    platform.connection_event_outcome TO wamn_platform;
-GRANT INSERT ON platform.connection_event TO wamn_platform;
-GRANT SELECT, INSERT, UPDATE, DELETE ON platform.external_system,
-    platform.oauth_token, platform.oauth_authorization TO wamn_platform;
-GRANT SELECT, INSERT, UPDATE ON platform.connection TO wamn_platform;
-GRANT SELECT, INSERT, UPDATE ON platform.connection_generation, platform.credential TO wamn_platform;
 
 CREATE TABLE catalog.connection_requirement (
     component_digest text NOT NULL CHECK (component_digest ~ '^sha256:[0-9a-f]{64}$'),

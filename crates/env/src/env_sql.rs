@@ -15,20 +15,17 @@ pub fn select_event_reader_origin_sql() -> &'static str {
      WHERE r.org = $1 AND r.project = $2 AND r.env = $3 AND p.active"
 }
 
-/// Record one capture gap (`wamn-59z6`). Params: `$1` org, `$2` project, `$3`
-/// env, `$4` the lost capture position, `$5` start LSN as text (nullable), `$6` start time,
-/// `$7` reason, `$8` end LSN as text. Returns `created_at`.
+/// Record one capture gap before repair. Returns `created_at`.
 pub fn insert_capture_gap_sql() -> &'static str {
     "INSERT INTO registry.capture_gap \
-       (org, project, env, slot, start_lsn, start_at, reason, end_lsn) \
-     VALUES ($1, $2, $3, $4, $5::text::pg_lsn, $6, $7, $8::text::pg_lsn) \
+       (org, project, env, slot, start_lsn, start_at, reason) \
+     VALUES ($1, $2, $3, $4, $5::text::pg_lsn, $6, $7) \
      RETURNING created_at"
 }
 
-/// Lock the newest capture gap of one registration (`wamn-59z6`). Params: `$1`
-/// org, `$2` project, `$3` env. Returns creation time, capture position, and resynchronization time.
+/// Lock the newest gap for closing and report whether repair is complete.
 pub fn lock_newest_capture_gap_sql() -> &'static str {
-    "SELECT g.created_at, g.slot, g.resync_at \
+    "SELECT g.created_at, g.slot, g.resync_at, g.end_lsn IS NOT NULL \
      FROM registry.capture_gap g JOIN registry.project_env p USING (org, env, project) \
      WHERE g.org = $1 AND g.project = $2 AND g.env = $3 AND p.active \
      ORDER BY g.created_at DESC LIMIT 1 FOR UPDATE OF g"
