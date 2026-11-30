@@ -21,8 +21,6 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-#[cfg(test)]
-use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
 use tower_service::Service;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
@@ -220,17 +218,11 @@ type TlsConnector = hyper_rustls::HttpsConnector<HttpConnector>;
 #[derive(Clone)]
 struct Connector {
     tls: TlsConnector,
-    #[cfg(test)]
-    test_address: Option<SocketAddr>,
 }
 
 impl Connector {
     fn new(tls: TlsConnector) -> Self {
-        Self {
-            tls,
-            #[cfg(test)]
-            test_address: None,
-        }
+        Self { tls }
     }
 }
 
@@ -245,13 +237,6 @@ impl Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let mut connector = self.tls.clone();
-        #[cfg(test)]
-        let uri = match self.test_address {
-            Some(address) => format!("http://{address}")
-                .parse()
-                .expect("test socket URI"),
-            None => uri,
-        };
         Box::pin(async move {
             let mut retries = CONNECT_RETRIES;
             loop {
@@ -374,7 +359,7 @@ async fn respond(
     identity_password_url: &str,
     peer: IpAddr,
     trusted_proxy_hops: usize,
-    mut request: hyper::Request<hyper::body::Incoming>,
+    request: hyper::Request<hyper::body::Incoming>,
 ) -> anyhow::Result<Response<ProxyBody>> {
     if request.uri().path() == "/healthz" {
         return Ok(boxed(empty(StatusCode::OK)));
@@ -413,31 +398,15 @@ async fn respond(
         public_path
     };
     let api_request = path.starts_with("/api/");
-    let password_request = route.mount.is_none() && path.starts_with("/password/");
-    if let Some(mut upstream_path) = upstream_path(path, route.release.app.as_ref()) {
-        let password_route = browser_session::password_route(&request);
-        if let Some(query) = query {
-            upstream_path.push('?');
-            upstream_path.push_str(query);
-        }
-        *request.uri_mut() = if password_request {
-            format!(
-                "{}{upstream_path}",
-                identity_password_url.trim_end_matches('/')
-            )
-        } else {
-            format!("http://{}{upstream_path}", route.upstream_host)
-        }
-        .parse()?;
-        let address = client_address(request.headers(), peer, trusted_proxy_hops)?;
+    if let Some(upstream_path) = upstream_path(path, route.release.app.as_ref()) {
         return proxy_upstream(
             &route,
             request,
             proxy,
             &host,
-            address,
-            api_request,
-            (password_request, password_route),
+            (peer, trusted_proxy_hops),
+            (upstream_path, api_request),
+            identity_password_url,
         )
         .await;
     }
@@ -464,13 +433,29 @@ fn client_address(
 
 async fn proxy_upstream(
     route: &LiveRelease,
-    request: hyper::Request<hyper::body::Incoming>,
+    mut request: hyper::Request<hyper::body::Incoming>,
     proxy: &Proxy,
     public_host: &str,
-    address: IpAddr,
-    api_request: bool,
-    (password_request, password_route): (bool, Option<browser_session::PasswordRoute>),
+    (peer, trusted_proxy_hops): (IpAddr, usize),
+    (mut upstream_path, api_request): (String, bool),
+    identity_password_url: &str,
 ) -> anyhow::Result<Response<ProxyBody>> {
+    let password_request = route.mount.is_none() && request.uri().path().starts_with("/password/");
+    let password_route = browser_session::password_route(&request);
+    if let Some(query) = request.uri().query() {
+        upstream_path.push('?');
+        upstream_path.push_str(query);
+    }
+    *request.uri_mut() = if password_request {
+        format!(
+            "{}{upstream_path}",
+            identity_password_url.trim_end_matches('/')
+        )
+    } else {
+        format!("http://{}{upstream_path}", route.upstream_host)
+    }
+    .parse()?;
+    let address = client_address(request.headers(), peer, trusted_proxy_hops)?;
     let mut request =
         match browser_session::forward(request, password_route, password_request).await {
             Ok(request) => request,
@@ -657,17 +642,6 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     }
     tasks.shutdown().await;
     Ok(())
-}
-
-#[cfg(test)]
-async fn wait_for_route(releases: &Releases, host: &str, path: &str) {
-    while matches!(releases.route(host, path).await, RouteLookup::Loading) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(matches!(
-        releases.route(host, path).await,
-        RouteLookup::Found(_)
-    ));
 }
 
 #[cfg(test)]

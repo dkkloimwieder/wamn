@@ -164,7 +164,8 @@ Helm creates the initial platform and org release namespaces. The infrastructure
 The platform chart supplies identity's envelope encryption settings.
 
 Every Kubernetes object comes from a chart. Rust creates only Jobs and their input ConfigMaps.
-Rulings remain open for registry pull, OAuth key, database login, NATS operator, NATS user, and connection credential Secret changes, plus retained project resource deletion.
+On kind, the operator supplies the registry pull Secret and the OAuth key Secret.
+Rulings remain open for database login, NATS operator, NATS user, and connection credential Secret changes, plus retained project resource deletion.
 
 Use the CLI, control service, and one operation per deployment verb. Control authorizes the deployer for the project. The worker checks the target and package. The worker consumes its input from a Job-owned ConfigMap mount. Do not run a nested Job. Bound the CLI poll.
 Each chart owns its persistent resources and uses one upgrade per operation. Org creation uses a second upgrade after the SQL Job publishes the login. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.

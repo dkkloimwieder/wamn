@@ -62,6 +62,8 @@ enum Task {
     Preflight(preflight::Args),
     /// Install the local kind platform for journey tests and write their outputs file.
     JourneyCluster(journey_cluster::Args),
+    /// Prepare the operator inputs required before a journey creates an org or environment.
+    JourneyInputs(journey_cluster::InputArgs),
     /// Print the environment for an isolated checkout.
     CheckoutEnv {
         #[arg(long)]
@@ -87,6 +89,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         Task::KindClusterCreate => kind::create_cluster(&root).await.map(drop),
         Task::Preflight(args) => preflight::run(&root, args, registry_auth_file).await,
         Task::JourneyCluster(args) => journey_cluster::run(&root, args, registry_auth_file).await,
+        Task::JourneyInputs(args) => journey_cluster::prepare_inputs(args).await,
         Task::CheckoutEnv {
             print_env,
             worktree,

@@ -5,13 +5,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     Api,
-    api::{Patch, PatchParams, PostParams},
+    api::{Patch, PatchParams},
 };
-use serde::Deserialize as _;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::Target;
-use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT, status_matches};
+use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 
 /// Publish both keys together to the Secret the operator prepared for the Job.
 pub async fn publish_login(
@@ -32,44 +30,4 @@ pub async fn publish_login(
     .await?
     .with_context(|| format!("publish database login to Secret {namespace}/{name}"))?;
     Ok(())
-}
-
-/// Create a Secret once, preserving all data if it already exists.
-async fn create_secret(target: &Target, object: &Value) -> anyhow::Result<()> {
-    let secret = Secret::deserialize(object)?;
-    let namespace = secret
-        .metadata
-        .namespace
-        .as_deref()
-        .context("Secret has no namespace")?;
-    let name = secret
-        .metadata
-        .name
-        .as_deref()
-        .context("Secret has no name")?;
-    let secrets = Api::<Secret>::namespaced(target.client.client(), namespace);
-    let params = PostParams::default();
-    match tokio::time::timeout(REQUEST_TIMEOUT, secrets.create(&params, &secret)).await? {
-        Ok(_) => Ok(()),
-        Err(error) if status_matches(&error, 409, "AlreadyExists") => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("create Secret {namespace}/{name}")),
-    }
-}
-
-/// Create an OAuth Secret once and preserve its existing key on a retry.
-pub async fn ensure_oauth_key(
-    target: &Target,
-    namespace: &str,
-    name: &str,
-    key: &[u8; 32],
-) -> anyhow::Result<()> {
-    create_secret(
-        target,
-        &json!({
-            "apiVersion":"v1", "kind":"Secret", "type":"Opaque",
-            "metadata":{"name":name,"namespace":namespace},
-            "data":{"key":STANDARD.encode(key)},
-        }),
-    )
-    .await
 }

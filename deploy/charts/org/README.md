@@ -36,6 +36,8 @@ The control Service publishes its release digest and UI pin in the `wamn.dev/web
 Control mounts its login from `wamn-control-db`.
 The org chart creates the Secret with type `Opaque` and no data.
 The SQL Job in `platform` writes the username and password.
+On kind, create `wamn-registry-pull` in the org namespace before you run `wamn org create`.
+See the [deployment steps](../../../docs/operations/deployment.md) for the org namespace ownership metadata.
 Then `wamn org create` upgrades the release with the Job UID to restart control.
 `wamn org create` copies the platform's `identity.oauthEncryption` to `control.configuration.oauth_encryption`.
 For local encryption, control reads `wamn-oauth` from the environment namespace.
