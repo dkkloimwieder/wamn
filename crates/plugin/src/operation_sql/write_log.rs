@@ -35,12 +35,11 @@ const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::text \
      WHERE operation = $1::text AND idempotency_key = $2::text AND result IS NULL \
      RETURNING idempotency_key";
 
-/// Check identity, finish the claim, emit causation and commit in one batch.
+/// Check identity, finish the claim, and commit in one batch.
 pub(super) async fn commit_transaction(
     mut connection: ConnectionGuard,
     xid: &str,
     finish: Option<&[String; 3]>,
-    run: Option<&wamn_event::Causation>,
     statement_timeout_ms: u32,
     execution: &InvocationExecution,
 ) -> Result<(), CommitFailure> {
@@ -62,11 +61,8 @@ pub(super) async fn commit_transaction(
         )
         .expect("writing write log completion to String cannot fail");
     }
-    if let Some(run) = run {
-        batch.push_str(&super::identity::causation_sql(run));
-    }
     batch.push_str("COMMIT;");
-    let commit_statement = 3 + usize::from(finish.is_some()) + usize::from(run.is_some());
+    let commit_statement = 3 + usize::from(finish.is_some());
     let mut statements_completed = 0;
     let result = execution
         .run(finish_guest_transaction(

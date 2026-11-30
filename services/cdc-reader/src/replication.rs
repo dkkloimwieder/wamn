@@ -211,10 +211,11 @@ impl ReplicationInput for ReplicationSession<'_> {
                 EventType::Begin {
                     transaction_id,
                     commit_timestamp,
-                    ..
+                    final_lsn,
                 } => ReplicationFrame::Begin {
                     txid: transaction_id,
                     commit_ts: commit_timestamp,
+                    commit_lsn: final_lsn.value(),
                 },
                 EventType::Commit {
                     commit_lsn,
@@ -597,8 +598,8 @@ async fn open_session(
         source.name.clone(),
         source.name.clone(),
         2,
-        // Off: whole transactions, post-commit, in commit order — nothing
-        // uncommitted is ever published (giant txns spill server-side).
+        // PostgreSQL sends only committed transactions and spills large ones
+        // to disk. Begin gives the reader the position for each event ID.
         StreamingMode::Off,
         FEEDBACK_INTERVAL,
         Duration::from_secs(30),
@@ -612,9 +613,7 @@ async fn open_session(
             jitter: true,
         },
     )
-    // Deliver logical-decoding Message frames (the `wamn.causation` stamp the
-    // wamn:postgres plugin emits per run-owned txn — wamn-l5i9.12): off by
-    // default, so the reader must opt in for `drain` to see them.
+    // Deliver the `wamn.causation` message that the plugin emits before rows.
     .with_messages(true)
     .with_existing_slot_required(true);
     let mut stream = LogicalReplicationStream::new(&url, cfg).await?;

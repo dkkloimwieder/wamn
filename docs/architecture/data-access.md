@@ -352,8 +352,9 @@ For an operation with SQL, the host begins one transaction for each item, and th
 3. If the insert claimed nothing, the operation owner reads the conflicting claim. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
 4. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
-The host runs `BEGIN`, local session identity, and the write-log claim in that order before it runs the component.
-After the component returns, the host runs the finish, the causation message when present, and `COMMIT` in that order.
+The host opens the transaction and sets local session identity.
+If the call has causation, the host emits a transactional message before it claims the write-log key.
+After the component returns, the host finishes the claim and commits.
 SQLx runs each statement on the same connection.
 The [execution path](execution.md#native-dispatch) describes the transaction.
 
