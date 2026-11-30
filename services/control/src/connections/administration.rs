@@ -238,7 +238,6 @@ impl fmt::Debug for ConnectionWrite {
 /// Validate a write against the current project and registry state.
 pub(crate) async fn prepare_write(
     database: &mut Administration<'_, '_>,
-    authority_port: fn(&str) -> Result<u16, ConnectionError>,
     operation: &str,
     mut request: Value,
     facts: &mut SystemFacts,
@@ -300,7 +299,6 @@ pub(crate) async fn prepare_write(
         stored_authority,
         !new,
         &metadata.runtime_type,
-        authority_port,
     )?;
     let versions = &types.versions;
     let schemas: Vec<&Value> = versions.iter().map(|row| &row.parameter_schema).collect();
@@ -438,7 +436,6 @@ fn check_authority<'a>(
     stored_authority: Option<&'a str>,
     existing: bool,
     runtime_type: &str,
-    authority_port: fn(&str) -> Result<u16, ConnectionError>,
 ) -> Result<Option<&'a str>, ConnectionError> {
     let authority = if operation == "connection.write" {
         match requested {
@@ -450,7 +447,9 @@ fn check_authority<'a>(
         stored_authority
     };
     if runtime_type == "wasm" {
-        authority_port(authority.ok_or_else(|| refuse("invalid_input", "authority"))?)?;
+        wamn_http::wasm_authority::wasm_authority_port(
+            authority.ok_or_else(|| refuse("invalid_input", "authority"))?,
+        )?;
     } else if authority.is_some() {
         return Err(refuse("invalid_input", "authority"));
     }

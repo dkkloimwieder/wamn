@@ -14,7 +14,7 @@ use wamn_routes::host_wire::{
     UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult,
 };
 
-use super::{ControlRoutes, Refusal, parse, principal};
+use super::{ControlRoutes, Refusal, identity_refusal, parse, principal};
 
 impl ControlRoutes<'_> {
     pub(super) async fn create_user(
@@ -75,16 +75,18 @@ impl ControlRoutes<'_> {
                         field: json!("email"),
                     })
                 } else {
-                    error.into()
+                    identity_refusal(error)
                 }
             })?;
         // Activation holds the principal lock. Refuse if disable won the race
         // between identity's successful response and this membership write.
-        let active = crate::control_sql::principal_active(&mut transaction, user).await?;
+        let active = crate::control_sql::principal_active(&mut transaction, user)
+            .await
+            .map_err(anyhow::Error::from)?;
         if !active {
             return Err(user_refused());
         }
-        transaction.commit().await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         Ok(())
     }
 
@@ -153,7 +155,7 @@ async fn create_identity(
     email: &str,
     display_name: &str,
 ) -> Result<UserResponse, Refusal> {
-    require_user_contact(email, display_name)?;
+    require_user_contact(email, display_name).map_err(identity_refusal)?;
     identity.create(email, display_name).await.map_err(|error| {
         if error.is::<UserRefused>() {
             user_refused()

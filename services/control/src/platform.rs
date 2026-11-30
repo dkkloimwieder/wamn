@@ -8,7 +8,9 @@ use wamn_env::env::{
     worker::{self, Task},
 };
 use wamn_kubernetes::helm::UpgradeRolledBack;
-use wamn_kubernetes::job::observe;
+use wamn_kubernetes::job::{
+    ENV_OPERATION, OPERATION_ANNOTATION, RECOVER_OPERATION, TARGET_ANNOTATION, Worker, observe,
+};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, ProjectId};
 
@@ -39,7 +41,7 @@ impl Execution<'_> {
         job: &str,
     ) -> anyhow::Result<Value> {
         let (api, coordinate) = self.env_job_target(project, env).await?;
-        observe(&api, job, &coordinate, &["env"]).await
+        observe(&api, job, &coordinate, &[ENV_OPERATION]).await
     }
 
     pub(crate) async fn operation_job(
@@ -53,41 +55,63 @@ impl Execution<'_> {
         let (api, coordinate) = self.env_job_target(project, env).await?;
         let name = format!("op-{}", uuid::Uuid::new_v4());
         let worker = &self.handlers.worker;
-        let mut job = wamn_kubernetes::job::manifest(
+        let mut job = worker_job(
             &name,
-            &worker.image,
-            &["/usr/local/bin/wamn-control"],
-            &["worker"],
+            worker,
+            &api.namespace,
+            &coordinate,
+            ENV_OPERATION,
+            &worker.service_account,
+            self.handlers.registry_token_metadata,
         );
-        job["metadata"]["namespace"] = api.namespace.as_str().into();
-        job["metadata"]["annotations"] =
-            json!({"wamn.dev/operation-target":coordinate,"wamn.dev/operation":"env"});
-        job["spec"]["suspend"] = false.into();
-        job["spec"]["ttlSecondsAfterFinished"] = 3600.into();
-        job["spec"]["template"]["spec"]["serviceAccountName"] =
-            worker.service_account.clone().into();
-        job["spec"]["template"]["spec"]["automountServiceAccountToken"] = true.into();
-        job["spec"]["template"]["spec"]["volumes"] = json!([
-            {"name":"configuration","configMap":{"name":worker.configuration}},
-            {"name":"work","emptyDir":{}}
-        ]);
-        wamn_kubernetes::job::container(&mut job)["volumeMounts"] = json!([
-            {"name":"configuration","mountPath":"/etc/wamn/control","readOnly":true},
-            {"name":"work","mountPath":"/work"}
-        ]);
+        submit(&api, &mut job, task, command).await
+    }
+}
+
+pub(crate) fn worker_job(
+    name: &str,
+    worker: &Worker,
+    namespace: &str,
+    coordinate: &str,
+    operation: &str,
+    account: &str,
+    registry_token_metadata: bool,
+) -> Value {
+    let mut job = wamn_kubernetes::job::manifest(
+        name,
+        &worker.image,
+        &["/usr/local/bin/wamn-control"],
+        &["worker"],
+    );
+    job["metadata"]["namespace"] = namespace.into();
+    job["metadata"]["annotations"] =
+        json!({TARGET_ANNOTATION: coordinate, OPERATION_ANNOTATION: operation});
+    job["spec"]["ttlSecondsAfterFinished"] = 3600.into();
+    job["spec"]["template"]["spec"]["serviceAccountName"] = account.into();
+    job["spec"]["template"]["spec"]["automountServiceAccountToken"] = true.into();
+    job["spec"]["template"]["spec"]["volumes"] = json!([
+        {"name":"configuration","configMap":{"name":worker.configuration}},
+        {"name":"work","emptyDir":{}}
+    ]);
+    let container = wamn_kubernetes::job::container(&mut job);
+    container["volumeMounts"] = json!([
+        {"name":"configuration","mountPath":"/etc/wamn/control","readOnly":true},
+        {"name":"work","mountPath":"/work"}
+    ]);
+    if operation != ENV_OPERATION {
+        container["resources"]["limits"]["cpu"] = "2".into();
+    }
+    if matches!(operation, ENV_OPERATION | RECOVER_OPERATION) {
         wamn_kubernetes::worker_mounts::mount_broker_ca(&mut job);
         wamn_kubernetes::worker_mounts::mount_identity_worker_token(
             &mut job,
             std::path::Path::new(wamn_identity_client::TOKEN_PATH),
             wamn_identity_client::TOKEN_AUDIENCE,
         );
-        wamn_platform_install::worker_mounts::mount_database_files(&mut job);
-        wamn_kubernetes::worker_mounts::mount_registry(
-            &mut job,
-            self.handlers.registry_token_metadata,
-        );
-        submit(&api, &mut job, task, command).await
     }
+    wamn_platform_install::worker_mounts::mount_database_files(&mut job);
+    wamn_kubernetes::worker_mounts::mount_registry(&mut job, registry_token_metadata);
+    job
 }
 
 pub(crate) async fn submit(

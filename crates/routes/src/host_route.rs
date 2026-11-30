@@ -214,6 +214,13 @@ pub enum HostHandler {
     FileExpose,
 }
 
+impl HostHandler {
+    /// Whether this handler serves the JSON file operation contract.
+    pub fn is_file_json(self) -> bool {
+        matches!(self, Self::FileGet | Self::FileDelete | Self::FileExpose)
+    }
+}
+
 /// Who may call one host route, beside a valid credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]

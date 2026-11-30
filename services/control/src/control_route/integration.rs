@@ -21,30 +21,28 @@ use wamn_routes::host_wire::{
     ConnectionGetResult, ConnectionListResult, ConnectionSummary,
 };
 
-impl From<ConnectionError> for Refusal {
-    fn from(error: ConnectionError) -> Self {
-        let field = json!(error.field);
-        Self::from(match error.code {
-            "connection_inactive" => DeclaredRefusal::ConnectionInactive { field },
-            "immutable_field" => DeclaredRefusal::ImmutableField { field },
-            "invalid_input" => DeclaredRefusal::InvalidInput { field },
-            "not_found" => DeclaredRefusal::NotFound { field },
-            "referenced" => DeclaredRefusal::Referenced { field },
-            "resource_in_use" => DeclaredRefusal::ResourceInUse { field },
-            "unsupported_auth_type" => DeclaredRefusal::UnsupportedAuthType { field },
-            "exclusive_connection_requires_local_target" => {
-                DeclaredRefusal::ExclusiveConnectionRequiresLocalTarget {
-                    field,
-                    reason: json!(error.reason()),
-                }
-            }
-            "ipv6_authority_not_supported" => DeclaredRefusal::Ipv6AuthorityNotSupported {
+pub(super) fn connection_refusal(error: ConnectionError) -> Refusal {
+    let field = json!(error.field);
+    Refusal::from(match error.code {
+        "connection_inactive" => DeclaredRefusal::ConnectionInactive { field },
+        "immutable_field" => DeclaredRefusal::ImmutableField { field },
+        "invalid_input" => DeclaredRefusal::InvalidInput { field },
+        "not_found" => DeclaredRefusal::NotFound { field },
+        "referenced" => DeclaredRefusal::Referenced { field },
+        "resource_in_use" => DeclaredRefusal::ResourceInUse { field },
+        "unsupported_auth_type" => DeclaredRefusal::UnsupportedAuthType { field },
+        "exclusive_connection_requires_local_target" => {
+            DeclaredRefusal::ExclusiveConnectionRequiresLocalTarget {
                 field,
                 reason: json!(error.reason()),
-            },
-            _ => return Self::Failed(error.into()),
-        })
-    }
+            }
+        }
+        "ipv6_authority_not_supported" => DeclaredRefusal::Ipv6AuthorityNotSupported {
+            field,
+            reason: json!(error.reason()),
+        },
+        _ => return Refusal::Failed(error.into()),
+    })
 }
 
 impl ControlRoutes<'_> {
@@ -76,14 +74,15 @@ impl ControlRoutes<'_> {
                 field: json!("value"),
             })
         })?;
-        administration::validate_request(operation, &request)?;
+        administration::validate_request(operation, &request).map_err(connection_refusal)?;
         let mut authorized = self
             .begin_in(writer, attachment, caller, Some(&target.project))
             .await?;
         if operation == "integration_type.list" {
-            let result =
-                configure_integration_type(&mut authorized, self.org, operation, &request).await?;
-            authorized.commit().await?;
+            let result = configure_integration_type(&mut authorized, self.org, operation, &request)
+                .await
+                .map_err(anyhow::Error::from)?;
+            authorized.commit().await.map_err(anyhow::Error::from)?;
             return Ok(result);
         }
         let env = target.env.as_ref().ok_or_else(|| {
@@ -96,26 +95,30 @@ impl ControlRoutes<'_> {
                 .bind(self.org.as_str())
                 .bind(env.as_str())
                 .fetch_one(&mut *authorized)
-                .await?;
+                .await
+                .map_err(anyhow::Error::from)?;
             if !held {
                 return Err(Refusal::from(DeclaredRefusal::DeploymentInProgress {
                     field: json!("env"),
                 }));
             }
         }
-        authorized.commit().await?;
+        authorized.commit().await.map_err(anyhow::Error::from)?;
         let source = if operation == "connection.copy" {
             let source_env = target.source_env.as_ref().expect("validated source env");
             let login = self.login(&target.project, source_env).await?;
             let mut client = wamn_postgres::connect(login).await?;
             let mut source =
-                wamn_identity::identity::transaction::read_connection(&mut client, caller).await?;
+                wamn_identity::identity::transaction::read_connection(&mut client, caller)
+                    .await
+                    .map_err(anyhow::Error::from)?;
             let row = copy_source(
                 &mut source,
                 request["name"].as_str().expect("validated name"),
             )
-            .await?;
-            source.rollback().await?;
+            .await
+            .map_err(connection_refusal)?;
+            source.rollback().await.map_err(anyhow::Error::from)?;
             row
         } else {
             None
@@ -129,7 +132,7 @@ impl ControlRoutes<'_> {
             let facts = administration::read_system_facts(
                 writer, &mut client, *caller, self.org, env, operation, &request,
             ).await;
-            let mut project = client.begin().await?;
+            let mut project = client.begin().await.map_err(anyhow::Error::from)?;
             bind_actor(&mut project, attachment, caller).await?;
             let event_type = match operation {
                 "connection.activate" => Some(EventType::Activate),
@@ -148,7 +151,7 @@ impl ControlRoutes<'_> {
                 )
                 .bind(request["name"].as_str())
                 .fetch_optional(&mut *project)
-                .await?;
+                .await.map_err(anyhow::Error::from)?;
                 event = row.map(|(connection, generation)| ConnectionEvent {
                     connection,
                     generation,
@@ -156,7 +159,7 @@ impl ControlRoutes<'_> {
                     principal: Some(*caller),
                 });
             }
-            let mut facts = facts?;
+            let mut facts = facts.map_err(connection_refusal)?;
             let mut database = Administration::new(&mut project);
             let outcome = if matches!(
                 operation,
@@ -167,35 +170,34 @@ impl ControlRoutes<'_> {
             ) {
                 let write = administration::prepare_write(
                     &mut database,
-                    wamn_http::wasm_authority::wasm_authority_port,
                     operation,
                     request,
                     &mut facts,
                     source,
                 )
-                .await?;
-                project.rollback().await?;
+                .await.map_err(connection_refusal)?;
+                project.rollback().await.map_err(anyhow::Error::from)?;
 
                 // Publish only after the immutable Secret version exists.
                 let staged = write
                     .stage(&credentials_store, self.org, &target.project, env)
-                    .await?;
-                let mut project = client.begin().await?;
+                    .await.map_err(connection_refusal)?;
+                let mut project = client.begin().await.map_err(anyhow::Error::from)?;
                 let result = async {
                     bind_actor(&mut project, attachment, caller).await?;
                     let mut database = Administration::new(&mut project);
-                    Ok::<_, Refusal>(staged.publish(&mut database, env, &mut facts).await?)
+                    staged.publish(&mut database, env, &mut facts).await.map_err(connection_refusal)
                 }
                 .await;
                 match result {
                     Ok(outcome) => {
                         // A lost commit acknowledgement leaves the version available to SQL.
                         event = None;
-                        project.commit().await?;
+                        project.commit().await.map_err(anyhow::Error::from)?;
                         outcome
                     }
                     Err(error) => {
-                        project.rollback().await?;
+                        project.rollback().await.map_err(anyhow::Error::from)?;
                         if let Err(error) = staged.discard(&credentials_store).await {
                             tracing::warn!(%error, "could not discard staged connection credential");
                         }
@@ -204,12 +206,12 @@ impl ControlRoutes<'_> {
                 }
             } else {
                 let outcome =
-                    administration::configure(&mut database, &facts, operation, &request).await?;
+                    administration::configure(&mut database, &facts, operation, &request).await.map_err(connection_refusal)?;
                 if matches!(outcome, Outcome::Authorize(_)) {
-                    project.rollback().await?;
+                    project.rollback().await.map_err(anyhow::Error::from)?;
                 } else {
                     event = None;
-                    project.commit().await?;
+                    project.commit().await.map_err(anyhow::Error::from)?;
                 }
                 outcome
             };
@@ -261,20 +263,20 @@ impl ControlRoutes<'_> {
                         .prepare_authorization(envelope, &row, &target.project, env)
                         .await
                         .map_err(|error| Refusal::Failed(error.into()))?;
-                    let mut project = client.begin().await?;
+                    let mut project = client.begin().await.map_err(anyhow::Error::from)?;
                     bind_actor(&mut project, attachment, caller).await?;
                     let authorization_url = authorization
                         .store(&mut project, *caller)
                         .await
                         .map_err(|error| Refusal::Failed(error.into()))?;
                     event = None;
-                    project.commit().await?;
+                    project.commit().await.map_err(anyhow::Error::from)?;
                     serde_json::to_value(ConnectionAuthorizeResult { authorization_url })
                 }
                 Outcome::Test(_) => unreachable!("connection.test routes to candidate health"),
                 Outcome::Deactivated { id, name, principal_id, credentials } => {
                     // A retry can read the same credential references.
-                    destroy_credentials(&credentials_store, &credentials).await?;
+                    destroy_credentials(&credentials_store, &credentials).await.map_err(connection_refusal)?;
                     serde_json::to_value(wamn_routes::host_wire::ConnectionStatusResult {
                         id: id.to_string(),
                         name,
@@ -315,7 +317,8 @@ async fn bind_actor(
         Some(attachment.operation.as_str()),
         None,
     )
-    .await?;
+    .await
+    .map_err(anyhow::Error::from)?;
     Ok(())
 }
 

@@ -11,8 +11,9 @@ use wamn_routes::host_wire::{
 };
 use wamn_routes::{HostAttachment, HostRouteAuthority};
 
-use crate::control_route::{ProjectTarget, Refusal, operation_refusal};
+use crate::control_route::{ProjectTarget, operation_refusal};
 use crate::platform_event::Command;
+use wamn_app::native_routes::Refusal;
 
 mod service;
 

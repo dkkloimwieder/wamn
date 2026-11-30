@@ -6,7 +6,8 @@ use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::{Method, Request, Response, StatusCode, header};
 use serde_json::json;
 use tokio::time::Instant;
-use wamn_app::ingress::{Header, RoutePolicy};
+use wamn_app::ingress::{self, Header, RoutePolicy};
+use wamn_app::native_routes::{PERMISSION_DENIED, refusal_body};
 use wamn_engine::ingress::IngressRouting;
 use wamn_package::canonical_name::CanonicalName;
 use wasmtime_wasi_http::WasiBody;
@@ -68,8 +69,8 @@ impl Workflow {
                 .await
             {
                 Ok(Some(caller)) => caller,
-                Ok(None) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
-                Err(rejection) => {
+                result => {
+                    let rejection = result.err().unwrap_or_else(ingress::unauthorized);
                     return error(
                         StatusCode::from_u16(rejection.status)
                             .expect("authentication refusal status"),
@@ -110,7 +111,7 @@ impl Workflow {
                 Err(Refusal::ActiveRoleRequired) => {
                     error(StatusCode::FORBIDDEN, "active_role_required")
                 }
-                Err(Refusal::PermissionDenied) => error(StatusCode::FORBIDDEN, "permission-denied"),
+                Err(Refusal::PermissionDenied) => error(StatusCode::FORBIDDEN, PERMISSION_DENIED),
                 Err(Refusal::DeadlineElapsed) => {
                     error(StatusCode::GATEWAY_TIMEOUT, "deadline-elapsed")
                 }
@@ -125,7 +126,7 @@ impl Workflow {
 }
 
 fn error(status: StatusCode, code: &str) -> Response<WasiBody> {
-    answer(status, json!({"error": {"code": code}}).to_string())
+    wamn_http::native_routes::json_response(status.as_u16(), &refusal_body(code))
 }
 
 fn answer(status: StatusCode, json: String) -> Response<WasiBody> {

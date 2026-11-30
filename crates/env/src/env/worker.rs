@@ -41,6 +41,18 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// The project operation commands supported by workers.
+    pub const ALL: [Self; 8] = [
+        Self::Deploy,
+        Self::Rollback,
+        Self::Stop,
+        Self::Diff,
+        Self::Apply,
+        Self::Reset,
+        Self::Recover,
+        Self::Close,
+    ];
+
     pub fn parse(operation: &str) -> Option<Self> {
         Some(match operation {
             "app.deploy" => Self::Deploy,
@@ -63,7 +75,7 @@ impl Operation {
             Self::Diff => "diff",
             Self::Apply => "apply",
             Self::Reset => "reset",
-            Self::Recover => "recover",
+            Self::Recover => wamn_kubernetes::job::RECOVER_OPERATION,
             Self::Close => "close",
         }
     }

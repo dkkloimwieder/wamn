@@ -126,3 +126,11 @@ pub enum DeclaredRefusal {
     WorkflowVersionExists {},
     WorkflowVersionNotFound {},
 }
+
+impl TryFrom<DeclaredRefusal> for Value {
+    type Error = serde_json::Error;
+
+    fn try_from(refusal: DeclaredRefusal) -> Result<Self, Self::Error> {
+        serde_json::to_value(refusal)
+    }
+}

@@ -14,7 +14,7 @@ use crate::connections::{
     project::{Administration, required_connection_version},
 };
 
-use super::{ControlRoutes, ProjectTarget, Refusal, parse};
+use super::{ControlRoutes, ProjectTarget, Refusal, integration::connection_refusal, parse};
 
 impl ControlRoutes<'_> {
     pub(super) async fn connection_test(
@@ -59,7 +59,8 @@ impl ControlRoutes<'_> {
             })
         };
         let mut request: Value = serde_json::from_str(payload).map_err(|_| invalid("value"))?;
-        administration::validate_request("connection.test", &request)?;
+        administration::validate_request("connection.test", &request)
+            .map_err(connection_refusal)?;
         let credential = request
             .as_object_mut()
             .unwrap()
@@ -86,8 +87,9 @@ impl ControlRoutes<'_> {
                 env,
                 request["name"].as_str().expect("validated name"),
             )
-            .await?;
-            authorized.commit().await?;
+            .await
+            .map_err(connection_refusal)?;
+            authorized.commit().await.map_err(anyhow::Error::from)?;
             let login = self.login(&project, env).await?;
             let mut client = wamn_postgres::connect(login).await?;
             let mut facts = administration::read_system_facts(
@@ -99,23 +101,30 @@ impl ControlRoutes<'_> {
                 "connection.test",
                 &request,
             )
-            .await?;
+            .await
+            .map_err(connection_refusal)?;
             facts.required_version = pin;
             let mut transaction =
-                wamn_identity::identity::transaction::read_connection(&mut client, caller).await?;
+                wamn_identity::identity::transaction::read_connection(&mut client, caller)
+                    .await
+                    .map_err(anyhow::Error::from)?;
             let mut database = Administration::new(&mut transaction);
             let administration::Outcome::Test(context) =
                 administration::configure(&mut database, &facts, "connection.test", &request)
-                    .await?
+                    .await
+                    .map_err(connection_refusal)?
             else {
                 unreachable!("connection.test always returns health context");
             };
-            transaction.rollback().await?;
+            transaction.rollback().await.map_err(anyhow::Error::from)?;
             (context, facts)
         };
         let pin = facts.required_version;
         let integration = facts.integration.expect("test reads its integration facts");
-        let metadata = integration.metadata.ok_or(sqlx::Error::RowNotFound)?;
+        let metadata = integration
+            .metadata
+            .ok_or(sqlx::Error::RowNotFound)
+            .map_err(anyhow::Error::from)?;
         if matches!(metadata.runtime_type.as_str(), "wasm" | "native") {
             return test_outcome(Err(
                 "integration health unavailable outside an application workload".into(),
@@ -134,7 +143,8 @@ impl ControlRoutes<'_> {
             Some(&context.parameters),
             &schemas,
             &metadata.auth_schema,
-        )?;
+        )
+        .map_err(connection_refusal)?;
         let version = |wanted| {
             versions
                 .iter()
@@ -148,7 +158,8 @@ impl ControlRoutes<'_> {
             administration::validate_version_parameters(
                 &request["parameters"],
                 &version(pin)?.parameter_schema,
-            )?;
+            )
+            .map_err(connection_refusal)?;
         }
         let selected = requested
             .or(pin)
@@ -157,7 +168,8 @@ impl ControlRoutes<'_> {
         administration::validate_version_parameters(
             &request["parameters"],
             &version(selected)?.parameter_schema,
-        )?;
+        )
+        .map_err(connection_refusal)?;
         let auth = &context.auth_type;
         let credential = match credential {
             Some(value) => Some(
@@ -195,19 +207,11 @@ impl ControlRoutes<'_> {
         let result = self
             .connection_health
             .probe(
-                integration_type.as_str(),
+                &integration_type,
                 &metadata.runtime_type,
                 parameters,
                 auth,
                 credential,
-                || {
-                    wamn_storage::client::health(
-                        &integration_type,
-                        parameters,
-                        credential,
-                        wamn_app::MAX_HOST_CALL_DURATION,
-                    )
-                },
             )
             .await;
         test_outcome(result)

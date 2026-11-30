@@ -27,6 +27,17 @@ use crate::Target;
 // Bound execution even if the caller exits. Kubernetes never retries these Jobs.
 const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
 
+/// Annotation that names the operation Job command.
+pub const OPERATION_ANNOTATION: &str = "wamn.dev/operation";
+/// Annotation that binds an operation Job to its project and environment.
+pub const TARGET_ANNOTATION: &str = "wamn.dev/operation-target";
+/// Operation command for environment worker Jobs.
+pub const ENV_OPERATION: &str = "env";
+/// Operation command for capture-gap recovery Jobs.
+pub const RECOVER_OPERATION: &str = "recover";
+/// Mounted input file for an operation Job.
+pub const REQUEST_FILE: &str = "/etc/wamn/request/request.json";
+
 /// Return the deadline of the running operation Job bound to the reviewed token.
 pub async fn credential_expiry(
     api: &KubernetesApi,
@@ -84,8 +95,8 @@ pub async fn credential_expiry(
     };
     if job.metadata.uid.as_ref() != Some(&owner.uid)
         || job.metadata.deletion_timestamp.is_some()
-        || annotation("wamn.dev/operation") != Some(operation)
-        || coordinate.is_some_and(|value| annotation("wamn.dev/operation-target") != Some(value))
+        || annotation(OPERATION_ANNOTATION) != Some(operation)
+        || coordinate.is_some_and(|value| annotation(TARGET_ANNOTATION) != Some(value))
         || state(&job) != State::Running
     {
         return Ok(None);
@@ -414,6 +425,9 @@ fn input_name(job: &str) -> String {
 /// Submit one bounded operation Job. The caller has already authorized its target.
 pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyhow::Result<Value> {
     let input = input_name(name(job));
+    let (request_directory, request_filename) = REQUEST_FILE
+        .rsplit_once('/')
+        .expect("operation request file has a directory");
     job["spec"]["suspend"] = false.into();
     job["spec"]["template"]["spec"]["volumes"]
         .as_array_mut()
@@ -422,7 +436,7 @@ pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyh
     container(job)["volumeMounts"]
         .as_array_mut()
         .expect("operation volume mounts")
-        .push(json!({"name":"request","mountPath":"/etc/wamn/request","readOnly":true}));
+        .push(json!({"name":"request","mountPath":request_directory,"readOnly":true}));
     // The pod waits for the volume while the Job deadline runs. The Job's UID
     // is available for the owner reference before we create the input.
     let jobs = Api::<Job>::namespaced(api.client(), &api.namespace);
@@ -448,7 +462,7 @@ pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyh
         "metadata":{"name":input,"ownerReferences":[{
             "apiVersion":"batch/v1","kind":"Job","name":name,"uid":uid
         }]},
-        "immutable":true,"data":{"request.json":request}
+        "immutable":true,"data":{request_filename:request}
     }))?;
     tokio::time::timeout(
         REQUEST_TIMEOUT,
@@ -539,8 +553,8 @@ pub async fn observe(
             .and_then(|values| values.get(key))
             .map(String::as_str)
     };
-    if annotation("wamn.dev/operation-target") != Some(target)
-        || annotation("wamn.dev/operation").is_none_or(|operation| !operations.contains(&operation))
+    if annotation(TARGET_ANNOTATION) != Some(target)
+        || annotation(OPERATION_ANNOTATION).is_none_or(|operation| !operations.contains(&operation))
     {
         return Err(ObservationError {
             type_: ObservationErrorType::NotFound,

@@ -27,7 +27,9 @@ Among library crates, only infrastructure crates link Kubernetes, OCI, and NATS 
 
 The authentication crate owns token checks, authorization reads, route authentication, and project administration. The identity crate owns sessions, passwords, account OAuth, service principals, workload identity, platform identity, logins, and NATS signing. The connection crate owns runtime credential reads and connection OAuth token refresh. The control service owns connection administration.
 
-The control service owns the HTTP body helpers, connection health checks, and paging for its routes. It also owns credential writes and cleanup.
+The control service owns connection health checks and paging for its routes.
+The control service owns credential writes and cleanup.
+The control and host services share native JSON route handling in `wamn-http`.
 `wamn-kubernetes-client` owns the Kubernetes API client and credential Secret store. The host and `wamn-connection` use this crate for Kubernetes access.
 `wamn-kubernetes` owns Helm, Jobs, and org and environment resources. `wamn-postgres` uses mounted credentials and does not depend on `wamn-kubernetes`.
 `wamn-kubernetes` does not depend on `wamn-registry` or `wamn-catalog`. `wamn-oci` uses `oci-client` without depending on `wamn-kubernetes`.

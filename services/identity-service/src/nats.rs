@@ -16,6 +16,7 @@ use wamn_identity_protocol::nats::{
     Account, EnsureAccount, RefreshAccount, SignHostUser, SignUser, SignedUser, UserPurpose,
 };
 use wamn_identity_protocol::wire::IdentityRefusalCode;
+use wamn_kubernetes::job::{ENV_OPERATION, RECOVER_OPERATION, credential_expiry};
 use wamn_kubernetes_client::client::{KubernetesApi, ServiceAccountIdentity};
 use wamn_registry::{EnvName, OrgId, name};
 
@@ -433,12 +434,9 @@ async fn job_expiry(
     let expiry = match &request.purpose {
         UserPurpose::Recovery { project } => {
             let coordinate = name::project_env_resource_name(&request.org, project, &request.env);
-            wamn_kubernetes::job::credential_expiry(api, account, "recover", Some(&coordinate))
-                .await?
+            credential_expiry(api, account, RECOVER_OPERATION, Some(&coordinate)).await?
         }
-        UserPurpose::StreamAdmin => {
-            wamn_kubernetes::job::credential_expiry(api, account, "env", None).await?
-        }
+        UserPurpose::StreamAdmin => credential_expiry(api, account, ENV_OPERATION, None).await?,
         _ => return Ok(Some(None)),
     };
     Ok(expiry.map(Some))

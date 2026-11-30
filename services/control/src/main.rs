@@ -95,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Platform => wamn_control::serve(configuration()?).await,
         Command::Worker => {
             let config = configuration()?;
-            let request = std::fs::read_to_string("/etc/wamn/request/request.json")?;
+            let request = std::fs::read_to_string(wamn_kubernetes::job::REQUEST_FILE)?;
             println!(
                 "{}",
                 wamn_control::platform::execute(&config, &request).await?

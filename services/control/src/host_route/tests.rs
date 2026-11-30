@@ -417,9 +417,8 @@ async fn activity_test_org(
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> anyhow::Result<()> {
-    use crate::control_route::Refusal;
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
-    use wamn_app::native_routes::DeliveryError;
+    use wamn_app::native_routes::{DeliveryError, Refusal};
     use wamn_platform_install::provision_org::{OrgActivity, set_activity};
     use wamn_registry::name::SYSTEM_DATABASE;
     use wamn_routes::{HostHandler, HostRouteSet};
@@ -692,9 +691,9 @@ async fn serve_kubernetes(
                 let resource = resources.iter().find(|(path, _)| {
                     request.method() == Method::GET && request.uri().path() == path
                 });
-                let response = match resource {
-                    Some((_, body)) => crate::body::json_response(200, body),
-                    None => crate::body::json_response(
+                let response: hyper::Response<crate::body::HttpBody> = match resource {
+                    Some((_, body)) => wamn_http::native_routes::json_response(200, body),
+                    None => wamn_http::native_routes::json_response(
                         404,
                         &json!({
                             "apiVersion": "v1",

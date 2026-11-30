@@ -77,15 +77,7 @@ async fn command(
         transaction.commit().await?;
         return Ok(());
     }
-    let write = prepare_write(
-        &mut database,
-        |_| unreachable!("these host connections have no wasm authority"),
-        operation,
-        payload.clone(),
-        &mut facts,
-        None,
-    )
-    .await;
+    let write = prepare_write(&mut database, operation, payload.clone(), &mut facts, None).await;
     transaction.rollback().await?;
     let staged = write?.stage(secrets, &org, &project_id, &env).await?;
     let mut transaction = provisioning_transaction(project).await?;

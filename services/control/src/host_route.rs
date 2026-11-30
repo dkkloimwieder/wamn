@@ -8,7 +8,6 @@
 use std::fmt;
 use std::sync::Arc;
 use wamn_identity::identity::control::{control_projects_page, is_org_admin};
-use wamn_routes::HOST_ROUTE_BODY_LIMIT;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wamn_routes::HostRouteSet;
@@ -17,11 +16,10 @@ use wamn_routes::host_wire::{AppChoice, ControlMineResult, ControlMineResultProj
 
 use serde_json::{Value, json};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{DeliveryError, DeliveryOutcome, resolve_authorized_host_route};
+use wamn_app::native_routes::{self, DeliveryError, DeliveryOutcome, Refusal, parse};
 use wamn_identity_client::users::UserClient;
-use wamn_package::canonical_name::CanonicalName;
 
-use crate::control_route::{ControlRoutes, Refusal, control_page, oauth_authorization, parse};
+use crate::control_route::{ControlRoutes, control_page, identity_refusal, oauth_authorization};
 use crate::execution::Execution;
 use crate::writer::Writer;
 
@@ -123,8 +121,12 @@ impl HostRouteDelivery {
             }
             HostHandler::ControlMine => {
                 let mut transaction =
-                    wamn_identity::identity::transaction::read_pool(control, principal).await?;
-                let org_admin = is_org_admin(&mut transaction, principal, org).await?;
+                    wamn_identity::identity::transaction::read_pool(control, principal)
+                        .await
+                        .map_err(anyhow::Error::from)?;
+                let org_admin = is_org_admin(&mut transaction, principal, org)
+                    .await
+                    .map_err(identity_refusal)?;
                 let page = control_page(&payload.to_string(), attachment, principal, org, None)?;
                 let projects = control_projects_page(
                     &mut transaction,
@@ -137,7 +139,8 @@ impl HostRouteDelivery {
                         .as_ref(),
                     page.read_limit(),
                 )
-                .await?;
+                .await
+                .map_err(identity_refusal)?;
                 let (projects, next_cursor, total) =
                     page.answer(projects, |project| json!([project]));
                 let mut rows = Vec::with_capacity(projects.len());
@@ -149,7 +152,8 @@ impl HostRouteDelivery {
                             org,
                             &project,
                         )
-                        .await?;
+                        .await
+                        .map_err(identity_refusal)?;
                     rows.push(ControlMineResultProject {
                         project: project.to_string(),
                         project_admin,
@@ -161,7 +165,7 @@ impl HostRouteDelivery {
                     next_cursor,
                     total,
                 };
-                transaction.commit().await?;
+                transaction.commit().await.map_err(anyhow::Error::from)?;
                 Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
             }
             _ => {
@@ -185,72 +189,16 @@ impl HostRouteDelivery {
     }
 }
 
-/// The one request element of a host route request: its request id and its input. A
-/// read carries its input as the request element, and a write carries a request id and
-/// its input under `value`, as every generated route takes them. Any other
-/// payload is `None`.
-fn request_element(payload: Value, attachment: &HostAttachment) -> Option<(Option<String>, Value)> {
-    let Value::Array(request_elements) = payload else {
-        return None;
-    };
-    let [Value::Object(mut request_element)] = <[Value; 1]>::try_from(request_elements).ok()?
-    else {
-        return None;
-    };
-    if attachment.route.type_.is_read() {
-        return Some((None, Value::Object(request_element)));
-    }
-    let Some(Value::String(request_id)) = request_element.remove("request_id") else {
-        return None;
-    };
-    let value = request_element
-        .remove("value")
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    let valid_value = value.is_object()
-        || (attachment.route.handler == HostHandler::AppDefault && value.is_null());
-    (request_element.is_empty() && !request_id.is_empty() && valid_value)
-        .then_some((Some(request_id), value))
-}
-
 impl HostRouteDelivery {
-    pub(crate) async fn deliver(
+    async fn deliver(
         &self,
-        id: &CanonicalName,
+        attachment: &HostAttachment,
         payload: Value,
-        caller: Option<AuthenticatedCaller>,
+        caller: AuthenticatedCaller,
     ) -> Result<DeliveryOutcome, DeliveryError> {
-        let attachment = resolve_authorized_host_route(HostRouteSet::Control, id, caller.as_ref())
-            .ok_or(DeliveryError::SourceNotFound)??;
-        let caller = caller.expect("a resolved host route has its caller");
-        let Some((request_id, input)) = request_element(payload, attachment) else {
-            return Err(DeliveryError::InvalidPayload);
-        };
-        // The answer is the one outcome of the one request element, as a generated
-        // route answers. A read carries no request id and echoes none.
-        let outcome = |member: &str, value: Value| {
-            let mut request_element = serde_json::Map::new();
-            if let Some(request_id) = &request_id {
-                request_element.insert("request_id".to_owned(), json!(request_id));
-            }
-            request_element.insert(member.to_owned(), value);
-            Ok(Value::Array(vec![Value::Object(request_element)]).to_string())
-        };
-        match self.handle(attachment, &caller, input).await {
-            Ok(result) => outcome("value", result),
-            Err(Refusal::Declared(error)) => outcome(
-                "error",
-                serde_json::to_value(error).map_err(|_| DeliveryError::ExecutionFailed)?,
-            ),
-            Err(Refusal::Delivery(error)) => Err(error),
-            Err(Refusal::Failed(error)) => {
-                tracing::warn!(
-                    error = %error,
-                    reference = attachment.reference,
-                    "host route failed"
-                );
-                Err(DeliveryError::ExecutionFailed)
-            }
-        }
+        let (request_id, input) = native_routes::request_element(payload, attachment)?;
+        let result = self.handle(attachment, &caller, input).await;
+        native_routes::delivery_outcome(attachment, request_id, result)
     }
 }
 
@@ -260,74 +208,24 @@ impl HostRouteDelivery {
         &self,
         request: hyper::Request<crate::body::HttpBody>,
     ) -> hyper::Response<crate::body::HttpBody> {
-        use crate::body::{ReadError, empty_response, json_response, read_limited};
+        use crate::body::empty_response;
 
         if request.uri().path() == wamn_platform_install::provision_org::FIRST_OWNER_PATH {
             let status = crate::first_owner::respond(&self.handlers, request).await;
             return empty_response(status);
         }
-        let Some((id, attachment)) = HostRouteSet::Control.attachments().find(|(_, attachment)| {
-            attachment.definition["route"]["path"].as_str() == Some(request.uri().path())
-        }) else {
-            return json_response(404, &json!({"error":{"code":"route-not-found"}}));
-        };
-        if attachment.definition["route"]["method"].as_str() != Some(request.method().as_str()) {
-            return json_response(405, &json!({"error":{"code":"method-not-allowed"}}));
-        }
-        let headers = request
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                value.to_str().ok().map(|value| wamn_app::ingress::Header {
-                    name: name.to_string(),
-                    value: value.to_owned(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let query = request.uri().query().unwrap_or_default().to_owned();
-        let read = attachment.route.type_.is_read();
-        let bytes = match read_limited(request.into_body(), HOST_ROUTE_BODY_LIMIT as u64).await {
-            Ok(bytes) => bytes,
-            Err(ReadError::Invalid(_error)) => {
-                return json_response(400, &json!({"error":{"code":"invalid-body"}}));
-            }
-            Err(ReadError::TooLarge) => {
-                return json_response(413, &json!({"error":{"code":"body-too-large"}}));
-            }
-        };
-        let caller = match self
-            .handlers
-            .control_authenticator
-            .authenticate_control(id, &headers)
-            .await
-        {
-            Ok(caller) => Some(caller),
-            Err(error) => {
-                return json_response(error.status, &json!({"error":{"code":error.code}}));
-            }
-        };
-        let payload = if read {
-            let parsed = wamn_routes::read_query::decode_read_query(&query);
-            match parsed {
-                Ok(input) => json!([input]),
-                Err(_) => return json_response(400, &json!({"error":{"code":"invalid-query"}})),
-            }
-        } else {
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(input) => input,
-                Err(_) => return json_response(400, &json!({"error":{"code":"malformed-json"}})),
-            }
-        };
-        match self.deliver(id, payload, caller).await {
-            Ok(body) => match serde_json::from_str(&body) {
-                Ok(body) => json_response(200, &body),
-                Err(_) => json_response(503, &json!({"error":{"code":"execution-failed"}})),
+        wamn_http::native_routes::respond(
+            HostRouteSet::Control,
+            request,
+            async |id, _, headers, _| {
+                self.handlers
+                    .control_authenticator
+                    .authenticate_control(id, headers)
+                    .await
+                    .map(Some)
             },
-            Err(DeliveryError::PermissionDenied(denial)) => json_response(
-                403,
-                &json!({"error":{"code":"permission-denied", "operation": denial.operation}}),
-            ),
-            _ => json_response(503, &json!({"error":{"code":"execution-failed"}})),
-        }
+            async |attachment, payload, caller| self.deliver(attachment, payload, caller).await,
+        )
+        .await
     }
 }

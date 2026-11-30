@@ -1,14 +1,18 @@
 //! Native host-route requests and operation authorization.
 use crate::MAX_HOST_CALL_MS;
 use crate::ingress::AuthenticatedCaller;
+use serde_json::{Value, json};
 use std::fmt;
+use wamn_routes::host_wire::{self, DeclaredRefusal};
 use wamn_routes::{HostAttachment, HostRouteSet};
 
 pub const PERMISSION_DENIED: &str = "permission-denied";
 pub const EXECUTION_FAILED: &str = "execution-failed";
+/// The native file service could not complete the request.
+pub const FILE_UNAVAILABLE: &str = "file_unavailable";
 
 /// The JSON response of a native platform endpoint.
-pub type DeliveryOutcome = String;
+pub type DeliveryOutcome = Value;
 
 #[derive(Debug, Clone)]
 pub struct PermissionDenial {
@@ -22,6 +26,98 @@ pub enum DeliveryError {
     InvalidPayload,
     ExecutionFailed,
     PermissionDenied(PermissionDenial),
+}
+
+/// Why a native route refused a request.
+#[derive(Debug)]
+pub enum Refusal<D = DeclaredRefusal> {
+    /// A refusal before the operation can deliver an outcome.
+    Delivery(DeliveryError),
+    /// The refusal declared by the operation contract.
+    Declared(Box<D>),
+    /// A failure of the host or of a service it calls.
+    Failed(anyhow::Error),
+}
+
+impl From<DeclaredRefusal> for Refusal {
+    fn from(refusal: DeclaredRefusal) -> Self {
+        Self::Declared(Box::new(refusal))
+    }
+}
+
+impl<D> From<anyhow::Error> for Refusal<D> {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Refusal<Value> {
+    /// Build a declared refusal with its original code and detail.
+    pub fn declared(code: &str, detail: Value) -> Self {
+        let error = serde_json::Map::from_iter([
+            ("code".to_owned(), Value::String(code.to_owned())),
+            ("detail".to_owned(), detail),
+        ]);
+        Self::Declared(Box::new(Value::Object(error)))
+    }
+}
+
+/// Parse the JSON input of an admitted native route.
+pub fn parse<T: serde::de::DeserializeOwned, D>(payload: &str) -> Result<T, Refusal<D>> {
+    serde_json::from_str(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+}
+
+/// Decode the single request element against the attachment's envelope rules.
+pub fn request_element(
+    payload: Value,
+    attachment: &HostAttachment,
+) -> Result<(Option<Value>, Value), DeliveryError> {
+    host_wire::request_element(payload, attachment).ok_or(DeliveryError::InvalidPayload)
+}
+
+/// Report the outcome of an admitted native route.
+pub fn delivery_outcome(
+    attachment: &HostAttachment,
+    request_id: Option<Value>,
+    result: Result<Value, Refusal<impl TryInto<Value>>>,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let result = match result {
+        Ok(result) => Ok(result),
+        Err(Refusal::Declared(error)) => Err((*error)
+            .try_into()
+            .map_err(|_| DeliveryError::ExecutionFailed)?),
+        Err(Refusal::Delivery(error)) => return Err(error),
+        Err(Refusal::Failed(error)) => {
+            tracing::warn!(%error, reference = attachment.reference, "host route failed");
+            return Err(DeliveryError::ExecutionFailed);
+        }
+    };
+    Ok(host_wire::outcome_element(request_id, result))
+}
+
+/// Build the HTTP body of a refusal before delivery.
+pub fn refusal_body(code: &str) -> Value {
+    json!({"error": {"code": code}})
+}
+
+/// Convert native delivery results into HTTP status and body.
+pub fn http_result(
+    attachment: &HostAttachment,
+    outcome: Result<DeliveryOutcome, DeliveryError>,
+) -> (u16, Value) {
+    let file = attachment.route.handler.is_file_json();
+    match outcome {
+        Ok(body) => (200, body),
+        Err(DeliveryError::InvalidPayload) if file => (400, refusal_body("invalid-input")),
+        Err(DeliveryError::ExecutionFailed) if file => (503, refusal_body(FILE_UNAVAILABLE)),
+        Err(DeliveryError::PermissionDenied(denial)) => (
+            403,
+            json!({
+                "error": {"code": PERMISSION_DENIED, "operation": denial.operation}
+            }),
+        ),
+        _ => (503, refusal_body(EXECUTION_FAILED)),
+    }
 }
 
 /// Admit one JSON platform endpoint under its authenticated attachment.
