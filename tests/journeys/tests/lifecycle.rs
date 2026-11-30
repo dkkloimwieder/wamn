@@ -30,8 +30,7 @@ use wamn_registry::{name, resource_names};
 
 /// The CLI allows 16 minutes for a Job after submission, including the host drain.
 const COMMAND_DEADLINE: Duration = Duration::from_mins(17);
-/// Source deployment also builds and publishes the fixture.
-const DEPLOY_DEADLINE: Duration = Duration::from_mins(20);
+const FAILED_ROLLOUT_DEADLINE: Duration = Duration::from_mins(20);
 const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -40,12 +39,7 @@ common::journey! {
         let original = rollback_source("WAMN_ROLLBACK_FIXTURE_V1_SOURCE")?;
         let broken = rollback_source("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE")?;
         let next = rollback_source("WAMN_ROLLBACK_FIXTURE_V2_SOURCE")?;
-        let app = within(
-            DEPLOY_DEADLINE,
-            "deploy the original fixture",
-            App::prepare(&original, FIXTURE),
-        )
-        .await?;
+        let app = App::prepare(&original, FIXTURE).await.context("deploy the original fixture")?;
         let env = &app.env;
         let routes = &app.routes;
         let widget = create_widget(routes).await?;
@@ -92,17 +86,18 @@ common::journey! {
             .context("original replica set UID")?;
 
         let deploy = async {
-            let result = timeout(DEPLOY_DEADLINE, env.deploy(&broken, FIXTURE))
-                .await
-                .context("deploy did not report an outcome")?;
-            let Err(error) = result else {
+            let Err(error) = env.deploy(&broken, FIXTURE).await else {
                 anyhow::bail!("the failing release reported success");
             };
+            ensure!(
+                !error.is::<tokio::time::error::Elapsed>(),
+                "deploy did not report an outcome: {error:#}"
+            );
             eprintln!("expected rollout failure: {error:#}");
             Ok(())
         };
         let observe = until(
-            DEPLOY_DEADLINE,
+            FAILED_ROLLOUT_DEADLINE,
             "a workload of the failing release is created",
             || async {
                 let deployment = deployments.get(&workload).await?;
@@ -159,12 +154,7 @@ common::journey! {
         );
         require_version(routes, &widget, Version::One).await?;
 
-        within(
-            DEPLOY_DEADLINE,
-            "deploy the next healthy release",
-            env.deploy(&next, FIXTURE),
-        )
-        .await?;
+        env.deploy(&next, FIXTURE).await.context("deploy the next healthy release")?;
         require_version(routes, &widget, Version::Two).await
     }
 }
@@ -173,12 +163,7 @@ common::journey! {
     async fn rollback_serves_every_call_through_web() -> anyhow::Result<()> {
         let v1 = rollback_source("WAMN_ROLLBACK_FIXTURE_V1_SOURCE")?;
         let v2 = rollback_source("WAMN_ROLLBACK_FIXTURE_V2_SOURCE")?;
-        let mut app = within(
-            DEPLOY_DEADLINE,
-            "prepare rollback fixture version 1",
-            App::prepare(&v1, FIXTURE),
-        )
-        .await?;
+        let mut app = App::prepare(&v1, FIXTURE).await.context("prepare rollback fixture version 1")?;
         app.routes.client = HttpClient::builder()
             .timeout(CALL_DEADLINE)
             .build()?;
@@ -215,12 +200,7 @@ common::journey! {
         })
         .await?;
 
-        within(
-            DEPLOY_DEADLINE,
-            "deploy rollback fixture version 2",
-            env.deploy(&v2, FIXTURE),
-        )
-        .await?;
+        env.deploy(&v2, FIXTURE).await.context("deploy rollback fixture version 2")?;
         let second = within(OBSERVE_DEADLINE, "read version 2 workload", async {
             component_digests(&workloads.get(&workload).await?)
         })
@@ -468,12 +448,7 @@ fn workload_ready(workload: &DynamicObject) -> bool {
 
 common::journey! {
     async fn plain_delete_keeps_data_and_apply_creates_a_new_cluster() -> anyhow::Result<()> {
-        let app = within(
-            DEPLOY_DEADLINE,
-            "prepare the fixture",
-            App::prepare(&fixture(), FIXTURE),
-        )
-        .await?;
+        let app = App::prepare(&fixture(), FIXTURE).await.context("prepare the fixture")?;
         let env = &app.env;
         let platform = &env.org.cluster;
         let namespace = &env.namespace();
@@ -574,14 +549,7 @@ common::journey! {
         )
         .await?;
 
-        let mut apply = env.org.command();
-        apply.args(["env", "apply", "--env"]).arg(&env.file);
-        within(
-            COMMAND_DEADLINE,
-            "apply the same environment file again",
-            run(apply),
-        )
-        .await?;
+        env.apply().await.context("apply the same environment file again")?;
         let after_apply = async {
             let active = active_project_cluster(platform, &env.triple).await?;
             ensure!(active != kept, "apply reused retained Cluster {kept}");
@@ -619,12 +587,12 @@ async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyh
         .with_context(|| format!("parse the pod IP for Cluster {namespace}/{project} primary"))?;
     let address = SocketAddr::new(ip, POSTGRES);
     let image = probe_image(client, namespace, project).await?;
+    let group = name::env_host_name(&triple.org, &triple.env);
+    let selector = name::host_selector(&group);
+    let (group_label, group_name) = selector.split_once('=').context("host group selector")?;
     let labels = BTreeMap::from([
         ("wasmcloud.com/name".into(), "hostgroup".into()),
-        (
-            "wasmcloud.com/hostgroup".into(),
-            name::env_host_name(&triple.org, &triple.env),
-        ),
+        (group_label.to_owned(), group_name.to_owned()),
     ]);
     let template = probe_template(image, labels, [address]);
     let (exit, logs) =
@@ -652,18 +620,8 @@ async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyh
 
 common::journey! {
     async fn data_delete_removes_resources_kept_by_plain_delete() -> anyhow::Result<()> {
-        let env = within(
-            COMMAND_DEADLINE,
-            "create the org and apply the environment",
-            async { Org::create().await?.apply(FIXTURE).await },
-        )
-        .await?;
-        within(
-            DEPLOY_DEADLINE,
-            "deploy the fixture",
-            env.deploy(&fixture(), FIXTURE),
-        )
-        .await?;
+        let env = Org::create().await?.apply(FIXTURE).await?;
+        env.deploy(&fixture(), FIXTURE).await.context("deploy the fixture")?;
         let clusters = project_api(&env, "postgresql.cnpg.io", "Cluster", "clusters");
         let certificates = project_api(
             &env,
