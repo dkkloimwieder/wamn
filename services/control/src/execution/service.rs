@@ -1,17 +1,21 @@
 //! Service administration selects one project database through its platform login.
 
 use anyhow::Context as _;
-use serde_json::{Value, json};
+use serde::Deserialize as _;
+use serde_json::Value;
 use sqlx::Connection as _;
 use std::time::Duration;
 use wamn_identity::api_service;
 use wamn_identity::identity::app::service;
+use wamn_identity_protocol::wire::PatResponse;
 use wamn_identity_protocol::{PrincipalId, pat_prefix::PatPrefix};
 use wamn_registry::{EnvName, ProjectId, Triple};
 use wamn_role::RoleName;
+use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    ApiServiceCreateRequest, PatIssueRequest, PatListRequest, PatRevokeRequest,
-    ServicePrincipalCreateRequest,
+    ApiServiceCreateRequest, ApiServiceCreateResult, PatIssueRequest, PatListRequest,
+    PatListResult, PatRevokeRequest, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
+    ServicePrincipalDisableResult, UserRoleRevokeResult,
 };
 
 use super::Execution;
@@ -88,7 +92,11 @@ impl Execution<'_> {
         }
         let result = match request {
             Request::CreateApiService(request) => {
-                let roles: Vec<RoleName> = serde_json::from_value(request.roles)?;
+                let roles: Vec<RoleName> = request
+                    .roles
+                    .into_iter()
+                    .map(|role| RoleName::deserialize(Value::String(role)))
+                    .collect::<Result<_, _>>()?;
                 let domain = domain.as_ref().expect("service creation read the domain");
                 let key = wamn_registry::project_env_key(
                     &self.handlers.org,
@@ -109,7 +117,7 @@ impl Execution<'_> {
                     },
                 )
                 .await?;
-                serde_json::to_value(token)?
+                routes::API_SERVICE_CREATE.answer(token_result(token))?
             }
             Request::CreatePrincipal(request) => {
                 let domain = domain.as_ref().expect("service creation read the domain");
@@ -120,16 +128,23 @@ impl Execution<'_> {
                     &request.display_name,
                 )
                 .await?;
-                json!({"principal_id":principal})
+                routes::SERVICE_PRINCIPAL_CREATE.answer(ServicePrincipalCreateResult {
+                    principal_id: principal.to_string(),
+                })?
             }
             Request::DisablePrincipal(request) => {
                 let principal: PrincipalId = request.principal_id.parse()?;
                 service::disable(&mut transaction, &principal).await?;
-                json!({"principal_id":principal,"status":"disabled"})
+                routes::SERVICE_PRINCIPAL_DISABLE.answer(ServicePrincipalDisableResult {
+                    principal_id: principal.to_string(),
+                    status: "disabled".into(),
+                })?
             }
             Request::ListPats(request) => {
                 let principal: PrincipalId = request.principal_id.parse()?;
-                json!({"pats":service::list(&mut transaction, &principal).await?})
+                routes::PAT_LIST.answer(PatListResult {
+                    pats: serde_json::to_value(service::list(&mut transaction, &principal).await?)?,
+                })?
             }
             Request::IssuePat(request) => {
                 let principal: PrincipalId = request.principal_id.parse()?;
@@ -140,15 +155,25 @@ impl Execution<'_> {
                     Duration::from_secs(request.lifetime_seconds),
                 )
                 .await?;
-                serde_json::to_value(token)?
+                routes::PAT_ISSUE.answer(token_result(token))?
             }
             Request::RevokePat(request) => {
                 let prefix: PatPrefix = request.token_prefix.parse()?;
                 service::revoke(&mut transaction, &prefix).await?;
-                json!({"revoked":true})
+                routes::PAT_REVOKE.answer(UserRoleRevokeResult { revoked: true })?
             }
         };
         transaction.commit().await?;
         Ok(result)
+    }
+}
+
+fn token_result(token: PatResponse) -> ApiServiceCreateResult {
+    ApiServiceCreateResult {
+        principal_id: token.principal_id.to_string(),
+        token: token.token,
+        token_prefix: token.token_prefix.to_string(),
+        created_at: token.created_at,
+        expires_at: token.expires_at,
     }
 }

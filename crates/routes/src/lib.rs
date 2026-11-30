@@ -13,9 +13,9 @@ mod read_query_tests;
 mod route_identity;
 
 pub use host_route::{
-    HostAttachment, HostHandler, HostRoute, HostRouteAuthority, HostRouteSet, host_route_package,
-    host_route_path_prefix, host_route_version, is_granted_host_route_operation,
-    is_host_route_operation,
+    HostAttachment, HostOperation, HostRoute, HostRouteAuthority, HostRouteContract, HostRouteSet,
+    host_operations, host_route_package, host_route_path_prefix, host_route_version,
+    is_granted_host_route_operation, is_host_route_operation,
 };
 pub use route_identity::{route_attachment_id, route_path};
 

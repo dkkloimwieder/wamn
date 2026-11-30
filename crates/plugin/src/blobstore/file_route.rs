@@ -19,10 +19,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
 use wamn_routes::HostAttachment;
-use wamn_routes::HostHandler;
+use wamn_routes::HostOperation;
+use wamn_routes::host_operations as routes;
+pub(crate) use wamn_routes::host_wire::FileExposeRequestExposure as Exposure;
+use wamn_routes::host_wire::{
+    FileDeleteRequest, FileDeleteResult, FileExposeRequest, FileExposeResult, FilePutResult,
+};
 use wasmtime_wasi_http::WasiBody;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
@@ -37,28 +41,8 @@ use wamn_http::native_routes::{error_response, json_response};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::WamnPostgres;
-use wamn_registry::AppName;
 
 use crate::file_catalog::{self, FileExposure, FileInsert, FileRecord};
-
-/// Exposure stored in the platform file catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Exposure {
-    Private,
-    App,
-    Public,
-}
-
-impl Exposure {
-    pub(crate) fn literal(self) -> &'static str {
-        match self {
-            Self::Private => "private",
-            Self::App => "app",
-            Self::Public => "public",
-        }
-    }
-}
 
 /// Refusals defined by the file operation contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,35 +135,6 @@ impl From<FileStorageError> for FileError {
             source: Some(error.into()),
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileRequest {
-    app: AppName,
-    file_id: Uuid,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeleteRequest {
-    app: AppName,
-    file_id: Uuid,
-    binding: CanonicalName,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExposeRequest {
-    app: AppName,
-    file_id: Uuid,
-    binding: CanonicalName,
-    exposure: Exposure,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UploadQuery {
-    binding: CanonicalName,
-    name: String,
 }
 
 pub(crate) fn valid_media_type(value: &str) -> bool {
@@ -421,18 +376,15 @@ impl FileRoutes {
     async fn delete(
         &self,
         caller: &AuthenticatedCaller,
-        request: DeleteRequest,
+        request: FileDeleteRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
+        let file_id = file_id(&request.file_id)?;
         let principal = principal(caller, "delete")?;
-        let _lock = file_catalog::lock(
-            &self.database,
-            &self.context.release.project,
-            request.file_id,
-        )
-        .await?;
+        let _lock =
+            file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
         let row = self
-            .record(&principal, &request.app, request.file_id, "delete")
+            .record(&principal, &request.app, file_id, "delete")
             .await?;
         let (_, store) = self
             .store(
@@ -449,35 +401,36 @@ impl FileRoutes {
             &principal,
             &file_operation("delete"),
             &request.app,
-            request.file_id,
+            file_id,
         )
         .await?;
         if let Err(error) = store.delete(&row.blob_key).await {
             // Metadata deletion is committed. The collector (wamn-2wdsf.4)
             // owns orphan cleanup, so this path does not retry object deletion.
-            tracing::warn!(%error, file_id = %request.file_id, connection_id = %row.connection_id,
+            tracing::warn!(%error, file_id = %file_id, connection_id = %row.connection_id,
                 generation = store.generation(), object_key = %row.blob_key,
                 bucket = store.bucket(), prefix = store.prefix(),
                 "file metadata deletion committed but object cleanup failed");
         }
-        Ok(json!({"file_id": request.file_id}))
+        routes::FILE_DELETE
+            .answer(FileDeleteResult {
+                file_id: file_id.to_string(),
+            })
+            .map_err(|error| failed("response", error))
     }
 
     async fn expose(
         &self,
         caller: &AuthenticatedCaller,
-        request: ExposeRequest,
+        request: FileExposeRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
+        let file_id = file_id(&request.file_id)?;
         let principal = principal(caller, "expose")?;
-        let _lock = file_catalog::lock(
-            &self.database,
-            &self.context.release.project,
-            request.file_id,
-        )
-        .await?;
+        let _lock =
+            file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
         let row = self
-            .record(&principal, &request.app, request.file_id, "expose")
+            .record(&principal, &request.app, file_id, "expose")
             .await?;
         let (_, store) = self
             .store(
@@ -507,7 +460,7 @@ impl FileRoutes {
             &file_operation("expose"),
             FileExposure {
                 app: &request.app,
-                id: request.file_id,
+                id: file_id,
                 exposure: request.exposure,
                 url: url.as_deref(),
             },
@@ -517,11 +470,17 @@ impl FileRoutes {
             // A confirmed rollback can remove a newly copied public object.
             // A lost COMMIT answer remains uncertain and reaches the caller above.
             if published && let Err(cleanup) = store.unexpose(&row.blob_key).await {
-                tracing::warn!(%cleanup, file_id = %request.file_id, "public copy cleanup after catalog rollback failed");
+                tracing::warn!(%cleanup, file_id = %file_id, "public copy cleanup after catalog rollback failed");
             }
             return Err(error);
         }
-        Ok(json!({"file_id": request.file_id, "exposure": request.exposure, "url": url}))
+        routes::FILE_EXPOSE
+            .answer(FileExposeResult {
+                file_id: file_id.to_string(),
+                exposure: request.exposure,
+                url,
+            })
+            .map_err(|error| failed("response", error))
     }
 
     /// Sign a file under the operation authority retained by SQL after commit or replay.
@@ -550,18 +509,43 @@ impl FileRoutes {
         caller: &AuthenticatedCaller,
         payload: &Value,
     ) -> Result<Value, FileError> {
-        match attachment.route.handler {
-            HostHandler::FileGet => {
-                let request: FileRequest = decode(payload)?;
+        match attachment.route.operation {
+            HostOperation::FileGet => {
+                let request = routes::FILE_GET
+                    .parse(payload)
+                    .map_err(|_| invalid_input())?;
+                let file_id = file_id(&request.file_id)?;
                 let principal = principal(caller, "get")?;
                 let row = self
-                    .record(&principal, &request.app, request.file_id, "get")
+                    .record(&principal, &request.app, file_id, "get")
                     .await?;
                 require_exposure(row.exposure)?;
-                Ok(json!({"file_id": row.id, "exposure": row.exposure, "url": row.url}))
+                routes::FILE_GET
+                    .answer(FileExposeResult {
+                        file_id: row.id.to_string(),
+                        exposure: row.exposure,
+                        url: row.url,
+                    })
+                    .map_err(|error| failed("response", error))
             }
-            HostHandler::FileDelete => self.delete(caller, decode(payload)?).await,
-            HostHandler::FileExpose => self.expose(caller, decode(payload)?).await,
+            HostOperation::FileDelete => {
+                self.delete(
+                    caller,
+                    routes::FILE_DELETE
+                        .parse(payload)
+                        .map_err(|_| invalid_input())?,
+                )
+                .await
+            }
+            HostOperation::FileExpose => {
+                self.expose(
+                    caller,
+                    routes::FILE_EXPOSE
+                        .parse(payload)
+                        .map_err(|_| invalid_input())?,
+                )
+                .await
+            }
             _ => Err(refused(FileRefusal::InvalidInput, "operation")),
         }
     }
@@ -586,17 +570,20 @@ impl FileRoutes {
         request: hyper::Request<WasiBody>,
         route: NativeRoute,
     ) -> Result<hyper::Response<WasiBody>, FileError> {
-        if route == NativeRoute::Invalid {
-            return Err(refused(FileRefusal::InvalidInput, "path"));
-        }
-        let action = match (&route, request.method().as_str()) {
-            (NativeRoute::Upload { .. }, "POST") => "put",
-            (NativeRoute::Get { .. }, "GET") => "get",
-            _ => return Ok(error_response(405, "method_not_allowed")),
+        let action = match route {
+            NativeRoute::Upload { .. } => "put",
+            NativeRoute::Get { .. } => "get",
+            NativeRoute::Invalid => return Err(refused(FileRefusal::InvalidInput, "path")),
         };
         let id = format!("wamn-control-file-{action}-http")
             .parse()
             .expect("file attachment");
+        let attachment = wamn_routes::HostRouteSet::App
+            .attachment(&id)
+            .expect("file attachment");
+        if request.method().as_str() != attachment.method() {
+            return Ok(error_response(405, "method_not_allowed"));
+        }
         let headers: Result<Vec<_>, _> = request
             .headers()
             .iter()
@@ -613,10 +600,7 @@ impl FileRoutes {
                 self.context.connections.project_env_key(),
                 &id,
                 RoutePolicy {
-                    policy: &wamn_routes::HostRouteSet::App
-                        .attachment(&id)
-                        .expect("file attachment")
-                        .auth_policy,
+                    policy: &attachment.auth_policy,
                 },
                 &headers,
                 &[],
@@ -647,7 +631,8 @@ impl FileRoutes {
                         return Err(refused(FileRefusal::InvalidInput, "query"));
                     }
                 }
-                let query: UploadQuery = serde_json::from_value(json!(fields))
+                let query = routes::FILE_PUT
+                    .parse(&json!(fields))
                     .map_err(|_| refused(FileRefusal::InvalidInput, "query"))?;
                 let media_type = request
                     .headers()
@@ -668,7 +653,12 @@ impl FileRoutes {
                         },
                     )
                     .await?;
-                Ok(json_response(201, &json!({"file_id":id})))
+                let result = routes::FILE_PUT
+                    .answer(FilePutResult {
+                        file_id: id.to_string(),
+                    })
+                    .map_err(|error| failed("response", error))?;
+                Ok(json_response(201, &result))
             }
         }?;
         Ok(response)
@@ -729,9 +719,14 @@ fn require_binding(connection: &FileConnection, write: bool) -> Result<(), FileE
     }
     Ok(())
 }
-fn decode<T: serde::de::DeserializeOwned>(payload: &Value) -> Result<T, FileError> {
-    T::deserialize(payload).map_err(|_| refused(FileRefusal::InvalidInput, "input"))
+fn invalid_input() -> FileError {
+    refused(FileRefusal::InvalidInput, "input")
 }
+
+fn file_id(value: &str) -> Result<Uuid, FileError> {
+    value.parse().map_err(|_| invalid_input())
+}
+
 fn require_exposure(exposure: Exposure) -> Result<(), FileError> {
     if exposure == Exposure::Private {
         Err(refused(FileRefusal::Private, "file_id"))
@@ -832,7 +827,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn open_file_binding(
         files: &FileRoutes,
-        app: &AppName,
+        app: &wamn_registry::AppName,
         binding: &CanonicalName,
     ) -> Result<(), FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
@@ -862,25 +857,30 @@ pub(crate) mod tests {
     #[test]
     fn file_inputs_refuse_missing_security_fields_and_unknown_members() {
         let id = Uuid::new_v4();
-        assert!(decode::<FileRequest>(&json!({"app":"orders","file_id":id})).is_ok());
+        assert!(
+            routes::FILE_GET
+                .parse(&json!({"app":"orders","file_id":id}))
+                .is_ok()
+        );
         for payload in [
             json!({"file_id":id}),
             json!({"app":"orders"}),
             json!({"app":"orders","file_id":id,"signed":true}),
         ] {
-            assert_eq!(
-                decode::<FileRequest>(&payload).unwrap_err().refusal,
-                Some(FileRefusal::InvalidInput)
-            );
+            assert!(routes::FILE_GET.parse(&payload).is_err());
         }
         for payload in [
             json!({"app":"orders","file_id":id,"binding":"documents"}),
             json!({"app":"orders","file_id":id,"binding":"documents","exposure":"unknown"}),
             json!({"app":"orders","file_id":id,"binding":"documents","exposure":"public","url":"https://attacker.test"}),
         ] {
-            assert!(decode::<ExposeRequest>(&payload).is_err());
+            assert!(routes::FILE_EXPOSE.parse(&payload).is_err());
         }
-        assert!(decode::<DeleteRequest>(&json!({"app":"orders","file_id":id})).is_err());
+        assert!(
+            routes::FILE_DELETE
+                .parse(&json!({"app":"orders","file_id":id}))
+                .is_err()
+        );
     }
     #[test]
     fn every_file_operation_requires_a_grant() {

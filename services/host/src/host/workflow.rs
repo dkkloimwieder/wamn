@@ -7,7 +7,7 @@ pub(super) mod lifecycle;
 mod node;
 mod request;
 
-pub(super) use entry::{RequestCall, RunAs, RunNow};
+pub(super) use entry::{RequestCall, RunNow};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;

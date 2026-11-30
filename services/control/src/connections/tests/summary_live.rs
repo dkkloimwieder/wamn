@@ -8,7 +8,7 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
         administration::{Outcome, configure},
         project::{Administration, SystemFacts},
     };
-    use serde_json::json;
+    use wamn_routes::HostOperation;
     use wamn_test_infrastructure::database;
 
     let project = database::project().await?;
@@ -46,8 +46,9 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
     let Outcome::List(rows) = configure(
         &mut administration,
         &facts,
-        "connection.list",
-        &json!({"project":"billing", "env":"dev"}),
+        HostOperation::ConnectionList,
+        None,
+        None,
     )
     .await?
     else {
@@ -61,8 +62,9 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
         let Outcome::Connection(found) = configure(
             &mut administration,
             &facts,
-            "connection.get",
-            &json!({"project":"billing", "env":"dev", "name":name}),
+            HostOperation::ConnectionGet,
+            Some(name),
+            None,
         )
         .await?
         else {

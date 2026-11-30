@@ -17,15 +17,21 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_package::sealed_operation_reference;
 use wamn_postgres::operation_grant_lock::lock_operation_grants;
 use wamn_routes::HostAttachment;
-use wamn_routes::HostHandler;
+use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
+use wamn_routes::host_operations as routes;
+use wamn_routes::host_wire::{
+    AppUserListResult, AppUserListResultUser, NumberCounterSetRequest, NumberCounterSetResult,
+    PermissionGrantResult, PermissionListResult, PermissionListResultOperation,
+    PermissionRevokeResult, RoleActivateResult, RoleCreateResult, RoleDeactivateResult,
+    RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
+};
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection as Client;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{Refusal, parse};
+use wamn_app::native_routes::{DeliveryError, Refusal, parse_route};
 use wamn_authentication::administration::{
     AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
     app_users, create_role, deactivate_role, mutate_grant, permission_is_grantable,
@@ -42,40 +48,6 @@ pub(crate) struct AppRoutes<'a> {
     pub(crate) project: &'a wamn_registry::ProjectId,
     pub(crate) config: &'a AppConfig,
     pub(crate) project_env_key: &'a wamn_registry::ProjectEnvKey,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RoleRequest {
-    role: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PermissionRequest {
-    role: String,
-    operation: wamn_package::canonical_name::CanonicalName,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CounterSetRequest {
-    app: wamn_registry::AppName,
-    sequence: String,
-    counter: String,
-    key: String,
-    value: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UserRoleRequest {
-    user_id: wamn_identity_protocol::PrincipalId,
-    role: String,
 }
 
 fn administration_refusal(error: AdministrationError) -> Refusal<Value> {
@@ -125,8 +97,8 @@ impl AppRoutes<'_> {
         request_id: Option<&str>,
         payload: &Value,
     ) -> Result<Value, Refusal<Value>> {
-        if attachment.route.handler == HostHandler::NumberCounterSet {
-            let request: CounterSetRequest = parse(payload)?;
+        if attachment.route.operation == HostOperation::NumberCounterSet {
+            let request = parse_route(&routes::NUMBER_COUNTER_SET, payload)?;
             return self
                 .set_counter(attachment, caller, request_id, request)
                 .await;
@@ -143,64 +115,76 @@ impl AppRoutes<'_> {
         payload: &Value,
         project_env_key: &wamn_registry::ProjectEnvKey,
     ) -> Result<Value, Refusal<Value>> {
-        match attachment.route.handler {
-            HostHandler::AppUserList => {
-                let Empty {} = parse(payload)?;
+        match attachment.route.operation {
+            HostOperation::AppUserList => {
+                parse_route(&routes::APP_USER_LIST, payload)?;
                 self.run(attachment, principal, false, async |client| {
                     let mut listed = Vec::new();
                     for user in app_users(client).await.map_err(administration_refusal)? {
                         let admin_covered = user.roles.iter().any(|role| role == ADMIN_ROLE);
-                        listed.push(json!({
-                            "id": user.id,
-                            "email": user.email,
-                            "display_name": user.display_name,
-                            "roles": user.roles,
-                            "admin_covered": admin_covered,
-                        }));
+                        listed.push(AppUserListResultUser {
+                            id: user.id.to_string(),
+                            email: user.email,
+                            display_name: user.display_name,
+                            roles: user.roles,
+                            admin_covered,
+                        });
                     }
-                    Ok(json!({ "users": listed }))
+                    Ok(routes::APP_USER_LIST
+                        .answer(AppUserListResult { users: listed })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::RoleList => {
-                let Empty {} = parse(payload)?;
+            HostOperation::RoleList => {
+                parse_route(&routes::ROLE_LIST, payload)?;
                 self.run(attachment, principal, false, async |client| {
-                    Ok(json!({ "roles": role_names(client).await.map_err(administration_refusal)? }))
+                    Ok(routes::ROLE_LIST
+                        .answer(RoleListResult {
+                            roles: role_names(client).await.map_err(administration_refusal)?,
+                        })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::RoleCreate => {
-                let request: RoleRequest = parse(payload)?;
+            HostOperation::RoleCreate => {
+                let request = parse_route(&routes::ROLE_CREATE, payload)?;
                 self.run(attachment, principal, true, async |client| {
                     let created = create_role(client, &request.role)
                         .await
                         .map_err(administration_refusal)?;
-                    Ok(json!({ "created": created }))
+                    Ok(routes::ROLE_CREATE
+                        .answer(RoleCreateResult { created })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::RoleDeactivate => {
-                let request: RoleRequest = parse(payload)?;
+            HostOperation::RoleDeactivate => {
+                let request = parse_route(&routes::ROLE_DEACTIVATE, payload)?;
                 self.run(attachment, principal, true, async |client| {
                     let deactivated = deactivate_role(client, &request.role)
                         .await
                         .map_err(administration_refusal)?;
-                    Ok(json!({ "deactivated": deactivated }))
+                    Ok(routes::ROLE_DEACTIVATE
+                        .answer(RoleDeactivateResult { deactivated })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::RoleActivate => {
-                let request: RoleRequest = parse(payload)?;
+            HostOperation::RoleActivate => {
+                let request = parse_route(&routes::ROLE_ACTIVATE, payload)?;
                 self.run(attachment, principal, true, async |client| {
                     let activated = activate_role(client, &request.role)
                         .await
                         .map_err(administration_refusal)?;
-                    Ok(json!({ "activated": activated }))
+                    Ok(routes::ROLE_ACTIVATE
+                        .answer(RoleActivateResult { activated })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::PermissionList => {
-                let request: RoleRequest = parse(payload)?;
+            HostOperation::PermissionList => {
+                let request = parse_route(&routes::PERMISSION_LIST, payload)?;
                 self.run(attachment, principal, false, async |client| {
                     let rows = if request.role == ADMIN_ROLE {
                         Vec::new()
@@ -212,12 +196,14 @@ impl AppRoutes<'_> {
                     let workflows = super::workflow::lifecycle::permissions(client, self.config)
                         .await
                         .map_err(anyhow::Error::from)?;
-                    Ok(self.permission_list(&request.role, &rows, &workflows))
+                    Ok(routes::PERMISSION_LIST
+                        .answer(self.permission_list(&request.role, &rows, &workflows))
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::PermissionGrant => {
-                let request: PermissionRequest = parse(payload)?;
+            HostOperation::PermissionGrant => {
+                let request = parse_route(&routes::PERMISSION_GRANT, payload)?;
                 self.run(attachment, principal, true, async |client| {
                     let outcome = mutate_grant(
                         client,
@@ -231,12 +217,16 @@ impl AppRoutes<'_> {
                     )
                     .await
                     .map_err(|error| administration_refusal(error.into()))?;
-                    Ok(json!({ "rows_added": outcome.rows_added }))
+                    Ok(routes::PERMISSION_GRANT
+                        .answer(PermissionGrantResult {
+                            rows_added: outcome.rows_added,
+                        })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::PermissionRevoke => {
-                let request: PermissionRequest = parse(payload)?;
+            HostOperation::PermissionRevoke => {
+                let request = parse_route(&routes::PERMISSION_REVOKE, payload)?;
                 self.run(attachment, principal, true, async |client| {
                     mutate_grant(
                         client,
@@ -250,13 +240,18 @@ impl AppRoutes<'_> {
                     )
                     .await
                     .map_err(|error| administration_refusal(error.into()))?;
-                    Ok(json!({}))
+                    Ok(routes::PERMISSION_REVOKE
+                        .answer(PermissionRevokeResult {})
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::UserRoleGrant => {
-                let request: UserRoleRequest = parse(payload)?;
-                let user: PrincipalId = request.user_id;
+            HostOperation::UserRoleGrant => {
+                let request = parse_route(&routes::USER_ROLE_GRANT, payload)?;
+                let user: PrincipalId = request
+                    .user_id
+                    .parse()
+                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?;
                 let user_id = &user;
                 self.run(attachment, principal, true, async |client| {
                     let granted = mutate_grant(
@@ -271,13 +266,20 @@ impl AppRoutes<'_> {
                     )
                     .await
                     .map_err(|error| administration_refusal(error.into()))?;
-                    Ok(json!({ "granted": granted.changed }))
+                    Ok(routes::USER_ROLE_GRANT
+                        .answer(UserRoleGrantResult {
+                            granted: granted.changed,
+                        })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
-            HostHandler::UserRoleRevoke => {
-                let request: UserRoleRequest = parse(payload)?;
-                let user: PrincipalId = request.user_id;
+            HostOperation::UserRoleRevoke => {
+                let request = parse_route(&routes::USER_ROLE_REVOKE, payload)?;
+                let user: PrincipalId = request
+                    .user_id
+                    .parse()
+                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?;
                 let user_id = &user;
                 self.run(attachment, principal, true, async |client| {
                     let revoked = mutate_grant(
@@ -292,7 +294,11 @@ impl AppRoutes<'_> {
                     )
                     .await
                     .map_err(|error| administration_refusal(error.into()))?;
-                    Ok(json!({ "revoked": revoked.changed }))
+                    Ok(routes::USER_ROLE_REVOKE
+                        .answer(UserRoleRevokeResult {
+                            revoked: revoked.changed,
+                        })
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await
             }
@@ -312,7 +318,7 @@ impl AppRoutes<'_> {
         attachment: &HostAttachment,
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
-        request: CounterSetRequest,
+        request: NumberCounterSetRequest,
     ) -> Result<Value, Refusal<Value>> {
         require_counter_app(&self.config.app, &request.app)
             .map_err(|refusal| counter_set_refusal(&refusal))?;
@@ -337,7 +343,9 @@ impl AppRoutes<'_> {
             Some(refusal) => counter_set_refusal(refusal),
             None => Refusal::Failed(error.into()),
         })?;
-        Ok(json!({ "value": value }))
+        Ok(routes::NUMBER_COUNTER_SET
+            .answer(NumberCounterSetResult { value })
+            .map_err(anyhow::Error::from)?)
     }
 
     /// Run `work` in one administration transaction of the route. A role or
@@ -369,7 +377,12 @@ impl AppRoutes<'_> {
 
     /// Each operation the release serves and each stored permission of the
     /// role: whether the role holds it and whether a role can take it (§4.6).
-    fn permission_list(&self, role: &str, rows: &[String], workflows: &[String]) -> Value {
+    fn permission_list(
+        &self,
+        role: &str,
+        rows: &[String],
+        workflows: &[String],
+    ) -> PermissionListResult {
         let served: BTreeSet<&str> = self
             .config
             .components
@@ -386,24 +399,24 @@ impl AppRoutes<'_> {
         let mut operations = served.clone();
         operations.extend(host.keys().map(String::as_str));
         operations.extend(rows.iter().map(String::as_str));
-        let operations: Vec<Value> = operations
+        let operations = operations
             .into_iter()
             .map(|operation| {
                 let authority = host.get(operation);
-                json!({
-                    "operation": operation,
-                    "served": served.contains(operation) || authority.is_some(),
-                    "grantable": permission_is_grantable(operation),
-                    "admin_only": authority == Some(&HostRouteAuthority::Admin),
-                    "selected": rows.iter().any(|row| row == operation),
-                })
+                PermissionListResultOperation {
+                    operation: operation.to_owned(),
+                    served: served.contains(operation) || authority.is_some(),
+                    grantable: permission_is_grantable(operation),
+                    admin_only: authority == Some(&HostRouteAuthority::Admin),
+                    selected: rows.iter().any(|row| row == operation),
+                }
             })
             .collect();
-        json!({
-            "role": role,
-            "admin": role == ADMIN_ROLE,
-            "operations": operations,
-        })
+        PermissionListResult {
+            role: role.to_owned(),
+            admin: role == ADMIN_ROLE,
+            operations,
+        }
     }
 }
 

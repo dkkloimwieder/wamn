@@ -53,20 +53,6 @@ impl Operation {
         Self::Close,
     ];
 
-    pub fn parse(operation: &str) -> Option<Self> {
-        Some(match operation {
-            "app.deploy" => Self::Deploy,
-            "app.rollback" => Self::Rollback,
-            "app.stop" => Self::Stop,
-            "schema.diff" => Self::Diff,
-            "schema.apply" => Self::Apply,
-            "schema.reset" => Self::Reset,
-            "capture_gap.recover" => Self::Recover,
-            "capture_gap.close" => Self::Close,
-            _ => return None,
-        })
-    }
-
     pub fn command(self) -> &'static str {
         match self {
             Self::Deploy => "deploy",

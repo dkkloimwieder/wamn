@@ -17,25 +17,22 @@ pub(crate) fn request(
             .as_str()
             .context("route path")?
     );
-    let (method, body) = if attachment.route.type_.is_read() {
+    let body = if attachment.method() == "GET" {
         let query = encode_read_query(value.as_object().context("read request object")?);
         if !query.is_empty() {
             url.push('?');
             url.push_str(&query);
         }
-        (hyper::Method::GET, Vec::new())
+        Vec::new()
     } else {
         let request_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
             .to_string();
-        (
-            hyper::Method::POST,
-            serde_json::to_vec(&json!([{"request_id":request_id,"value":value}]))?,
-        )
+        serde_json::to_vec(&json!([{"request_id":request_id,"value":value}]))?
     };
     hyper::Request::builder()
-        .method(method)
+        .method(attachment.method())
         .uri(url)
         .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(hyper::header::CONTENT_TYPE, "application/json")
@@ -67,7 +64,7 @@ mod tests {
     fn an_app_request_keeps_the_mounted_api_base() {
         let (_, attachment) = wamn_routes::HostRouteSet::App
             .attachments()
-            .find(|(_, attachment)| attachment.route.operation == "role.create")
+            .find(|(_, attachment)| attachment.route.operation.name() == "role.create")
             .expect("the application declares role.create");
         let request = request(
             "https://dev.acme.example.test/shop/stock/api/",

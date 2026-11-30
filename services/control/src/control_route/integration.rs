@@ -1,6 +1,6 @@
 //! Connection administration against one selected project database.
 
-use super::{ControlRoutes, ProjectTarget, Refusal, parse};
+use super::{ControlRoutes, Refusal};
 use crate::connections::{
     administration::{self, ConnectionDetails, Outcome},
     credentials::{KubernetesStore, destroy_credentials},
@@ -14,12 +14,13 @@ use wamn_connection::administration::ConnectionError;
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, ProjectId};
-use wamn_routes::HostAttachment;
 use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{
     ConnectionAuthorizeResult, ConnectionEvent as WireEvent, ConnectionEventsResult,
-    ConnectionGetResult, ConnectionListResult, ConnectionSummary,
+    ConnectionGetResult, ConnectionListResult, ConnectionStatusResult, ConnectionSummary,
+    ExternalSystemDeleteResult, ExternalSystemListResult, IntegrationTypeListResult,
 };
+use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
 pub(super) fn connection_refusal(error: ConnectionError) -> Refusal {
     let field = json!(error.field);
@@ -52,9 +53,6 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: Value,
     ) -> Result<Value, Refusal> {
-        if attachment.route.operation == "connection.test" {
-            return self.connection_test(attachment, caller, payload).await;
-        }
         let mut writer = self.writer.lock().await?;
         self.integration_administration_in(&mut writer, attachment, caller, payload)
             .await
@@ -67,19 +65,26 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: Value,
     ) -> Result<Value, Refusal> {
-        let target: ProjectTarget = parse(&payload)?;
         let operation = attachment.route.operation;
-        let request = payload;
-        administration::validate_request(operation, &request).map_err(connection_refusal)?;
+        let target = administration::request_target(operation, payload)?;
         let mut authorized = self
             .begin_in(writer, attachment, caller, Some(&target.project))
             .await?;
-        if operation == "integration_type.list" {
-            let result = configure_integration_type(&mut authorized, self.org, operation, &request)
-                .await
-                .map_err(anyhow::Error::from)?;
+        if operation == HostOperation::IntegrationTypeList {
+            let result = configure_integration_type(
+                &mut authorized,
+                self.org,
+                operation.name(),
+                &json!({"project": target.project}),
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
             authorized.commit().await.map_err(anyhow::Error::from)?;
-            return Ok(result);
+            let result: IntegrationTypeListResult =
+                serde_json::from_value(result).map_err(anyhow::Error::from)?;
+            return Ok(routes::INTEGRATION_TYPE_LIST
+                .answer(result)
+                .map_err(anyhow::Error::from)?);
         }
         let env = target.env.as_ref().ok_or_else(|| {
             Refusal::from(DeclaredRefusal::InvalidInput {
@@ -100,7 +105,7 @@ impl ControlRoutes<'_> {
             }
         }
         authorized.commit().await.map_err(anyhow::Error::from)?;
-        let source = if operation == "connection.copy" {
+        let source = if operation == HostOperation::ConnectionCopy {
             let source_env = target.source_env.as_ref().expect("validated source env");
             let login = self.login(&target.project, source_env).await?;
             let mut client = wamn_postgres::connect(login).await?;
@@ -108,12 +113,9 @@ impl ControlRoutes<'_> {
                 wamn_identity::identity::transaction::read_connection(&mut client, caller)
                     .await
                     .map_err(anyhow::Error::from)?;
-            let row = copy_source(
-                &mut source,
-                request["name"].as_str().expect("validated name"),
-            )
-            .await
-            .map_err(connection_refusal)?;
+            let row = copy_source(&mut source, target.name.as_deref().expect("validated name"))
+                .await
+                .map_err(connection_refusal)?;
             source.rollback().await.map_err(anyhow::Error::from)?;
             row
         } else {
@@ -126,18 +128,18 @@ impl ControlRoutes<'_> {
         let mut event = None;
         let result = async {
             let facts = administration::read_system_facts(
-                writer, &mut client, *caller, self.org, env, operation, &request,
+                writer, &mut client, *caller, self.org, env, operation, target.write.lookup(target.name.as_deref()),
             ).await;
             let mut project = client.begin().await.map_err(anyhow::Error::from)?;
             bind_actor(&mut project, attachment, caller).await?;
             let event_type = match operation {
-                "connection.activate" => Some(EventType::Activate),
-                "connection.deactivate" => Some(EventType::Deactivate),
-                "connection.set_credential" => Some(EventType::CredentialChange),
-                "connection.write" if request.get("credential").is_some() => {
+                HostOperation::ConnectionActivate => Some(EventType::Activate),
+                HostOperation::ConnectionDeactivate => Some(EventType::Deactivate),
+                HostOperation::ConnectionSetCredential => Some(EventType::CredentialChange),
+                HostOperation::ConnectionWrite if target.write.credential.is_some() => {
                     Some(EventType::CredentialChange)
                 }
-                "connection.authorize" => Some(EventType::OAuthAuthorize),
+                HostOperation::ConnectionAuthorize => Some(EventType::OAuthAuthorize),
                 _ => None,
             };
             if let Some(event_type) = event_type {
@@ -145,7 +147,7 @@ impl ControlRoutes<'_> {
                     "SELECT id, active_generation FROM platform.connection
                      WHERE name=$1 FOR NO KEY UPDATE",
                 )
-                .bind(request["name"].as_str())
+                .bind(target.name.as_deref())
                 .fetch_optional(&mut *project)
                 .await.map_err(anyhow::Error::from)?;
                 event = row.map(|(connection, generation)| ConnectionEvent {
@@ -159,15 +161,16 @@ impl ControlRoutes<'_> {
             let mut database = Administration::new(&mut project);
             let outcome = if matches!(
                 operation,
-                "connection.write"
-                    | "connection.copy"
-                    | "connection.set_credential"
-                    | "connection.activate"
+                HostOperation::ConnectionWrite
+                    | HostOperation::ConnectionCopy
+                    | HostOperation::ConnectionSetCredential
+                    | HostOperation::ConnectionActivate
             ) {
                 let write = administration::prepare_write(
                     &mut database,
                     operation,
-                    request,
+                    target.name.expect("connection writes name a connection"),
+                    target.write,
                     &mut facts,
                     source,
                 )
@@ -202,7 +205,7 @@ impl ControlRoutes<'_> {
                 }
             } else {
                 let outcome =
-                    administration::configure(&mut database, &facts, operation, &request).await.map_err(connection_refusal)?;
+                    administration::configure(&mut database, &facts, operation, target.name.as_deref(), target.before.as_deref()).await.map_err(connection_refusal)?;
                 if matches!(outcome, Outcome::Authorize(_)) {
                     project.rollback().await.map_err(anyhow::Error::from)?;
                 } else {
@@ -213,7 +216,7 @@ impl ControlRoutes<'_> {
             };
 
             let value = match outcome {
-                Outcome::Events { events, next_before } => serde_json::to_value(ConnectionEventsResult {
+                Outcome::Events { events, next_before } => routes::CONNECTION_EVENTS.answer(ConnectionEventsResult {
                     events: events.into_iter().map(|row| WireEvent {
                         id: row.id,
                         generation: row.generation,
@@ -226,21 +229,26 @@ impl ControlRoutes<'_> {
                 }),
                 Outcome::Connection(details) => {
                     let connection = summary(details, self.org, &target.project, env);
-                    if operation == "connection.get" {
+                    if operation == HostOperation::ConnectionGet {
                         let redirect_uri = if connection.auth_type == "oauth2_authorization_code" {
                             Some(self.oauth()?.redirect_uri().to_owned())
                         } else {
                             None
                         };
-                        serde_json::to_value(ConnectionGetResult {
+                        routes::CONNECTION_GET.answer(ConnectionGetResult {
                             connection,
                             redirect_uri,
                         })
                     } else {
-                        serde_json::to_value(connection)
+                        match operation {
+                            HostOperation::ConnectionWrite => routes::CONNECTION_WRITE.answer(connection),
+                            HostOperation::ConnectionCopy => routes::CONNECTION_COPY.answer(connection),
+                            HostOperation::ConnectionSetCredential => routes::CONNECTION_SET_CREDENTIAL.answer(connection),
+                            _ => return Err(Refusal::Failed(anyhow::anyhow!("unexpected connection result for {}", operation.name()))),
+                        }
                     }
                 }
-                Outcome::List(details) => serde_json::to_value(ConnectionListResult {
+                Outcome::List(details) => routes::CONNECTION_LIST.answer(ConnectionListResult {
                     connections: details
                         .into_iter()
                         .map(|details| summary(details, self.org, &target.project, env))
@@ -267,20 +275,38 @@ impl ControlRoutes<'_> {
                         .map_err(|error| Refusal::Failed(error.into()))?;
                     event = None;
                     project.commit().await.map_err(anyhow::Error::from)?;
-                    serde_json::to_value(ConnectionAuthorizeResult { authorization_url })
+                    routes::CONNECTION_AUTHORIZE.answer(ConnectionAuthorizeResult { authorization_url })
                 }
                 Outcome::Test(_) => unreachable!("connection.test routes to candidate health"),
                 Outcome::Deactivated { id, name, principal_id, credentials } => {
                     // A retry can read the same credential references.
                     destroy_credentials(&credentials_store, &credentials).await.map_err(connection_refusal)?;
-                    serde_json::to_value(wamn_routes::host_wire::ConnectionStatusResult {
+                    routes::CONNECTION_DEACTIVATE.answer(ConnectionStatusResult {
                         id: id.to_string(),
                         name,
                         env: env.to_string(),
                         principal_id: principal_id.to_string(),
                     })
                 }
-                Outcome::Other(value) => Ok(value),
+                Outcome::Other(value) => match operation {
+                    HostOperation::ConnectionActivate => {
+                        let result: ConnectionStatusResult = serde_json::from_value(value).map_err(anyhow::Error::from)?;
+                        routes::CONNECTION_ACTIVATE.answer(result)
+                    }
+                    HostOperation::ExternalSystemList => {
+                        let result: ExternalSystemListResult = serde_json::from_value(value).map_err(anyhow::Error::from)?;
+                        routes::EXTERNAL_SYSTEM_LIST.answer(result)
+                    }
+                    HostOperation::ExternalSystemWrite | HostOperation::ExternalSystemDelete => {
+                        let result: ExternalSystemDeleteResult = serde_json::from_value(value).map_err(anyhow::Error::from)?;
+                        if operation == HostOperation::ExternalSystemWrite {
+                            routes::EXTERNAL_SYSTEM_WRITE.answer(result)
+                        } else {
+                            routes::EXTERNAL_SYSTEM_DELETE.answer(result)
+                        }
+                    }
+                    _ => return Err(Refusal::Failed(anyhow::anyhow!("unexpected connection result for {}", operation.name()))),
+                },
             };
             Ok(value.map_err(anyhow::Error::from)?)
         }.await;

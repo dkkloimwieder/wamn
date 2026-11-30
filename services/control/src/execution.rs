@@ -7,11 +7,12 @@ use wamn_env::env::worker::Task;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::ProjectId;
 use wamn_routes::host_wire::{
-    EnvConfigureRequest, EnvOperationStatusRequest, ProjectEnvDeactivateRequest,
+    AppDeployResult, EnvConfigureRequest, EnvOperationStatusRequest, EnvOperationStatusResult,
+    ProjectEnvDeactivateRequest,
 };
-use wamn_routes::{HostAttachment, HostRouteAuthority};
+use wamn_routes::{HostAttachment, HostOperation, HostRouteAuthority, host_operations as routes};
 
-use crate::control_route::{ProjectTarget, operation_refusal};
+use crate::control_route::{ProjectTarget, decode_route, operation_refusal};
 use crate::platform_event::Command;
 use wamn_app::native_routes::Refusal;
 
@@ -34,7 +35,7 @@ impl Request {
         match self {
             Self::Configure(request) => (&request.project, &request.env),
             Self::Deactivate(request) => (&request.project, &request.env),
-            Self::EnvStatus(request) => (&request.project, &request.env),
+            Self::EnvStatus(request) => (request.project.as_str(), request.env.as_str()),
             Self::Service(request) => request.target(),
         }
     }
@@ -49,8 +50,8 @@ impl Execution<'_> {
         payload: Value,
         command: Option<&Command>,
         authorize: impl AsyncFnOnce(Option<&ProjectId>) -> Result<(), Refusal>,
+        begin_command: impl AsyncFnOnce() -> Result<(), Refusal>,
     ) -> Result<Value, Refusal> {
-        use serde_json::from_value;
         use service::Request as Service;
 
         let authorized_target = match attachment.route.authority {
@@ -61,38 +62,56 @@ impl Execution<'_> {
             HostRouteAuthority::OrgAdmin => None,
             _ => unreachable!("execution requires org or project administration"),
         };
-        authorize(authorized_target.as_ref().map(|target| &target.project)).await?;
+        let authorization =
+            match authorize(authorized_target.as_ref().map(|target| &target.project)).await {
+                Err(error) if command.is_none() => return Err(error),
+                result => result,
+            };
 
         let operation = attachment.route.operation;
         let parsed = match operation {
-            "env.configure" => from_value(payload).map(Request::Configure),
-            "project_env.deactivate" => from_value(payload).map(Request::Deactivate),
-            "env.operation_status" => from_value(payload).map(Request::EnvStatus),
-            "api_service.create" => from_value(payload)
+            HostOperation::EnvConfigure => {
+                decode_route(&routes::ENV_CONFIGURE, payload).map(Request::Configure)
+            }
+            HostOperation::ProjectEnvDeactivate => {
+                decode_route(&routes::PROJECT_ENV_DEACTIVATE, payload).map(Request::Deactivate)
+            }
+            HostOperation::EnvOperationStatus => {
+                decode_route(&routes::ENV_OPERATION_STATUS, payload).map(Request::EnvStatus)
+            }
+            HostOperation::ApiServiceCreate => decode_route(&routes::API_SERVICE_CREATE, payload)
                 .map(Service::CreateApiService)
                 .map(Request::Service),
-            "service_principal.create" => from_value(payload)
-                .map(Service::CreatePrincipal)
-                .map(Request::Service),
-            "service_principal.disable" => from_value(payload)
-                .map(Service::DisablePrincipal)
-                .map(Request::Service),
-            "pat.issue" => from_value(payload)
+            HostOperation::ServicePrincipalCreate => {
+                decode_route(&routes::SERVICE_PRINCIPAL_CREATE, payload)
+                    .map(Service::CreatePrincipal)
+                    .map(Request::Service)
+            }
+            HostOperation::ServicePrincipalDisable => {
+                decode_route(&routes::SERVICE_PRINCIPAL_DISABLE, payload)
+                    .map(Service::DisablePrincipal)
+                    .map(Request::Service)
+            }
+            HostOperation::PatIssue => decode_route(&routes::PAT_ISSUE, payload)
                 .map(Service::IssuePat)
                 .map(Request::Service),
-            "pat.list" => from_value(payload)
+            HostOperation::PatList => decode_route(&routes::PAT_LIST, payload)
                 .map(Service::ListPats)
                 .map(Request::Service),
-            "pat.revoke" => from_value(payload)
+            HostOperation::PatRevoke => decode_route(&routes::PAT_REVOKE, payload)
                 .map(Service::RevokePat)
                 .map(Request::Service),
             _ => {
                 return Err(
-                    anyhow::anyhow!("unknown control execution operation {operation}").into(),
+                    anyhow::anyhow!("unknown control execution operation {operation:?}").into(),
                 );
             }
         };
-        let request = parsed.map_err(anyhow::Error::from)?;
+        if parsed.is_ok() {
+            begin_command().await?;
+        }
+        authorization?;
+        let request = parsed?;
         let (project, env) = request.target();
         let (project, authorized_env) = match authorized_target {
             Some(target) => (target.project, target.env),
@@ -111,7 +130,7 @@ impl Execution<'_> {
                     .transpose()
                     .map_err(anyhow::Error::from)?;
                 let task = Task::Env {
-                    operation: operation.into(),
+                    operation: operation.name().into(),
                     project,
                     env,
                     document: Some(request.document),
@@ -119,11 +138,19 @@ impl Execution<'_> {
                     disposable: request.disposable,
                     data: false,
                 };
-                self.operation_job(&task, command).await
+                let result: AppDeployResult = serde_json::from_value(
+                    self.operation_job(&task, command)
+                        .await
+                        .map_err(operation_refusal)?,
+                )
+                .map_err(anyhow::Error::from)?;
+                routes::ENV_CONFIGURE
+                    .answer(result)
+                    .map_err(anyhow::Error::from)
             }
             Request::Deactivate(request) => {
                 let task = Task::Env {
-                    operation: operation.into(),
+                    operation: operation.name().into(),
                     project,
                     env,
                     document: None,
@@ -131,9 +158,27 @@ impl Execution<'_> {
                     disposable: None,
                     data: request.data,
                 };
-                self.operation_job(&task, command).await
+                let result: AppDeployResult = serde_json::from_value(
+                    self.operation_job(&task, command)
+                        .await
+                        .map_err(operation_refusal)?,
+                )
+                .map_err(anyhow::Error::from)?;
+                routes::PROJECT_ENV_DEACTIVATE
+                    .answer(result)
+                    .map_err(anyhow::Error::from)
             }
-            Request::EnvStatus(request) => self.env_status(&project, &env, &request.job).await,
+            Request::EnvStatus(request) => {
+                let result: EnvOperationStatusResult = serde_json::from_value(
+                    self.env_status(&project, &env, &request.job)
+                        .await
+                        .map_err(operation_refusal)?,
+                )
+                .map_err(anyhow::Error::from)?;
+                routes::ENV_OPERATION_STATUS
+                    .answer(result)
+                    .map_err(anyhow::Error::from)
+            }
             Request::Service(request) => {
                 self.service(attachment.operation.as_str(), caller, project, env, request)
                     .await

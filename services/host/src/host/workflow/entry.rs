@@ -16,6 +16,7 @@ use wamn_plugin::admission::RunTrigger;
 use wamn_plugin::operation_sql::executor_write;
 use wamn_plugin::run_store::ProductionLeaseError;
 use wamn_plugin::workflow::admission::{self as stored, Definition};
+use wamn_routes::host_wire::WorkflowRunAs;
 use wash_runtime::engine::dispatch::{GuestCall, GuestCallFuture};
 use wash_runtime::wasmtime::component::{Accessor, Instance};
 
@@ -28,20 +29,12 @@ pub(crate) struct RequestCall<'a> {
     pub deadline: Instant,
 }
 
-/// Admin-selected principal for an immediate durable run.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RunAs {
-    Admin,
-    Workflow,
-}
-
 /// Facts selected by the native run-now route.
 pub(crate) struct RunNow<'a> {
     pub workload: &'a str,
     pub workflow_id: &'a str,
     pub caller: &'a AuthenticatedCaller,
-    pub run_as: RunAs,
+    pub run_as: WorkflowRunAs,
     pub input: &'a Value,
     pub idempotency_key: &'a str,
 }
@@ -190,8 +183,8 @@ impl Workflow {
                 return Ok(Ok(None));
             };
             let identity = match request.run_as {
-                RunAs::Admin => request_identity(request.caller, None),
-                RunAs::Workflow => definition
+                WorkflowRunAs::Admin => request_identity(request.caller, None),
+                WorkflowRunAs::Workflow => definition
                     .role
                     .as_deref()
                     .map(|role| (workflow_user_id(), role))

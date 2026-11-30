@@ -220,7 +220,7 @@ pub async fn control_response(
 ) -> anyhow::Result<HttpResponse> {
     let (_, attachment) = wamn_routes::HostRouteSet::Control
         .attachments()
-        .find(|(_, attachment)| attachment.route.operation == operation)
+        .find(|(_, attachment)| attachment.route.operation.name() == operation)
         .with_context(|| format!("no control route {operation}"))?;
     let path = attachment.definition["route"]["path"]
         .as_str()
@@ -228,7 +228,8 @@ pub async fn control_response(
     let outputs = &org.cluster.outputs;
     let client = web()?;
     let mut url = format!("http://{}{path}", outputs.web_address);
-    let request = if attachment.route.type_.is_read() {
+    let method = hyper::Method::from_bytes(attachment.method().as_bytes())?;
+    let request = if method == hyper::Method::GET {
         let input = value.as_object().context("control read request object")?;
         let query = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(input.iter().map(|(name, value)| (name, value.to_string())))
@@ -237,10 +238,10 @@ pub async fn control_response(
             url.push('?');
             url.push_str(&query);
         }
-        client.request(hyper::Method::GET, url)
+        client.request(method, url)
     } else {
         client
-            .post(url)
+            .request(method, url)
             .json(&json!([{"request_id": operation, "value": value}]))
     };
     Ok(request
@@ -259,7 +260,7 @@ pub async fn app_get(
 ) -> anyhow::Result<hyper::StatusCode> {
     let (_, attachment) = wamn_routes::HostRouteSet::App
         .attachments()
-        .find(|(_, attachment)| attachment.route.operation == operation)
+        .find(|(_, attachment)| attachment.route.operation.name() == operation)
         .with_context(|| format!("no application route {operation}"))?;
     let path = attachment.definition["route"]["path"]
         .as_str()
@@ -270,7 +271,7 @@ pub async fn app_get(
     let mount = wamn_registry::name::app_mount(&env.triple.project, &app.parse()?);
     Ok(web()?
         .request(
-            hyper::Method::GET,
+            hyper::Method::from_bytes(attachment.method().as_bytes())?,
             format!("http://{}{mount}api{path}", outputs.web_address),
         )
         .header("Host", host)

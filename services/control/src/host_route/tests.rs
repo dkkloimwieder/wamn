@@ -421,7 +421,7 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     use wamn_app::native_routes::{DeliveryError, Refusal};
     use wamn_platform_install::provision_org::{OrgActivity, set_activity};
     use wamn_registry::name::SYSTEM_DATABASE;
-    use wamn_routes::{HostHandler, HostRouteSet};
+    use wamn_routes::{HostOperation, HostRouteSet};
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     wamn_test_infrastructure::identity::system(&postgres).await;
@@ -454,7 +454,7 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     .await?;
     let (id, attachment) = HostRouteSet::Control
         .attachments()
-        .find(|(_, attachment)| attachment.route.handler == HostHandler::ProjectAdminGrant)
+        .find(|(_, attachment)| attachment.route.operation == HostOperation::ProjectAdminGrant)
         .context("project admin grant route")?;
     let caller = AuthenticatedCaller::new(
         id.clone(),

@@ -1,32 +1,143 @@
 //! Server-authorized application Jobs and bounded Kubernetes observations.
 
-use anyhow::Context as _;
-use serde::Deserialize as _;
 use serde_json::{Value, json};
 pub(crate) use wamn_env::env::worker::{Operation, Request};
 use wamn_identity_protocol::PrincipalId;
-use wamn_routes::HostAttachment;
-use wamn_routes::host_wire::DeclaredRefusal;
+use wamn_routes::host_wire::{AppDeployResult, DeclaredRefusal, EnvOperationStatusResult};
+use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
-use super::{ControlRoutes, Refusal};
+use super::{ControlRoutes, Refusal, decode_route, invalid_input};
 
 use crate::platform::worker_job;
 
-fn invalid(field: &'static str) -> Refusal {
-    Refusal::from(DeclaredRefusal::InvalidInput {
-        field: json!(field),
-    })
-}
+type Answer = fn(AppDeployResult) -> serde_json::Result<Value>;
 
 impl ControlRoutes<'_> {
+    fn decode_job(
+        host_operation: HostOperation,
+        payload: &Value,
+    ) -> Result<(Request, Option<(Operation, Answer)>), Refusal> {
+        Ok(match host_operation {
+            HostOperation::AppDeploy => {
+                let request = decode_route(&routes::APP_DEPLOY, payload)?;
+                (
+                    Request {
+                        release: Some(request.release),
+                        app: Some(request.app),
+                        ..worker_request(request.project, request.env)
+                    },
+                    Some((Operation::Deploy, |result| {
+                        routes::APP_DEPLOY.answer(result)
+                    })),
+                )
+            }
+            HostOperation::SchemaApply => {
+                let request = decode_route(&routes::SCHEMA_APPLY, payload)?;
+                (
+                    Request {
+                        release: Some(request.release),
+                        app: Some(request.app),
+                        ..worker_request(request.project, request.env)
+                    },
+                    Some((Operation::Apply, |result| {
+                        routes::SCHEMA_APPLY.answer(result)
+                    })),
+                )
+            }
+            HostOperation::AppRollback => {
+                let request = decode_route(&routes::APP_ROLLBACK, payload)?;
+                (
+                    Request {
+                        app: Some(request.app),
+                        revision: request.revision,
+                        ..worker_request(request.project, request.env)
+                    },
+                    Some((Operation::Rollback, |result| {
+                        routes::APP_ROLLBACK.answer(result)
+                    })),
+                )
+            }
+            HostOperation::AppStop => {
+                let request = decode_route(&routes::APP_STOP, payload)?;
+                (
+                    Request {
+                        app: Some(request.app),
+                        ..worker_request(request.project, request.env)
+                    },
+                    Some((Operation::Stop, |result| routes::APP_STOP.answer(result))),
+                )
+            }
+            HostOperation::SchemaDiff => {
+                let request = decode_route(&routes::SCHEMA_DIFF, payload)?;
+                (
+                    Request {
+                        app: Some(request.app),
+                        release: request.release,
+                        ..worker_request(request.project, request.env)
+                    },
+                    Some((Operation::Diff, |result| routes::SCHEMA_DIFF.answer(result))),
+                )
+            }
+            HostOperation::SchemaReset => {
+                let request = decode_route(&routes::SCHEMA_RESET, payload)?;
+                (
+                    worker_request(request.project, request.env),
+                    Some((Operation::Reset, |result| {
+                        routes::SCHEMA_RESET.answer(result)
+                    })),
+                )
+            }
+            HostOperation::CaptureGapRecover => {
+                let request = decode_route(&routes::CAPTURE_GAP_RECOVER, payload)?;
+                (
+                    worker_request(request.project, request.env),
+                    Some((Operation::Recover, |result| {
+                        routes::CAPTURE_GAP_RECOVER.answer(result)
+                    })),
+                )
+            }
+            HostOperation::CaptureGapClose => {
+                let request = decode_route(&routes::CAPTURE_GAP_CLOSE, payload)?;
+                (
+                    worker_request(request.project, request.env),
+                    Some((Operation::Close, |result| {
+                        routes::CAPTURE_GAP_CLOSE.answer(result)
+                    })),
+                )
+            }
+            HostOperation::OperationStatus => {
+                let request = decode_route(&routes::OPERATION_STATUS, payload)?;
+                (
+                    Request {
+                        job: Some(request.job),
+                        ..worker_request(request.project, request.env)
+                    },
+                    None,
+                )
+            }
+            _ => {
+                return Err(Refusal::Delivery(
+                    wamn_app::native_routes::DeliveryError::SourceNotFound,
+                ));
+            }
+        })
+    }
+
     pub(super) async fn operation_job(
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
         payload: &Value,
         command: Option<&crate::platform_event::Command>,
+        started: &mut bool,
+        authorization: Result<(), Refusal>,
     ) -> Result<Value, Refusal> {
-        let request = Request::deserialize(payload).map_err(|_| invalid("value"))?;
+        let parsed = Self::decode_job(attachment.route.operation, payload);
+        if parsed.is_ok() {
+            self.begin_command(command, started).await?;
+        }
+        authorization?;
+        let (request, operation) = parsed?;
         wamn_registry::name::validate_project_env(self.org, &request.project, &request.env)
             .map_err(anyhow::Error::from)?;
         let coordinate = wamn_registry::name::project_env_resource_name(
@@ -34,14 +145,6 @@ impl ControlRoutes<'_> {
             &request.project,
             &request.env,
         );
-        let operation = if attachment.route.operation == "operation.status" {
-            None
-        } else {
-            let operation = Operation::parse(attachment.route.operation)
-                .context("unknown operation Job route")?;
-            validate(operation, &request)?;
-            Some(operation)
-        };
         // Repeat authority in the write transaction before contacting Kubernetes.
         let mut writer = self.writer.lock().await?;
         let mut transaction = self
@@ -76,19 +179,21 @@ impl ControlRoutes<'_> {
 
         let mut api = self.execution.handlers.operation_jobs.clone();
         api.namespace = namespace;
-        let Some(operation) = operation else {
-            if request.app.is_some() || request.release.is_some() || request.revision.is_some() {
-                return Err(invalid("value"));
-            }
-            let name = request.job.as_deref().ok_or_else(|| invalid("job"))?;
-            return wamn_kubernetes::job::observe(
+        let Some((operation, answer)) = operation else {
+            let name = request.job.as_deref().ok_or_else(|| invalid_input("job"))?;
+            let result = wamn_kubernetes::job::observe(
                 &api,
                 name,
                 &coordinate,
                 &Operation::ALL.map(Operation::command),
             )
             .await
-            .map_err(super::operation_refusal);
+            .map_err(super::operation_refusal)?;
+            let result: EnvOperationStatusResult =
+                serde_json::from_value(result).map_err(anyhow::Error::from)?;
+            return Ok(routes::OPERATION_STATUS
+                .answer(result)
+                .map_err(anyhow::Error::from)?);
         };
         let name = format!("op-{}", uuid::Uuid::new_v4());
         let account = wamn_registry::name::project_operation_account(
@@ -106,43 +211,21 @@ impl ControlRoutes<'_> {
             self.execution.handlers.registry_token_metadata,
         );
         let input = json!(wamn_env::env::worker::Task::ProjectOperation { operation, request });
-        crate::platform::submit(&api, &mut job, &input, command)
-            .await
-            .map_err(Refusal::from)
+        let result = crate::platform::submit(&api, &mut job, &input, command).await?;
+        let result = serde_json::from_value(result).map_err(anyhow::Error::from)?;
+        Ok(answer(result).map_err(anyhow::Error::from)?)
     }
 }
 
-fn validate(operation: Operation, request: &Request) -> Result<(), Refusal> {
-    if request.job.is_some() {
-        return Err(invalid("job"));
+fn worker_request(project: wamn_registry::ProjectId, env: wamn_registry::EnvName) -> Request {
+    Request {
+        project,
+        env,
+        app: None,
+        release: None,
+        job: None,
+        revision: None,
     }
-    if request.revision.is_some() && !matches!(operation, Operation::Rollback) {
-        return Err(invalid("revision"));
-    }
-    if request.release.is_some() && matches!(operation, Operation::Rollback) {
-        return Err(invalid("release"));
-    }
-    match operation {
-        Operation::Deploy | Operation::Apply if request.release.is_none() => {
-            return Err(invalid("release"));
-        }
-        Operation::Deploy
-        | Operation::Rollback
-        | Operation::Stop
-        | Operation::Apply
-        | Operation::Diff
-            if request.app.is_none() =>
-        {
-            return Err(invalid("app"));
-        }
-        Operation::Reset | Operation::Recover | Operation::Close
-            if request.app.is_some() || request.release.is_some() =>
-        {
-            return Err(invalid("app"));
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 #[cfg(test)]

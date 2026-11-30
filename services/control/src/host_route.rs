@@ -9,14 +9,15 @@ use std::fmt;
 use std::sync::Arc;
 use wamn_identity::identity::control::{control_projects_page, is_org_admin};
 use wamn_routes::HostAttachment;
-use wamn_routes::HostHandler;
+use wamn_routes::HostOperation;
 use wamn_routes::HostRouteSet;
+use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::DeclaredRefusal;
-use wamn_routes::host_wire::{AppChoice, ControlMineResult, ControlMineResultProject};
+use wamn_routes::host_wire::{ControlMineResult, ControlMineResultProject, Empty};
 
 use serde_json::{Value, json};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{Refusal, parse};
+use wamn_app::native_routes::{Refusal, parse_route};
 use wamn_identity_client::users::UserClient;
 
 use crate::control_route::{ControlRoutes, control_page, identity_refusal, oauth_authorization};
@@ -97,13 +98,16 @@ impl HostRouteDelivery {
             org,
             ..
         } = &self.handlers;
-        match attachment.route.handler {
-            HostHandler::AppMine => {
+        match attachment.route.operation {
+            HostOperation::AppMine => {
+                parse_route(&routes::APP_MINE, &payload)?;
                 let result = landing::mine(control, org, principal).await?;
-                Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
+                Ok(routes::APP_MINE
+                    .answer(result)
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::AppDefault => {
-                let choice: Option<AppChoice> = parse(&payload)?;
+            HostOperation::AppDefault => {
+                let choice = parse_route(&routes::APP_DEFAULT, &payload)?;
                 let updated = landing::set_default(
                     writer,
                     org,
@@ -117,9 +121,11 @@ impl HostRouteDelivery {
                         field: json!("app"),
                     }));
                 }
-                Ok(json!({}))
+                Ok(routes::APP_DEFAULT
+                    .answer(Empty {})
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::ControlMine => {
+            HostOperation::ControlMine => {
                 let mut transaction =
                     wamn_identity::identity::transaction::read_pool(control, principal)
                         .await
@@ -127,7 +133,7 @@ impl HostRouteDelivery {
                 let org_admin = is_org_admin(&mut transaction, principal, org)
                     .await
                     .map_err(identity_refusal)?;
-                let page = control_page(&payload, attachment, principal, org, None)?;
+                let page = control_page(&payload, attachment, principal, org)?.page;
                 let projects = control_projects_page(
                     &mut transaction,
                     principal,
@@ -166,9 +172,63 @@ impl HostRouteDelivery {
                     total,
                 };
                 transaction.commit().await.map_err(anyhow::Error::from)?;
-                Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
+                Ok(routes::CONTROL_MINE
+                    .answer(result)
+                    .map_err(anyhow::Error::from)?)
             }
-            _ => {
+            HostOperation::EnvConfigure
+            | HostOperation::ProjectEnvDeactivate
+            | HostOperation::EnvOperationStatus
+            | HostOperation::ServicePrincipalCreate
+            | HostOperation::ServicePrincipalDisable
+            | HostOperation::PatIssue
+            | HostOperation::PatList
+            | HostOperation::PatRevoke
+            | HostOperation::ApiServiceCreate
+            | HostOperation::CaptureGapRecover
+            | HostOperation::CaptureGapClose
+            | HostOperation::AppStop
+            | HostOperation::AppDeploy
+            | HostOperation::AppRollback
+            | HostOperation::SchemaDiff
+            | HostOperation::SchemaApply
+            | HostOperation::SchemaReset
+            | HostOperation::OperationStatus
+            | HostOperation::IntegrationTypeList
+            | HostOperation::ExternalSystemWrite
+            | HostOperation::ExternalSystemList
+            | HostOperation::ExternalSystemDelete
+            | HostOperation::ConnectionWrite
+            | HostOperation::ConnectionAuthorize
+            | HostOperation::ConnectionTest
+            | HostOperation::ConnectionCopy
+            | HostOperation::ConnectionSetCredential
+            | HostOperation::ConnectionDeactivate
+            | HostOperation::ConnectionActivate
+            | HostOperation::ConnectionList
+            | HostOperation::ConnectionEvents
+            | HostOperation::ConnectionGet
+            | HostOperation::UserList
+            | HostOperation::UserCreate
+            | HostOperation::UserInvite
+            | HostOperation::UserDisable
+            | HostOperation::UserActivate
+            | HostOperation::UserDeactivate
+            | HostOperation::ProjectList
+            | HostOperation::OrgAdminGrant
+            | HostOperation::OrgAdminRevoke
+            | HostOperation::EnvList
+            | HostOperation::EnvStatus
+            | HostOperation::MemberList
+            | HostOperation::MemberGrant
+            | HostOperation::MemberRevoke
+            | HostOperation::ProjectAdminGrant
+            | HostOperation::ProjectAdminRevoke
+            | HostOperation::EnvActivate
+            | HostOperation::EnvDeactivate
+            | HostOperation::ProjectActivate
+            | HostOperation::ProjectDeactivate
+            | HostOperation::ProjectCreate => {
                 ControlRoutes {
                     control,
                     writer,
@@ -185,6 +245,29 @@ impl HostRouteDelivery {
                 .handle(attachment, principal, payload)
                 .await
             }
+            HostOperation::AppUserList
+            | HostOperation::RoleList
+            | HostOperation::RoleCreate
+            | HostOperation::RoleDeactivate
+            | HostOperation::RoleActivate
+            | HostOperation::PermissionList
+            | HostOperation::PermissionGrant
+            | HostOperation::PermissionRevoke
+            | HostOperation::UserRoleGrant
+            | HostOperation::UserRoleRevoke
+            | HostOperation::NumberCounterSet
+            | HostOperation::PermissionMine
+            | HostOperation::FileGet
+            | HostOperation::FileDelete
+            | HostOperation::FileExpose
+            | HostOperation::FilePut
+            | HostOperation::WorkflowAuthor
+            | HostOperation::WorkflowEnable
+            | HostOperation::WorkflowDisable
+            | HostOperation::WorkflowList
+            | HostOperation::WorkflowRun => Err(Refusal::Failed(anyhow::anyhow!(
+                "the control host does not serve this operation"
+            ))),
         }
     }
 }
