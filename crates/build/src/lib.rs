@@ -16,7 +16,8 @@ pub mod watch;
 use anyhow::{Context as _, Result};
 pub use components::{GuestTarget, build_guest};
 pub use inputs::paths as build_inputs;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use wamn_build_output::{
     COMPILED_MANIFEST_NAME,
     fingerprint::{self, Fingerprint},
@@ -79,20 +80,29 @@ pub async fn build_prepared(
     source: &PreparedSource,
     mode: BuildMode,
 ) -> Result<BuiltPackage> {
+    let paths = build_inputs(source)?;
+    build_with_inputs(request, source, &paths, mode).await
+}
+
+async fn build_with_inputs(
+    request: &BuildRequest<'_>,
+    source: &PreparedSource,
+    paths: &BTreeSet<PathBuf>,
+    mode: BuildMode,
+) -> Result<BuiltPackage> {
     let lock_root = request.output_root.clone();
     let _lock = tokio::task::spawn_blocking(move || fingerprint::lock(&lock_root)).await??;
     let output_root = request.output_root.canonicalize()?;
     let request = BuildRequest::new(source.root(), &output_root, request.describe);
     let output = package_output(&request.output_root, &source.package().id);
     let bases = components::base_components(&request.output_root, source, mode)?;
-    let paths = build_inputs(source)?;
     let workspace = wamn_build_output::package_workspace(source.root());
     let (rustflags, toolchain) = if source.components().next().is_some() {
         components::guest_compiler(&workspace.join("..")).await?
     } else {
         (String::new(), String::new())
     };
-    let key = || inputs::digest(source, &paths, &bases.bytes, mode, &toolchain);
+    let key = || inputs::digest(source, paths, &bases.bytes, mode, &toolchain);
     source.validate_snapshot()?;
     let before = key()?;
     if matches!(request.describe, DescribeMode::Cached)
@@ -217,7 +227,7 @@ pub fn source_dependencies(
     manifest: &Path,
     packages: &[String],
 ) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(manifest)
         .other_options(vec!["--offline".into()])

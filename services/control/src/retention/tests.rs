@@ -3,6 +3,7 @@ use std::cell::Cell;
 use wamn_authentication::administration::AppTarget;
 use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_platform_install::provision_org::create_org_control_login;
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_test_infrastructure::database::PASSWORD;
@@ -75,10 +76,12 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let dev_login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     let prod_login = postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     let attempted_dev = Cell::new(false);
+    let kubernetes = KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse()?))?;
     super::identities(
         &control,
         &org,
         issuer,
+        &kubernetes,
         &mut super::HistoryPositions::default(),
         |triple, instance| {
             let url = match triple.env.as_str() {

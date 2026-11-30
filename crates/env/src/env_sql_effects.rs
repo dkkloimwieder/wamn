@@ -771,11 +771,32 @@ pub(crate) async fn capture_registration(
         .with_context(|| format!("{triple} has no CDC reader registration"))
 }
 
+pub(crate) async fn pending_capture_gap(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<Option<PendingCaptureGap>> {
+    sqlx::query_as(
+        "SELECT created_at, reason, start_lsn::text, start_at FROM (
+             SELECT created_at, reason, start_lsn, start_at, end_lsn
+             FROM registry.capture_gap
+             WHERE org = $1 AND project = $2 AND env = $3
+             ORDER BY created_at DESC LIMIT 1
+         ) newest WHERE end_lsn IS NULL",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.project.as_str())
+    .bind(triple.env.as_str())
+    .fetch_optional(&mut *system.client().await)
+    .await
+    .context("read the unfinished capture gap")
+}
+
 pub(crate) async fn inspect_capture(
     url: &str,
     database: &str,
     replication_name: &str,
     triple: &Triple,
+    pending: Option<PendingCaptureGap>,
 ) -> anyhow::Result<(CaptureStatus, Client)> {
     let mut admin = wamn_postgres::connect(url)
         .await
@@ -791,7 +812,7 @@ pub(crate) async fn inspect_capture(
     );
     let state = sqlx::query(
         "SELECT active, confirmed_flush_lsn::text, wal_status::text, \
-                    invalidation_reason::text \
+                    invalidation_reason::text, database::text, plugin::text, failover \
              FROM pg_replication_slots WHERE slot_name = $1",
     )
     .bind(replication_name)
@@ -801,6 +822,11 @@ pub(crate) async fn inspect_capture(
     let (reason, confirmed) = match state {
         None => (MISSING_CAPTURE_REASON.to_owned(), None),
         Some(row) => {
+            ensure!(
+                row.get::<Option<&str>, _>(4) == Some(database)
+                    && row.get::<Option<&str>, _>(5) == Some("pgoutput"),
+                "slot {replication_name} does not use pgoutput in database {database}"
+            );
             let active: bool = row.get(0);
             let confirmed: Option<String> = row.get(1);
             let wal_status: Option<String> = row.get(2);
@@ -809,7 +835,21 @@ pub(crate) async fn inspect_capture(
                 bail!("slot {replication_name} is active: a reader still streams from it");
             }
             if invalidation.is_none() && wal_status.as_deref() != Some("lost") {
-                bail!("slot {replication_name} is healthy: {triple} has no capture gap");
+                let gap = pending.with_context(|| {
+                    format!("slot {replication_name} is healthy: {triple} has no capture gap")
+                })?;
+                ensure!(
+                    row.get::<bool, _>(6),
+                    "slot {replication_name} does not have failover enabled"
+                );
+                let end_lsn = confirmed.context("read the repaired slot position")?;
+                return Ok((
+                    CaptureStatus::PendingGap {
+                        gap,
+                        repaired_position: Some(end_lsn),
+                    },
+                    admin,
+                ));
             }
             (
                 invalidation.unwrap_or_else(|| "wal_status lost".to_owned()),
@@ -818,7 +858,14 @@ pub(crate) async fn inspect_capture(
         }
     };
 
-    Ok((CaptureStatus { reason, confirmed }, admin))
+    let status = match pending {
+        Some(gap) => CaptureStatus::PendingGap {
+            gap,
+            repaired_position: None,
+        },
+        None => CaptureStatus::NewGap { reason, confirmed },
+    };
+    Ok((status, admin))
 }
 
 pub(crate) async fn repair_capture(
@@ -839,22 +886,24 @@ pub(crate) async fn repair_capture(
     .await
     .map(drop)
     .context("create the slot again")?;
-    let end_lsn: String = sqlx::query(
-        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+    sqlx::query_scalar(
+        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots
+         WHERE slot_name = $1 AND database = current_database() AND plugin = 'pgoutput'
+         AND failover",
     )
     .bind(replication_name)
     .fetch_one(&mut *admin)
     .await
-    .context("read the new slot's first position")?
-    .get(0);
-
-    Ok(end_lsn)
+    .context("read the new failover-enabled pgoutput slot's first position in the project database")
 }
 pub(crate) async fn record_capture_gap(
     system: &LifecycleLock,
-    gap: &PendingCaptureGap<'_>,
+    triple: &Triple,
+    replication_name: &str,
+    reason: &str,
+    start_lsn: Option<&str>,
+    start_at: DateTime<Utc>,
 ) -> anyhow::Result<DateTime<Utc>> {
-    let triple = gap.triple;
     let env = &triple.env;
     let mut client = system.client().await;
     let mut transaction = capture_transaction(&mut client).await?;
@@ -863,11 +912,10 @@ pub(crate) async fn record_capture_gap(
             .bind(triple.org.as_str())
             .bind(triple.project.as_str())
             .bind(env.as_str())
-            .bind(gap.name)
-            .bind(gap.start_lsn)
-            .bind(gap.start_at)
-            .bind(gap.reason)
-            .bind(gap.end_lsn)
+            .bind(replication_name)
+            .bind(start_lsn)
+            .bind(start_at)
+            .bind(reason)
             .fetch_one(&mut *transaction)
             .await
             .context("write the registry.capture_gap row")?
@@ -876,6 +924,31 @@ pub(crate) async fn record_capture_gap(
     transaction.commit().await?;
 
     Ok(created_at)
+}
+
+pub(crate) async fn finish_capture_gap(
+    system: &LifecycleLock,
+    triple: &Triple,
+    created_at: DateTime<Utc>,
+    end_lsn: &str,
+) -> anyhow::Result<()> {
+    let mut client = system.client().await;
+    let mut transaction = capture_transaction(&mut client).await?;
+    sqlx::query(
+        "UPDATE registry.capture_gap SET end_lsn = $5::text::pg_lsn
+         WHERE org = $1 AND project = $2 AND env = $3 AND created_at = $4
+         AND end_lsn IS NULL RETURNING created_at",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.project.as_str())
+    .bind(triple.env.as_str())
+    .bind(created_at)
+    .bind(end_lsn)
+    .fetch_one(&mut *transaction)
+    .await
+    .context("set the capture gap end position")?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 /// Close the newest gap, retaining its original resynchronization time on retry.
@@ -898,6 +971,10 @@ pub(crate) async fn close_capture_gap(
     let Some(newest) = newest else {
         bail!("{triple} has no capture gap row");
     };
+    ensure!(
+        newest.get::<bool, _>(3),
+        "{triple} has an unfinished capture gap repair"
+    );
     let created_at: DateTime<Utc> = newest.get(0);
     let replication_name: String = newest.get(1);
     let resync_at = match newest.get::<Option<DateTime<Utc>>, _>(2) {
