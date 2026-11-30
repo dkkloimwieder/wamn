@@ -307,14 +307,23 @@ pub(super) async fn app(
         }
         App::Rollback(revision) => {
             let (deadline, readiness) = recover_release(platform, &document, &release).await?;
-            let (target, app) =
-                rollback::target(platform, triple, name, &release, revision).await?;
-            let (digest, revision) = (target.package_digest, target.revision);
+            let (revision, manifest) = platform
+                .cluster
+                .rollback_manifest(&release, revision)
+                .await?;
+            let (target, app) = rollback::read_app(
+                &manifest,
+                &platform.cluster.namespace,
+                &crate::app_chart::plan::workload_name(&release),
+                revision,
+            )?;
+            let digest = target.package_digest;
             *journal_release = Some(target);
-            let packages = Packages::open(platform, digest).await?;
-            rollback::verify_package_components(&app, &packages.manifests)?;
             env_sql_effects::check_workflows(project, &app).await?;
-            rollback::run(platform, &release, revision, deadline, readiness).await?;
+            platform
+                .cluster
+                .rollback(&release, revision, &manifest, deadline, readiness)
+                .await?;
             Ok(json!({"release":digest,"revision":revision}))
         }
         App::Stop => {

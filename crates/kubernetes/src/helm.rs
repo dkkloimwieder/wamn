@@ -8,6 +8,7 @@ use std::{
     error::Error,
     ffi::OsStr,
     fmt,
+    num::NonZeroU32,
     process::{Output, Stdio},
     time::Duration,
 };
@@ -283,11 +284,7 @@ impl Error for UpgradeRolledBack {
     }
 }
 
-/// Require a saved app manifest to publish its route on its workload Service.
-///
-/// # Errors
-/// Refuses malformed manifests and app revisions without a mounted Service route.
-pub fn require_app_service_route(
+fn require_app_service_route(
     manifest: &[u8],
     namespace: &str,
     release: &str,
@@ -310,17 +307,43 @@ pub fn require_app_service_route(
     anyhow::bail!("application release {namespace}/{release} has no mounted Service route");
 }
 
-async fn app_revision_manifest(
+pub(crate) async fn app_revision_manifest(
     target: &Target,
     name: &str,
-    revision: u32,
-) -> anyhow::Result<Vec<u8>> {
-    let manifest = get(target, name, revision)
-        .await?
-        .with_context(|| format!("Helm release manifest for revision {revision} is absent"))?;
+    revision: Option<NonZeroU32>,
+) -> anyhow::Result<(u32, Vec<u8>)> {
+    let namespace = org_release_namespace(&target.namespace);
+    let revision = if let Some(revision) = revision {
+        revision.get()
+    } else {
+        let history = release_history(target, &namespace, name).await?;
+        // Helm's default target is one revision before the latest release.
+        history
+            .iter()
+            .map(|entry| entry.revision)
+            .max()
+            .filter(|latest| *latest > 1)
+            .map(|latest| latest - 1)
+            .context("Helm release has no previous revision")?
+    };
+    let revision_arg = revision.to_string();
+    let arguments = ["get", "manifest", name, "--revision", &revision_arg].map(OsStr::new);
+    let read_error =
+        || format!("read the Helm manifest for {namespace}/{name} revision {revision}");
+    let output = output(&target_arguments(target, &namespace, &arguments))
+        .await
+        .with_context(read_error)?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !error.contains("release: not found") && !error.contains("release not found"),
+            "Helm revision {revision} is absent"
+        );
+    }
+    let manifest = stdout(output, "helm").with_context(read_error)?;
     require_app_service_route(&manifest, &target.namespace, name)
         .with_context(|| format!("application Helm revision {revision} cannot be restored"))?;
-    Ok(manifest)
+    Ok((revision, manifest))
 }
 
 /// Install or upgrade one release, applying the values files in order.
@@ -399,6 +422,7 @@ pub async fn upgrade(
 
 #[derive(serde::Deserialize)]
 struct ReleaseStatus {
+    revision: u32,
     status: String,
     updated: Option<Timestamp>,
 }
@@ -485,34 +509,26 @@ pub(crate) async fn rollback(
     target: &Target,
     namespace: &str,
     name: &str,
-    revision: Option<u32>,
+    app_revision: Option<(u32, &[u8])>,
     wait: Wait,
 ) -> anyhow::Result<()> {
-    let app = if let (Some(revision), Wait::WatcherUntil { readiness, .. }) = (revision, wait) {
-        Some((
-            readiness,
-            app_revision_manifest(target, name, revision).await?,
-        ))
-    } else {
-        None
-    };
-    let operation = if revision.is_some() {
+    let operation = if app_revision.is_some() {
         "helm rollback"
     } else {
         "helm"
     };
-    let revision_arg = revision.map(|revision| revision.to_string());
+    let revision_arg = app_revision.map(|(revision, _)| revision.to_string());
     let mut arguments = Vec::new();
     arguments.extend(revision_arg.as_deref().map(OsStr::new));
     arguments.push(OsStr::new("--server-side=true"));
     let (output, phase_end) =
         mutation_output(target, namespace, name, "rollback", &arguments, wait).await?;
     stdout(output, operation)?;
-    if let Some((readiness, manifest)) = app {
+    if let (Some((_, manifest)), Wait::WatcherUntil { readiness, .. }) = (app_revision, wait) {
         check_app_replica_sets(
             target,
             name,
-            &manifest,
+            manifest,
             phase_end.min(Instant::now() + readiness),
         )
         .await?;
@@ -541,27 +557,6 @@ pub async fn uninstall(
 
 pub async fn run_text(arguments: &[&std::ffi::OsStr]) -> anyhow::Result<String> {
     String::from_utf8(run(arguments).await?).context("helm wrote text")
-}
-
-pub(crate) async fn get(
-    target: &Target,
-    release: &str,
-    revision: u32,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    let namespace = org_release_namespace(&target.namespace);
-    let revision = revision.to_string();
-    let arguments = ["get", "manifest", release, "--revision", &revision];
-    let mut args = target_arguments(target, &namespace, &[]);
-    args.extend(arguments.iter().map(OsStr::new));
-    let output = output(&args).await?;
-    if output.status.success() {
-        return Ok(Some(output.stdout));
-    }
-    let error = String::from_utf8_lossy(&output.stderr);
-    if error.contains("release: not found") || error.contains("release not found") {
-        return Ok(None);
-    }
-    anyhow::bail!("helm {} failed: {}", arguments.join(" "), error.trim())
 }
 
 pub(crate) async fn project_release_exists(target: &Target, release: &str) -> anyhow::Result<bool> {

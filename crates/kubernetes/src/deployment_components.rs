@@ -14,7 +14,7 @@ use kube::{
 };
 use serde::Deserialize as _;
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use wamn_kubernetes_client::client::{
     APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, delete_named, ready, resource, wait_named,
@@ -338,12 +338,13 @@ impl Target {
         crate::job::current(&KubernetesApi::in_cluster()?).await
     }
 
-    pub async fn release_manifest(
+    /// Read the requested or previous Helm revision and its saved app manifest.
+    pub async fn rollback_manifest(
         &self,
         release: &str,
-        revision: u32,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        helm::get(self, release, revision).await
+        revision: Option<NonZeroU32>,
+    ) -> anyhow::Result<(u32, Vec<u8>)> {
+        helm::app_revision_manifest(self, release, revision).await
     }
 
     /// Restore an application release and check the current replica set annotations.
@@ -351,6 +352,7 @@ impl Target {
         &self,
         release: &str,
         revision: u32,
+        manifest: &[u8],
         deadline: Instant,
         readiness: Duration,
     ) -> anyhow::Result<()> {
@@ -361,7 +363,7 @@ impl Target {
                 self,
                 &namespace,
                 release,
-                Some(revision),
+                Some((revision, manifest)),
                 helm::Wait::WatcherUntil {
                     deadline,
                     readiness,
