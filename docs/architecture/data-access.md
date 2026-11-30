@@ -1071,7 +1071,7 @@ These system database paths pin a backend across statements or transactions.
 
 Control's serialized writer, the worker's environment mapping read, its final settings write, and its outcome journal use transaction poolers. Transaction-local settings and transaction advisory locks stay within the owning transaction. The install Job runs bootstrap and password lookup setup using its direct admin certificate.
 
-A connection write in control checks the env lock with a transaction advisory lock inside its authorization transaction. It holds no lock after that transaction ends, so a worker operation that starts during a connection write does not wait for it.
+Within its project database transaction, a connection write tries the env lock shared with deploy and deactivation and returns `deployment_in_progress` if busy.
 
 The worker takes the lifecycle lock in `lifecycle.rs::configure`, `delete.rs::deactivate`, and `worker.rs::execute`. The project operation Job uses the locked session for its lifecycle SQL. It holds the lock until it records the outcome.
 
