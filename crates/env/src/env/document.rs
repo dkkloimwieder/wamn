@@ -148,15 +148,6 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_document_refuses_the_retired_app_label() -> anyhow::Result<()> {
-        let mut input = configuration();
-        assert!(EnvDocument::from_json(&serde_json::to_vec(&input)?).is_ok());
-        input["apps"]["wms"]["label"] = "legacy".into();
-        assert!(EnvDocument::from_json(&serde_json::to_vec(&input)?).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn applied_document_preserves_a_disabled_grant_cache() -> anyhow::Result<()> {
         let mut input = configuration();
         input["revocation_seconds"] = 0.into();

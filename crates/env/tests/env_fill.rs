@@ -13,8 +13,15 @@ use wamn_test_infrastructure::identity as common;
 /// Seed the organization `fill`, its project `fixture` and the environment `dev`.
 fn seed_org_project_env_sql() -> String {
     let actor = wamn_principal::PlatformComponent::Provisioning.principal_id();
+    let bind = wamn_postgres::transaction_identity_sql(
+        &actor,
+        "",
+        "fixture",
+        Some("wamn:provisioning"),
+        None,
+    );
     format!(
-        "INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('{actor}','','fixture','wamn:provisioning'); \
+        "{bind}; \
          INSERT INTO registry.org(id) VALUES ('fill'); \
          INSERT INTO registry.project(org,id) VALUES ('fill','fixture'); \
          SELECT registry.provision_env('fill','dev'); \
