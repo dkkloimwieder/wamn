@@ -13,7 +13,6 @@ wamn-package.workspace = true
 
 wamn-identity-protocol.workspace = true
 
-rustix.workspace = true
 wamn-postgres.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "json"] }
 wamn-digest.workspace = true
@@ -35,7 +34,7 @@ testcontainers = { workspace = true }
 wamn-build-output.workspace = true
 wamn-component-policy = { workspace = true }
 oci-client = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "process", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]
