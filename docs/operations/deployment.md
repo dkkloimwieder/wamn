@@ -136,9 +136,10 @@ The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. T
 The platform chart sets one JetStream file store to 16 GiB on a 20 GiB volume. The chart value `global.natsFileStoreBytes` gives NATS and identity the same byte limit.
 The full resolver has a separate volume. [Platform chart](../../deploy/charts/platform/README.md)
 
-On kind, run `wamn env create <org>/<env>` with the same admin kubeconfig and registry auth file before the first `wamn env apply`.
-Add `--prod` to mark the environment as prod. An org can have one prod environment or none.
-The first commit of the environment fixes its choice in `registry.env.prod`.
+On kind, use the same admin kubeconfig and registry auth file.
+Before the first apply, run `wamn env create --env env.yaml`.
+Set `prod: true` in the environment file to mark the environment as prod. An org can have one prod environment or none.
+The first commit of the environment fixes this value in `registry.env.prod`.
 The command checks that the names fit and commits the env and quota through a SQL Job in `platform`.
 The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
 The chart creates both environment namespaces and adds `wamn.dev/prod=true` to the prod workload namespace.
@@ -148,14 +149,14 @@ If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
 The command writes the local registry credentials directly to the environment Secret.
 Local OAuth encryption uses a separate `wamn-oauth` key in each env namespace. Control reads that key for authorize and callback. A retry keeps the key and publishes the worker’s new password.
-If provisioning fails, retry with the original `--prod` choice.
+If provisioning fails, retry with the original `prod` value in the environment file.
 If Helm reports a pending boundary release, make sure that no installer is active.
 Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
 If the first install stopped, use `helm uninstall` on that release.
 If an upgrade stopped, run `helm history env-boundary-<env> --namespace wamn-helm-<org>`.
 Find the highest revision number with status `deployed`.
 Pass that number to `helm rollback env-boundary-<env> <revision> --namespace wamn-helm-<org>`.
-Retry the environment command with the original `--prod` choice.
+Retry the environment command with the original `prod` value in the environment file.
 If the quota changes in the system database, run the command again to apply it.
 
 The system database stores each environment's NATS limits in `registry.env`.
@@ -346,7 +347,7 @@ Control selects the runtime inputs.
 
 Source publication stays local and returns the top package OCI digest.
 Source builds use [committed PostgreSQL describe evidence](building.md#wamn-build) and the existing registry inputs.
-To refresh the evidence during a source deploy, pass `--refresh-describe` with `--database-url` or set `DATABASE_URL`.
+To refresh the evidence during a source deploy, set `DATABASE_URL` and pass `--refresh-describe`.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
 Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry auth file you created for `wamn org create`.
@@ -371,8 +372,9 @@ Put hyphens between letters or digits.
 See [Naming](../architecture/naming.md#environment-names) for the reserved project names.
 The [environment schema](../../crates/env/env.schema.json) describes the YAML fields.
 Each app uses the path `/<project>/<app>/`.
-If you provision the environment with `--prod`, web serves that app on `<org>.<domain>`.
+If the environment file sets `prod: true`, web serves that app on `<org>.<domain>`.
 Otherwise, web uses `<env>.<org>.<domain>`.
+The `prod` and `disposable` fields both default to `false`.
 The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` value supplies the domain.
 An application connection alias names a connection from the shared `connections` map.
 Set `revocation_seconds` to an integer from 0 to 60 for the environment.
@@ -410,7 +412,7 @@ Their workloads and credentials go in `<org>--<env>`. This layout requires a fre
 The kstatus watcher retains `list` and `watch` on the non-Secret kinds that environment and application charts render.
 
 `wamn env apply --env env.yaml` holds one environment lock.
-The worker requires an existing environment registration before it reserves projects.
+The worker requires a provisioned environment with the same `prod` value as the file.
 The worker reserves the selected projects, asks identity to publish the environment account, and writes the host and admin credential Secrets.
 It upgrades one project chart per project and runs that project's SQL in file order.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
@@ -419,7 +421,8 @@ The worker commits the settings and, on a full apply, removes unused connection 
 A failed apply keeps the previous environment timing settings. If a project fails, the worker stops and names it. Fix the error and run the command again to continue.
 New projects later in the file stay reserved without applied configuration.
 An omitted project schema mode follows the environment's disposable setting.
-Use `--disposable` on the first apply for an environment that can be reset.
+To allow schema reset, set `disposable: true` in the environment file.
+Each apply writes this setting from the file.
 The project chart declares one PostgreSQL Cluster and four managed logins per project.
 The environment YAML sets the database size for all projects. The installation values pin the PostgreSQL image.
 Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
@@ -506,7 +509,7 @@ An environment name or explicit `reset` mode grants no authority to discard data
 Editing the mode alone executes no SQL and changes no application selection.
 
 Publish the package and save its digest for `wamn schema apply`.
-To use the reset example, pass `--disposable` the first time you apply the environment.
+To use the reset example, set `disposable: true` in the environment file and apply it.
 
 ```bash
 wamn build apps/platform_fixture
@@ -811,7 +814,9 @@ Ruled: the files under `assets/` carry a content hash in their names, so they ar
 
 Use [Web upload](web-upload.md#platform-ui) with the artifact digest that the prepared org chart pins in `control.platformUi`.
 The command pulls the artifact from the platform registry and makes sure that its bytes match the digest before any bucket write.
-The default destination is `gs://wamn-dev-web/platform-ui/sha256-<hex>/`.
+Pass the bucket from the installation values with `--bucket`.
+On GCP, use the bucket that `gcp.buckets.web` names.
+The command writes to `platform-ui/sha256-<hex>/` under the specified bucket and optional prefix.
 The chart puts the UI digest and org in the `wamn.dev/web-release` annotation on the control Service.
 The edge selects shared files by that digest and generates the org configuration.
 Deployment needs no source checkout, pnpm installation, or local UI output.
@@ -874,11 +879,11 @@ Every other role is authored in the project and grants its stable operation refe
 
 Give a role with `wamn grant-role`, and take it away with `wamn revoke-role`.
 Set `WAMN_APP_URL` to the application API base URL, including `/<project>/<app>/api`.
-Both verbs use that URL and the caller's session token.
+Export the caller's session token as `WAMN_TOKEN`.
 The target user is named by principal UUID:
 
 ```bash
-wamn grant-role --app-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
+wamn grant-role --app-url "$WAMN_APP_URL" \
   --user-id <principal UUID> --role <authored role>
 ```
 
@@ -914,7 +919,7 @@ wamn revoke-project-env-membership --project fixture --env env.yaml --principal-
 Create an authored role with `wamn create-role`.
 Use `wamn deactivate-role` to suspend its grants and `wamn activate-role` to restore them.
 Deactivation takes effect on the next call and keeps the role's assignments and permissions.
-The verbs take the same host and session arguments as `grant-role`.
+The verbs use the same application URL and session environment variable as `grant-role`.
 The `--role` argument names the role.
 A role name has lowercase letters, digits, and hyphens after the first character, and at most 64 bytes.
 The verbs refuse `admin`.
@@ -922,7 +927,7 @@ The verbs refuse `admin`.
 Select an operation for an authored role with `wamn grant-permission`:
 
 ```bash
-wamn grant-permission --app-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
+wamn grant-permission --app-url "$WAMN_APP_URL" \
   --role <role> \
   --operation <package>:<interface>/<operation>
 ```
@@ -1009,8 +1014,8 @@ Environment provisioning installs the catalog and project schemas in each new pr
 Use `wamn rollback APP --revision N --env env.yaml` to restore the content of revision N.
 Without `--revision`, the worker finds the newest earlier deploy. It skips revisions that record a rollback.
 If no older deploy exists, the command reports the current content revision and refuses.
-The worker refuses revisions whose application Service lacks the route annotation.
-It reads the target package digest from Helm, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
+The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
+It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
 Before reporting success, the worker checks the current replica set annotations against the saved manifest.
 The annotation check uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.

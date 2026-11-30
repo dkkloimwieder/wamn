@@ -7,7 +7,7 @@ use wamn_build::source_build::SourceBuilder;
 use wamn_build::source_deploy::publish_development;
 use wamn_build::watch::{FilesystemInvalidationSource, GitSource};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use clap::Args;
 
 use crate::build_verbs::RefreshDescribeArgs;
@@ -32,8 +32,13 @@ pub struct DevCommandArgs {
 /// A deployed release stays available after this command exits.
 pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     let host = crate::operation_verbs::ControlHost::from_env(None)?;
+    let database_url = std::env::var("DATABASE_URL");
+    if args.describe.refresh_describe && matches!(database_url, Err(std::env::VarError::NotPresent))
+    {
+        bail!("set DATABASE_URL");
+    }
     let build = SourceBuilder {
-        describe: args.describe.mode(false),
+        describe: args.describe.mode(database_url.as_deref().ok(), false),
     };
     let first = development::prepare(&args.env, &args.overlay_root).await?;
     let source = if args.watch {

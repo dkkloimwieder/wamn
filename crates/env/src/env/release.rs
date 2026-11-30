@@ -140,13 +140,6 @@ pub(super) async fn remove_database(
 /// The pending host upgrade after preparation completes.
 pub(super) type Upgrade<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
-/// Read the host's stamped image from the selected chart.
-pub async fn host_image(chart: &Path) -> anyhow::Result<String> {
-    Ok(wamn_platform_install::release_chart::image_set(chart)
-        .await?
-        .host)
-}
-
 pub(super) async fn wait_database(
     target: &Target,
     owner: &ConnectionConfig,

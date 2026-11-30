@@ -5,7 +5,9 @@
 //! plane. The production lease is deliberately split into small statements
 //! composed by one host-owned transaction: lock and replace the expired lease.
 
-use crate::{FailType, RunStatus};
+use std::sync::LazyLock;
+
+use crate::RunStatus;
 
 /// Lock the oldest expired lease for this application.
 pub(super) fn select_production_lease_sql() -> &'static str {
@@ -45,7 +47,7 @@ pub(super) fn grant_production_lease_sql() -> &'static str {
 /// Params: run id, host-injected lease owner, lease generation, TTL
 /// milliseconds. If the query returns no row, the caller lost the lease.
 /// The caller must stop the current router walk without another run-store access.
-pub(super) fn renew_production_lease_sql() -> String {
+pub(super) fn renew_production_lease_sql() -> &'static str {
     "UPDATE run_queue AS q \
         SET lease_expires_at = clock_timestamp() \
             + ($4::bigint * interval '1 millisecond') \
@@ -54,51 +56,37 @@ pub(super) fn renew_production_lease_sql() -> String {
         AND q.lease_generation = $3 \
         AND q.lease_expires_at > clock_timestamp() \
       RETURNING q.lease_expires_at"
-        .to_string()
 }
 
-/// Lock one crash-budget-exhausted candidate for host-owned janitor handling.
+/// Lock one expired run that has used all its attempts.
 ///
-/// Bind the grace period in milliseconds, the application, and the environment.
-pub(super) fn select_exhausted_production_sql() -> String {
+/// Bind the application and the environment.
+pub(super) static SELECT_EXHAUSTED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT q.run_id, selected_run.graph_id, selected_run.graph_version \
            FROM run_queue AS q \
            JOIN run AS selected_run \
              ON selected_run.run_id = q.run_id \
-          WHERE selected_run.package_id = $2 \
-            AND selected_run.env = $3 \
-                AND q.lease_expires_at IS NOT NULL \
-                AND q.lease_expires_at \
-                    + ($1::bigint * interval '1 millisecond') <= now() \
-                AND q.attempts >= q.max_attempts \
+          WHERE selected_run.package_id = $1 \
+            AND selected_run.env = $2 \
+            AND q.lease_expires_at <= now() \
+            AND q.attempts >= q.max_attempts \
             AND selected_run.status = '{running}' \
           ORDER BY q.available_at, q.run_id \
           FOR UPDATE OF selected_run, q SKIP LOCKED \
           LIMIT 1",
         running = RunStatus::Running.as_sql(),
     )
-}
+});
 
 /// Mark one already locked exhausted run and dequeue it.
 ///
-/// Params: run id, generic failure JSON, terminal
-/// instant. Every exhausted run records its failure and loses its queue row.
-pub(super) fn terminalize_exhausted_production_sql() -> String {
-    terminalize_exhausted_sql(RunStatus::InfrastructureFailure, None)
-}
-
-fn terminalize_exhausted_sql(status: RunStatus, fail_type: Option<FailType>) -> String {
-    let terminal_reason = fail_type.map_or(status.as_sql(), FailType::as_sql);
-    let fail_type_sql = fail_type.map_or_else(
-        || "r.fail_type".to_owned(),
-        |type_| format!("'{}'", type_.as_sql()),
-    );
+/// Bind the run ID, failure JSON, and terminal timestamp.
+pub(super) static TERMINALIZE_EXHAUSTED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH updated AS ( \
             UPDATE run AS r \
-            SET status = '{status}', terminal_reason = '{terminal_reason}', \
-                fail_type = {fail_type_sql}, \
+            SET status = '{status}', terminal_reason = '{status}', \
                 result_json = $2::text::jsonb, \
                 updated_at = $3::timestamptz \
            WHERE r.run_id = $1 \
@@ -112,7 +100,7 @@ fn terminalize_exhausted_sql(status: RunStatus, fail_type: Option<FailType>) -> 
          ) \
          SELECT updated.status FROM updated \
           WHERE EXISTS (SELECT 1 FROM dequeued)",
-        status = status.as_sql(),
+        status = RunStatus::InfrastructureFailure.as_sql(),
         running = RunStatus::Running.as_sql(),
     )
-}
+});

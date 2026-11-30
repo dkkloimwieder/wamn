@@ -532,8 +532,6 @@ pub struct EnvConfigureRequest {
     pub project: String,
     pub env: String,
     pub document: Value,
-    #[schemars(schema_with = "nullable::<bool>")]
-    pub disposable: Option<bool>,
     #[schemars(schema_with = "nullable::<String>")]
     pub app: Option<String>,
 }

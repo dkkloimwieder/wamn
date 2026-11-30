@@ -12,8 +12,8 @@ use k8s_openapi::api::{
 use kube::{
     Api,
     api::{
-        DeleteParams, ListParams, LogParams, PostParams, Preconditions, PropagationPolicy,
-        WatchEvent, WatchParams,
+        DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams, Preconditions,
+        PropagationPolicy, WatchEvent, WatchParams,
     },
 };
 use wamn_kubernetes_client::{
@@ -426,13 +426,26 @@ fn input_name(job: &str) -> String {
     format!("{job}-input")
 }
 
+async fn delete_operation_job(
+    jobs: &Api<Job>,
+    name: &str,
+    preconditions: Option<Preconditions>,
+) -> anyhow::Result<()> {
+    let options = DeleteParams {
+        propagation_policy: Some(PropagationPolicy::Background),
+        preconditions,
+        ..DeleteParams::default()
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, jobs.delete(name, &options)).await??;
+    Ok(())
+}
+
 /// Submit one bounded operation Job. The caller has already authorized its target.
 pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyhow::Result<Value> {
     let input = input_name(name(job));
     let (request_directory, request_filename) = REQUEST_FILE
         .rsplit_once('/')
         .expect("operation request file has a directory");
-    job["spec"]["suspend"] = false.into();
     job["spec"]["template"]["spec"]["volumes"]
         .as_array_mut()
         .expect("Job volumes")
@@ -441,41 +454,98 @@ pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyh
         .as_array_mut()
         .expect("operation volume mounts")
         .push(json!({"name":"request","mountPath":request_directory,"readOnly":true}));
-    // The pod waits for the volume while the Job deadline runs. The Job's UID
-    // is available for the owner reference before we create the input.
     let jobs = Api::<Job>::namespaced(api.client(), &api.namespace);
-    let manifest = Job::deserialize(&*job).context("decode operation Job")?;
-    let name = manifest
-        .metadata
-        .name
-        .as_deref()
-        .context("operation Job name is absent")?;
-    let created = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        jobs.create(&PostParams::default(), &manifest),
-    )
-    .await
-    .with_context(|| format!("create Job {name}"))??;
-    ensure!(
-        created.metadata.name.as_deref() == Some(name),
-        "Kubernetes returned a different Job"
-    );
-    let uid = created.metadata.uid.context("Job UID is absent")?;
-    let inputs = Api::<ConfigMap>::namespaced(api.client(), &api.namespace);
-    let manifest = serde_json::from_value::<ConfigMap>(json!({
-        "metadata":{"name":input,"ownerReferences":[{
-            "apiVersion":"batch/v1","kind":"Job","name":name,"uid":uid
-        }]},
-        "immutable":true,"data":{request_filename:request}
-    }))?;
-    tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        inputs.create(&PostParams::default(), &manifest),
-    )
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|result| result.map_err(anyhow::Error::from))
-    .with_context(|| format!("create input for Job {name}"))?;
+    let name = name(job);
+    let created = {
+        let manifest = Job::deserialize(&*job).context("decode operation Job")?;
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            jobs.create(&PostParams::default(), &manifest),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+    };
+    let uid = match created {
+        Ok(job) => {
+            ensure!(
+                job.metadata.name.as_deref() == Some(name),
+                "Kubernetes returned a different Job"
+            );
+            job.metadata.uid.context("Job UID is absent")?
+        }
+        Err(error) => {
+            if !matches!(
+                error.downcast_ref::<kube::Error>(),
+                Some(kube::Error::Api(_))
+            ) {
+                let _ = delete_operation_job(&jobs, name, None).await;
+            }
+            return Err(error).with_context(|| format!("create Job {name}"));
+        }
+    };
+    let input_created = {
+        let inputs = Api::<ConfigMap>::namespaced(api.client(), &api.namespace);
+        let manifest = serde_json::from_value::<ConfigMap>(json!({
+            "metadata":{"name":input,"ownerReferences":[{
+                "apiVersion":"batch/v1","kind":"Job","name":name,"uid":uid
+            }]},
+            "immutable":true,"data":{request_filename:request}
+        }))?;
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            inputs.create(&PostParams::default(), &manifest),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+    };
+    if let Err(error) = input_created {
+        let preconditions = Preconditions {
+            uid: Some(uid),
+            resource_version: None,
+        };
+        if let Err(delete_error) = delete_operation_job(&jobs, name, Some(preconditions)).await {
+            tracing::warn!(job = name, %delete_error, "delete Job after input creation failed");
+        }
+        return Err(error).with_context(|| format!("create input for Job {name}"));
+    }
+    let started = {
+        let patch = json!({"metadata":{"uid":uid},"spec":{"suspend":false}});
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            jobs.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+    };
+    if let Err(error) = started {
+        let suspended_version = match tokio::time::timeout(REQUEST_TIMEOUT, jobs.get(name)).await {
+            Ok(Ok(current)) => {
+                if current.metadata.uid.as_deref() != Some(&uid) {
+                    return Err(error).with_context(|| format!("start Job {name}"));
+                }
+                current
+                    .metadata
+                    .resource_version
+                    .filter(|_| current.spec.and_then(|spec| spec.suspend) == Some(true))
+            }
+            _ => None,
+        };
+        if let Some(version) = suspended_version {
+            let preconditions = Preconditions {
+                uid: Some(uid),
+                resource_version: Some(version),
+            };
+            if delete_operation_job(&jobs, name, Some(preconditions))
+                .await
+                .is_ok()
+            {
+                return Err(error).with_context(|| format!("start Job {name}"));
+            }
+        }
+    }
     Ok(json!({"job":name}))
 }
 
