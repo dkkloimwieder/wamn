@@ -6,7 +6,7 @@ use wamn_postgres::provisioning_transaction::provisioning_transaction;
 async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
     use crate::connections::{
         administration::{Outcome, configure},
-        project::Administration,
+        project::{Administration, SystemFacts},
     };
     use serde_json::json;
     use wamn_test_infrastructure::database;
@@ -39,12 +39,13 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
     .await?;
     transaction.commit().await?;
 
+    let mut facts = SystemFacts::default();
+    facts.read_versions(&mut system, None).await?;
     let mut transaction = provisioning_transaction(&mut project).await?;
-    let mut administration = Administration::new(&mut transaction, &mut system, None);
-    let org = "acme".parse()?;
+    let mut administration = Administration::new(&mut transaction);
     let Outcome::List(rows) = configure(
         &mut administration,
-        &org,
+        &facts,
         "connection.list",
         &json!({"project":"billing", "env":"dev"}),
     )
@@ -59,7 +60,7 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
             .expect("fixture row");
         let Outcome::Connection(found) = configure(
             &mut administration,
-            &org,
+            &facts,
             "connection.get",
             &json!({"project":"billing", "env":"dev", "name":name}),
         )

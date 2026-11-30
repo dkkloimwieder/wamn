@@ -69,7 +69,7 @@ impl PackedPackage {
 
 /// Pack an unpacked artifact offline, preserving its development timestamp.
 pub fn pack_package(root: &Path) -> anyhow::Result<PackedPackage> {
-    let path = wamn_codegen::package_manifest_path(root);
+    let path = wamn_build_output::package_manifest_path(root);
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let migrations = read_migrations(root)?
         .into_iter()
@@ -156,10 +156,10 @@ pub fn verify_package(
     engine: &dyn ComponentAdmission,
     root: &Path,
 ) -> anyhow::Result<VerifiedPackage> {
-    let output = wamn_codegen::output_root(root);
-    let finished = wamn_codegen::fingerprint::read(&output)?;
+    let output = wamn_build_output::output_root(root);
+    let finished = wamn_build_output::fingerprint::read(&output)?;
     let directory = crate::package_source::read_package_directory(root)?;
-    wamn_codegen::fingerprint::verify_digest(
+    wamn_build_output::fingerprint::verify_digest(
         &output,
         &finished,
         Path::new("wamn.json"),
@@ -189,7 +189,7 @@ pub fn verify_package(
         "migration files differ from the finished build"
     );
     for (path, bytes) in &migrations {
-        wamn_codegen::fingerprint::verify_digest(
+        wamn_build_output::fingerprint::verify_digest(
             &output,
             &finished,
             Path::new(path),
@@ -207,7 +207,7 @@ pub fn verify_package(
 fn admit_components(
     engine: &dyn ComponentAdmission,
     output: &Path,
-    finished: &wamn_codegen::fingerprint::Fingerprint,
+    finished: &wamn_build_output::fingerprint::Fingerprint,
     manifest: &mut PackageManifest,
 ) -> anyhow::Result<Vec<VerifiedComponent>> {
     let base_digests = manifest
@@ -228,7 +228,7 @@ fn admit_components(
             manifest.package.version.clone(),
         )?;
         let declaration = package_declaration(manifest, &name, target)?;
-        let path = wamn_codegen::component_path(name.as_str());
+        let path = wamn_build_output::component_path(name.as_str());
         let file = output.join(&path);
         let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
         let connection_packages = manifest.components[name.as_str()]
@@ -250,7 +250,7 @@ fn admit_components(
             base_digests.clone(),
         )
         .with_context(|| format!("admit component {name}"))?;
-        wamn_codegen::fingerprint::verify_digest(
+        wamn_build_output::fingerprint::verify_digest(
             output,
             finished,
             &path,
@@ -713,7 +713,10 @@ fn unpack_layers(root: &Path, layers: &[PackedLayer]) -> anyhow::Result<()> {
                 )
             })?;
     }
-    write_file(&root.join(wamn_codegen::COMPILED_MANIFEST), &manifest.bytes)?;
+    write_file(
+        &root.join(wamn_build_output::COMPILED_MANIFEST),
+        &manifest.bytes,
+    )?;
     let mut archive = tar::Archive::new(migrations.bytes.as_slice());
     for entry in archive.entries().context("read the migrations tar")? {
         let mut entry = entry.context("read a migration entry")?;
@@ -817,7 +820,7 @@ mod tests {
         assert_eq!(first.layers.len(), 2, "one manifest and one migrations tar");
         std::fs::write(root.join("web/src/main.ts"), b"changed source\n").unwrap();
         std::fs::write(root.join("generated/web/index.html"), b"changed output\n").unwrap();
-        let web = wamn_codegen::output_root(&root).join("web-artifact/dist");
+        let web = wamn_build_output::output_root(&root).join("web-artifact/dist");
         write(&web, "index.html", b"standalone output\n");
         assert_eq!(
             (first.digest.to_string())

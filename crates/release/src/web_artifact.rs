@@ -6,7 +6,7 @@ pub use plan::{Scheme, Sink, content_type, validate_path};
 
 use anyhow::{Context as _, bail, ensure};
 use std::path::{Path, PathBuf};
-use wamn_codegen::fingerprint;
+use wamn_build_output::fingerprint;
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
 use wamn_oci::package_artifact::registry_credentials::read_registry_credentials;
 use wamn_oci::package_artifact::{
@@ -186,7 +186,7 @@ fn read_web_manifest(tar: &[u8]) -> anyhow::Result<WebManifest> {
 
 /// The directory that holds `dist/` and `web.json` for one standalone build.
 pub fn artifact_output(package_root: &Path) -> PathBuf {
-    wamn_codegen::output_root(package_root).join(ARTIFACT_DIRECTORY)
+    wamn_build_output::output_root(package_root).join(ARTIFACT_DIRECTORY)
 }
 
 /// Build browser files against the finished package's compiled contract.
@@ -201,7 +201,7 @@ pub async fn build_web_artifact(
     compile: impl AsyncFn(&Path, &Path) -> anyhow::Result<()>,
 ) -> Result<PathBuf, WebArtifactError> {
     async {
-        let output = wamn_codegen::output_root(package_root);
+        let output = wamn_build_output::output_root(package_root);
         let finished = fingerprint::read(&output)?;
         let (compiled, digest) =
             fingerprint::read_artifact(&output, &finished, Path::new("wamn.json"))?;
@@ -451,7 +451,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use wamn_codegen::fingerprint::{self, Fingerprint};
+    use wamn_build_output::fingerprint::{self, Fingerprint};
     use wamn_digest::{bytes_sha256, canonical_json_bytes};
     use wamn_test_infrastructure::publish::{
         Server, WEB_MANIFEST, artifact_fixture, fixture_registry,
@@ -489,7 +489,7 @@ mod tests {
         let package = scratch.path().join("apps/web_fixture");
         fs::create_dir_all(package.join("web")).unwrap();
         fs::write(package.join("web/package.json"), r#"{"version":"0.2.0"}"#).unwrap();
-        let output = wamn_codegen::output_root(&package);
+        let output = wamn_build_output::output_root(&package);
         fs::create_dir_all(&output).unwrap();
         fingerprint::write(&output, record).unwrap();
         fs::write(output.join("wamn.json"), compiled).unwrap();
@@ -604,7 +604,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
         );
 
         assert_eq!(
-            fingerprint::read(&wamn_codegen::output_root(&package)).unwrap(),
+            fingerprint::read(&wamn_build_output::output_root(&package)).unwrap(),
             record
         );
         fs::write(source.join("build.cjs"), "process.exit(1);").unwrap();

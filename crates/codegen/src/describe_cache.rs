@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use wamn_build_output::fingerprint;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
 use wamn_package::manifest::AuthoredManifest;
 use wamn_schema::ir::CatalogIr;
@@ -175,7 +176,7 @@ pub(crate) fn write(root: &Path, bytes: &[u8]) -> Result<()> {
     // The cache has one file, so refresh can replace it atomically.
     let path = directory.join(FILE);
     if !fs::read(&path).is_ok_and(|existing| existing == bytes) {
-        crate::fingerprint::write_atomic(&path, bytes)?;
+        fingerprint::write_atomic(&path, bytes)?;
     }
     for entry in fs::read_dir(directory)? {
         let entry = entry?;

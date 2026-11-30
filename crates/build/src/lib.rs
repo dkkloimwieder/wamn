@@ -17,10 +17,10 @@ use anyhow::{Context as _, Result};
 pub use components::{GuestTarget, build_guest};
 pub use inputs::paths as build_inputs;
 use std::path::Path;
+use wamn_build_output::fingerprint::{self, Fingerprint};
 pub use wamn_codegen::build::{
     BuildRequest, DescribeMode, PreparedSource, default_output_root, package_output,
 };
-use wamn_codegen::fingerprint::{self, Fingerprint};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 
@@ -83,7 +83,7 @@ pub async fn build_prepared(
     let output = package_output(&request.output_root, &source.package().id);
     let bases = components::base_components(&request.output_root, source, mode)?;
     let paths = build_inputs(source)?;
-    let workspace = wamn_codegen::package_workspace(source.root());
+    let workspace = wamn_build_output::package_workspace(source.root());
     let (rustflags, toolchain) = if source.components().next().is_some() {
         components::guest_compiler(&workspace.join("..")).await?
     } else {

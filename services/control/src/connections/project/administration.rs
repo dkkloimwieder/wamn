@@ -1,6 +1,6 @@
 //! SQL operations on the caller's open project administration transaction.
 
-use std::pin::Pin;
+use std::collections::HashMap;
 
 use serde_json::Value;
 use sqlx::postgres::PgRow;
@@ -9,7 +9,9 @@ use uuid::Uuid;
 use wamn_connection::administration::{ConnectionError, refuse};
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::OrgId;
+use wamn_registry::{
+    EnvName, OrgId, connections::CredentialReference, platform_domain::PlatformDomain,
+};
 
 use crate::connections::administration::StoredCredential;
 
@@ -87,35 +89,128 @@ pub(crate) struct WriteContext {
     pub(crate) service_principal_id: Uuid,
 }
 
-type WriteService = for<'a, 'session> fn(
-    &'a mut PgConnection,
-    &'a mut Transaction<'session, Postgres>,
-    &'a str,
-    &'a str,
-) -> Pin<
-    Box<dyn Future<Output = anyhow::Result<PrincipalId>> + Send + 'a>,
->;
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct IntegrationMetadata {
+    pub(crate) runtime_type: String,
+    pub(crate) exclusive: bool,
+    pub(crate) resource_key_template: Option<String>,
+    pub(crate) auth_schema: Value,
+    pub(crate) credential_schema: Value,
+}
 
-/// The authorized project and system sessions for one administration request.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct TypeVersion {
+    pub(crate) version: i32,
+    pub(crate) parameter_schema: Value,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct CredentialRow {
+    reference: String,
+    version: String,
+}
+
+impl From<CredentialRow> for CredentialReference {
+    fn from(row: CredentialRow) -> Self {
+        Self {
+            reference: row.reference,
+            version: row.version,
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct TestContext {
+    active: bool,
+    pub(crate) integration_type: String,
+    pub(crate) auth_type: String,
+    pub(crate) parameters: Value,
+    reference: Option<String>,
+    version: Option<String>,
+}
+
+impl TestContext {
+    pub(crate) fn credential(&self) -> Option<(&str, &str)> {
+        self.reference.as_deref().zip(self.version.as_deref())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct IntegrationFacts {
+    pub(crate) integration: String,
+    pub(crate) auth: String,
+    pub(crate) metadata: Option<IntegrationMetadata>,
+    pub(crate) versions: Vec<TypeVersion>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SystemFacts {
+    pub(crate) integration: Option<IntegrationFacts>,
+    pub(crate) required_version: Option<i32>,
+    pub(crate) target: Option<Result<Uuid, ConnectionError>>,
+    pub(crate) platform_domain:
+        Option<Result<PlatformDomain, wamn_identity::service::ServiceError>>,
+    summaries: HashMap<String, (Vec<i32>, Vec<String>)>,
+}
+
+impl SystemFacts {
+    pub(crate) async fn read_versions(
+        &mut self,
+        system: &mut PgConnection,
+        integration: Option<&str>,
+    ) -> Result<(), ConnectionError> {
+        self.summaries = sqlx::query_as(
+            "SELECT t.code, ARRAY(SELECT version FROM registry.integration_type_version
+                          WHERE integration_type=t.code ORDER BY version),
+                    ARRAY(SELECT DISTINCT f.key FROM registry.integration_type_version v,
+                          jsonb_each(v.parameter_schema->'properties') f
+                          WHERE v.integration_type=t.code AND f.value->>'deprecated'='true'
+                          ORDER BY f.key)
+             FROM registry.integration_type t WHERE $1::text IS NULL OR t.code=$1",
+        )
+        .bind(integration)
+        .fetch_all(system)
+        .await
+        .map_err(database_error)?
+        .into_iter()
+        .map(|(code, versions, deprecated)| (code, (versions, deprecated)))
+        .collect();
+        Ok(())
+    }
+
+    pub(crate) fn version_summary(&self, integration: &str) -> (Vec<i32>, Vec<String>) {
+        self.summaries.get(integration).cloned().unwrap_or_default()
+    }
+}
+
+/// Read the immutable connection types under the caller's identity.
+pub(crate) async fn connection_types(
+    project: &mut PgConnection,
+    name: &str,
+    caller: &PrincipalId,
+) -> Result<Option<(String, String)>, ConnectionError> {
+    let mut transaction = wamn_identity::identity::transaction::read_connection(project, caller)
+        .await
+        .map_err(database_error)?;
+    let types =
+        sqlx::query_as("SELECT integration_type, auth_type FROM platform.connection WHERE name=$1")
+            .bind(name)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+    transaction.rollback().await.map_err(database_error)?;
+    Ok(types)
+}
+
+/// The project transaction for one authorized administration request.
 #[derive(Debug)]
 pub(crate) struct Administration<'a, 'session> {
     project: &'a mut Transaction<'session, Postgres>,
-    system: &'a mut PgConnection,
-    write_service: Option<WriteService>,
 }
 
 impl<'a, 'session> Administration<'a, 'session> {
-    /// Borrow the request's project transaction and system session and its existing service writer.
-    pub(crate) fn new(
-        project: &'a mut Transaction<'session, Postgres>,
-        system: &'a mut PgConnection,
-        write_service: Option<WriteService>,
-    ) -> Self {
-        Self {
-            project,
-            system,
-            write_service,
-        }
+    pub(crate) fn new(project: &'a mut Transaction<'session, Postgres>) -> Self {
+        Self { project }
     }
 
     pub(crate) async fn connection_id(
@@ -163,54 +258,6 @@ impl<'a, 'session> Administration<'a, 'session> {
         .map_err(database_error)
     }
 
-    pub(crate) async fn integration_metadata(
-        &mut self,
-        integration: Option<&str>,
-        auth: Option<&str>,
-    ) -> Result<Option<Value>, ConnectionError> {
-        sqlx::query_scalar("SELECT to_jsonb(t)||jsonb_build_object('auth_schema',a.parameter_schema,'credential_schema',a.credential_schema) FROM registry.integration_type t JOIN registry.integration_type_auth allowed ON allowed.integration_type=t.code JOIN registry.auth_type a ON a.code=allowed.auth_type WHERE t.code=$1 AND a.code=$2")
-            .bind(integration).bind(auth).fetch_optional(&mut *self.system).await.map_err(database_error)
-    }
-
-    pub(crate) async fn target(
-        &mut self,
-        caller: PrincipalId,
-        operation: &str,
-        org: &OrgId,
-        env: Option<&str>,
-        exclusive: bool,
-    ) -> Result<Uuid, ConnectionError> {
-        let mut tx = self.system.begin().await.map_err(database_error)?;
-        bind_actor(&mut tx, caller, operation).await?;
-        let (target, target_type): (Uuid, String) = sqlx::query_as(
-            "SELECT destination.id, destination.type FROM registry.env e \
-                 JOIN registry.target destination ON destination.id=e.target_id \
-                 WHERE e.org=$1 AND e.env=$2",
-        )
-        .bind(org.as_str())
-        .bind(env)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database_error)?
-        .ok_or_else(|| refuse("invalid_input", "target_id"))?;
-        if exclusive && target_type == "cloud" {
-            return Err(refuse(
-                "exclusive_connection_requires_local_target",
-                "integration_type",
-            ));
-        }
-        tx.commit().await.map_err(database_error)?;
-        Ok(target)
-    }
-
-    pub(crate) async fn versions(
-        &mut self,
-        integration: Option<&str>,
-    ) -> Result<Vec<Value>, ConnectionError> {
-        sqlx::query_scalar("SELECT to_jsonb(v) FROM registry.integration_type_version v WHERE integration_type=$1 ORDER BY version")
-            .bind(integration).fetch_all(&mut *self.system).await.map_err(database_error)
-    }
-
     pub(crate) async fn previous(
         &mut self,
         id: Uuid,
@@ -218,28 +265,6 @@ impl<'a, 'session> Administration<'a, 'session> {
     ) -> Result<Option<(Value, Option<Uuid>)>, ConnectionError> {
         sqlx::query_as("SELECT parameters,credential_id FROM platform.connection_generation WHERE connection_id=$1 AND generation=$2")
             .bind(id).bind(generation).fetch_optional(&mut **self.project).await.map_err(database_error)
-    }
-
-    pub(crate) async fn required_version(
-        &mut self,
-        caller: PrincipalId,
-        operation: &str,
-        org: &OrgId,
-        env: &str,
-        name: &str,
-    ) -> Result<Option<i32>, ConnectionError> {
-        let mut transaction = self.system.begin().await.map_err(database_error)?;
-        bind_actor(&mut transaction, caller, operation).await?;
-        let version = required_connection_version(
-            &mut transaction,
-            org,
-            &env.parse().map_err(|_| refuse("invalid_input", "env"))?,
-            name,
-        )
-        .await?;
-        transaction.commit().await.map_err(database_error)?;
-
-        Ok(version)
     }
 
     pub(crate) async fn external_system_id(
@@ -260,18 +285,20 @@ impl<'a, 'session> Administration<'a, 'session> {
 
     pub(crate) async fn write_service(
         &mut self,
+        domain: &PlatformDomain,
         name: &str,
         connection: &str,
     ) -> Result<PrincipalId, ConnectionError> {
-        let write_service = self
-            .write_service
-            .take()
-            .expect("one principal per connection");
-        write_service(self.system, self.project, name, connection)
-            .await
-            .map_err(|source| {
-                ConnectionError::with_source("database_error", "principal_id", source)
-            })
+        wamn_identity::identity::app::service::write_connection_service(
+            domain,
+            self.project,
+            name,
+            connection,
+        )
+        .await
+        .map_err(|source| {
+            ConnectionError::with_source("database_error", "principal_id", source.into())
+        })
     }
 
     pub(crate) async fn resource_value(
@@ -356,17 +383,6 @@ impl<'a, 'session> Administration<'a, 'session> {
         Ok(next)
     }
 
-    pub(crate) async fn configure_integration_type(
-        &mut self,
-        org: &OrgId,
-        operation: &str,
-        request: &Value,
-    ) -> Result<Value, ConnectionError> {
-        configure_integration_type(self.system, org, operation, request)
-            .await
-            .map_err(database_error)
-    }
-
     pub(crate) async fn list_external_systems(&mut self) -> Result<Value, ConnectionError> {
         sqlx::query_scalar("SELECT jsonb_build_object('external_systems',coalesce(jsonb_agg(to_jsonb(s) ORDER BY name),'[]'::jsonb)) FROM platform.external_system s").fetch_one(&mut **self.project).await.map_err(database_error)
     }
@@ -409,20 +425,34 @@ impl<'a, 'session> Administration<'a, 'session> {
             .map_err(database_error)
     }
 
-    pub(crate) async fn test_metadata(
-        &mut self,
-        integration: Option<&str>,
-        auth: Option<&str>,
-    ) -> Result<Value, ConnectionError> {
-        sqlx::query_scalar("SELECT jsonb_build_object('runtime_type',t.runtime_type,'auth_schema',a.parameter_schema,'credential_schema',a.credential_schema,'versions',(SELECT jsonb_object_agg(v.version,to_jsonb(v)) FROM registry.integration_type_version v WHERE v.integration_type=t.code),'schemas',(SELECT jsonb_agg(parameter_schema ORDER BY version) FROM registry.integration_type_version WHERE integration_type=t.code)) FROM registry.integration_type t CROSS JOIN registry.auth_type a WHERE t.code=$1 AND a.code=$2")
-                .bind(integration).bind(auth).fetch_one(&mut *self.system).await.map_err(database_error)
-    }
-
-    pub(crate) async fn credential_reference(
+    pub(crate) async fn test_context(
         &mut self,
         id: Uuid,
-    ) -> Result<Value, ConnectionError> {
-        Ok(sqlx::query_scalar("SELECT jsonb_build_object('ref',k.ref,'version',k.version) FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) JOIN platform.credential k ON k.id=g.credential_id WHERE c.id=$1").bind(id).fetch_optional(&mut **self.project).await.map_err(database_error)?.unwrap_or(Value::Null))
+        facts: &IntegrationFacts,
+    ) -> Result<TestContext, ConnectionError> {
+        let row: TestContext = sqlx::query_as(
+            "SELECT c.active, c.integration_type, c.auth_type, g.parameters,
+                    k.ref AS reference, k.version
+             FROM platform.connection c
+             JOIN platform.connection_generation g
+               ON (g.connection_id,g.generation)=(c.id,c.active_generation)
+             LEFT JOIN platform.credential k ON k.id=g.credential_id
+             WHERE c.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut **self.project)
+        .await
+        .map_err(database_error)?;
+        if !row.active {
+            return Err(refuse("connection_inactive", "connection"));
+        }
+        if row.auth_type == "oauth2_authorization_code" {
+            return Err(refuse("unsupported_auth_type", "auth_type"));
+        }
+        if facts.integration != row.integration_type || facts.auth != row.auth_type {
+            return Err(refuse("invalid_input", "connection"));
+        }
+        Ok(row)
     }
 
     pub(crate) async fn activate_connection(&mut self, id: Uuid) -> Result<(), ConnectionError> {
@@ -437,18 +467,25 @@ impl<'a, 'session> Administration<'a, 'session> {
     pub(crate) async fn deactivate_connection(
         &mut self,
         id: Uuid,
-    ) -> Result<Value, ConnectionError> {
-        let (row, generation) = sqlx::query_as(
+    ) -> Result<(String, Uuid, Vec<CredentialReference>), ConnectionError> {
+        let (name, principal, generation) = sqlx::query_as(
             "UPDATE platform.connection SET active=false WHERE id=$1
-             RETURNING jsonb_build_object('service_principal_id',service_principal_id,
-                  'credentials',(SELECT coalesce(jsonb_agg(jsonb_build_object(
-                       'ref',ref,'version',version)),'[]'::jsonb)
-                  FROM platform.credential WHERE connection_id=$1)), active_generation",
+             RETURNING name, service_principal_id, active_generation",
         )
         .bind(id)
         .fetch_one(&mut **self.project)
         .await
         .map_err(connection_write_error)?;
+        let credentials = sqlx::query_as::<_, CredentialRow>(
+            "SELECT ref AS reference, version FROM platform.credential WHERE connection_id=$1",
+        )
+        .bind(id)
+        .fetch_all(&mut **self.project)
+        .await
+        .map_err(database_error)?
+        .into_iter()
+        .map(CredentialReference::from)
+        .collect();
         sqlx::query("DELETE FROM platform.oauth_token WHERE connection_id=$1")
             .bind(id)
             .execute(&mut **self.project)
@@ -461,7 +498,7 @@ impl<'a, 'session> Administration<'a, 'session> {
             .map_err(database_error)?;
         self.record_success(id, generation, EventType::Deactivate)
             .await?;
-        Ok(row)
+        Ok((name, principal, credentials))
     }
 
     pub(crate) async fn record_success(
@@ -547,24 +584,89 @@ impl<'a, 'session> Administration<'a, 'session> {
         .await
         .map_err(database_error)
     }
+}
 
-    pub(crate) async fn version_summary(
-        &mut self,
-        integration: &str,
-    ) -> Result<(Vec<i32>, Vec<String>), ConnectionError> {
-        sqlx::query_as(
-            "SELECT ARRAY(SELECT version FROM registry.integration_type_version
-                          WHERE integration_type=$1 ORDER BY version),
-                    ARRAY(SELECT DISTINCT f.key FROM registry.integration_type_version v,
-                          jsonb_each(v.parameter_schema->'properties') f
-                          WHERE v.integration_type=$1 AND f.value->>'deprecated'='true'
-                          ORDER BY f.key)",
-        )
-        .bind(integration)
-        .fetch_one(&mut *self.system)
-        .await
-        .map_err(database_error)
+pub(crate) async fn integration_metadata(
+    system: &mut PgConnection,
+    integration: &str,
+    auth: &str,
+    operation: &str,
+) -> Result<Option<IntegrationMetadata>, ConnectionError> {
+    sqlx::query_as(
+        "SELECT t.runtime_type, t.exclusive, t.resource_key_template,
+                a.parameter_schema AS auth_schema, a.credential_schema
+         FROM registry.integration_type t CROSS JOIN registry.auth_type a
+         WHERE t.code=$1 AND a.code=$2 AND ($3 OR EXISTS (
+             SELECT FROM registry.integration_type_auth allowed
+             WHERE allowed.integration_type=t.code AND allowed.auth_type=a.code))",
+    )
+    .bind(integration)
+    .bind(auth)
+    .bind(operation == "connection.test")
+    .fetch_optional(system)
+    .await
+    .map_err(database_error)
+}
+
+pub(crate) async fn target(
+    system: &mut PgConnection,
+    caller: PrincipalId,
+    operation: &str,
+    org: &OrgId,
+    env: Option<&str>,
+    exclusive: bool,
+) -> Result<Uuid, ConnectionError> {
+    let mut tx = system.begin().await.map_err(database_error)?;
+    bind_actor(&mut tx, caller, operation).await?;
+    let (target, target_type): (Uuid, String) = sqlx::query_as(
+        "SELECT destination.id, destination.type FROM registry.env e \
+             JOIN registry.target destination ON destination.id=e.target_id \
+             WHERE e.org=$1 AND e.env=$2",
+    )
+    .bind(org.as_str())
+    .bind(env)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(database_error)?
+    .ok_or_else(|| refuse("invalid_input", "target_id"))?;
+    if exclusive && target_type == "cloud" {
+        return Err(refuse(
+            "exclusive_connection_requires_local_target",
+            "integration_type",
+        ));
     }
+    tx.commit().await.map_err(database_error)?;
+    Ok(target)
+}
+
+pub(crate) async fn versions(
+    system: &mut PgConnection,
+    integration: &str,
+) -> Result<Vec<TypeVersion>, ConnectionError> {
+    sqlx::query_as(
+        "SELECT version, parameter_schema FROM registry.integration_type_version
+         WHERE integration_type=$1 ORDER BY version",
+    )
+    .bind(integration)
+    .fetch_all(system)
+    .await
+    .map_err(database_error)
+}
+
+pub(crate) async fn required_version(
+    system: &mut PgConnection,
+    caller: PrincipalId,
+    operation: &str,
+    org: &OrgId,
+    env: &EnvName,
+    name: &str,
+) -> Result<Option<i32>, ConnectionError> {
+    let mut transaction = system.begin().await.map_err(database_error)?;
+    bind_actor(&mut transaction, caller, operation).await?;
+    let version = required_connection_version(&mut transaction, org, env, name).await?;
+    transaction.commit().await.map_err(database_error)?;
+
+    Ok(version)
 }
 
 /// Read the source generation in the caller's authorized source transaction.

@@ -66,14 +66,11 @@ impl WriteCredentials for KubernetesStore<'_> {
 /// Destroy the stored credential versions after the inactive state commits.
 pub(crate) async fn destroy_credentials(
     store: &dyn WriteCredentials,
-    credentials: &serde_json::Value,
+    credentials: &[wamn_registry::connections::CredentialReference],
 ) -> Result<(), ConnectionError> {
-    for credential in credentials.as_array().into_iter().flatten() {
+    for credential in credentials {
         store
-            .destroy(
-                credential["ref"].as_str().expect("database reference"),
-                credential["version"].as_str().expect("database version"),
-            )
+            .destroy(&credential.reference, &credential.version)
             .await
             .map_err(store_error)?;
     }

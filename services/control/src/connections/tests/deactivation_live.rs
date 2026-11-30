@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::connections::{
-    administration::{Outcome, Request, configure, prepare_write},
+    administration::{Outcome, configure, prepare_write, read_system_facts, validate_request},
     credentials::{StoreVersion, WriteCredentials},
-    project::Administration,
+    project::{Administration, SystemFacts},
 };
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -57,32 +57,40 @@ async fn command(
     payload: &Value,
 ) -> anyhow::Result<()> {
     let org = "acme".parse::<OrgId>()?;
+    validate_request(operation, payload)?;
+    let env = payload["env"].as_str().unwrap().parse()?;
+    let project_id = payload["project"].as_str().unwrap().parse()?;
+    let mut facts = read_system_facts(
+        system,
+        project,
+        PlatformComponent::Provisioning.principal_id(),
+        &org,
+        &env,
+        operation,
+        payload,
+    )
+    .await?;
     let mut transaction = provisioning_transaction(project).await?;
-    let mut database = Administration::new(&mut transaction, system, None);
+    let mut database = Administration::new(&mut transaction);
     if operation == "connection.deactivate" {
-        configure(&mut database, &org, operation, payload).await?;
+        configure(&mut database, &facts, operation, payload).await?;
         transaction.commit().await?;
         return Ok(());
     }
     let write = prepare_write(
         &mut database,
         |_| unreachable!("these host connections have no wasm authority"),
-        Request {
-            caller: PlatformComponent::Provisioning.principal_id(),
-            org: &org,
-            operation,
-            payload: payload.clone(),
-        },
+        operation,
+        payload.clone(),
+        &mut facts,
         None,
     )
     .await;
     transaction.rollback().await?;
-    let env = payload["env"].as_str().unwrap().parse()?;
-    let project_id = payload["project"].as_str().unwrap().parse()?;
     let staged = write?.stage(secrets, &org, &project_id, &env).await?;
     let mut transaction = provisioning_transaction(project).await?;
-    let mut database = Administration::new(&mut transaction, system, None);
-    staged.publish(&mut database, &env).await?;
+    let mut database = Administration::new(&mut transaction);
+    staged.publish(&mut database, &env, &mut facts).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -248,10 +256,10 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         replacement.as_bytes()
     );
     let mut tx = provisioning_transaction(&mut project).await?;
-    let mut administration = Administration::new(&mut tx, &mut system, None);
+    let mut administration = Administration::new(&mut tx);
     let Outcome::Events { events, .. } = configure(
         &mut administration,
-        &"acme".parse()?,
+        &SystemFacts::default(),
         "connection.events",
         &json!({"project":"billing","env":"dev","name":"invoices"}),
     )
@@ -277,7 +285,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     );
     let Outcome::Events { events: older, .. } = configure(
         &mut administration,
-        &"acme".parse()?,
+        &SystemFacts::default(),
         "connection.events",
         &json!({"project":"billing","env":"dev","name":"invoices","before":events[1].id}),
     )

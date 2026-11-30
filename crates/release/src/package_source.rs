@@ -26,7 +26,7 @@ pub fn read_package_root(root: &PackageRoot) -> anyhow::Result<PackageDirectory>
 /// carries no artifact digest, so the result has none
 /// ([`read_package_root`] adds it).
 pub fn read_package_directory(root: &Path) -> anyhow::Result<PackageDirectory> {
-    let manifest_path = wamn_codegen::package_manifest_path(root);
+    let manifest_path = wamn_build_output::package_manifest_path(root);
     let manifest_bytes = std::fs::read(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     Ok(PackageDirectory {
@@ -37,8 +37,8 @@ pub fn read_package_directory(root: &Path) -> anyhow::Result<PackageDirectory> {
 }
 
 pub fn migration_root(root: &Path) -> PathBuf {
-    if wamn_codegen::is_authored(root) && !root.join("generated").is_dir() {
-        wamn_codegen::output_root(root)
+    if wamn_build_output::is_authored(root) && !root.join("generated").is_dir() {
+        wamn_build_output::output_root(root)
     } else {
         root.to_owned()
     }

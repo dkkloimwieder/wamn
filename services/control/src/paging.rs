@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
 use wamn_digest::canonical_json_bytes;
 use wamn_identity_protocol::PrincipalId;
@@ -149,13 +149,12 @@ impl ListPage {
         self.after_principal.as_ref()
     }
 
-    /// Trim the lookahead row and attach metadata beside the existing row wrapper.
-    pub fn answer<T: Serialize>(
+    /// Trim the lookahead row and return the page metadata.
+    pub fn answer<T>(
         &self,
-        name: &str,
         mut rows: Vec<T>,
         key: impl FnOnce(&T) -> Value,
-    ) -> Value {
+    ) -> (Vec<T>, Option<String>, Option<i32>) {
         let more = self.limit.is_some_and(|limit| rows.len() > limit);
         if let Some(limit) = self.limit {
             rows.truncate(limit);
@@ -179,6 +178,6 @@ impl ListPage {
         } else {
             None
         };
-        json!({name: rows, "next_cursor": next_cursor, "total": total})
+        (rows, next_cursor, total)
     }
 }

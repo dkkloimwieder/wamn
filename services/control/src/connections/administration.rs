@@ -3,9 +3,10 @@
 use std::fmt;
 
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{EnvName, OrgId, ProjectId};
+use wamn_registry::{EnvName, OrgId, ProjectId, connections::CredentialReference};
 
 use wamn_connection::administration::{
     ConnectionError, refuse, validate_required_fields, validates,
@@ -15,8 +16,9 @@ use wamn_kubernetes_client::kubernetes::CredentialSecret;
 
 use super::credentials::{StoreVersion, WriteCredentials};
 use super::project::{
-    Administration, ConnectionRow, ConnectionState, CopySource, EventRow, Lookup, NewConnection,
-    TokenChange,
+    Administration, ConnectionRow, ConnectionState, CopySource, EventRow, IntegrationFacts, Lookup,
+    NewConnection, SystemFacts, TestContext, TokenChange, connection_types, integration_metadata,
+    required_version, target, versions,
 };
 
 pub(crate) fn store_error(source: anyhow::Error) -> ConnectionError {
@@ -101,22 +103,85 @@ pub(crate) fn validate_request(operation: &str, request: &Value) -> Result<(), C
     Ok(())
 }
 
-/// Authority and payload for a connection write.
-pub(crate) struct Request<'a> {
-    pub(crate) caller: PrincipalId,
-    pub(crate) org: &'a OrgId,
-    pub(crate) operation: &'a str,
-    pub(crate) payload: Value,
-}
-
-impl fmt::Debug for Request<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Request")
-            .field("org", self.org)
-            .field("operation", &self.operation)
-            .finish_non_exhaustive()
+/// Read the system data needed by a connection operation before its project transaction.
+pub(crate) async fn read_system_facts(
+    system: &mut PgConnection,
+    project: &mut PgConnection,
+    caller: PrincipalId,
+    org: &OrgId,
+    env: &EnvName,
+    operation: &str,
+    request: &Value,
+) -> Result<SystemFacts, ConnectionError> {
+    let mut facts = SystemFacts::default();
+    if operation == "connection.list" {
+        facts.read_versions(system, None).await?;
+        return Ok(facts);
     }
+    if !matches!(
+        operation,
+        "connection.write"
+            | "connection.get"
+            | "connection.copy"
+            | "connection.activate"
+            | "connection.set_credential"
+            | "connection.test"
+    ) {
+        return Ok(facts);
+    }
+    let name = request["name"].as_str().expect("validated name");
+    let existing = connection_types(project, name, &caller).await?;
+    let new = existing.is_none();
+    let (integration, auth) = match existing {
+        Some(types) => types,
+        None if operation == "connection.write" => (
+            request["integration_type"]
+                .as_str()
+                .expect("validated integration type")
+                .to_owned(),
+            request["auth_type"]
+                .as_str()
+                .expect("validated auth type")
+                .to_owned(),
+        ),
+        None => return Err(refuse("not_found", "connection")),
+    };
+    if operation == "connection.get" {
+        facts.read_versions(system, Some(&integration)).await?;
+        return Ok(facts);
+    }
+    let testing = operation == "connection.test";
+    let metadata = integration_metadata(system, &integration, &auth, operation).await?;
+    if new && let Some(metadata) = &metadata {
+        facts.target = Some(
+            target(
+                system,
+                caller,
+                operation,
+                org,
+                Some(env.as_str()),
+                metadata.exclusive,
+            )
+            .await,
+        );
+        facts.platform_domain =
+            Some(wamn_identity::identity::app::service::platform_domain(system).await);
+    }
+    if !testing {
+        facts.required_version =
+            required_version(system, caller, operation, org, env, name).await?;
+    }
+    let versions = versions(system, &integration).await?;
+    if !testing && operation != "connection.activate" {
+        facts.read_versions(system, Some(&integration)).await?;
+    }
+    facts.integration = Some(IntegrationFacts {
+        integration,
+        auth,
+        metadata,
+        versions,
+    });
+    Ok(facts)
 }
 
 /// Project row and registry version data for a connection response.
@@ -137,6 +202,13 @@ pub(crate) enum Outcome {
     Connection(ConnectionDetails),
     List(Vec<ConnectionDetails>),
     Authorize(ConnectionRow),
+    Test(TestContext),
+    Deactivated {
+        id: Uuid,
+        name: String,
+        principal_id: Uuid,
+        credentials: Vec<CredentialReference>,
+    },
     Other(Value),
 }
 
@@ -167,16 +239,11 @@ impl fmt::Debug for ConnectionWrite {
 pub(crate) async fn prepare_write(
     database: &mut Administration<'_, '_>,
     authority_port: fn(&str) -> Result<u16, ConnectionError>,
-    request: Request<'_>,
+    operation: &str,
+    mut request: Value,
+    facts: &mut SystemFacts,
     source: Option<CopySource>,
 ) -> Result<ConnectionWrite, ConnectionError> {
-    let Request {
-        caller,
-        org,
-        operation,
-        payload: mut request,
-    } = request;
-    validate_request(operation, &request)?;
     let credential = request
         .as_object_mut()
         .expect("validated object")
@@ -205,99 +272,69 @@ pub(crate) async fn prepare_write(
             request["auth_type"].as_str().expect("validated auth type"),
         ),
     };
-    if activating && (auth == "none") == credential.is_some() {
-        return Err(refuse("invalid_input", "credential"));
+    let types = facts
+        .integration
+        .as_ref()
+        .expect("write reads its integration facts");
+    if (types.integration.as_str(), types.auth.as_str()) != (integration, auth) {
+        return Err(refuse("immutable_field", "connection"));
     }
-    let metadata = database
-        .integration_metadata(Some(integration), Some(auth))
-        .await?
+    let metadata = types
+        .metadata
+        .as_ref()
         .ok_or_else(|| refuse("invalid_input", "auth_type"))?;
     let target = if new {
         Some(
-            database
-                .target(
-                    caller,
-                    operation,
-                    org,
-                    request["env"].as_str(),
-                    metadata["exclusive"] == true,
-                )
-                .await?,
+            facts
+                .target
+                .take()
+                .ok_or_else(|| refuse("invalid_input", "connection"))??,
         )
     } else {
         None
     };
     let stored_authority = existing.as_ref().and_then(|row| row.authority.as_deref());
-    let authority = if operation == "connection.write" {
-        match &request["authority"] {
-            Value::String(value) => Some(value.as_str()),
-            Value::Null => None,
-            _ => return Err(refuse("invalid_input", "authority")),
-        }
-    } else {
-        stored_authority
-    };
-    if metadata["runtime_type"] == "wasm" {
-        authority_port(authority.ok_or_else(|| refuse("invalid_input", "authority"))?)?;
-    } else if authority.is_some() {
-        return Err(refuse("invalid_input", "authority"));
-    }
-    if !new && stored_authority != authority {
-        return Err(refuse("immutable_field", "authority"));
-    }
-    let versions = database.versions(Some(integration)).await?;
-    let schemas: Vec<Value> = versions
-        .iter()
-        .map(|v| v["parameter_schema"].clone())
-        .collect();
+    let authority = check_authority(
+        operation,
+        &request["authority"],
+        stored_authority,
+        !new,
+        &metadata.runtime_type,
+        authority_port,
+    )?;
+    let versions = &types.versions;
+    let schemas: Vec<&Value> = versions.iter().map(|row| &row.parameter_schema).collect();
     if schemas.is_empty() {
         return Err(refuse("invalid_input", "integration_type"));
     }
     let previous = database
         .previous(id, existing.as_ref().map(|row| row.state.generation))
         .await?;
-    let changed_parameters = if operation == "connection.copy" {
-        let source = source.ok_or_else(|| refuse("not_found", "connection"))?;
-        if integration != source.integration_type || auth != source.auth_type {
-            return Err(refuse("immutable_field", "integration_type"));
-        }
-        if source.authority.as_deref() != authority {
-            return Err(refuse("immutable_field", "authority"));
-        }
-        Some(source.parameters)
-    } else if activating || operation == "connection.set_credential" {
-        // Both operations reuse the destination generation's parameters.
-        None
-    } else {
-        requested_parameters
-    };
+    let changed_parameters = select_parameters(
+        operation,
+        requested_parameters,
+        source,
+        (integration, auth),
+        authority,
+    )?;
     let parameters = changed_parameters
         .as_ref()
         .unwrap_or_else(|| &previous.as_ref().expect("existing generation").0);
-    if metadata["runtime_type"] == "wasm" && parameters.get("authority").is_some() {
+    if metadata.runtime_type == "wasm" && parameters.get("authority").is_some() {
         return Err(refuse("invalid_input", "parameters"));
     }
     validate_connection_parameters(
         parameters,
         previous.as_ref().map(|p| &p.0),
         &schemas,
-        &metadata["auth_schema"],
+        &metadata.auth_schema,
     )?;
-    let version = database
-        .required_version(
-            caller,
-            operation,
-            org,
-            request["env"].as_str().expect("validated env"),
-            request["name"].as_str().expect("validated name"),
-        )
-        .await?;
-    if let Some(version) = version {
+    if let Some(version) = facts.required_version {
         let published = versions
             .iter()
-            .find(|entry| entry["version"] == version)
+            .find(|entry| entry.version == version)
             .ok_or_else(|| refuse("invalid_input", "version"))?;
-        validate_version_parameters(parameters, &published["parameter_schema"])?;
+        validate_version_parameters(parameters, &published.parameter_schema)?;
     }
     let external: Option<Uuid> = if let Some(name) = request["external_system"].as_str() {
         Some(
@@ -317,53 +354,22 @@ pub(crate) async fn prepare_write(
     {
         return Err(refuse("immutable_field", "connection"));
     }
-    let credential = match credential {
-        Some(Value::String(value)) if auth != "none" => {
-            let parsed: Value =
-                serde_json::from_str(&value).map_err(|_| refuse("invalid_input", "credential"))?;
-            if !validates(&parsed, &metadata["credential_schema"]) {
-                return Err(refuse("invalid_input", "credential"));
-            }
-            Some(value)
-        }
-        Some(_) => return Err(refuse("invalid_input", "credential")),
-        None => None,
-    };
     let credential_id = if activating {
         None
     } else {
         previous.as_ref().and_then(|p| p.1)
     };
-    if (auth == "none") != (credential.is_none() && credential_id.is_none()) {
-        return Err(refuse("invalid_input", "credential"));
-    }
-
+    let credential =
+        check_credential(credential, credential_id, auth, &metadata.credential_schema)?;
     let new_connection = if let Some(target) = target {
-        let template = metadata["resource_key_template"].as_str();
-        let mut resource = template.map(str::to_owned);
-        if let (Some(template), Some(resource)) = (template, &mut resource) {
-            for part in template.split('{').skip(1) {
-                let field = part
-                    .split_once('}')
-                    .ok_or_else(|| refuse("invalid_input", "resource_key"))?
-                    .0;
-                if field == "authority"
-                    && let Some(authority) = authority
-                {
-                    *resource = resource.replace("{authority}", authority);
-                    continue;
-                }
-                if !schemas
-                    .iter()
-                    .any(|s| s["properties"][field]["immutable"] == true)
-                {
-                    return Err(refuse("invalid_input", "resource_key"));
-                }
-                let value = database.resource_value(parameters, field).await?;
-                let value = value.ok_or_else(|| refuse("invalid_input", "resource_key"))?;
-                *resource = resource.replace(&format!("{{{field}}}"), &value);
-            }
-        }
+        let resource = resource_key(
+            database,
+            metadata.resource_key_template.as_deref(),
+            authority,
+            &schemas,
+            parameters,
+        )
+        .await?;
         Some(NewConnection {
             id,
             integration: integration.to_owned(),
@@ -376,19 +382,13 @@ pub(crate) async fn prepare_write(
     } else {
         None
     };
-    let token_change = if activating
-        || previous.as_ref().map(|p| &p.0["auth"]) != Some(&parameters["auth"])
-        || (credential.is_some()
-            && matches!(
-                auth,
-                "oauth2_client_credentials" | "oauth2_client_credentials_jwt"
-            )) {
-        TokenChange::Delete
-    } else if credential.is_some() && auth == "oauth2_authorization_code" {
-        TokenChange::Expire
-    } else {
-        TokenChange::Keep
-    };
+    let token_change = token_change(
+        activating,
+        auth,
+        credential.as_deref(),
+        previous.as_ref().map(|p| &p.0["auth"]),
+        &parameters["auth"],
+    );
     let activation_principal = activating.then(|| {
         existing
             .as_ref()
@@ -406,6 +406,141 @@ pub(crate) async fn prepare_write(
         token_change,
         parameters: changed_parameters.unwrap_or_else(|| previous.expect("existing generation").0),
     })
+}
+
+fn select_parameters(
+    operation: &str,
+    requested: Option<Value>,
+    source: Option<CopySource>,
+    (integration, auth): (&str, &str),
+    authority: Option<&str>,
+) -> Result<Option<Value>, ConnectionError> {
+    match operation {
+        "connection.write" => Ok(requested),
+        "connection.copy" => {
+            let source = source.ok_or_else(|| refuse("not_found", "connection"))?;
+            if integration != source.integration_type || auth != source.auth_type {
+                return Err(refuse("immutable_field", "integration_type"));
+            }
+            if source.authority.as_deref() != authority {
+                return Err(refuse("immutable_field", "authority"));
+            }
+            Ok(Some(source.parameters))
+        }
+        "connection.activate" | "connection.set_credential" => Ok(None),
+        _ => unreachable!("the route selects connection writes"),
+    }
+}
+
+fn check_authority<'a>(
+    operation: &str,
+    requested: &'a Value,
+    stored_authority: Option<&'a str>,
+    existing: bool,
+    runtime_type: &str,
+    authority_port: fn(&str) -> Result<u16, ConnectionError>,
+) -> Result<Option<&'a str>, ConnectionError> {
+    let authority = if operation == "connection.write" {
+        match requested {
+            Value::String(value) => Some(value.as_str()),
+            Value::Null => None,
+            _ => return Err(refuse("invalid_input", "authority")),
+        }
+    } else {
+        stored_authority
+    };
+    if runtime_type == "wasm" {
+        authority_port(authority.ok_or_else(|| refuse("invalid_input", "authority"))?)?;
+    } else if authority.is_some() {
+        return Err(refuse("invalid_input", "authority"));
+    }
+    if existing && stored_authority != authority {
+        return Err(refuse("immutable_field", "authority"));
+    }
+    Ok(authority)
+}
+
+fn check_credential(
+    credential: Option<Value>,
+    credential_id: Option<Uuid>,
+    auth: &str,
+    schema: &Value,
+) -> Result<Option<String>, ConnectionError> {
+    if (auth == "none") != (credential.is_none() && credential_id.is_none()) {
+        return Err(refuse("invalid_input", "credential"));
+    }
+    match credential {
+        Some(Value::String(value)) => {
+            let parsed: Value =
+                serde_json::from_str(&value).map_err(|_| refuse("invalid_input", "credential"))?;
+            if !validates(&parsed, schema) {
+                return Err(refuse("invalid_input", "credential"));
+            }
+            Ok(Some(value))
+        }
+        Some(_) => Err(refuse("invalid_input", "credential")),
+        None => Ok(None),
+    }
+}
+
+async fn resource_key(
+    database: &mut Administration<'_, '_>,
+    template: Option<&str>,
+    authority: Option<&str>,
+    schemas: &[&Value],
+    parameters: &Value,
+) -> Result<Option<String>, ConnectionError> {
+    let Some(template) = template else {
+        return Ok(None);
+    };
+    let mut resource = template.to_owned();
+    for part in template.split('{').skip(1) {
+        let field = part
+            .split_once('}')
+            .ok_or_else(|| refuse("invalid_input", "resource_key"))?
+            .0;
+        if field == "authority"
+            && let Some(authority) = authority
+        {
+            resource = resource.replace("{authority}", authority);
+            continue;
+        }
+        if !schemas
+            .iter()
+            .any(|schema| schema["properties"][field]["immutable"] == true)
+        {
+            return Err(refuse("invalid_input", "resource_key"));
+        }
+        let value = database
+            .resource_value(parameters, field)
+            .await?
+            .ok_or_else(|| refuse("invalid_input", "resource_key"))?;
+        resource = resource.replace(&format!("{{{field}}}"), &value);
+    }
+    Ok(Some(resource))
+}
+
+fn token_change(
+    activating: bool,
+    auth: &str,
+    credential: Option<&str>,
+    previous_auth: Option<&Value>,
+    parameters_auth: &Value,
+) -> TokenChange {
+    if activating
+        || previous_auth != Some(parameters_auth)
+        || (credential.is_some()
+            && matches!(
+                auth,
+                "oauth2_client_credentials" | "oauth2_client_credentials_jwt"
+            ))
+    {
+        TokenChange::Delete
+    } else if credential.is_some() && auth == "oauth2_authorization_code" {
+        TokenChange::Expire
+    } else {
+        TokenChange::Keep
+    }
 }
 
 impl ConnectionWrite {
@@ -441,6 +576,7 @@ impl StagedWrite {
         &self,
         database: &mut Administration<'_, '_>,
         env: &EnvName,
+        facts: &mut SystemFacts,
     ) -> Result<Outcome, ConnectionError> {
         let write = &self.write;
         let current = database.lock_connection(&write.name).await?;
@@ -448,8 +584,15 @@ impl StagedWrite {
             return Err(refuse("invalid_input", "connection"));
         }
         if let Some(connection) = &write.new_connection {
+            let domain = facts
+                .platform_domain
+                .take()
+                .expect("new connection reads the platform domain")
+                .map_err(|source| {
+                    ConnectionError::with_source("database_error", "principal_id", source.into())
+                })?;
             let principal = database
-                .write_service(&format!("connection-{}", write.id), &write.name)
+                .write_service(&domain, &format!("connection-{}", write.id), &write.name)
                 .await?;
             database
                 .insert_connection(connection, &write.name, principal)
@@ -484,7 +627,9 @@ impl StagedWrite {
                 .record_success(write.id, generation, EventType::CredentialChange)
                 .await?;
         }
-        Ok(Outcome::Connection(details(database, write.id).await?))
+        Ok(Outcome::Connection(
+            details(database, facts, write.id).await?,
+        ))
     }
 
     /// Discard a staged version after a confirmed rollback.
@@ -508,19 +653,10 @@ pub(crate) struct StoredCredential {
 /// Read connection configuration or change local state in the caller's transaction.
 pub(crate) async fn configure(
     database: &mut Administration<'_, '_>,
-    org: &OrgId,
+    facts: &SystemFacts,
     operation: &str,
     request: &Value,
 ) -> Result<Outcome, ConnectionError> {
-    if request.get("credential").is_some() {
-        return Err(refuse("invalid_input", "credential"));
-    }
-    if operation == "integration_type.list" {
-        return database
-            .configure_integration_type(org, operation, request)
-            .await
-            .map(Outcome::Other);
-    }
     let name = request["name"].as_str();
     if operation.starts_with("external_system.") {
         let value = match operation {
@@ -546,7 +682,7 @@ pub(crate) async fn configure(
         let ids = database.connection_ids().await?;
         let mut rows = Vec::with_capacity(ids.len());
         for id in ids {
-            rows.push(details(database, id).await?);
+            rows.push(details(database, facts, id).await?);
         }
         return Ok(Outcome::List(rows));
     }
@@ -560,17 +696,16 @@ pub(crate) async fn configure(
         .await?
         .ok_or_else(|| refuse("not_found", "connection"))?;
     if operation == "connection.deactivate" {
-        let row = database.deactivate_connection(id).await?;
-        return Ok(Outcome::Other(json!({
-            "id": id,
-            "name": name,
-            "env": request["env"],
-            "principal_id": row["service_principal_id"],
-            "credentials": row["credentials"],
-        })));
+        let (name, principal_id, credentials) = database.deactivate_connection(id).await?;
+        return Ok(Outcome::Deactivated {
+            id,
+            name,
+            principal_id,
+            credentials,
+        });
     }
     if operation == "connection.get" {
-        return Ok(Outcome::Connection(details(database, id).await?));
+        return Ok(Outcome::Connection(details(database, facts, id).await?));
     }
     if operation == "connection.events" {
         const PAGE_SIZE: u16 = 100;
@@ -598,29 +733,23 @@ pub(crate) async fn configure(
             next_before,
         });
     }
-    let row = database.connection_summary(id).await?;
-    if !row.active {
-        return Err(refuse("connection_inactive", "connection"));
-    }
     match operation {
         "connection.authorize" => {
+            let row = database.connection_summary(id).await?;
+            if !row.active {
+                return Err(refuse("connection_inactive", "connection"));
+            }
             if row.auth_type != "oauth2_authorization_code" {
                 return Err(refuse("unsupported_auth_type", "auth_type"));
             }
             Ok(Outcome::Authorize(row))
         }
         "connection.test" => {
-            if row.auth_type == "oauth2_authorization_code" {
-                return Err(refuse("unsupported_auth_type", "auth_type"));
-            }
-            let mut metadata = database
-                .test_metadata(Some(&row.integration_type), Some(&row.auth_type))
-                .await?;
-            metadata["integration_type"] = row.integration_type.into();
-            metadata["auth_type"] = row.auth_type.into();
-            metadata["parameters"] = row.parameters;
-            metadata["credential"] = database.credential_reference(id).await?;
-            Ok(Outcome::Other(metadata))
+            let types = facts
+                .integration
+                .as_ref()
+                .expect("test reads its integration facts");
+            Ok(Outcome::Test(database.test_context(id, types).await?))
         }
         _ => Err(refuse("invalid_input", "operation")),
     }
@@ -628,10 +757,11 @@ pub(crate) async fn configure(
 
 async fn details(
     database: &mut Administration<'_, '_>,
+    facts: &SystemFacts,
     id: Uuid,
 ) -> Result<ConnectionDetails, ConnectionError> {
     let row = database.connection_summary(id).await?;
-    let (versions, deprecated_fields) = database.version_summary(&row.integration_type).await?;
+    let (versions, deprecated_fields) = facts.version_summary(&row.integration_type);
     Ok(ConnectionDetails {
         row,
         versions,
@@ -682,7 +812,7 @@ pub(crate) fn validate_version_parameters(
 pub(crate) fn validate_connection_parameters(
     parameters: &Value,
     previous: Option<&Value>,
-    schemas: &[Value],
+    schemas: &[impl std::borrow::Borrow<Value>],
     auth_schema: &Value,
 ) -> Result<(), ConnectionError> {
     let values = parameters
@@ -690,7 +820,7 @@ pub(crate) fn validate_connection_parameters(
         .ok_or_else(|| refuse("invalid_input", "parameters"))?;
     if !schemas
         .iter()
-        .any(|schema| validate_required_fields(parameters, schema).is_ok())
+        .any(|schema| validate_required_fields(parameters, schema.borrow()).is_ok())
     {
         return Err(refuse("invalid_input", "parameters"));
     }
@@ -700,7 +830,7 @@ pub(crate) fn validate_connection_parameters(
         }
         if !schemas
             .iter()
-            .filter_map(|schema| schema["properties"].get(field))
+            .filter_map(|schema| schema.borrow()["properties"].get(field))
             .any(|schema| validates(value, schema))
         {
             return Err(refuse("invalid_input", "parameters"));
@@ -711,7 +841,7 @@ pub(crate) fn validate_connection_parameters(
     }
     if let Some(previous) = previous.filter(|value| value.is_object()) {
         for schema in schemas {
-            if let Some(fields) = schema["properties"].as_object() {
+            if let Some(fields) = schema.borrow()["properties"].as_object() {
                 for (field, definition) in fields {
                     if definition["immutable"] == true
                         && previous.get(field) != parameters.get(field)

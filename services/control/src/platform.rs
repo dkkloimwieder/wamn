@@ -1,12 +1,13 @@
 //! Submit and run environment and project operation Jobs.
 
 use anyhow::{Context as _, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_env::env::worker::{self, Task};
 use wamn_kubernetes::helm::UpgradeRolledBack;
 use wamn_kubernetes::job::observe;
 use wamn_kubernetes_client::client::KubernetesApi;
+use wamn_registry::{EnvName, ProjectId};
 
 use crate::{
     Configuration,
@@ -14,48 +15,41 @@ use crate::{
     platform_event::{self, Command, Outcome},
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobStatusRequest {
-    job: String,
-    project: Option<wamn_registry::ProjectId>,
-    env: Option<wamn_registry::EnvName>,
-}
-
-impl Execution {
-    async fn operation_job(
+impl Execution<'_> {
+    async fn env_job_target(
         &self,
-        operation: &wamn_package::canonical_name::CanonicalName,
-        payload: &str,
+        project: &ProjectId,
+        env: &EnvName,
+    ) -> anyhow::Result<(KubernetesApi, String)> {
+        let mut api = self.handlers.operation_jobs.clone();
+        api.namespace = self.handlers.logins.namespace(env).await?;
+        let org = &self.handlers.org;
+        wamn_registry::name::validate_project_env(org, project, env)?;
+        let coordinate = wamn_registry::name::project_env_resource_name(org, project, env);
+        Ok((api, coordinate))
+    }
+
+    pub(crate) async fn env_status(
+        &self,
+        project: &ProjectId,
+        env: &EnvName,
+        job: &str,
+    ) -> anyhow::Result<Value> {
+        let (api, coordinate) = self.env_job_target(project, env).await?;
+        observe(&api, job, &coordinate, &["env"]).await
+    }
+
+    pub(crate) async fn operation_job(
+        &self,
+        task: &Task,
         command: Option<&Command>,
     ) -> anyhow::Result<Value> {
-        let mut api = KubernetesApi::in_cluster()?;
-        let input: Value = serde_json::from_str(payload)?;
-        let env: wamn_registry::EnvName = input["env"]
-            .as_str()
-            .context("environment is absent")?
-            .parse()?;
-        api.namespace = self.logins.namespace(&env).await?;
-        let project = input["project"]
-            .as_str()
-            .context("project is absent")?
-            .parse()?;
-        wamn_registry::name::validate_project_env(&self.org, &project, &env)?;
-        let coordinate = wamn_registry::name::project_env_resource_name(&self.org, &project, &env);
-        if operation.as_str().ends_with("operation_status") {
-            let request: JobStatusRequest = serde_json::from_str(payload)?;
-            let _ = (request.project, request.env);
-            return observe(&api, &request.job, &coordinate, &["env"]).await;
-        }
-        ensure!(
-            !matches!(
-                serde_json::from_str::<Task>(payload)?,
-                Task::ProjectOperation { .. } | Task::ProjectEnvPhase { .. }
-            ),
-            "project operations require project route authorization"
-        );
+        let Task::Env { project, env, .. } = task else {
+            anyhow::bail!("project operations require project route authorization");
+        };
+        let (api, coordinate) = self.env_job_target(project, env).await?;
         let name = format!("op-{}", uuid::Uuid::new_v4());
-        let worker = &self.worker;
+        let worker = &self.handlers.worker;
         let mut job = wamn_kubernetes::job::manifest(
             &name,
             &worker.image,
@@ -85,15 +79,18 @@ impl Execution {
             wamn_identity_client::TOKEN_AUDIENCE,
         );
         wamn_platform_install::worker_mounts::mount_database_files(&mut job);
-        wamn_kubernetes::worker_mounts::mount_registry(&mut job, self.registry_token_metadata);
-        submit(&api, &mut job, &input, command).await
+        wamn_kubernetes::worker_mounts::mount_registry(
+            &mut job,
+            self.handlers.registry_token_metadata,
+        );
+        submit(&api, &mut job, task, command).await
     }
 }
 
 pub(crate) async fn submit(
     api: &KubernetesApi,
     job: &mut Value,
-    task: &Value,
+    task: &impl Serialize,
     command: Option<&Command>,
 ) -> anyhow::Result<Value> {
     let input = match command {
@@ -104,7 +101,7 @@ pub(crate) async fn submit(
             "job_name": job["metadata"]["name"]
         })
         .to_string(),
-        None => task.to_string(),
+        None => serde_json::to_string(task)?,
     };
     wamn_kubernetes::job::submit(api, job, &input).await
 }
@@ -208,32 +205,4 @@ fn worker_outcome_records_a_restored_upgrade_as_rolled_back() {
 
     let failed = Err(anyhow::anyhow!("restore failed"));
     assert!(matches!(worker_outcome(&failed), Outcome::Failed(_)));
-}
-
-impl Execution {
-    pub(crate) async fn env(
-        &self,
-        operation: &wamn_package::canonical_name::CanonicalName,
-        payload: &str,
-        command: Option<&Command>,
-    ) -> anyhow::Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Input {
-            project: wamn_registry::ProjectId,
-            env: wamn_registry::EnvName,
-            document: Option<Value>,
-            app: Option<wamn_registry::AppName>,
-            disposable: Option<bool>,
-            #[serde(default)]
-            data: bool,
-        }
-        if operation.as_str().ends_with("operation_status") {
-            return self.operation_job(operation, payload, command).await;
-        }
-        let input: Input = serde_json::from_str(payload)?;
-        let payload = json!({"type":"env","operation":operation,"project":input.project,"env":input.env,"document":input.document,"app":input.app,"disposable":input.disposable,"data":input.data});
-        self.operation_job(operation, &payload.to_string(), command)
-            .await
-    }
 }
