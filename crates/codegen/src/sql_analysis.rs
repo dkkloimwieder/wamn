@@ -230,13 +230,6 @@ pub fn analyze(
     })
 }
 
-pub fn relation_access(
-    sql: &[u8],
-    relations: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<BTreeMap<String, RelationAccess>, ManifestError> {
-    analyze(sql, relations).map(|analysis| analysis.access)
-}
-
 fn relation_effects(
     parsed: &pg_query::ParseResult,
     nodes: &[NodeRef<'_>],
@@ -442,14 +435,6 @@ pub(crate) fn is_window(node: &NodeRef<'_>) -> bool {
         NodeRef::FuncCall(call) => call.over.is_some(),
         _ => false,
     }
-}
-
-pub fn groups_or_windows(sql: &[u8]) -> bool {
-    parse(sql).is_ok_and(|parsed| {
-        nodes(&parsed)
-            .iter()
-            .any(|node| is_grouped(node) || is_window(node))
-    })
 }
 
 fn function_mode(call: &FuncCall) -> Option<FilterMatch> {

@@ -202,7 +202,7 @@ A valid account with no effective access is not an authentication error.
 An org admin administers every environment, project and application in the org.
 A project admin administers the applications and connections of that project.
 The system stores each explicit grant in `identity.org_role` or `identity.project_role`.
-`project_authority` records inherited administration as an `admin` assignment in each project environment database that the grant covers.
+Projection records inherited administration as an `admin` assignment in each project environment database that the grant covers.
 
 A user with a retained grant, including an org admin, stays active in every covered project database, even while the project is inactive.
 In the project database, only `platform.env.active` records whether the project is active. Project deactivation leaves user rows unchanged.

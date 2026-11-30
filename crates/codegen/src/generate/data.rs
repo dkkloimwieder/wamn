@@ -122,7 +122,7 @@ pub(super) fn emit_model_data(
                     model_name,
                     &model_type,
                     table,
-                    facts.validated,
+                    operation,
                     default_sort,
                     compiled.feed,
                 ),
@@ -492,14 +492,12 @@ fn emit_query(
     model: &SourceName,
     model_type: &str,
     table: &super::operations::ModelShape<'_>,
-    facts: &super::validation::ValidatedAction<'_>,
+    operation: &OperationDeclaration,
     default_sort: &SortKey,
     feed: bool,
 ) -> Result<TokenStream, GenerateError> {
-    let operation = facts.declaration;
     let row = rust_ident(&[model_type, if feed { "FeedRow" } else { "Row" }].concat());
-    let pagination = facts.pagination()?;
-    let tie_breaker = rust_ident(&pagination.tie_breaker.field);
+    let tie_breaker = rust_ident(crate::key::ID_FIELD);
     let id_type = cursor_key_type(table.key.column_type());
 
     let mut members = TokenStream::new();

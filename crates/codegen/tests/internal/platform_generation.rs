@@ -495,51 +495,6 @@ fn a_stated_stamp_column_refuses() {
     let _error = derive(&authored).expect_err("a stamp is not authored");
 }
 
-/// A model query that its table alone answers is generated: authored SQL for
-/// it refuses. Authored SQL that joins another table stays.
-#[test]
-fn authored_sql_for_a_query_generation_writes_refuses() {
-    let path = "query/widget_query.sql";
-    let mut manifest = fixture::manifest();
-    manifest["models"]["widget"]["operations"]["query"]["authored_sql"] = json!({
-        "default": path,
-        "variants": [
-            {"field": "created_at", "direction": "ascending", "path": path},
-            {"field": "created_at", "direction": "descending", "path": "query/widget_query_descending.sql"}
-        ]
-    });
-    manifest["models"]["widget"]["operations"]["query"]["feed"] = json!(false);
-    // The statement generation writes for this query, authored as is.
-    let package = fixture::generate_fixture();
-    let one_table = std::str::from_utf8(
-        package
-            .files()
-            .iter()
-            .find(|file| file.path() == "generated/sql/widget/query_created_at_ascending.sql")
-            .expect("generated widget query")
-            .bytes(),
-    )
-    .expect("generated SQL is UTF-8");
-    let sources = |sql: &str| {
-        fixture::authored_sql()
-            .into_iter()
-            .chain([
-                (path.to_owned(), sql.as_bytes().to_vec()),
-                (
-                    "query/widget_query_descending.sql".to_owned(),
-                    sql.as_bytes().to_vec(),
-                ),
-            ])
-            .collect::<Vec<_>>()
-    };
-    let error = fixture::try_generate_with_sql(&fixture::catalog(), &manifest, &sources(one_table))
-        .expect_err("generation writes this query");
-    assert_eq!(error.path(), Some(path));
-    let grouped = one_table.replace("ORDER BY", "GROUP BY model.id ORDER BY");
-    fixture::try_generate_with_sql(&fixture::catalog(), &manifest, &sources(&grouped))
-        .expect("a grouped query stays authored");
-}
-
 /// A read must have a feed to use sync.
 #[test]
 fn a_sync_screen_needs_a_feed_on_its_read() {

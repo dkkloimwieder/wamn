@@ -6,20 +6,19 @@ use super::{
     custom_operation_constraint_origin, logged_history_tables, relation, server_owned_fields,
     stamp_principal_key_column,
 };
-use crate::key::KeyType;
+use crate::key::{ID_FIELD, KeyType};
 use crate::materialize::validate_authored_path;
 use pg_query::protobuf::KeywordKind;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
     AuthoredSqlDeclaration, CrudAction, CustomOperationDeclaration, DeleteMode, ModelDeclaration,
-    OperationDeclaration, PaginationDeclaration, RecordHistoryColumn, ResultClass, SortDeclaration,
-    SortKey, TombstoneColumn, rust_identifier,
+    OperationDeclaration, RecordHistoryColumn, ResultClass, SortDeclaration, SortKey,
+    StaticSqlRelationDeclaration, TombstoneColumn, rust_identifier,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
-use wamn_package::manifest::{PAGE_LIMIT, StaticSqlRelationDeclaration};
 use wamn_package::record_history::HISTORY_COLUMNS;
 use wamn_package::schema::FilterMatch;
 use wamn_scalar::SqlValueType;
@@ -54,7 +53,6 @@ impl<'a> ValidatedModel<'a> {
 pub(crate) struct ValidatedAction<'a> {
     pub declaration: &'a OperationDeclaration,
     pub revision: Option<&'a Column>,
-    pagination: Option<&'a PaginationDeclaration>,
     delete_mode: Option<DeleteMode>,
 }
 
@@ -73,15 +71,6 @@ impl<'a> ValidatedAction<'a> {
             GenerateError::new(
                 GenerateErrorType::InvalidOperation,
                 "delete requires a mode",
-            )
-        })
-    }
-
-    pub fn pagination(&self) -> Result<&'a PaginationDeclaration, GenerateError> {
-        self.pagination.ok_or_else(|| {
-            GenerateError::new(
-                GenerateErrorType::InvalidOperation,
-                "query requires keyset pagination",
             )
         })
     }
@@ -117,7 +106,15 @@ pub(super) fn validate<'a>(
     }
     validate_authored_sources(manifest, input.authored_sql)?;
     validate_authored_query_filters(manifest, input.authored_sql)?;
-    refuse_generator_owned_queries(input.catalog, manifest, input.authored_sql)?;
+    // Authored queries resolve unqualified tables through the host search path.
+    if let Some((name, _)) = manifest.models.iter().find(|(_, model)| {
+        model
+            .operations
+            .get(&CrudAction::Query)
+            .is_some_and(|query| query.authored_sql.is_some())
+    }) {
+        package_relations(input.catalog, manifest, &format!("{name}.query"))?;
+    }
     for (operation_name, operation) in &manifest.custom_operations {
         validate_custom_operation_sql(input.catalog, manifest, operation_name, operation)?;
     }
@@ -200,7 +197,7 @@ fn validate_model<'a>(
     let key = if model.operations.is_empty() {
         None
     } else {
-        let id = validate_field(table, model_name, "id")?;
+        let id = validate_field(table, model_name, ID_FIELD)?;
         let key = crate::key::key_type(table)?;
         if id.nullable() {
             return Err(GenerateError::new(
@@ -472,7 +469,6 @@ fn validate_operation<'a>(
         None
     };
 
-    let mut pagination = None;
     let mut delete_mode = None;
     match action {
         CrudAction::Get => {
@@ -481,7 +477,7 @@ fn validate_operation<'a>(
                 operation.result,
                 &[ResultClass::One, ResultClass::OptionalOne],
             )?;
-            require_read_shape(&context, operation, false)?;
+            require_read_shape(&context, operation)?;
         }
         CrudAction::Query => {
             require_result(&context, operation.result, &[ResultClass::Page])?;
@@ -491,7 +487,7 @@ fn validate_operation<'a>(
                     format!("{context} query cannot declare mutation fields"),
                 ));
             }
-            pagination = Some(validate_query(model, model_name, table, operation)?);
+            validate_query(model, model_name, table, operation)?;
         }
         CrudAction::Create => {
             require_result(&context, operation.result, &[ResultClass::One])?;
@@ -521,7 +517,6 @@ fn validate_operation<'a>(
     Ok(ValidatedAction {
         declaration: operation,
         revision,
-        pagination,
         delete_mode,
     })
 }
@@ -544,15 +539,11 @@ fn require_result(
 fn require_read_shape(
     context: &str,
     operation: &OperationDeclaration,
-    allow_query_fields: bool,
 ) -> Result<(), GenerateError> {
     if !operation.writable_fields.is_empty()
-        || (!allow_query_fields
-            && (!operation.filters.is_empty()
-                || operation.search.is_some()
-                || operation.sort.is_some()
-                || operation.pagination.is_some()
-                || operation.limit.is_some()))
+        || !operation.filters.is_empty()
+        || operation.search.is_some()
+        || operation.sort.is_some()
         || operation.authored_sql.is_some()
     {
         return Err(GenerateError::new(
@@ -572,8 +563,6 @@ fn require_mutation_shape(
         || !operation.filters.is_empty()
         || operation.search.is_some()
         || operation.sort.is_some()
-        || operation.pagination.is_some()
-        || operation.limit.is_some()
         || revision_required != operation.revision_field.is_some()
         || (!revision_required && operation.writable_fields.is_empty())
         || (revision_required
@@ -747,16 +736,16 @@ fn require_stamp_principal_key(
     ))
 }
 
-fn validate_query<'a>(
+fn validate_query(
     model: &ModelDeclaration,
     model_name: &wamn_package::manifest::source_name::SourceName,
     table: &Table,
-    operation: &'a OperationDeclaration,
-) -> Result<&'a PaginationDeclaration, GenerateError> {
+    operation: &OperationDeclaration,
+) -> Result<(), GenerateError> {
     let context = format!("{model_name}.query");
     validate_filters(model, model_name, table, operation, &context)?;
     validate_search(model_name, table, operation, &context)?;
-    validate_paging(model, model_name, table, operation, &context)
+    validate_query_sort(model, model_name, table, operation, &context)
 }
 
 fn validate_filters(
@@ -857,13 +846,13 @@ fn validate_search(
     Ok(())
 }
 
-fn validate_paging<'a>(
+fn validate_query_sort(
     model: &ModelDeclaration,
     model_name: &SourceName,
     table: &Table,
-    operation: &'a OperationDeclaration,
+    operation: &OperationDeclaration,
     context: &str,
-) -> Result<&'a PaginationDeclaration, GenerateError> {
+) -> Result<(), GenerateError> {
     if let Some(sort) = &operation.sort {
         if sort.fields.is_empty()
             || sort.directions.is_empty()
@@ -881,27 +870,6 @@ fn validate_paging<'a>(
             }
         }
     }
-    let limit = operation.limit.as_ref().ok_or_else(|| {
-        GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!("{context} requires an explicit limit contract"),
-        )
-    })?;
-    if *limit != PAGE_LIMIT {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!(
-                "{context} limit must default to {} and accept exactly {}..={}",
-                PAGE_LIMIT.default, PAGE_LIMIT.minimum, PAGE_LIMIT.maximum
-            ),
-        ));
-    }
-    let pagination = operation.pagination.as_ref().ok_or_else(|| {
-        GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!("{context} requires keyset pagination"),
-        )
-    })?;
     let default_sort = &model.default_sort;
     if let Some(sort) = &operation.sort
         && (!sort.fields.contains(&default_sort.field)
@@ -910,12 +878,6 @@ fn validate_paging<'a>(
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
             format!("{context} default sort must be one of its declared sorts"),
-        ));
-    }
-    if pagination.tie_breaker.field != "id" {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!("{context} requires id as the tie-breaker"),
         ));
     }
     if let Some(authored) = &operation.authored_sql {
@@ -927,7 +889,7 @@ fn validate_paging<'a>(
         })?;
         validate_authored_variants(context, sort, default_sort, authored)?;
     }
-    Ok(pagination)
+    Ok(())
 }
 
 fn validate_custom_operation_sql(
@@ -1521,53 +1483,6 @@ fn validate_authored_query_filters(
                         path,
                     ));
                 }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Refuse authored SQL for a model query that generation writes itself.
-///
-/// Generation writes a model query from its filters, search and sort: one
-/// table, no aggregate and no window. Authored SQL whose every variant reads
-/// the model's table and no other, with no `GROUP BY` and no `OVER (`, is such a query,
-/// so the author states its sort and filters and no SQL. Authored SQL stays for
-/// a query that joins, aggregates or windows. A variant SQL analysis cannot read
-/// stays authored, because generation never rewrites SQL it did not write.
-fn refuse_generator_owned_queries(
-    catalog: &CatalogIr,
-    manifest: &PackageManifest,
-    authored_sql: &[AuthoredSql<'_>],
-) -> Result<(), GenerateError> {
-    for (model_name, model) in &manifest.models {
-        for (action, operation) in &model.operations {
-            let Some(authored) = &operation.authored_sql else {
-                continue;
-            };
-            let context = format!("{model_name}.{}", action.as_str());
-            let relations = package_relations(catalog, manifest, &context)?;
-            let generator_owned = authored.variants.iter().all(|variant| {
-                authored_sql
-                    .iter()
-                    .find(|source| source.path == variant.path)
-                    .is_some_and(|source| {
-                        !crate::sql_analysis::groups_or_windows(source.bytes)
-                            && crate::sql_analysis::relation_access(source.bytes, &relations.fields)
-                                .is_ok_and(|access| {
-                                    access.len() == 1 && access.contains_key(model.table.as_str())
-                                })
-                    })
-            });
-            if generator_owned {
-                return Err(GenerateError::for_path(
-                    GenerateErrorType::InvalidOperation,
-                    format!(
-                        "{context} authored_sql reads only {} with no GROUP BY and no window, so generation writes it from its sort and filters; remove authored_sql and its files",
-                        model.table
-                    ),
-                    authored.default.as_str(),
-                ));
             }
         }
     }

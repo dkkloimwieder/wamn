@@ -84,7 +84,7 @@ pub fn parse_registry_ca_paths(value: Option<&OsStr>) -> Vec<PathBuf> {
 }
 
 /// Media type of the published package document, the first layer.
-pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v2+json";
+pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v3+json";
 
 /// Media type of the migrations tar, the second layer.
 pub const PACKAGE_TAR_MEDIA_TYPE: &str = "application/vnd.wamn.package.v1.tar";

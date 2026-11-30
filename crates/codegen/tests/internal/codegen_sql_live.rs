@@ -167,10 +167,6 @@ async fn query_seeks_and_pages_tied_values_in_both_directions() {
         "permission": "page_row.query", "result": "page",
         "sort": {"fields": ["created_at", "rank"], "directions": ["ascending", "descending"]},
         "display_field": "rank",
-        "pagination": {
-            "tie_breaker": {"field": "id"}
-        },
-        "limit": {"default": 100, "minimum": 1, "maximum": 100},
         "feed": false
     }});
     for direction in [CursorDirection::Ascending, CursorDirection::Descending] {

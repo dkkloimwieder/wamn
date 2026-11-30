@@ -15,8 +15,7 @@ idempotency_conflict is derived with the other platform error details. The
 schema owns column constraints and stamps: a model's enum_fields come from its
 CHECK col IN ('a', ...) constraints, and its stamp columns are server-owned
 without being listed. A create operation can narrow a column's allowed values.
-A model query that one table answers
-states its sort and filters, and the generator writes its SQL.
+If a model query omits authored_sql, the generator writes its SQL.
 """
 
 
@@ -155,17 +154,6 @@ schema SortKey:
     field: str
     direction: Direction
 
-schema TieBreaker:
-    field: str
-
-schema Pagination:
-    tie_breaker: TieBreaker = {field = "id"}
-
-schema Limit:
-    default: int
-    minimum: int
-    maximum: int
-
 schema Operation:
     """A get, query, create, update or delete operation of a model. The model fills
     its permission with <model>.<operation>."""
@@ -178,8 +166,6 @@ schema Operation:
     filters?: [Filter]
     search?: Search
     sort?: Sort
-    pagination?: Pagination
-    limit?: Limit
     label?: str
     description?: str
     result: ResultClass
@@ -190,7 +176,6 @@ schema Get(Operation):
 schema Query(Operation):
     feed?: bool
     display_field?: str
-    pagination = Pagination {}
 
 schema Create(Operation):
     """The create operation of a model."""
@@ -235,7 +220,6 @@ schema Model[name: str, schema_name: str]:
     constraint_owners?: {str:str}
     # Server-owned fields other than the stamps, which come from the table.
     server_owned_fields?: [str]
-    # Only a narrower set than the column's CHECK, or a set no CHECK carries.
     min_lengths?: {str:int}
     field_text?: {str:TextOfField}
     fields?: {str:ModelField}
