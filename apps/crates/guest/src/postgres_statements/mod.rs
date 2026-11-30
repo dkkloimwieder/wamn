@@ -481,6 +481,8 @@ mod tests {
 
     #[test]
     fn postgres_wire_errors_keep_their_type_and_constraint() {
+        use crate::data_access::error::{Constraints, Error};
+
         for (wire, expected, constraint) in [
             (
                 wire::PgError::SerializationFailure,
@@ -513,11 +515,6 @@ mod tests {
                 Some("check"),
             ),
             (
-                wire::PgError::ExclusionViolation("exclusion".into()),
-                StatementErrorType::ExclusionViolation,
-                Some("exclusion"),
-            ),
-            (
                 wire::PgError::PermissionDenied,
                 StatementErrorType::PermissionDenied,
                 None,
@@ -532,5 +529,18 @@ mod tests {
             assert_eq!(error.type_(), expected);
             assert_eq!(error.constraint().is_some(), constraint.is_some());
         }
+        let error =
+            StatementError::from_postgres(wire::PgError::ExclusionViolation("exclusion".into()));
+        let constraints = Constraints {
+            exclusion: &["exclusion"],
+            ..Constraints::NONE
+        };
+        assert_eq!(error.type_(), StatementErrorType::ExclusionViolation);
+        assert_eq!(
+            Error::from_statement(&error, &constraints, "widget.update"),
+            Error::ExclusionViolation {
+                constraint: "exclusion".to_owned()
+            }
+        );
     }
 }

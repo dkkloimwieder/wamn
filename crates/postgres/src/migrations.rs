@@ -1,8 +1,10 @@
 //! Session exclusion and SQLx migration execution.
 
+use std::time::Duration;
+
 use anyhow::Context as _;
 use sqlx::PgConnection as Client;
-use sqlx::Row as _;
+use tokio::time::{Instant, timeout_at};
 use wamn_package::record_history::STAMP_TRIGGER;
 
 /// Apply one SQLx sequence to its own history table.
@@ -25,55 +27,56 @@ pub async fn run(
     Ok(usize::try_from(after - before)?)
 }
 
-/// Wait without holding relation locks, including across nontransactional SQL.
+/// Take a session lock for a text key. The lock lasts across transactions.
+///
+/// # Errors
+/// Returns an error if a query fails or the lock deadline expires.
 pub async fn lock_session(
     client: &mut Client,
-    transaction_lock_sql: &str,
-    parameters: &[&str],
+    key_text: &str,
+    deadline: Instant,
 ) -> anyhow::Result<i64> {
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(
-        transaction_lock_sql.replace("pg_advisory_xact_lock", ""),
-    ));
-    for value in parameters {
-        query = query.bind(value);
-    }
-    let key: i64 = query
-        .fetch_one(&mut *client)
-        .await
-        .context("read package schema lock key")?
-        .get(0);
-    let mut delay = std::time::Duration::from_millis(25);
     let mut reported_holders = None;
-    loop {
-        if sqlx::query("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
+    timeout_at(deadline, async {
+        let key: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+            .bind(key_text)
             .fetch_one(&mut *client)
             .await
-            .context("try package schema session lock")?
-            .get::<bool, _>(0)
-        {
-            return Ok(key);
+            .context("read package schema lock key")?;
+        let mut delay = Duration::from_millis(25);
+        loop {
+            if sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(key)
+                .fetch_one(&mut *client)
+                .await
+                .context("try package schema session lock")?
+            {
+                return Ok(key);
+            }
+            let holders = sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted \
+                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) \
+                 AND classid::bigint=(($1::bigint >> 32) & 4294967295) \
+                 AND objid::bigint=($1::bigint & 4294967295) AND objsubid=1 ORDER BY pid",
+            )
+            .bind(key)
+            .fetch_all(&mut *client)
+            .await
+            .context("read package schema lock holders")?;
+            if reported_holders.as_ref() != Some(&holders) {
+                tracing::info!(key = key_text, ?holders, "waiting for package schema lock");
+                reported_holders = Some(holders);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(250));
         }
-        let holders = sqlx::query(
-            "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted \
-             AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) \
-             AND classid::bigint=(($1::bigint >> 32) & 4294967295) \
-             AND objid::bigint=($1::bigint & 4294967295) AND objsubid=1 ORDER BY pid",
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "timed out waiting for package schema lock {key_text}. Last observed PostgreSQL holders: {reported_holders:?}"
         )
-        .bind(key)
-        .fetch_all(&mut *client)
-        .await
-        .context("read package schema lock holders")?
-        .iter()
-        .map(|row| row.get::<Option<i32>, _>(0))
-        .collect::<Vec<_>>();
-        if reported_holders.as_ref() != Some(&holders) {
-            eprintln!("waiting for package schema lock {key}; PostgreSQL holders: {holders:?}");
-            reported_holders = Some(holders);
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(std::time::Duration::from_millis(250));
-    }
+    })?
 }
 
 /// Create SQLx's history with platform-owned audit and immutable migration identity.

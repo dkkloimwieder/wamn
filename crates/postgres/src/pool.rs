@@ -1,6 +1,7 @@
 //! Connection pools keyed by project and login, credential resolution, and teardown.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,9 +30,17 @@ pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
 /// There is deliberately no `From<&str>` for [`AuthorityClass`] here or
 /// anywhere: `wamn-0h0g.22.14` ruled the class one-way, so a class is named in
 /// code and matched against a configuration key, never parsed out of one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ClassCredentials {
     urls: HashMap<AuthorityClass, String>,
+}
+
+impl fmt::Debug for ClassCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClassCredentials")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClassCredentials {
@@ -53,13 +62,21 @@ impl ClassCredentials {
 /// one noisy project cannot starve another. The
 /// CREDENTIAL is per authority class, because two authorities in one database
 /// are two different logins.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProjectConfig {
     pub credentials: ClassCredentials,
     pub guest_pool_max_size: usize,
     pub platform_pool_max_size: usize,
     pub wait_timeout_ms: u64,
     pub statement_timeout_ms: u32,
+}
+
+impl fmt::Debug for ProjectConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProjectConfig")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProjectConfig {
@@ -78,13 +95,21 @@ impl ProjectConfig {
 
 /// One authority class's resolved connection + the project policy that travels
 /// with every call made against it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResolvedCredential {
     pub database_url: String,
     pub guest_pool_max_size: usize,
     pub platform_pool_max_size: usize,
     pub wait_timeout_ms: u64,
     pub statement_timeout_ms: u32,
+}
+
+impl fmt::Debug for ResolvedCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResolvedCredential")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Resolves a project id to its database connection + policy. This is the seam
@@ -115,9 +140,17 @@ pub trait CredentialProvider: Send + Sync {
 
 /// Stores database credentials by project.
 /// Credential lookup returns no match for an unlisted project.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StaticCredentialProvider {
     projects: HashMap<wamn_registry::ProjectId, ProjectConfig>,
+}
+
+impl fmt::Debug for StaticCredentialProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StaticCredentialProvider")
+            .finish_non_exhaustive()
+    }
 }
 
 impl StaticCredentialProvider {
@@ -239,7 +272,6 @@ pub struct WamnPostgres {
     pub(super) host_projects:
         std::collections::BTreeMap<wamn_registry::ProjectId, crate::host_project::HostProject>,
     pub(super) host_credentials: Option<Arc<crate::host_project::HostCredentials>>,
-    pub(super) host_project_bind: tokio::sync::Mutex<()>,
     /// Pools indexed by project and authenticated login.
     pub(super) pools: std::sync::RwLock<HashMap<PoolKey, Arc<ProjectPool>>>,
     /// Connections destroyed instead of repooled (chaos-acceptance-test observability).
@@ -253,7 +285,6 @@ impl WamnPostgres {
             provider,
             host_projects: std::collections::BTreeMap::new(),
             host_credentials: None,
-            host_project_bind: tokio::sync::Mutex::new(()),
             pools: std::sync::RwLock::new(HashMap::new()),
             destroyed: Arc::new(AtomicU64::new(0)),
         }

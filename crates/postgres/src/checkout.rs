@@ -64,10 +64,9 @@ impl std::error::Error for CheckoutError {
 
 impl WamnPostgres {
     /// Build one SQLx pool for the selected login and database.
-    pub(super) async fn build_pool(
+    async fn build_pool(
         cfg: &ResolvedCredential,
         class: AuthorityClass,
-        _project: &wamn_registry::ProjectId,
     ) -> anyhow::Result<sqlx::PgPool> {
         let options = crate::connect_options(&cfg.database_url).await?;
         let timeout = cfg.statement_timeout_ms.to_string();
@@ -97,6 +96,12 @@ impl WamnPostgres {
         project: &wamn_registry::ProjectId,
         project_env_key: Option<&wamn_registry::ProjectEnvKey>,
     ) -> Result<Arc<ProjectPool>, CheckoutError> {
+        // A host rebind must not retire pools while a checkout builds one from the old credentials.
+        let _binding = if let Some(config) = self.host_projects.get(project) {
+            Some(config.binding.read().await)
+        } else {
+            None
+        };
         let failure = |type_, source| CheckoutError::new(type_, project, class, source);
         let cfg = match self.provider.resolve(project, class, project_env_key) {
             Ok(Some(c)) => c,
@@ -124,7 +129,7 @@ impl WamnPostgres {
         if let Some(pool) = self.pools.read().expect("pools lock poisoned").get(&key) {
             return Ok(Arc::clone(pool));
         }
-        let pp = match Self::build_pool(&cfg, class, project).await {
+        let pp = match Self::build_pool(&cfg, class).await {
             Ok(pool) => Arc::new(ProjectPool {
                 pool,
                 statement_timeout_ms: cfg.statement_timeout_ms,

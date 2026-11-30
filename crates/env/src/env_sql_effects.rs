@@ -427,7 +427,8 @@ pub(crate) async fn reset_database(
         login
     };
     let mut tx = client.begin().await?;
-    sqlx::raw_sql(wamn_postgres::PACKAGE_LOCK_SQL)
+    sqlx::query(wamn_postgres::PACKAGE_LOCK_SQL)
+        .bind(wamn_postgres::package_lock_key(&database))
         .execute(&mut *tx)
         .await?;
     wamn_postgres::bind_platform_principal(

@@ -52,6 +52,20 @@ manifest.Package {
                 delete: {revision_field = "edit_version", result = "one"}
             }
         }
+        small_counter = manifest.Model("small_counter", _schema) {
+            table = "small_counter"
+            owner = "platform_fixture"
+            default_sort = {field = "id", direction = "ascending"}
+            server_owned_fields = ["id", "edit_version"]
+            audit_log = {columns = [], retention = "none"}
+            delete_mode = "hard"
+            operations: {
+                get: {revision_field = "edit_version", result = "one"}
+                create: {writable_fields = ["label"], result = "one"}
+                update: {writable_fields = ["label"], revision_field = "edit_version", result = "one"}
+                delete: {revision_field = "edit_version", result = "one"}
+            }
+        }
         numbered_label = manifest.Model("numbered_label", _schema) {
             table = "numbered_label"
             owner = "platform_fixture"

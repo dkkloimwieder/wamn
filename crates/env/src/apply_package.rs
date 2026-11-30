@@ -1,12 +1,14 @@
 //! Initialize or explicitly advance package SQL from verified files.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use tokio::time::Instant;
 
 use wamn_component_policy::PackageManifest;
 use wamn_package::package_schema::{PackageDirectory, package_metadata};
-use wamn_postgres::{PACKAGE_LOCK_SQL, bind_platform_principal};
+use wamn_postgres::{bind_platform_principal, package_lock_key};
 use wamn_principal::PlatformComponent;
 
 mod entity_maps;
@@ -16,8 +18,11 @@ mod operation_grants;
 mod package_version;
 
 pub use error::{APPLY_PACKAGE_REFUSAL, ApplyPackageError, PACKAGE_ARTIFACT_REQUIRED_REFUSAL};
-pub use package_version::{LOCK_PACKAGE_SQL, load_applied_package, read_package_migrations};
+pub use package_version::{load_applied_package, read_package_migrations};
 use wamn_release::package_source::PackageRoot;
+
+/// Maximum total wait for the three package schema locks.
+const SCHEMA_LOCK_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Package bytes and migration policy prepared before database mutation.
 #[derive(Debug)]
@@ -115,18 +120,24 @@ async fn apply(
         catalog_database == migration_database,
         "migration and catalog connections name different databases"
     );
+    let deadline = Instant::now() + SCHEMA_LOCK_TIMEOUT;
     // The executing backend owns exclusion, including while a cancelled SQL statement finishes.
-    wamn_postgres::migrations::lock_session(&mut executor, PACKAGE_LOCK_SQL, &[]).await?;
     wamn_postgres::migrations::lock_session(
         &mut executor,
-        LOCK_PACKAGE_SQL,
-        &[project_env_key.as_str(), package_id.as_str()],
+        &package_lock_key(&migration_database),
+        deadline,
     )
     .await?;
     wamn_postgres::migrations::lock_session(
         &mut executor,
-        crate::audit_retention::AUDIT_RETENTION_LOCK_SQL,
-        &[],
+        &format!("wamn.package.lineage:{project_env_key}:{package_id}"),
+        deadline,
+    )
+    .await?;
+    wamn_postgres::migrations::lock_session(
+        &mut executor,
+        crate::retention::RETENTION_LOCK_KEY,
+        deadline,
     )
     .await?;
     let mut tx = migration::begin(client).await?;

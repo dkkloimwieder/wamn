@@ -20,7 +20,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use wamn_component_policy::{
-        AdmittedComponent, AdmittedComponentOperation, ComponentPackageCoordinate,
+        AdmittedComponent, AdmittedComponentOperation, ComponentDescriptor,
+        ComponentPackageCoordinate,
     };
     use wamn_edge_document::{SERVING_MANIFEST_FORMAT_VERSION, ServingComponent, ServingRelease};
     use wamn_package::PackageCoordinate;
@@ -40,33 +41,38 @@ mod tests {
                     "1.0.0".parse().unwrap(),
                 )]),
             },
-            components: BTreeSet::from([ServingComponent::project(
-                &AdmittedComponent {
-                    target: ComponentPackageCoordinate {
-                        project_env_key: "org-a--dev--project".parse().unwrap(),
-                        package_id: "cat".parse().unwrap(),
-                        package_version: "1.0.0".parse().unwrap(),
-                    },
-                    component: "transform".parse().unwrap(),
-                    interface_version: "0.1".parse().unwrap(),
-                    operations: BTreeMap::from([(
-                        "map".parse().unwrap(),
-                        AdmittedComponentOperation {
-                            host_transaction: false,
-                            input_ports: Vec::new(),
-                            output_ports: Vec::new(),
-                            parameters: Vec::new(),
-                            committed_result_schema: None,
-                            registered_operation: None,
+            components: BTreeSet::from([ServingComponent {
+                package_id: "cat".parse().unwrap(),
+                descriptor: ComponentDescriptor::new(
+                    AdmittedComponent {
+                        target: ComponentPackageCoordinate {
+                            project_env_key: "org-a--dev--project".parse().unwrap(),
+                            package_id: "cat".parse().unwrap(),
+                            package_version: "1.0.0".parse().unwrap(),
                         },
-                    )]),
-                    component_digest: COMPONENT.parse().unwrap(),
-                    imports: Vec::new(),
-                    imports_fingerprint: wamn_digest::canonical_json_sha256(&serde_json::json!([])),
-                    effects: Vec::new(),
-                },
-                Vec::new(),
-            )]),
+                        component: "transform".parse().unwrap(),
+                        interface_version: "0.1".parse().unwrap(),
+                        operations: BTreeMap::from([(
+                            "map".parse().unwrap(),
+                            AdmittedComponentOperation {
+                                host_transaction: false,
+                                input_ports: Vec::new(),
+                                output_ports: Vec::new(),
+                                parameters: Vec::new(),
+                                committed_result_schema: None,
+                                registered_operation: None,
+                            },
+                        )]),
+                        component_digest: COMPONENT.parse().unwrap(),
+                        imports: Vec::new(),
+                        imports_fingerprint: wamn_digest::canonical_json_sha256(
+                            &serde_json::json!([]),
+                        ),
+                        effects: Vec::new(),
+                    },
+                    Vec::new(),
+                ),
+            }]),
             routes: BTreeSet::new(),
             attachments: BTreeMap::new(),
             host_routes: BTreeSet::new(),

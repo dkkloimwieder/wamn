@@ -88,7 +88,7 @@ CREATE TABLE registry.integration_type_version (
 );
 CREATE TABLE registry.auth_type (
     code              text PRIMARY KEY,
-    credential_schema jsonb NOT NULL,
+    credential_schema jsonb,
     parameter_schema  jsonb NOT NULL
 );
 CREATE TABLE registry.integration_type_auth (
@@ -1185,25 +1185,25 @@ INSERT INTO registry.integration_type_version
      '{"type":"object","properties":{},"additionalProperties":false}', 'wamn:modbus/client@1.0.0', ARRAY['wamn:modbus/read@1.0.0','wamn:modbus/write@1.0.0'], ARRAY['wamn:modbus/write@1.0.0'], transaction_timestamp());
 
 INSERT INTO registry.auth_type (code, credential_schema, parameter_schema) VALUES
-    ('http_basic', '{"type":"object","properties":{"username":{"type":"string"},"password":{"type":"string"}},"required":["username","password"]}',
+    ('http_basic', NULL,
      '{"type":"object","properties":{},"additionalProperties":false}'),
-    ('api_key', '{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}',
+    ('api_key', NULL,
      '{"type":"object","properties":{"in":{"type":"string","enum":["header","query"]},"name":{"type":"string"}},"required":["in","name"],"additionalProperties":false}'),
-    ('hmac', '{"type":"object","properties":{"secret":{"type":"string","minLength":1}},"required":["secret"],"additionalProperties":false}',
+    ('hmac', NULL,
      '{"type":"object","properties":{"algorithm":{"type":"string","enum":["sha256"]},"header":{"type":"string","minLength":1}},"required":["algorithm","header"],"additionalProperties":false}'),
-    ('oauth2_client_credentials', '{"type":"object","properties":{"client_secret":{"type":"string"}},"required":["client_secret"]}',
+    ('oauth2_client_credentials', NULL,
      '{"type":"object","properties":{"client_id":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","token_url","scopes"],"additionalProperties":false}'),
-    ('oauth2_client_credentials_jwt', '{"type":"object","properties":{"private_key":{"type":"string"}},"required":["private_key"],"additionalProperties":false}',
+    ('oauth2_client_credentials_jwt', NULL,
      '{"type":"object","properties":{"client_id":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}},"key_id":{"type":"string"},"algorithm":{"type":"string","enum":["PS256","ES256","RS256"]},"scope_separator":{"type":"string","enum":[" ",","],"default":" "}},"required":["client_id","token_url","key_id","algorithm"],"additionalProperties":false}'),
-    ('oauth2_authorization_code', '{"type":"object","properties":{"client_secret":{"type":"string"}},"required":["client_secret"]}',
+    ('oauth2_authorization_code', NULL,
      '{"type":"object","properties":{"client_id":{"type":"string"},"authorize_url":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","authorize_url","token_url","scopes"],"additionalProperties":false}'),
-    ('aws_sigv4', '{"type":"object","properties":{"access_key_id":{"type":"string"},"secret_access_key":{"type":"string"}},"required":["access_key_id","secret_access_key"]}',
+    ('aws_sigv4', NULL,
      '{"type":"object","properties":{"region":{"type":"string"},"service":{"type":"string"}},"required":["region","service"],"additionalProperties":false}'),
     ('s3', '{"type":"object","properties":{"ACCESS_KEY_ID":{"type":"string"},"ACCESS_SECRET_KEY":{"type":"string"}},"required":["ACCESS_KEY_ID","ACCESS_SECRET_KEY"],"additionalProperties":false}',
      '{"type":"object","properties":{},"additionalProperties":false}'),
     ('custom', '{"type":"object"}',
      '{"type":"object","properties":{},"additionalProperties":false}'),
-    ('none', '{"type":"object","properties":{},"additionalProperties":false}',
+    ('none', NULL,
      '{"type":"object","properties":{},"additionalProperties":false}');
 
 INSERT INTO registry.integration_type_auth (integration_type, auth_type) VALUES

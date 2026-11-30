@@ -681,10 +681,11 @@ An optional integer `version` in the request selects a published version.
 Without it, control uses the version pinned in the environment.
 If the connection has no environment pin, control uses the latest published version.
 If you omit `--credential-file`, the host uses the existing credential when one exists.
-Candidate parameters must pass the same rules as a connection write, including immutable fields and live versions.
+Candidate parameters follow the connection write rules for immutable fields and live versions.
 
 An HTTP candidate needs an HTTPS authority and `tls-verification` set to `verify-authority`.
 Responses 401, 403 and 5xx fail with their status as the error. Other HTTP responses are healthy.
+An `oauth2_authorization_code` candidate returns `needs an authorized token`.
 The control host needs its existing component registry configuration for wasm and native candidates.
 Registry, GCS and KMS share the pod metadata token service.
 The service refreshes tokens thirty seconds before expiry. It reads no local Google credential file.

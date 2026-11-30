@@ -372,7 +372,6 @@ A web source or output edit leaves the package digest unchanged. [Web artifacts]
 The OCI manifest records `wamn.package.id` and `wamn.package.version`.
 Dev manifests also carry `org.opencontainers.image.created`. A retry keeps the original timestamp and digest.
 Unpacking places the package document at `generated/wamn.json` and extracts the SQL files at the package root.
-Unpacking copies the dev artifact's publication timestamp to `artifact-created-at`.
 
 
 ## The edge device binary

@@ -20,7 +20,7 @@ use wamn_package::PackageCoordinate;
 use super::EdgeRelease;
 use serde_json::json;
 use wamn_component_policy::{
-    AdmittedComponent, AdmittedComponentOperation, ComponentPackageCoordinate,
+    AdmittedComponent, AdmittedComponentOperation, ComponentDescriptor, ComponentPackageCoordinate,
 };
 use wamn_digest::bytes_sha256;
 
@@ -43,7 +43,10 @@ fn manifest() -> ServingManifest {
                 VERSION.parse().unwrap(),
             )]),
         },
-        components: BTreeSet::from([ServingComponent::project(&fact(), Vec::new())]),
+        components: BTreeSet::from([ServingComponent {
+            package_id: PACKAGE.parse().unwrap(),
+            descriptor: ComponentDescriptor::new(fact(), Vec::new()),
+        }]),
         routes: BTreeSet::new(),
         attachments: BTreeMap::new(),
         host_routes: BTreeSet::new(),

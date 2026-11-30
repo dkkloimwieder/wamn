@@ -132,7 +132,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:permission/revoke@0.10.0` | Takes `role` and `operation`, and removes that permission row. Answers an empty object. |
 | `wamn-control:user-role/grant@0.10.0` | Takes `user_id` of an application user and `role`, and gives the role. Answers `granted`. |
 | `wamn-control:user-role/revoke@0.10.0` | Takes `user_id` and `role`, and takes the role. Direct `admin` grants and revokes refuse. Administration comes from the system project or org role. Answers `revoked`. |
-| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Answers `next_number`. Refusals: `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live` and `idempotency_conflict`. |
+| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Refusals: `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live` and `idempotency_conflict`. |
 | `workflow.author` | Application admin. Takes a format 0.3 `graph` and optional `execution_role`. Stores a disabled immutable version. |
 | `workflow.enable`, `workflow.disable` | Application admin. Take `workflow_id` and `version`. Change which version accepts new runs. |
 | `workflow.list` | Application admin. Lists workflow versions for the application. |
@@ -751,12 +751,14 @@ Published versions record which exported interfaces permit writes in `write_inte
 Environment apply refuses a read declaration that imports one of those interfaces.
 Host types retain their method and storage enforcement at run time.
 
-`connection.test` validates candidate values with the connection writer's parameter and credential schemas.
-It first refuses an inactive connection. It uses the live release's bound version, or the newest published version when no live binding exists.
+`connection.test` and the connection writer apply the same rules to parameters and credentials supplied in the request.
+If `connection.test` uses a saved credential, it also applies the credential rules to that value.
+The HTTP runtime owns HTTP credential validation.
+The route first refuses an inactive connection. It uses the live release's bound version, or the newest published version when no live binding exists.
 An explicit version overrides that default.
 The host resolves metadata without creating a connection and rolls back its read transactions before network I/O.
 
-HTTP opens TLS and sends one authenticated HEAD on the base path.
+An HTTP probe opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
 An S3 probe uses HTTPS and tries only the addresses that it checked. It refuses endpoints whose DNS answers include a blocked address.
 Wasm and native health use the digest cache and a fresh store with candidate values.
@@ -770,7 +772,7 @@ The `oauth2_authorization_code` connection stores `client_id`, `authorize_url`, 
 Its credential contains `client_secret`.
 `connection.get` returns `redirect_uri` for registration with the provider.
 Calls return `unauthorized` until a callback stores the first token.
-Candidate `connection.test` continues to refuse this authentication type.
+Candidate `connection.test` returns `needs an authorized token` for this authentication type.
 
 The public control origin serves `GET /oauth/callback` without a session.
 The control configuration supplies that origin from `route_hosts.control`, including during development on `kind`.

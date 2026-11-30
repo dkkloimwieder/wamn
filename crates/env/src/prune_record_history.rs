@@ -9,7 +9,7 @@
 //! history tables, plus read and write access to the pruning watermark.
 //!
 //! Each batch runs in its own transaction. The transaction binds
-//! `wamn:audit-retention` as the actor and the operation, and it takes the audit
+//! `wamn:audit-retention` as the actor and the operation. It takes the
 //! retention lock before it reads `pg_trigger`. Package apply takes the same
 //! lock while it changes a log trigger, so the policy holds until the delete
 //! commits.
@@ -27,9 +27,9 @@ use plan::prune_history_sql;
 use anyhow::Context as _;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 
-use crate::audit_retention::{
-    AUDIT_RETENTION_LOCK_SQL, AUDIT_RETENTION_TARGETS_SQL, WRITE_LOG_RETENTION_SQL,
-    WRITE_LOG_RETENTION_TARGET_SQL,
+use crate::retention::{
+    RECORD_HISTORY_RETENTION_TARGET_SQL, RETENTION_LOCK_KEY, RETENTION_LOCK_SQL,
+    WRITE_LOG_RETENTION_SQL, WRITE_LOG_RETENTION_TARGET_SQL,
 };
 use wamn_package::record_history::LOG_TRIGGER;
 use wamn_postgres::bind_platform_principal;
@@ -64,15 +64,17 @@ pub async fn prune(
             .execute(&mut *transaction)
             .await
             .context("set the retention time zone")?;
-        sqlx::query(AUDIT_RETENTION_LOCK_SQL)
+        sqlx::query(RETENTION_LOCK_SQL)
+            .bind(RETENTION_LOCK_KEY)
             .fetch_one(&mut *transaction)
             .await
-            .context("lock the audit retention source")?;
-        let target =
-            sqlx::query_as::<_, (String, String, String, String)>(AUDIT_RETENTION_TARGETS_SQL)
-                .bind(LOG_TRIGGER)
-                .bind(position.as_ref().map(|(schema, _)| schema.as_str()))
-                .bind(position.as_ref().map(|(_, relation)| relation.as_str()));
+            .context("lock the record history retention policy")?;
+        let target = sqlx::query_as::<_, (String, String, String, String)>(
+            RECORD_HISTORY_RETENTION_TARGET_SQL,
+        )
+        .bind(LOG_TRIGGER)
+        .bind(position.as_ref().map(|(schema, _)| schema.as_str()))
+        .bind(position.as_ref().map(|(_, relation)| relation.as_str()));
         let next = target
             .fetch_optional(&mut *transaction)
             .await
@@ -128,7 +130,8 @@ pub async fn expire_write_log(client: &mut Client) -> anyhow::Result<()> {
         bind_platform_principal(&mut transaction, PlatformComponent::AuditRetention)
             .await
             .context("bind wamn:audit-retention as the actor")?;
-        sqlx::query(AUDIT_RETENTION_LOCK_SQL)
+        sqlx::query(RETENTION_LOCK_SQL)
+            .bind(RETENTION_LOCK_KEY)
             .fetch_one(&mut *transaction)
             .await
             .context("lock write log retention")?;

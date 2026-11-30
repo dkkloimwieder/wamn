@@ -299,7 +299,7 @@ pub(crate) enum Outcome {
     Other(Value),
 }
 
-/// A validated write ready to encrypt any new credential outside the transaction.
+/// A prepared write that can process credentials outside the transaction.
 pub(crate) struct ConnectionWrite {
     expected: Option<ConnectionState>,
     id: Uuid,
@@ -448,8 +448,13 @@ pub(crate) async fn prepare_write(
     } else {
         previous.as_ref().and_then(|p| p.1)
     };
-    let credential =
-        check_credential(credential, credential_id, auth, &metadata.credential_schema)?;
+    validate_credential(
+        credential.as_deref(),
+        credential_id,
+        (integration, auth),
+        parameters,
+        metadata.credential_schema.as_ref(),
+    )?;
     let insert = if let Some(target) = target {
         let resource = resource_key(
             metadata.resource_key_template.as_deref(),
@@ -544,26 +549,37 @@ fn check_authority<'a>(
     Ok(authority)
 }
 
-fn check_credential(
-    credential: Option<String>,
+pub(crate) fn validate_credential(
+    credential: Option<&str>,
     credential_id: Option<Uuid>,
-    auth: &str,
-    schema: &Value,
-) -> Result<Option<String>, ConnectionError> {
-    if (auth == "none") != (credential.is_none() && credential_id.is_none()) {
-        return Err(refuse("invalid_input", "credential"));
+    (integration, auth): (&str, &str),
+    parameters: &Value,
+    schema: Option<&Value>,
+) -> Result<(), ConnectionError> {
+    let invalid = || refuse("invalid_input", "credential");
+    if integration == "http" {
+        use wamn_http::CredentialValidationError;
+
+        wamn_http::validate_credential(auth, parameters.get("auth"), credential).map_err(
+            |error| match error {
+                CredentialValidationError::Parameters => refuse("invalid_input", "parameters.auth"),
+                CredentialValidationError::Credential => invalid(),
+            },
+        )?;
     }
-    match credential {
-        Some(value) => {
-            let parsed: Value =
-                serde_json::from_str(&value).map_err(|_| refuse("invalid_input", "credential"))?;
-            if !validates(&parsed, schema) {
-                return Err(refuse("invalid_input", "credential"));
-            }
-            Ok(Some(value))
+    let absent = credential.is_none() && credential_id.is_none();
+    if (auth == "none") != absent {
+        return Err(invalid());
+    }
+    if integration != "http"
+        && let Some(value) = credential
+    {
+        let parsed: Value = serde_json::from_str(value).map_err(|_| invalid())?;
+        if !validates(&parsed, schema.ok_or_else(invalid)?) {
+            return Err(invalid());
         }
-        None => Ok(None),
     }
+    Ok(())
 }
 
 fn resource_key(
