@@ -23,13 +23,9 @@ pub(super) fn select_production_lease_sql() -> &'static str {
 
 /// Count an expired lease against the shared retry budget.
 ///
-/// `$1` is the selected run id. This is deliberately its OWN statement, taken
-/// BEFORE the lease grant and OUTSIDE the grant's subtransaction: the grant can
-/// abort (a database guard on the queue row refuses the write), and an increment
-/// that shared the aborted statement rolled back with it — so the run could
-/// never reach `max_attempts`, the janitor could never reap it, and it stayed
-/// the FIFO head forever (wamn-0h0g.15.69).
-///
+/// Bind the run ID as `$1`. The host increments the count before it opens the
+/// savepoint for the lease grant. If the grant fails, the attempt still counts
+/// toward `max_attempts`.
 pub(super) fn advance_lease_attempts_sql() -> &'static str {
     "UPDATE run_queue SET attempts = attempts + 1 WHERE run_id = $1 RETURNING attempts"
 }

@@ -1,4 +1,4 @@
-//! Real `wamn:postgres` host plugin (S2).
+//! Host plugin for the `wamn:postgres` guest interface.
 //!
 //! Contract source of truth: `wit/wamn-postgres/package.wit`.
 //! Guest bindgen paths reference that canonical package directly.

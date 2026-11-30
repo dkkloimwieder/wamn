@@ -525,16 +525,11 @@ async fn resolve_relation_classification(
     }
 }
 
-/// pgoutput text row → the envelope's column→value map. Values stay in text
-/// representation (string or null). The relation metadata identifies unchanged
-/// TOAST columns, which are already absent from `RowData`.
+/// Convert a pgoutput row to a map of column names to JSON strings or nulls.
+/// The relation metadata identifies unchanged TOAST columns omitted from `RowData`.
 ///
-/// The v3 wire carries each value as a JSON string, so it must be valid UTF-8.
-/// A non-UTF-8 value means the source database is not UTF-8-encoded — refuse it
-/// LOUDLY (a `Config` error, classified `Fatal`: non-retryable, the reader
-/// exits and PostgreSQL retains WAL) rather than corrupt it with a lossy `U+FFFD`
-/// substitution (R19). Postgres validates text on input, so a UTF-8 source
-/// never reaches this path; hitting it requires the operator to fix the encoding.
+/// A value with invalid UTF-8 causes a fatal configuration error.
+/// The reader exits and leaves the replication position unchanged.
 fn row_to_map(
     row: &RowData,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ReplicationError> {
@@ -545,9 +540,8 @@ fn row_to_map(
             other => {
                 let s = std::str::from_utf8(other.as_bytes()).map_err(|e| {
                     ReplicationError::Config(format!(
-                        "non-UTF-8 value in column {name} ({e}) — the v3 wire carries \
-                         pgoutput text as JSON strings; refusing rather than corrupting \
-                         it (R19). The source database encoding must be UTF-8."
+                        "non-UTF-8 value in column {name} ({e}). Change data capture requires \
+                         UTF-8 text. Check the source database encoding."
                     ))
                 })?;
                 serde_json::Value::String(s.to_owned())
@@ -630,29 +624,24 @@ async fn open_session(
     })
 }
 
-/// WAL-retention headroom, derived from `pg_replication_slots` (E2
-/// backstop). The ladder maps onto Postgres' own `wal_status` semantics plus a
-/// `safe_wal_size` early-warning minimum so the alert fires BEFORE the status
-/// leaves `reserved`.
+/// WAL retention health from `pg_replication_slots`.
+/// A low `safe_wal_size` warns while `wal_status` is still `reserved`.
 #[derive(Debug, PartialEq, Eq)]
 enum RetentionHealth {
     /// `reserved` with headroom above the warn minimum.
     Healthy,
-    /// Still `reserved` but `safe_wal_size` fell below the warn minimum — the
-    /// early warning before the status degrades.
+    /// The remaining WAL budget is low or the retention status is unknown.
     HeadroomLow,
-    /// `extended`: past `max_wal_size`, retained only by `max_slot_wal_keep_size`.
+    /// `extended` means PostgreSQL retains WAL beyond `max_wal_size`.
     Extended,
-    /// `unreserved`: WAL may be removed at the next checkpoint — gap imminent.
+    /// `unreserved` means PostgreSQL can remove WAL at the next checkpoint.
     Unreserved,
-    /// `lost`: capture is invalidated — the v3 §11 capture-gap incident.
+    /// `lost` means the replication slot can no longer capture changes.
     Lost,
 }
 
-/// Map `wal_status` + `safe_wal_size` to a health level. A NULL/unknown
-/// status is treated conservatively as `HeadroomLow` (surfaced, never silently
-/// healthy). `safe_wal_size` is NULL once the status is not `reserved`, so the
-/// minimum test only applies on the `reserved` branch.
+/// Classify WAL retention by `wal_status`.
+/// Check the `safe_wal_size` threshold while the status is `reserved`.
 fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> RetentionHealth {
     match wal_status {
         "reserved" => match safe_wal_size {
@@ -666,8 +655,8 @@ fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> Retention
     }
 }
 
-/// Seconds since the reader last advanced its confirmed LSN — the
-/// `confirmed_lsn_age_seconds` gauge (E2). Clamped at 0.
+/// Report whole seconds since the last confirmed position advance.
+/// Before the first confirmation, measure from monitor startup. The minimum is zero.
 fn confirmed_lsn_age_seconds(last_lsn_advance_ms: &AtomicI64) -> i64 {
     let last = last_lsn_advance_ms.load(Ordering::Relaxed);
     (chrono::Utc::now().timestamp_millis() - last).max(0) / 1000
@@ -697,7 +686,7 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
             event = "CDC_SLOT_MISSING",
             "slot" = source.name.as_str(),
             confirmed_lsn_age_seconds,
-            "slot vanished under the reader — capture gap imminent (v3 §11)"
+            "replication slot missing. Start CDC capture gap recovery."
         );
         return Ok(());
     };
@@ -727,12 +716,13 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
             target: "wamn::event_reader", event = "CDC_SLOT_WAL_UNRESERVED", "slot" = source.name.as_str(), wal_status = status,
             slot_safe_wal_bytes = ?safe_wal_size, slot_wal_lag_bytes = ?lag_bytes,
             confirmed_lsn_age_seconds,
-            "slot WAL no longer safe — invalidation imminent; fix JetStream, do NOT drop the slot (v3 §11)"
+            "PostgreSQL can remove WAL needed by the replication slot at the next checkpoint. \
+             Restore change capture and preserve the slot."
         ),
         RetentionHealth::Lost => tracing::error!(
             target: "wamn::event_reader", event = "CDC_SLOT_INVALIDATED", "slot" = source.name.as_str(), wal_status = status,
             confirmed_lsn_age_seconds,
-            "slot invalidated — capture GAP (v3 §11)"
+            "replication slot invalidated. Start CDC capture gap recovery."
         ),
     }
     Ok(())
@@ -794,7 +784,7 @@ mod tests {
             classify(&ReplicationError::TransientConnection("reset".into())),
             Reopen
         );
-        // Invalidation keywords win regardless of variant (v3 §11 incident).
+        // Invalidation messages classify the failure as a capture gap.
         assert_eq!(
             classify(&ReplicationError::ReplicationConnection(
                 "ERROR: this slot has been invalidated because of wal_removed".into()
@@ -811,10 +801,7 @@ mod tests {
 
     #[test]
     fn row_to_map_refuses_non_utf8_rather_than_corrupting() {
-        // A non-UTF-8 value (a non-UTF-8 source database) cannot be a JSON
-        // string on the frozen v3 wire. The reader REFUSES loudly — a `Config`
-        // error, classified `Fatal` (non-retryable) — instead of the old lossy
-        // `U+FFFD` substitution (R19).
+        // Invalid UTF-8 causes a fatal configuration error.
         let row = RowData::from_pairs(vec![
             ("id", ColumnValue::text("7")),
             (

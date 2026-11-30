@@ -1,26 +1,16 @@
 //! The platform's closed vocabulary for observed host service outcomes.
 
-/// What the platform says happened to one effect.
+/// What the platform observes about one effect.
 ///
-/// Six words, and never a seventh. See
-/// `docs/architecture/execution.md#results-and-effects` for the effect rules.
-/// Each word states only what the platform knows.
-/// Before `wamn-b2m6.3`, the tree made these four invalid assertions when every failure rendered as "refused".
-/// These assertions must never recur:
+/// A refusal before dispatch describes the effect alone. An earlier command
+/// can have committed. A timeout means that the answer missed the deadline.
+/// The outcome of the remote request is unknown in that case.
 ///
-/// * A TIMEOUT IS NOT A ROLLBACK. The platform sent the request and got no
-///   answer. What the far side did with that request is unknown, so
-///   [`Self::Timeout`] states nothing about the far side.
-/// * A REFUSAL BEFORE DISPATCH IS NOT AN UNDONE COMMAND. A graph failure
-///   refuses one effect. The command that reached the component committed
-///   already, and [`Self::RefusedBeforeDispatch`] describes the effect alone.
-/// * AN ATTEMPT THAT FAILED IN FLIGHT IS NOT A TIMEOUT. A deadline that never
-///   elapsed is as false an assertion as the other two, one word earlier. That
-///   attempt is [`Self::EffectUncertain`] (owner ruling, `wamn-b2m6.3`).
-/// * A LOST RESPONSE IS NEITHER UNCERTAIN NOR DELIVERED. The far side acted and
-///   the answer confirms it, so nothing is unknown. The guest received no
-///   response, so nothing was delivered. That is [`Self::ResponseLost`], and it
-///   is a word because its remedy is its own (owner ruling, `wamn-b2m6.3`).
+/// [`Self::EffectUncertain`] marks a dispatched attempt with no recorded
+/// outcome. [`Self::ResponseLost`] marks an effect that the remote service
+/// confirms, with a response body that fails to reach the guest.
+///
+/// See `docs/architecture/execution.md#results-and-effects`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectOutcome {
     /// The platform declined the effect and sent nothing.

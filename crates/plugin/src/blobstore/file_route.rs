@@ -449,6 +449,8 @@ impl FileRoutes {
             .await?;
         file_catalog::delete(lock, &request.app, file_id).await?;
         if let Err(error) = store.delete(&row.blob_key, &mut lock.source()).await {
+            // The host logs the object deletion failure. It returns success
+            // because the metadata deletion committed.
             tracing::warn!(%error, file_id = %file_id, connection_id = %row.connection_id,
                 generation = store.generation(), object_key = %row.blob_key,
                 bucket = store.bucket(), prefix = store.prefix(),

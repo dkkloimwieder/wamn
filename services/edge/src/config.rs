@@ -30,8 +30,7 @@ pub struct EdgeConfig {
     pub(crate) forward: Option<ForwardConfig>,
 }
 
-/// The environment coordinate of the edge. The release names no project_env_key or
-/// environment (R1), so the edge takes both from here, as the cloud host does.
+/// The org, project, and environment that the edge serves.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {

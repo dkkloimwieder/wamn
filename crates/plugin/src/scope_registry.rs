@@ -95,15 +95,9 @@ pub fn invocation(scopes: &InvocationScopes, component_id: &str) -> Option<Conne
     crate::invocation::invocation(scopes, component_id)
 }
 
-/// Read back the identity set one component id currently resolves to.
+/// Look up the session identity by the supplied invocation scope ID.
 ///
-/// `None` is the base denial policy: no project_env_key is bound, so
-/// [`require_sql_identity`] refuses every call made under
-/// this id. That is what an idle, never-acquired execution instance must
-/// report, and it is the read half of the checkout-identity seam — the pair
-/// this and what [`crate::invocation::AuthorizedInvocation::enter`] writes
-/// is what lets a test assert that two concurrent acquisitions never share
-/// one identity.
+/// Return `None` if the scope has no identity with a project environment key.
 pub fn session_identity(scopes: &InvocationScopes, component_id: &str) -> Option<SessionIdentity> {
     scopes
         .read::<Authority, _>(component_id, |record| record.identity.clone())

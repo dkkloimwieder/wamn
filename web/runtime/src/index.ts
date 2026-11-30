@@ -1,4 +1,4 @@
-/** The platform UI uses this transport, wire contract, and cookie session. */
+/** The browser runtime for the platform UI. `apps/platform_ui/src/host-client.ts` calls host operations through it. */
 
 export {
   callOperation,

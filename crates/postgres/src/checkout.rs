@@ -191,16 +191,10 @@ impl WamnPostgres {
         .await
     }
 
-    /// acquire a connection reserved for guest-visible `wamn:postgres` calls.
+    /// Acquire a connection for guest-visible `wamn:postgres` calls.
     ///
-    /// Takes no class parameter BY DESIGN: guest-visible work is
-    /// [`AuthorityClass::GuestSql`] and nothing else, so there is no call site
-    /// at which a guest checkout could name a platform authority.
-    ///
-    /// It DOES take the project, and that is the whole of `wamn-0h0g.22.6.7`:
-    /// after `wamn-0h0g.22.6` the guest's project comes from
-    /// `current_user`, so the credential IS the project authority and the
-    /// connection cannot be selected without knowing which project it is for.
+    /// Checkout uses [`AuthorityClass::GuestSql`] and a credential for the given
+    /// project and project environment key.
     pub async fn checkout_guest(
         &self,
         project: &wamn_registry::ProjectId,

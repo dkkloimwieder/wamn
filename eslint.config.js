@@ -15,7 +15,7 @@ export default tseslint.config(
       "web/wfe/**",
       "target/**",
       "apps/target/**",
-      // The generated clients, which `wamn build` writes and Git ignores.
+      // openapi-ts writes the generated TypeScript here.
       "apps/platform_ui/src/generated/**",
     ],
   },
