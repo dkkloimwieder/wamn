@@ -8,11 +8,14 @@ license.workspace = true
 [dependencies]
 wamn-digest.workspace = true
 wamn-package.workspace = true
+wamn-principal.workspace = true
 wamn-registry.workspace = true
+wamn-role.workspace = true
 serde_json.workspace = true
 url.workspace = true
 serde = { workspace = true, features = ["derive"] }
-schemars.workspace = true
+schemars = { workspace = true, features = ["uuid1"] }
+uuid = { workspace = true, features = ["serde"] }
 
 [lints]
 workspace = true

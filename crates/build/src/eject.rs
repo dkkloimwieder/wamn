@@ -106,34 +106,51 @@ pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
         };
         impl crate::generated::#model_id::#action_id::Action for crate::Component { #function }
     };
+    let span: proc_macro2::Span = implementation.span();
+    // Syn skips the byte order mark when it assigns spans.
+    let span_source = original.strip_prefix('\u{feff}').unwrap_or(&original);
+    let prefix_len = original.len() - span_source.len();
+    let offset = |line: usize, column: usize| -> Result<usize> {
+        let mut lines = span_source.split_inclusive('\n');
+        let start = lines.by_ref().take(line - 1).map(str::len).sum::<usize>();
+        let line = lines.next().context("action span line is absent")?;
+        let column = line
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(line.len()))
+            .nth(column)
+            .context("action span column is absent")?;
+        Ok(prefix_len + start + column)
+    };
+    let range = offset(span.start().line, span.start().column)?
+        ..offset(span.end().line, span.end().column)?;
+    let mut authored = original;
+    authored.replace_range(range, &format!("mod {module};"));
     let destination = source.with_file_name(format!("{module}.rs"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&destination)?;
     file.write_all(owned.to_string().as_bytes())?;
+    drop(file);
     let formatting = std::process::Command::new("rustfmt")
         .args(["--edition", "2024"])
         .arg(&destination)
-        .output()?;
-    anyhow::ensure!(
-        formatting.status.success(),
-        "format ejected action: {}",
-        String::from_utf8_lossy(&formatting.stderr)
-    );
-    let span: proc_macro2::Span = implementation.span();
-    let offset = |line: usize, column: usize| {
-        original
-            .split_inclusive('\n')
-            .take(line - 1)
-            .map(str::len)
-            .sum::<usize>()
-            + column
-    };
-    let range =
-        offset(span.start().line, span.start().column)..offset(span.end().line, span.end().column);
-    let mut authored = original;
-    authored.replace_range(range, &format!("mod {module};"));
+        .output()
+        .context("run rustfmt on the ejected action")
+        .and_then(|output| {
+            anyhow::ensure!(
+                output.status.success(),
+                "format ejected action: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        });
+    if let Err(error) = formatting {
+        fs::remove_file(&destination)
+            .with_context(|| format!("{error:#}. Remove {}", destination.display()))?;
+        return Err(error);
+    }
     fs::write(source, authored)?;
     Ok(destination)
 }

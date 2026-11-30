@@ -13,9 +13,7 @@ pub(crate) fn request(
     let mut url = format!(
         "{}{}",
         host_url.trim_end_matches('/'),
-        attachment.definition["route"]["path"]
-            .as_str()
-            .context("route path")?
+        attachment.path().context("route path")?
     );
     let body = if attachment.method() == "GET" {
         let query = encode_read_query(value.as_object().context("read request object")?);

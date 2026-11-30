@@ -686,6 +686,7 @@ A secret-only `set-credential` retains the refresh token and forces refresh with
 
 Control saves each new credential version in the shared project Secret before it commits the reference in Postgres.
 If control stops between these steps, the Secret can contain an unused version. A retry writes a fresh version.
+Control removes versions older than one hour when they have no matching row in the active project database.
 Connection responses and CLI output include credential creation metadata.
 The baseline schema owns fresh installations.
 
@@ -1074,7 +1075,8 @@ The rule excludes the platform's fixed private and special-use ranges. The runti
 ## Kubernetes credentials
 
 The project chart creates an empty `wamn-credential-<org>--<env>--<project>` Secret with one key per credential UUID.
-Control reads and patches that Secret by name in the recorded environment namespace. Each merge patch updates one credential key and the labels control owns.
+Control reads and patches that Secret by name in the recorded environment namespace.
+A credential write updates one key and the labels that control owns.
 Use Helm server-side apply for the project chart so the Secret keeps its credential keys on upgrade.
 Helm deletes the Secret when it uninstalls the project release.
 The database stores the Secret name and entry name as a `k8s` reference.

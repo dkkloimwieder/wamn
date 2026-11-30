@@ -11,5 +11,5 @@ pub(crate) use administration::{
     copy_source, integration_metadata, required_connection_version, required_version, target,
     versions,
 };
-pub(crate) use credential_cleanup::retired_credentials;
+pub(crate) use credential_cleanup::{retired_credentials, unpublished_credentials};
 pub(crate) use event::{EventRow, record_refusal};

@@ -2,6 +2,7 @@
 
 use uuid::Uuid;
 use wamn_connection::administration::ConnectionError;
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_kubernetes_client::kubernetes::{CredentialSecret, CredentialSecrets};
 
 use super::administration::store_error;
@@ -23,35 +24,36 @@ pub(crate) trait WriteCredentials: Send + Sync {
 
 /// Read, save, and retire control-plane credential versions.
 #[derive(Debug)]
-pub(crate) struct KubernetesStore<'a> {
-    namespace: &'a str,
+pub(crate) struct KubernetesStore {
+    credentials: CredentialSecrets,
 }
 
-impl<'a> KubernetesStore<'a> {
+impl KubernetesStore {
     /// Use a namespace already resolved from the project environment.
-    pub(crate) fn in_namespace(namespace: &'a str) -> Self {
-        Self { namespace }
-    }
-
-    fn credentials(&self) -> Result<CredentialSecrets, wamn_kubernetes_client::Error> {
-        CredentialSecrets::in_namespace(self.namespace)
+    pub(crate) fn in_namespace(api: &KubernetesApi, namespace: &str) -> Self {
+        Self {
+            credentials: CredentialSecrets::in_namespace(api, namespace),
+        }
     }
 
     pub(crate) async fn read(&self, reference: &str, version: &str) -> anyhow::Result<Vec<u8>> {
-        let store = self.credentials()?;
-        Ok(store.get(reference, version).await?)
+        Ok(self.credentials.get(reference, version).await?)
+    }
+
+    pub(crate) async fn versions(&self, reference: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.credentials.versions(reference).await?)
     }
 }
 
 #[async_trait::async_trait]
-impl WriteCredentials for KubernetesStore<'_> {
+impl WriteCredentials for KubernetesStore {
     async fn put(
         &self,
         target: CredentialSecret<'_>,
         id: Uuid,
         value: &[u8],
     ) -> anyhow::Result<StoreVersion> {
-        let version = self.credentials()?.put(&target, id, value).await?;
+        let version = self.credentials.put(&target, id, value).await?;
         Ok(StoreVersion {
             reference: target.name,
             version,
@@ -59,7 +61,7 @@ impl WriteCredentials for KubernetesStore<'_> {
     }
 
     async fn destroy(&self, reference: &str, version: &str) -> anyhow::Result<()> {
-        Ok(self.credentials()?.destroy(reference, version).await?)
+        Ok(self.credentials.destroy(reference, version).await?)
     }
 }
 

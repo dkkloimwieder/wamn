@@ -21,6 +21,7 @@ use wamn_connection::project_connections::{
 };
 use wamn_envelope::encryption::{Encrypted, Envelope};
 use wamn_http::{oauth, transport::HttpTransport};
+use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, ProjectId};
 
 /// A refusal with a safe public reason. Sources never enter a callback page.
@@ -114,11 +115,16 @@ pub struct Authorization {
     redirect_uri: String,
     envelope: Option<Envelope>,
     transport: HttpTransport,
+    kubernetes: KubernetesApi,
 }
 
 impl Authorization {
     /// Configure one public HTTP origin, without accepting request headers as authority.
-    pub fn new(origin: &str, envelope: Option<Envelope>) -> anyhow::Result<Self> {
+    pub fn new(
+        origin: &str,
+        envelope: Option<Envelope>,
+        kubernetes: KubernetesApi,
+    ) -> anyhow::Result<Self> {
         let url = Url::parse(origin)?;
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -134,6 +140,7 @@ impl Authorization {
             redirect_uri: format!("{}/oauth/callback", url.origin().ascii_serialization()),
             envelope,
             transport: HttpTransport::new()?,
+            kubernetes,
         })
     }
 
@@ -256,7 +263,8 @@ impl Authorization {
             .map_err(|error| failed("authorization state decryption failed", error))?;
         let verifier = std::str::from_utf8(verifier.expose())
             .map_err(|error| failed("invalid PKCE verifier", error))?;
-        let material = credential(namespace, context)
+        let store = KubernetesStore::in_namespace(&self.kubernetes, namespace);
+        let material = credential(&store, context)
             .await
             .map_err(|error| failed("client credential unavailable", error))?;
         let token = oauth::exchange_code(
@@ -288,7 +296,7 @@ impl Authorization {
 }
 
 async fn callback_connection(login: &PgConnectOptions) -> Result<PgConnection, Error> {
-    PgConnection::connect_with(login)
+    wamn_postgres::connect(login.clone())
         .await
         .map_err(|error| failed("callback database unavailable", error))
 }
@@ -432,7 +440,7 @@ async fn record_callback_failure(
     }
 }
 
-async fn credential(namespace: &str, context: &Value) -> anyhow::Result<Zeroizing<String>> {
+async fn credential(store: &KubernetesStore, context: &Value) -> anyhow::Result<Zeroizing<String>> {
     let reference = &context["credential"];
     let text = |field: &str| {
         reference[field]
@@ -441,9 +449,7 @@ async fn credential(namespace: &str, context: &Value) -> anyhow::Result<Zeroizin
     };
     let reference = text("ref")?;
     let version = text("version")?;
-    let bytes = KubernetesStore::in_namespace(namespace)
-        .read(reference, version)
-        .await?;
+    let bytes = store.read(reference, version).await?;
     String::from_utf8(bytes)
         .context("credential is not UTF-8")
         .map(Zeroizing::new)

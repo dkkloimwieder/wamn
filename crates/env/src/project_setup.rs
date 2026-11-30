@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{grant_identity_surface_sql, record_history_sql};
+use wamn_postgres::record_history_sql;
 
 /// Idempotently create or harden one stable workload ACL role as NOLOGIN.
 pub fn ensure_workload_acl_role_sql(family: WorkloadRoleFamily) -> String {
@@ -62,25 +62,7 @@ pub(crate) fn revoke_default_function_execute_sql(quoted_login: &str) -> String 
     )
 }
 
-/// Grant the host's platform work and retention within one project database.
-pub fn grant_platform_surface_sql() -> String {
-    let identity = grant_identity_surface_sql(wamn_role::PLATFORM_ROLE);
-    let role = escape_identifier(wamn_role::PLATFORM_ROLE);
-    format!(
-        "GRANT USAGE ON SCHEMA catalog, wamn_run, wamn_history TO {role}; \
-         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA platform, catalog, wamn_run TO {role}; \
-         {identity} \
-         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA platform, catalog, wamn_run TO {role}; \
-         GRANT SELECT, INSERT, UPDATE ON wamn_history.pruning_watermark TO {role}; \
-         GRANT EXECUTE ON FUNCTION platform.prune_tx_identity() TO {role}; \
-         REVOKE DELETE ON platform.pat, platform.role FROM {role}; \
-         REVOKE UPDATE, DELETE ON platform.connection_event FROM {role}; \
-         REVOKE INSERT, UPDATE, DELETE ON platform.connection_event_type, platform.connection_event_outcome FROM {role}; \
-         REVOKE DELETE ON wamn_run.run FROM {role}; \
-         GRANT EXECUTE ON FUNCTION wamn_history.row_image(record), \
-           wamn_history.timestamptz_image(timestamptz) TO {role};",
-    )
-}
+const PLATFORM_SURFACE_SQL: &str = include_str!("../../../deploy/sql/project-platform-grants.sql");
 
 /// The per-project authorization and configuration schema, applied to a project
 /// database after its catalog schema.
@@ -120,7 +102,7 @@ pub fn ensure_project_roles_sql() -> &'static str {
 
 pub fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
     match family {
-        WorkloadRoleFamily::Platform => Some(grant_platform_surface_sql()),
+        WorkloadRoleFamily::Platform => Some(PLATFORM_SURFACE_SQL.to_owned()),
         _ => None,
     }
 }
@@ -176,17 +158,15 @@ pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<
             include_str!("../../../deploy/sql/run-state.sql"),
             include_str!("../../../deploy/sql/run-queue.sql"),
             ensure_project_roles_sql(),
+            PLATFORM_SURFACE_SQL,
         ] {
             sqlx::raw_sql(sql).execute(&mut *tx).await?;
         }
-        for surface in [
-            crate::project_migration::grants_sql(&login),
-            grant_platform_surface_sql(),
-        ] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(surface))
-                .execute(&mut *tx)
-                .await?;
-        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(crate::project_migration::grants_sql(
+            &login,
+        )))
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(!present)

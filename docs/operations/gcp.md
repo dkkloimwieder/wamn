@@ -557,7 +557,7 @@ kubectl -n platform exec wamn-pg-1 -c postgres -- psql -U postgres -Atc \
   "select slot_name, active, wal_status, invalidation_reason from pg_replication_slots"
 ```
 
-`recover-capture-gap` drops the lost slot, makes it again under the same name and writes the open gap row. It calls authenticated control to start a recovery Job.
+`recover-capture-gap` calls authenticated control to start a recovery Job.
 
 ```bash
 $CARGO_TARGET_DIR/debug/wamn recover-capture-gap --project wms --env env.yaml
@@ -570,7 +570,8 @@ $CARGO_TARGET_DIR/debug/wamn close-capture-gap --project wms --env env.yaml
 ```
 
 The reader exits when its slot is missing or invalidated. It never creates a slot.
-Recovery stops the reader Deployment before repairing the slot and recording the gap.
+Recovery records the gap and stops the reader Deployment before it repairs the slot.
+If recovery stops before it records the new position, run it again to finish the same gap.
 Keep that Deployment stopped while resynchronizing the application data.
 Closing the gap records `resync_at` and starts the reader Deployment again.
 The reader loads its publication and slot names from its JSON configuration file.
@@ -584,7 +585,7 @@ The gap record is one row per gap in `registry.capture_gap`. Its key is the `reg
 | `start_lsn` | The invalidated slot's `confirmed_flush_lsn`. For a missing slot, the LSN in the `Nats-Msg-Id` of the last CDC event on the source stream. A stream with no CDC event gives null, which means "from registration". |
 | `start_at` | The `commit_ts` of the last CDC event on the source stream. When the stream has no CDC event, the `created_at` of the `registry.event_reader` row. |
 | `reason` | `missing`, or the `invalidation_reason`. |
-| `end_lsn` | The first position of the new slot. |
+| `end_lsn` | The first position of the new slot. This field is null until recovery records that position. |
 | `resync_at` | Null until `close-capture-gap` sets it. |
 
 The recovery reader verifies the event envelope against its `Nats-Msg-Id`.
@@ -596,8 +597,8 @@ After issue 1, the confirmed position can sit past the last commit, so `start_at
 
 Two verbs write the row with the control credential:
 
-- `wamn recover-capture-gap --project PROJECT --env env.yaml` drops the lost slot and creates it again under the same name, `cdc_object_name(org, project, env, instance)`. The publication and the replication role keep that name and stay untouched. The Job pauses the reader through the project chart, repairs the slot, and writes its end position. The recovery Job reads the last CDC event with a NATS JWT from identity that expires at the Job deadline. The Job derives the capture credential from the active project instance. It refuses a healthy slot, an active slot, and a connection to any database other than the project-env database.
-- `wamn close-capture-gap --project PROJECT --env env.yaml` sets `resync_at` on the newest row and starts the reader through the project chart. It refuses when no row exists. Retrying a closed gap restarts the reader and retains the original `resync_at`. Until the resync exists, the operator runs it on the owner's word.
+- `wamn recover-capture-gap --project PROJECT --env env.yaml` derives the capture credential from the active project instance. For a new gap, it reads the last CDC event with a NATS JWT from identity. The JWT expires at the Job deadline. The Job records the gap and pauses the reader through the project chart. If the slot is missing or lost, the Job creates a slot under the same name. If the newest gap has no end position, a retry uses its stored start and keeps an already repaired slot. The Job records the slot position only if the slot has failover enabled. It refuses an active slot, a connection or slot from a different database, or a slot that uses a plugin other than `pgoutput`.
+- `wamn close-capture-gap --project PROJECT --env env.yaml` sets `resync_at` on the newest row and starts the reader through the project chart. It refuses if the latest gap has no end position or if no gap exists. Retrying a closed gap restarts the reader and retains the original `resync_at`. Until the resync exists, the operator runs it on the owner's word.
 
 - A lost slot is not recoverable. A new slot starts at the current WAL position, and the WAL between the old confirmed position and that point is removed. The rows written in that interval produce no events.
 

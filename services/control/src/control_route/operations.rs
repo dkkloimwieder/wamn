@@ -177,7 +177,7 @@ impl ControlRoutes<'_> {
         transaction.commit().await.map_err(anyhow::Error::from)?;
         drop(writer);
 
-        let mut api = self.execution.handlers.operation_jobs.clone();
+        let mut api = self.execution.handlers.kubernetes.clone();
         api.namespace = namespace;
         let Some((operation, answer)) = operation else {
             let name = request.job.as_deref().ok_or_else(|| invalid_input("job"))?;

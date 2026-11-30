@@ -188,24 +188,6 @@ pub enum ServedAttachment<'a> {
     Host(&'static HostAttachment),
 }
 
-impl<'a> ServedAttachment<'a> {
-    pub fn definition(self) -> &'a Value {
-        match self {
-            Self::Authored(attachment) => &attachment.definition,
-            Self::Host(attachment) => &attachment.definition,
-        }
-    }
-
-    pub fn registered_operation(
-        self,
-    ) -> Option<&'a wamn_package::registered_operation::RegisteredOperation> {
-        match self {
-            Self::Authored(attachment) => attachment.registered_operation.as_ref(),
-            Self::Host(attachment) => attachment.registered_operation(),
-        }
-    }
-}
-
 /// The complete release document for one application.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

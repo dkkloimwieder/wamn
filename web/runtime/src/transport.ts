@@ -36,25 +36,10 @@ const ITEM = z.looseObject({
 /** The complete envelope: exactly one outcome for one submitted item. */
 const ONE_OUTCOME = z.array(ITEM).check(z.length(1));
 
-/** The refusal envelope that ingress returns before any item runs. */
+/** An error envelope with a code. */
 const ERROR_ENVELOPE = z.looseObject({
-  error: z.looseObject({
-    code: z.string(),
-    data: z.optional(z.unknown()),
-    operation: z.optional(z.string()),
-  }),
+  error: z.looseObject({ code: z.string() }),
 });
-
-/** The complete refusals that ingress states with a code and nothing else. */
-const COMPLETE_REFUSALS: ReadonlyArray<readonly [number, string]> = [
-  [400, "schema-invalid"],
-  [400, "malformed-json"],
-  [413, "mapped-payload-too-large"],
-  [429, "route-capacity-exhausted"],
-];
-
-/** The plain-text body that ingress returns when a request is too large. */
-const BODY_LIMIT = /^request body exceeds (\d+)-byte limit\n$/;
 
 function uncertain(reason: string, retryRefusal: JsonValue | null = null): Outcome<JsonValue> {
   return { status: "uncertain", reason, retryRefusal };
@@ -99,37 +84,21 @@ function reported(reason: string, document: unknown): Outcome<JsonValue> {
  * outcome that carries an identity establishes nothing.
  */
 export function classify(contract: ResponseContract, requestId: string | null, reply: HttpReply): Outcome<JsonValue> {
-  if (reply.status === 401) {
-    return refused("unauthenticated", null);
-  }
-  if (reply.status === 413 && BODY_LIMIT.test(reply.body)) {
-    return refused(null, reply.body);
-  }
   let document: unknown;
   try {
     document = JSON.parse(reply.body);
   } catch {
-    return uncertain("the response is not valid JSON");
+    if (reply.status !== 401) return uncertain("the response is not valid JSON");
   }
 
-  const envelope = ERROR_ENVELOPE.safeParse(document);
-  if (envelope.success) {
-    const { code, operation } = envelope.data.error;
-    const bare = Object.keys(envelope.data).length === 1 && Object.keys(envelope.data.error).length === 1;
-    if (bare && COMPLETE_REFUSALS.some(([status, literal]) => reply.status === status && literal === code)) {
-      return refused(code, null);
+  if (reply.status >= 400 && reply.status < 500) {
+    const envelope = ERROR_ENVELOPE.safeParse(document);
+    if (envelope.success) {
+      const error = envelope.data.error;
+      return refused(error.code, withoutCode(error));
     }
-    if (reply.status === 400 && code === "schema-invalid" && isPointerOnly(envelope.data.error)) {
-      return refused(code, withoutCode(envelope.data.error));
-    }
-    if (reply.status === 403) {
-      if (code === "permission-denied" && operation !== undefined && operation !== "") {
-        return refused(code, withoutCode(envelope.data.error));
-      }
-      return reported("the authorization response is malformed", document);
-    }
-  } else if (reply.status === 403) {
-    return reported("the authorization response is malformed", document);
+    if (reply.status === 401) return refused("unauthenticated", null);
+    if (reply.status === 403) return reported("the authorization response is malformed", document);
   }
 
   if (reply.status !== 200) {
@@ -177,20 +146,6 @@ function confirmed(contract: ResponseContract, error: { code?: string | undefine
 
 /** The declared origins that a client accepts as a confirmed refusal. */
 const KNOWN_SOURCES: readonly string[] = ["malformed_input", "permission_denied", "transaction_invariant"];
-
-/** Whether the refusal states a schema pointer and nothing else. */
-function isPointerOnly(error: { [key: string]: unknown }): boolean {
-  const keys = Object.keys(error);
-  if (keys.length !== 2 || !keys.includes("code") || !keys.includes("data")) {
-    return false;
-  }
-  const data = error["data"];
-  if (data === null || typeof data !== "object") {
-    return false;
-  }
-  const inner = data as { [key: string]: unknown };
-  return Object.keys(inner).length === 1 && typeof inner["pointer"] === "string";
-}
 
 /** Create the transport that the platform UI uses with its session cookie. */
 export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: TransportOptions) {
