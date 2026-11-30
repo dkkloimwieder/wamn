@@ -93,7 +93,7 @@ pub(crate) struct IntegrationMetadata {
     pub(crate) exclusive: bool,
     pub(crate) resource_key_template: Option<String>,
     pub(crate) auth_schema: Value,
-    pub(crate) credential_schema: Value,
+    pub(crate) credential_schema: Option<Value>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -416,9 +416,6 @@ impl<'a, 'session> Administration<'a, 'session> {
         .map_err(database_error)?;
         if !row.active {
             return Err(refuse("connection_inactive", "connection"));
-        }
-        if row.auth_type == "oauth2_authorization_code" {
-            return Err(refuse("unsupported_auth_type", "auth_type"));
         }
         if facts.integration != row.integration_type || facts.auth != row.auth_type {
             return Err(refuse("invalid_input", "connection"));

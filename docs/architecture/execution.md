@@ -751,12 +751,14 @@ Published versions record which exported interfaces permit writes in `write_inte
 Environment apply refuses a read declaration that imports one of those interfaces.
 Host types retain their method and storage enforcement at run time.
 
-`connection.test` validates candidate values with the connection writer's parameter and credential schemas.
-It first refuses an inactive connection. It uses the live release's bound version, or the newest published version when no live binding exists.
+`connection.test` and the connection writer apply the same rules to parameters and credentials supplied in the request.
+If `connection.test` uses a saved credential, it also applies the credential rules to that value.
+The HTTP runtime owns HTTP credential validation.
+The route first refuses an inactive connection. It uses the live release's bound version, or the newest published version when no live binding exists.
 An explicit version overrides that default.
 The host resolves metadata without creating a connection and rolls back its read transactions before network I/O.
 
-HTTP opens TLS and sends one authenticated HEAD on the base path.
+An HTTP probe opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
 An S3 probe uses HTTPS and tries only the addresses that it checked. It refuses endpoints whose DNS answers include a blocked address.
 Wasm and native health use the digest cache and a fresh store with candidate values.
@@ -770,7 +772,7 @@ The `oauth2_authorization_code` connection stores `client_id`, `authorize_url`, 
 Its credential contains `client_secret`.
 `connection.get` returns `redirect_uri` for registration with the provider.
 Calls return `unauthorized` until a callback stores the first token.
-Candidate `connection.test` continues to refuse this authentication type.
+Candidate `connection.test` returns `needs an authorized token` for this authentication type.
 
 The public control origin serves `GET /oauth/callback` without a session.
 The control configuration supplies that origin from `route_hosts.control`, including during development on `kind`.

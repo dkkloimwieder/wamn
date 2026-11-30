@@ -2,13 +2,49 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::{EncodingKey, Header};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::Deserialize;
 use wamn_connection_type::http_auth::{JwtAlgorithm, JwtParameters, ScopeSeparator};
 use zeroize::Zeroizing;
 
 use super::{ConnectionError, Oauth2Request};
+
+fn signing_algorithm(algorithm: &JwtAlgorithm) -> Algorithm {
+    match algorithm {
+        JwtAlgorithm::RS256 => Algorithm::RS256,
+        JwtAlgorithm::PS256 => Algorithm::PS256,
+        JwtAlgorithm::ES256 => Algorithm::ES256,
+    }
+}
+
+fn encoding_key(algorithm: &JwtAlgorithm, material: &str) -> Result<EncodingKey, ConnectionError> {
+    use ConnectionError::CredentialUnavailable;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Credential {
+        private_key: String,
+    }
+    let credential: Credential = crate::authentication::parse(material)?;
+    let pem = Zeroizing::new(credential.private_key);
+    match algorithm {
+        JwtAlgorithm::ES256 => EncodingKey::from_ec_pem(pem.as_bytes()),
+        JwtAlgorithm::PS256 | JwtAlgorithm::RS256 => EncodingKey::from_rsa_pem(pem.as_bytes()),
+    }
+    .map_err(|_| CredentialUnavailable)
+}
+
+pub(super) fn validate_credential(
+    algorithm: &JwtAlgorithm,
+    material: &str,
+) -> Result<(), ConnectionError> {
+    let key = encoding_key(algorithm, material)?;
+    // The signer can refuse a key after the PEM parser accepts it.
+    jsonwebtoken::crypto::sign(b"", &key, signing_algorithm(algorithm))
+        .map(drop)
+        .map_err(|_| ConnectionError::CredentialUnavailable)
+}
 
 /// Build and sign before dispatch, with a clock supplied by the host.
 pub(super) fn request<'a>(
@@ -18,26 +54,17 @@ pub(super) fn request<'a>(
 ) -> Result<Oauth2Request<'a>, ConnectionError> {
     use ConnectionError::CredentialUnavailable;
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Credential {
-        private_key: String,
-    }
-    let credential: Credential = serde_json::from_str(material.ok_or(CredentialUnavailable)?)
-        .map_err(|_| CredentialUnavailable)?;
-    let pem = Zeroizing::new(credential.private_key);
+    let key = encoding_key(
+        &parameters.algorithm,
+        material.ok_or(CredentialUnavailable)?,
+    )?;
     let scope = (!parameters.scopes.is_empty()).then(|| {
         parameters.scopes.join(match parameters.scope_separator {
             ScopeSeparator::Space => " ",
             ScopeSeparator::Comma => ",",
         })
     });
-    let algorithm = match parameters.algorithm {
-        JwtAlgorithm::RS256 => jsonwebtoken::Algorithm::RS256,
-        JwtAlgorithm::PS256 => jsonwebtoken::Algorithm::PS256,
-        JwtAlgorithm::ES256 => jsonwebtoken::Algorithm::ES256,
-    };
-    let mut header = Header::new(algorithm);
+    let mut header = Header::new(signing_algorithm(&parameters.algorithm));
     header.kid = Some(parameters.key_id.clone());
     let random = SystemRandom::new();
     // A fresh 256-bit identifier keeps assertions distinct even within one second.
@@ -51,11 +78,6 @@ pub(super) fn request<'a>(
     if let Some(scope) = &scope {
         claims["scope"] = scope.clone().into();
     }
-    let key = match parameters.algorithm {
-        JwtAlgorithm::RS256 | JwtAlgorithm::PS256 => EncodingKey::from_rsa_pem(pem.as_bytes()),
-        JwtAlgorithm::ES256 => EncodingKey::from_ec_pem(pem.as_bytes()),
-    }
-    .map_err(|_| CredentialUnavailable)?;
     let assertion =
         jsonwebtoken::encode(&header, &claims, &key).map_err(|_| CredentialUnavailable)?;
     Oauth2Request::assertion(
