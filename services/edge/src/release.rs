@@ -29,6 +29,8 @@ use wamn_edge_document::RELEASE_MANIFEST_FILE_NAME;
 use wamn_edge_document::edge_bundle::{
     BUNDLE_FILE_NAME, BUNDLE_FORMAT, EdgeBundle, GRANTS_FILE_NAME, INGRESS_FILE_NAME,
 };
+use wamn_package::AttachmentAuthPolicy;
+use wamn_package::canonical_name::CanonicalName;
 
 use crate::grants::Grants;
 
@@ -114,8 +116,7 @@ impl EdgeRelease {
         let ingress = read_pinned(directory, INGRESS_FILE_NAME, &bundle.ingress)?.into();
 
         let http_routes = wamn_edge_document::http_routes::route_data(
-            release.manifest(),
-            release.manifest_digest(),
+            &release.admitted_manifest,
             wamn_app::MAX_HOST_CALL_MS,
         )
         .context("project ingress routes")?;
@@ -170,6 +171,10 @@ impl EdgeRelease {
 
     pub(crate) fn http_routes(&self) -> &[wamn_routes::http_route_data::RouteDefinition] {
         &self.http_routes
+    }
+
+    pub(crate) fn auth_policy(&self, id: &CanonicalName) -> Option<&AttachmentAuthPolicy> {
+        self.release.admitted_manifest.auth_policy(id)
     }
 
     /// The bytes of the pinned ingress guest.

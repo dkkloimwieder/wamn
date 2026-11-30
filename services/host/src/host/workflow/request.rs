@@ -4,12 +4,12 @@ use std::{sync::LazyLock, time::Duration};
 
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::{Method, Request, Response, StatusCode, header};
-use serde_json::json;
 use tokio::time::Instant;
 use wamn_app::ingress::{self, Header, RoutePolicy};
 use wamn_app::native_routes::PERMISSION_DENIED;
 use wamn_engine::ingress::IngressRouting;
 use wamn_http::native_routes::error_response as error;
+use wamn_package::AttachmentAuthPolicy;
 use wamn_package::canonical_name::CanonicalName;
 use wasmtime_wasi_http::WasiBody;
 
@@ -22,7 +22,7 @@ static ATTACHMENT: LazyLock<CanonicalName> = LazyLock::new(|| {
         .parse()
         .expect("fixed attachment id")
 });
-static POLICY: LazyLock<serde_json::Value> = LazyLock::new(|| json!({"modes": ["pat", "session"]}));
+static POLICY: AttachmentAuthPolicy = AttachmentAuthPolicy::PatAndSession;
 
 impl Workflow {
     pub(in crate::host) async fn http(

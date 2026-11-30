@@ -1,16 +1,16 @@
 //! Project the edge release's attachments into ingress routes.
 
-use crate::{CatalogIdentityError, ServingManifest};
+use crate::{AdmittedServingManifest, CatalogIdentityError};
 use wamn_routes::http_route_data::{RouteDefinition, route_definition};
 
 /// Prepare the route table from an edge bundle manifest.
 ///
 /// Refuse HTTP and studio attachments with invalid route definitions.
 pub fn route_data(
-    manifest: &ServingManifest,
-    release_digest: &wamn_digest::Digest,
+    release: &AdmittedServingManifest,
     operation_deadline_ms: u64,
 ) -> Result<Vec<RouteDefinition>, CatalogIdentityError> {
+    let manifest = release.manifest();
     let mut routes = Vec::new();
     for (id, attachment) in &manifest.attachments {
         let Some(operation) = manifest.route(
@@ -33,6 +33,7 @@ pub fn route_data(
             id,
             &attachment.definition,
             &attachment.auth_policy,
+            &release.auth_policies[id],
             &operation.operation,
             operation.type_,
             operation
@@ -42,7 +43,7 @@ pub fn route_data(
             operation.revision.as_deref(),
             operation.idempotency.as_deref(),
             signs_files,
-            release_digest,
+            release.digest(),
             operation_deadline_ms,
         );
         if let Some(definition) = definition {

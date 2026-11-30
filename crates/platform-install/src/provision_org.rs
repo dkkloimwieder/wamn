@@ -321,13 +321,14 @@ async fn write_login(
             .and_then(sqlx::error::DatabaseError::code)
             .map(std::borrow::Cow::into_owned),
     };
-    // Bind the password so the client statement text never contains it.
+    // PostgreSQL stores the SCRAM verifier without hashing it again.
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
     sqlx::query(
         "SELECT set_config('wamn.provision_login', $1, true), set_config('wamn.provision_password', $2, true),
                 set_config('wamn.provision_group', $3, true), set_config('wamn.provision_connection_limit', $4::int::text, true)",
     )
     .bind(login.as_str())
-    .bind(password)
+    .bind(&verifier)
     .bind(group)
     .bind(limit)
     .execute(&mut **transaction)
@@ -337,17 +338,17 @@ async fn write_login(
         "DO $provision_login$
          DECLARE
              login_name text := current_setting('wamn.provision_login');
-             login_password text := current_setting('wamn.provision_password');
+             login_verifier text := current_setting('wamn.provision_password');
              login_group text := current_setting('wamn.provision_group');
              connection_limit integer := current_setting('wamn.provision_connection_limit')::integer;
          BEGIN
              IF EXISTS (SELECT FROM pg_roles WHERE rolname = login_name) THEN
                  EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L CONNECTION LIMIT %s',
-                                login_name, login_password, connection_limit);
+                                login_name, login_verifier, connection_limit);
                  EXECUTE format('GRANT %I TO %I', login_group, login_name);
              ELSE
                  EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L CONNECTION LIMIT %s IN ROLE %I',
-                                login_name, login_password, connection_limit, login_group);
+                                login_name, login_verifier, connection_limit, login_group);
              END IF;
          END
          $provision_login$",
@@ -361,7 +362,7 @@ async fn write_login(
 #[derive(Debug)]
 struct SystemRoleError {
     login: String,
-    // PostgreSQL error details can contain the dynamic SQL and password.
+    // PostgreSQL error details can contain the password verifier.
     code: Option<String>,
 }
 

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use wamn_component_policy::{AdmittedComponent, verify_stored_effect_projection};
-use wamn_edge_document::ServingManifest;
+use wamn_edge_document::{AdmittedServingManifest, ServingManifest};
 
 /// The project and environment a host serves, from the host configuration.
 ///
@@ -30,31 +30,33 @@ impl ReleaseTarget {
 /// Manifest facts retained until their owning readers leave the release document.
 #[derive(Debug)]
 pub struct ServingContext {
-    manifest: ServingManifest,
+    pub(crate) admitted_manifest: AdmittedServingManifest,
     target: ReleaseTarget,
     components: Arc<[AdmittedComponent]>,
-    manifest_digest: wamn_digest::Digest,
 }
 
 impl ServingContext {
     /// Bind an admitted manifest to its deployment coordinate.
-    pub fn new(manifest: ServingManifest, target: ReleaseTarget) -> anyhow::Result<Self> {
-        let components = manifest.admitted_components(&target.project_env_key)?;
+    pub fn new(
+        admitted_manifest: AdmittedServingManifest,
+        target: ReleaseTarget,
+    ) -> anyhow::Result<Self> {
+        let components = admitted_manifest
+            .manifest()
+            .admitted_components(&target.project_env_key)?;
         for component in &components {
             verify_stored_effect_projection(component)?;
         }
-        let manifest_digest = manifest.digest();
         Ok(Self {
-            manifest,
+            admitted_manifest,
             target,
             components: components.into(),
-            manifest_digest,
         })
     }
 
     /// The manifest retained by this reader.
     pub fn manifest(&self) -> &ServingManifest {
-        &self.manifest
+        self.admitted_manifest.manifest()
     }
     /// The deployment coordinate.
     pub fn target(&self) -> &ReleaseTarget {
@@ -63,9 +65,5 @@ impl ServingContext {
     /// The component facts admitted once for this context.
     pub fn components(&self) -> &Arc<[AdmittedComponent]> {
         &self.components
-    }
-    /// The content digest of the serving manifest.
-    pub fn manifest_digest(&self) -> &wamn_digest::Digest {
-        &self.manifest_digest
     }
 }

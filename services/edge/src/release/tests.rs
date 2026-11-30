@@ -143,14 +143,15 @@ async fn refused(directory: &Path, digest: &wamn_digest::Digest) -> bool {
 
 #[tokio::test]
 async fn a_pinned_bundle_loads_and_grants_permissions_by_role() {
-    let (directory, digest) = Bundle::valid().write();
+    let bundle = Bundle::valid();
+    let (directory, digest) = bundle.write();
     let release = EdgeRelease::load(directory.path(), &digest, target())
         .await
         .expect("load");
     assert_eq!(release.bundle_digest(), &digest);
     assert_eq!(
-        release.release().manifest_digest(),
-        &release.release().manifest().digest()
+        release.release().admitted_manifest.digest(),
+        &bytes_sha256(&bundle.manifest)
     );
     assert_eq!(release.components().as_ref(), [fact()]);
     assert_eq!(release.ingress(), INGRESS);

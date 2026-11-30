@@ -9,7 +9,7 @@ pub fn load_canonical_bytes(
     origin: &str,
     target: ReleaseTarget,
 ) -> anyhow::Result<ServingContext> {
-    let (manifest, _) = ServingManifest::from_canonical_bytes(bytes)
+    let manifest = ServingManifest::from_canonical_bytes(bytes)
         .with_context(|| format!("read serving manifest {origin}"))?;
     ServingContext::new(manifest, target)
         .with_context(|| format!("admit components from serving manifest {origin}"))
