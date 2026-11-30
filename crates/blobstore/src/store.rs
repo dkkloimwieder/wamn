@@ -400,8 +400,11 @@ mod tests {
 
     fn unavailable(store: Arc<dyn ObjectStore>, container: &str, prefix: &str) -> BoundContainer {
         let postgres = Arc::new(
-            wamn_postgres::WamnPostgres::from_host_config(std::collections::BTreeMap::new())
-                .unwrap(),
+            wamn_postgres::WamnPostgres::from_host_config(
+                std::collections::BTreeMap::new(),
+                wamn_app::MAX_HOST_CALL_MS,
+            )
+            .unwrap(),
         );
         let facts = wamn_connection::connection_facts::ConnectionFacts::new(
             Arc::new(

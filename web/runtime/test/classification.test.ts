@@ -101,7 +101,7 @@ describe("a transport failure", () => {
     contract,
   };
 
-  it.each(["read", "write"])("passes the abort signal to fetch for %s and returns uncertainty", async (call) => {
+  it.each(["read", "write"])("cancels fetch for %s when the caller aborts and returns uncertainty", async (call) => {
     const controller = new AbortController();
     let received: AbortSignal | null | undefined;
     const transport = createTransport({
@@ -119,8 +119,8 @@ describe("a transport failure", () => {
       items: [{ request_id: "r1" }],
     };
     const pending = transport.invoke(request, { signal: controller.signal });
-    expect(received).toBe(controller.signal);
     controller.abort();
+    expect(received?.aborted).toBe(true);
     expect(await pending).toMatchObject({ status: "uncertain" });
   });
 

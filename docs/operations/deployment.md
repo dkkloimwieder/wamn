@@ -299,6 +299,8 @@ Kubernetes removes completed Jobs after one hour.
 The system database keeps an append-only journal for environment apply and project deactivation, deploy, rollback, schema apply and reset, and capture-gap repair.
 Control records the authenticated caller and command start.
 Control records dispatch failures and refusals, and workers record the results of operations they run.
+After an upgrade fails, the worker reads Helm history once.
+It records `rolled_back` if the two latest entries are `failed` then `deployed` and both timestamps fall within the upgrade command.
 The journal remains after Kubernetes removes the Job and its logs.
 
 The server selects the image, command, namespace, actor, chart, and credential references.
@@ -358,7 +360,7 @@ The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` val
 An application connection alias names a connection from the shared `connections` map.
 Set `revocation_seconds` to an integer from 0 to 3600 for the environment.
 Deploy takes this applied value from the registry and sets the project fact cache lifetime on each application workload. Zero disables the cache. Each call reads role activity from the database.
-The optional `readiness_budget_seconds` field caps the wait for the selected application template after Helm returns. The wait also shares the Helm command's time budget.
+The optional `readiness_budget_seconds` field caps the replica set annotation check after Helm returns. The check uses the time left in the Helm phase.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
@@ -456,13 +458,12 @@ Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
 Both forms submit one operation. The project Job resolves the package closure and environment bindings. The environment Job holds the lifecycle lock and updates the project chart.
-Before deployment or explicit rollback, the worker checks that the deployed Helm revision is serving. If it is unready, the worker restores the newest earlier successful Helm revision before it proceeds. The worker uninstalls an interrupted first install.
+Before deployment or explicit rollback, the worker recovers pending Helm releases. It uninstalls an interrupted first install and lets Helm select the previous revision for other pending releases.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.
 It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
-The worker starts the Helm upgrade only if at least 120 seconds remain in the Job. The Helm command and the worker's check for the new template share at most half the remaining time. Helm uses the same timeout for its own rollback.
-If Helm returns success, the worker verifies that each workload from the release is serving its selected template. The current replica set must report Ready for its current generation.
-If that check fails, the worker restores the previous release and checks that it serves again. If this was the first install, the worker uninstalls it. The operation reports the original failure and any rollback or cleanup failure.
+The worker starts the Helm upgrade only if at least 120 seconds remain in the Job. The Helm command and the worker's annotation check share at most half the remaining time. Helm uses the same timeout for rollback.
+If Helm reports success, the worker checks each current replica set for the selected package digest and content revision. If an annotation differs, the worker reports a deployment failure.
 Committed migrations remain installed. Application developers choose schema compatibility and migrate forward if the restored code cannot use the migrated schema. See [Application schema changes](../application-schema-changes.md).
 Environment apply refuses unfinished runs in the selected application.
 When the env file omits an app, `wamn env apply` stops its release and marks the app inactive.
@@ -992,7 +993,7 @@ Without `--revision`, the worker finds the newest earlier deploy. It skips revis
 If no older deploy exists, the command reports the current content revision and refuses.
 The worker refuses revisions whose application Service lacks the route annotation.
 It reads the target package digest from Helm, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
-Before reporting success, the worker verifies that the restored templates are serving. The Helm command and the readiness check share the rollback phase budget within the Job deadline.
+Before reporting success, the worker checks the current replica set annotations against the saved manifest. The Helm command and the check share the rollback phase budget within the Job deadline.
 Rollback keeps installed SQL migrations.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
@@ -1042,7 +1043,7 @@ The platform chart denies ingress by default and allows the specific callers of 
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
-The rule excludes fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
+The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 
 ## Kubernetes credentials
 

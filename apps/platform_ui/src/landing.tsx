@@ -2,6 +2,8 @@ import { createSignal, For, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { Transport } from "@wamn/web-runtime";
 import { appRoutes, type AppMineResult } from "./control-client";
+import { outcomeMessage } from "./host-client";
+import { errorMessage } from "./outcome";
 import { EntryPage, NavigationLink } from "./page";
 
 type App = AppMineResult["apps"][number];
@@ -17,7 +19,9 @@ export function Landing(props: {
   aud: string;
   transport: Transport;
   orgAdmin: boolean;
+  controlError?: string;
   signOut: () => Promise<void>;
+  signOutError?: string;
   openApp: (url: string) => void;
 }): JSX.Element {
   const page = props.page;
@@ -37,7 +41,10 @@ export function Landing(props: {
     try {
       const outcome = await appRoutes.mine(props.transport, [{}], { signal: controller.signal });
       if (controller.signal.aborted) return;
-      if (outcome.status !== "completed") throw new Error("The application list is unavailable.");
+      if (outcome.status !== "completed") {
+        setTrouble(outcome.status === "uncertain" ? outcome.reason : outcomeMessage(outcome));
+        return;
+      }
       const apps: App[] = [];
       const envLinks: App[] = [];
       for (const app of outcome.value.apps) {
@@ -48,8 +55,8 @@ export function Landing(props: {
       // A prod app on this host is local. Child hosts show the apex when there is no local app.
       const linksOnly = apps.length === 0;
       open({ ...outcome.value, apps: linksOnly ? envLinks : apps, linksOnly });
-    } catch {
-      if (!controller.signal.aborted) setTrouble("The application list is unavailable. Reload the page to try again.");
+    } catch (error) {
+      if (!controller.signal.aborted) setTrouble(errorMessage(error));
     }
   }
 
@@ -60,10 +67,13 @@ export function Landing(props: {
     try {
       const outcome = await appRoutes.setDefault(props.transport, [choice], { signal: controller.signal });
       if (controller.signal.aborted) return;
-      if (outcome.status !== "completed") throw new Error("The default application could not be saved.");
+      if (outcome.status !== "completed") {
+        setTrouble(outcome.status === "uncertain" ? outcome.reason : outcomeMessage(outcome));
+        return;
+      }
       open({ ...list, default: choice });
-    } catch {
-      if (!controller.signal.aborted) setTrouble("The default application could not be saved. Try again.");
+    } catch (error) {
+      if (!controller.signal.aborted) setTrouble(errorMessage(error));
     } finally {
       if (!controller.signal.aborted) setSaving(false);
     }
@@ -102,6 +112,9 @@ export function Landing(props: {
         )}
       </Show>
       <Show when={trouble()}>{(message) => <p role="alert">{message()}</p>}</Show>
+      <Show when={props.controlError}>
+        {(message) => <p role="alert">The org console is unavailable. {message()}</p>}
+      </Show>
       <Show when={mine() && props.orgAdmin}>
         <p>
           <NavigationLink href={`/${props.aud}`} navigate={props.navigate}>
@@ -109,6 +122,7 @@ export function Landing(props: {
           </NavigationLink>
         </p>
       </Show>
+      <Show when={props.signOutError}>{(message) => <p role="alert">{message()}</p>}</Show>
       <button type="button" onClick={() => void props.signOut()}>
         Sign out
       </button>

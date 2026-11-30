@@ -10,7 +10,7 @@ use k8s_openapi::{
 };
 use kube::{
     Api,
-    api::{DynamicObject, ListParams, ObjectMeta, Patch, PatchParams},
+    api::{ListParams, ObjectMeta, Patch, PatchParams},
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -22,6 +22,7 @@ use wamn_kubernetes_client::client::{
 };
 use wamn_registry::{AppName, Triple, name};
 
+use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
 use crate::{Target, helm};
 
 /// Wait for reader pods, including pods left by an interrupted Deployment delete.
@@ -246,17 +247,48 @@ async fn delete_database_certificate_secrets(
     Ok(())
 }
 
-pub(crate) async fn wait_app_ready(target: &Target, manifest: &[u8]) -> anyhow::Result<()> {
+pub(crate) async fn check_app_replica_sets(target: &Target, manifest: &[u8]) -> anyhow::Result<()> {
     let expected = app_workloads(target, manifest)?;
-    while !workloads_serve(target, &expected).await? {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    let deployments = workloads(target.client.client(), &target.namespace);
+    let replica_sets = resource(
+        target.client.client(),
+        &target.namespace,
+        "runtime.wasmcloud.dev",
+        "v1alpha1",
+        "WorkloadReplicaSet",
+        "workloadreplicasets",
+    );
+    for workload in expected {
+        let name = workload["metadata"]["name"]
+            .as_str()
+            .context("Helm workload has no name")?;
+        let deployment = deployments
+            .get(name)
+            .await
+            .with_context(|| format!("read Helm workload {name}"))?;
+        let current = deployment.data["status"]["currentReplicaSet"]["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .with_context(|| format!("workload {name} has no current replica set"))?;
+        let replica_set = replica_sets
+            .get(current)
+            .await
+            .with_context(|| format!("read current replica set {current} for workload {name}"))?;
+        let annotations = replica_set.metadata.annotations.as_ref();
+        for key in [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION] {
+            let expected = workload["metadata"]["annotations"][key]
+                .as_str()
+                .with_context(|| format!("Helm workload {name} has no {key} annotation"))?;
+            ensure!(
+                annotations
+                    .and_then(|values| values.get(key))
+                    .map(String::as_str)
+                    == Some(expected),
+                "current replica set {current} for workload {name} has an unexpected {key} annotation"
+            );
+        }
     }
     Ok(())
-}
-
-pub(crate) async fn app_serves(target: &Target, manifest: &[u8]) -> anyhow::Result<bool> {
-    let expected = app_workloads(target, manifest)?;
-    workloads_serve(target, &expected).await
 }
 
 fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>> {
@@ -276,123 +308,6 @@ fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>>
         "Helm release contains no application workloads"
     );
     Ok(expected)
-}
-
-async fn workloads_serve(target: &Target, expected: &[Value]) -> anyhow::Result<bool> {
-    let deployments = workloads(target.client.client(), &target.namespace);
-    let replica_sets = resource(
-        target.client.client(),
-        &target.namespace,
-        "runtime.wasmcloud.dev",
-        "v1alpha1",
-        "WorkloadReplicaSet",
-        "workloadreplicasets",
-    );
-    for expected in expected {
-        let name = expected["metadata"]["name"]
-            .as_str()
-            .context("Helm workload has no name")?;
-        let Some(deployment) = deployments.get_opt(name).await? else {
-            return Ok(false);
-        };
-        let Some(current) = deployment.data["status"]["currentReplicaSet"]["name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-        else {
-            return Ok(false);
-        };
-        if !replica_sets
-            .get_opt(current)
-            .await?
-            .is_some_and(|set| workload_serves(expected, &deployment, &set))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn workload_serves(expected: &Value, deployment: &DynamicObject, set: &DynamicObject) -> bool {
-    let deployment_spec = &deployment.data["spec"];
-    let set_spec = &set.data["spec"];
-    let revision = &expected["metadata"]["annotations"];
-    let Some(annotations) = &deployment.metadata.annotations else {
-        return false;
-    };
-    let Some(uid) = deployment.metadata.uid.as_deref() else {
-        return false;
-    };
-    let Some(generation) = set.metadata.generation.filter(|generation| *generation > 0) else {
-        return false;
-    };
-    ["wamn.package-digest", "wamn.release-revision"]
-        .iter()
-        .all(|key| {
-            revision[key]
-                .as_str()
-                .zip(annotations.get(*key))
-                .is_some_and(|(expected, actual)| expected == actual)
-        })
-        && deployment.metadata.deletion_timestamp.is_none()
-        && set.metadata.deletion_timestamp.is_none()
-        && ready(deployment)
-        && set
-            .metadata
-            .owner_references
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|owner| {
-                owner.controller == Some(true)
-                    && owner.uid == uid
-                    && owner.kind == "WorkloadDeployment"
-                    && owner.api_version == "runtime.wasmcloud.dev/v1alpha1"
-            })
-        && deployment_spec["replicas"]
-            .as_u64()
-            .is_some_and(|replicas| replicas > 0)
-        && deployment_spec["replicas"] == set_spec["replicas"]
-        && deployment_spec["template"].is_object()
-        && same_workload_template(&expected["spec"]["template"], &deployment_spec["template"])
-        && same_workload_template(&deployment_spec["template"], &set_spec["template"])
-        && set.data["status"]["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|condition| {
-                condition["type"] == "Ready"
-                    && condition["status"] == "True"
-                    && condition["observedGeneration"].as_i64() == Some(generation)
-            })
-}
-
-fn same_workload_template(left: &Value, right: &Value) -> bool {
-    // The controller serializes these optional zero or empty chart fields as absent.
-    let omitted = |key: &str, value: &Value| match key {
-        "poolSize" => value.as_u64() == Some(0),
-        "allowedIpNameLookups" => value.as_array().is_some_and(Vec::is_empty),
-        _ => false,
-    };
-    match (left, right) {
-        (Value::Object(left), Value::Object(right)) => {
-            left.iter().all(|(key, value)| {
-                right.get(key).map_or_else(
-                    || omitted(key, value),
-                    |right| same_workload_template(value, right),
-                )
-            }) && right
-                .iter()
-                .all(|(key, value)| left.contains_key(key) || omitted(key, value))
-        }
-        (Value::Array(left), Value::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| same_workload_template(left, right))
-        }
-        _ => left == right,
-    }
 }
 
 async fn postgres_settings(target: &Target) -> anyhow::Result<serde_json::Value> {
@@ -686,7 +601,7 @@ impl Target {
         helm::get(self, "values", release, revision).await
     }
 
-    /// Restore the saved application release and wait for its template to serve.
+    /// Restore an application release and check the current replica set annotations.
     pub async fn rollback(
         &self,
         release: &str,
@@ -769,47 +684,5 @@ impl Target {
         .get_opt(name)
         .await?
         .is_some())
-    }
-}
-
-#[cfg(test)]
-mod rollout_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn only_the_owned_current_template_ready_at_its_generation_serves() {
-        let expected = json!({
-            "metadata":{"annotations":{"wamn.package-digest":"new","wamn.release-revision":"2"}},
-            "spec":{"replicas":1,"template":{"spec":{"components":[{"image":"new","poolSize":0,"localResources":{"allowedIpNameLookups":[]}}]}}},
-        });
-        let deployment: DynamicObject = serde_json::from_value(json!({
-            "metadata":{"uid":"deployment","annotations":expected["metadata"]["annotations"]},
-            "spec":expected["spec"],
-            "status":{"conditions":[{"type":"Ready","status":"True"}]},
-        }))
-        .unwrap();
-        let mut set: DynamicObject = serde_json::from_value(json!({
-            "metadata":{"generation":3,"ownerReferences":[{"apiVersion":"runtime.wasmcloud.dev/v1alpha1","kind":"WorkloadDeployment","name":"app","uid":"deployment","controller":true}]},
-            "spec":{"replicas":1,"template":{"spec":{"components":[{"image":"old","localResources":{}}]}}},
-            "status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":3}]},
-        })).unwrap();
-        assert!(
-            !workload_serves(&expected, &deployment, &set),
-            "old template is still Ready"
-        );
-        set.data["spec"]["template"]["spec"]["components"][0]["image"] = json!("new");
-        assert!(workload_serves(&expected, &deployment, &set));
-        set.metadata.generation = Some(4);
-        assert!(
-            !workload_serves(&expected, &deployment, &set),
-            "previous generation is still Ready"
-        );
-        set.data["status"]["conditions"][0]["observedGeneration"] = json!(4);
-        set.metadata.owner_references.as_mut().unwrap()[0].uid = "another-deployment".into();
-        assert!(
-            !workload_serves(&expected, &deployment, &set),
-            "another deployment owns the set"
-        );
     }
 }

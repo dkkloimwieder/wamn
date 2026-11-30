@@ -15,7 +15,6 @@ use std::fmt;
 use std::io::{self, Write as _};
 use std::ops::Range;
 use tokio::time::Instant;
-use wamn_app::database::Claim;
 use wamn_app::result_signing::ResultSigningError;
 use wamn_package::canonical_name::CanonicalName;
 
@@ -25,6 +24,16 @@ use crate::entry_operation::{operation::Refusal, postgres_types::PgError};
 const RESPONSE_TOO_LARGE: &str = "response-too-large";
 
 pub type NodeOutcome = Result<Emission, NodeError>;
+
+/// State of the write log entry for one request.
+#[derive(Debug)]
+pub enum Claim {
+    New,
+    Finished(String),
+    InProgress,
+    OutcomeUnknown,
+    Conflict,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Entry {

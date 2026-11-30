@@ -8,18 +8,17 @@ use anyhow::{Context as _, ensure};
 use sql::{generated_function_name, log_function_sql, stamp_function_sql};
 use std::collections::BTreeMap;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{ModelDeclaration, RecordHistoryColumn};
 use wamn_package::record_history::{LOG_TRIGGER, STAMP_TRIGGER, history_table_name};
+use wamn_scalar::SqlValueType;
+use wamn_schema::ir::{CatalogIr, Column, ConstraintType, Table};
 
 const NAME_BYTE_LIMIT: usize = 64;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RelationColumn {
-    pub name: String,
-    pub primary_key: bool,
-    pub timestamptz: bool,
+struct RelationColumn<'a> {
+    name: &'a str,
+    primary_key: bool,
+    timestamptz: bool,
 }
 
 /// PostgreSQL quotes identifiers unless they are safe unreserved lower-case names.
@@ -55,7 +54,7 @@ struct HistoryTrigger {
 /// Render stamp and log functions and triggers for one owned relation.
 fn history_triggers(
     model: &ModelDeclaration,
-    columns: &[RelationColumn],
+    table: &Table,
 ) -> anyhow::Result<[HistoryTrigger; 2]> {
     let audit_log = model.audit_log.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -79,15 +78,32 @@ fn history_triggers(
     let stamp_ident = quoted_name(&stamp_name);
     let log_ident = quoted_name(&log_name);
     let stamp = (!stamped.is_empty()).then(|| {
-        let others = columns.iter().map(|column| column.name.as_str())
+        let others = table.columns().iter().map(Column::name)
             .filter(|column| !stamped.contains(column)).collect::<Vec<_>>();
         (stamp_function_sql(&stamp_ident, &stamped, &others), format!(
             "TRIGGER {STAMP_TRIGGER} BEFORE INSERT OR UPDATE ON {quoted} FOR EACH ROW EXECUTE FUNCTION wamn_history.{stamp_ident}()"))
     });
     let log = model.log_retention().map(|retention| {
+        let key = table
+            .constraints()
+            .iter()
+            .find_map(|constraint| match constraint.constraint_type() {
+                ConstraintType::PrimaryKey { columns } => Some(columns.as_ref()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let columns = table
+            .columns()
+            .iter()
+            .map(|column| RelationColumn {
+                name: column.name(),
+                primary_key: key.iter().any(|name| name.as_ref() == column.name()),
+                timestamptz: column.column_type() == SqlValueType::Timestamptz,
+            })
+            .collect::<Vec<_>>();
         let history = format!("{}.{}", escape_identifier(model.schema.as_str()),
             escape_identifier(&history_table_name(model.table.as_str())));
-        (log_function_sql(&log_ident, &history, columns), format!(
+        (log_function_sql(&log_ident, &history, &columns), format!(
             "TRIGGER {LOG_TRIGGER} AFTER INSERT OR DELETE OR UPDATE ON {quoted} FOR EACH ROW EXECUTE FUNCTION wamn_history.{log_ident}({})",
             escape_literal(retention)))
     });
@@ -118,7 +134,7 @@ pub(crate) fn history_table_sql(model: &ModelDeclaration) -> String {
 pub(crate) async fn render(
     root: &std::path::Path,
     manifest: &PackageManifest,
-    columns: &BTreeMap<SourceName, Vec<RelationColumn>>,
+    catalog: &CatalogIr,
 ) -> anyhow::Result<String> {
     let mut statements = retired_triggers(root, manifest).await?;
     for (id, model) in manifest
@@ -129,10 +145,12 @@ pub(crate) async fn render(
         if model.log_retention().is_some() {
             statements.push(history_table_sql(model));
         }
-        let columns = columns
-            .get(id)
-            .with_context(|| format!("history columns missing for {id}"))?;
-        for trigger in history_triggers(model, columns)? {
+        let table = catalog
+            .tables()
+            .iter()
+            .find(|table| table.schema() == model.schema && table.name() == model.table)
+            .with_context(|| format!("history table missing for {id}"))?;
+        for trigger in history_triggers(model, table)? {
             statements.push(format!(
                 "DROP TRIGGER IF EXISTS {} ON {}.{}",
                 trigger.name,

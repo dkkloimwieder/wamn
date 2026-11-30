@@ -11,7 +11,6 @@ use wamn_app::app_config::{AppComponent, AppConfig, AppOperation, AppOperationTy
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{DeliveryClass, OperationRefusal};
 use wamn_app::result_signing::{ResultSigning, ResultSigningError};
-use wamn_app::session_identity::SessionIdentity;
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_engine::entry_operation::operation::{self as wit, Refusal};
 use wamn_engine::operation::logged::{
@@ -19,11 +18,13 @@ use wamn_engine::operation::logged::{
 };
 use wamn_engine::operation::node_types::{ErrorDetail, NodeContext, NodeError};
 use wamn_engine::operation::{OPERATION_ID, WamnOperation};
+use wamn_postgres::SessionIdentity;
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
+use super::operation_sql::Claim;
 use super::scope_registry;
-use super::write_log::{Claim, WriteLogStore};
+use super::write_log::WriteLogStore;
 use super::{OperationHost, OperationTransaction, PgCommitFailure, WAMN_POSTGRES_ID};
 use wamn_authentication::authorization::{SessionIdentityError, SessionIdentityErrorType};
 

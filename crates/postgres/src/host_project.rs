@@ -5,9 +5,7 @@ use crate::{
     database::{DATABASE_DIR, credential_directory},
     pool::{
         ClassCredentials, CredentialProvider, HOST_GUEST_POOL_MAX_SIZE,
-        HOST_PLATFORM_POOL_MAX_SIZE, HOST_STATEMENT_TIMEOUT_MS, HOST_WAIT_TIMEOUT_MS,
-        ProjectConfig, ResolvedCredential, StaticCredentialProvider, bounded_statement_timeout_ms,
-        bounded_wait_timeout_ms,
+        HOST_PLATFORM_POOL_MAX_SIZE, ProjectConfig, ResolvedCredential, StaticCredentialProvider,
     },
 };
 use anyhow::Context as _;
@@ -15,6 +13,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use wamn_identity_protocol::AuthorityClass;
+
+const HOST_WAIT_TIMEOUT_MS: u64 = 2_000;
+const HOST_STATEMENT_TIMEOUT_MS: u32 = 5_000;
 
 /// Public database coordinates and mounted login references for one host project.
 #[derive(Debug, Deserialize)]
@@ -26,8 +27,11 @@ pub struct HostProject {
     logins: BTreeMap<String, String>,
 }
 
-#[derive(Default)]
-pub(super) struct HostCredentials(pub(super) RwLock<StaticCredentialProvider>);
+pub(super) struct HostCredentials {
+    provider: RwLock<StaticCredentialProvider>,
+    max_timeout_ms: u64,
+}
+
 impl CredentialProvider for HostCredentials {
     fn resolve(
         &self,
@@ -35,7 +39,7 @@ impl CredentialProvider for HostCredentials {
         class: AuthorityClass,
         key: Option<&wamn_registry::ProjectEnvKey>,
     ) -> anyhow::Result<Option<ResolvedCredential>> {
-        self.0
+        self.provider
             .read()
             .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
             .resolve(project, class, key)
@@ -44,8 +48,15 @@ impl CredentialProvider for HostCredentials {
 
 impl WamnPostgres {
     /// Validate host-owned project locations without reading credentials or building pools.
+    ///
+    /// The caller's limit caps pool waits and SQL statements for these projects.
+    /// If the caller passes zero, both timeouts use 1 ms.
+    ///
+    /// # Errors
+    /// Returns an error if a project has invalid login configuration.
     pub fn from_host_config(
         projects: BTreeMap<wamn_registry::ProjectId, HostProject>,
+        max_timeout_ms: u64,
     ) -> anyhow::Result<Self> {
         for config in projects.values() {
             anyhow::ensure!(!config.logins.is_empty(), "project has no database logins");
@@ -59,7 +70,10 @@ impl WamnPostgres {
                 credential_directory(std::path::Path::new(DATABASE_DIR), secret)?;
             }
         }
-        let credentials = Arc::new(HostCredentials::default());
+        let credentials = Arc::new(HostCredentials {
+            provider: RwLock::default(),
+            max_timeout_ms: max_timeout_ms.max(1),
+        });
         let mut postgres =
             Self::with_provider(Arc::clone(&credentials) as Arc<dyn CredentialProvider>);
         postgres.host_projects = projects;
@@ -126,15 +140,17 @@ impl WamnPostgres {
             }
             urls = urls.with_class(class, String::from(url));
         }
+        let max_timeout_ms = credentials.max_timeout_ms;
         let next = ProjectConfig {
             credentials: urls,
             guest_pool_max_size: HOST_GUEST_POOL_MAX_SIZE,
             platform_pool_max_size: HOST_PLATFORM_POOL_MAX_SIZE,
-            wait_timeout_ms: bounded_wait_timeout_ms(HOST_WAIT_TIMEOUT_MS),
-            statement_timeout_ms: bounded_statement_timeout_ms(HOST_STATEMENT_TIMEOUT_MS),
+            wait_timeout_ms: HOST_WAIT_TIMEOUT_MS.min(max_timeout_ms),
+            statement_timeout_ms: HOST_STATEMENT_TIMEOUT_MS
+                .min(u32::try_from(max_timeout_ms).unwrap_or(u32::MAX)),
         };
         let changed = credentials
-            .0
+            .provider
             .read()
             .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
             .project_credentials(project)
@@ -156,7 +172,7 @@ impl WamnPostgres {
             }
         }
         credentials
-            .0
+            .provider
             .write()
             .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
             .insert(project.clone(), next);

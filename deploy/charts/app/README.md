@@ -8,6 +8,7 @@ The workload uses the HTTP Service DNS name as its Host binding.
 
 Each application release records its top package OCI digest in the WorkloadDeployment annotation `wamn.package-digest`.
 The annotation `wamn.release-revision` records the revision that rendered the live content.
+The workload template includes the content revision so that the operator selects a replica set for that revision.
 When Helm rolls back to revision N, it restores N's saved manifest and annotations.
 Status reports N after that rollback. Use the same number with `wamn rollback --revision N`.
 
@@ -15,10 +16,9 @@ Without an explicit revision, the worker selects the newest earlier revision who
 The worker reads `route.config` from the target revision's saved values to check enabled workflows before it runs Helm rollback.
 Application upgrades and rollbacks use `--wait=watcher`. The environment worker Role grants `list` and `watch` on the non-Secret resources the watcher observes.
 Application upgrades also use `--rollback-on-failure`. Automatic and manual rollback both keep committed SQL migrations.
-A revision must include a mounted app route on its HTTP Service to serve as an upgrade or rollback baseline.
-After Helm returns success, the worker checks that each workload's current replica set serves the selected template and reports Ready for its generation. It uses the time left in the Helm phase for this check.
-If the upgraded template does not serve in time, the worker rolls back and checks the restored template. If the release was a first install, the worker uninstalls it. The environment worker Role grants `get` on WorkloadReplicaSets for these checks.
-At the start of a deploy or rollback, the worker checks the deployed Helm revision. If it is unready, the worker restores the newest earlier successful revision or uninstalls an interrupted first install.
+A revision selected for explicit rollback must include a mounted app route on its HTTP Service.
+After Helm reports success, the worker checks the current replica set for the selected package digest and content revision. The worker Role grants `get` on WorkloadReplicaSets for this check.
+At the start of a deploy or rollback, the worker recovers pending Helm releases. It uninstalls an interrupted first install and lets Helm select the previous revision for other pending releases.
 
 Deploy uses the `workflow` NATS binding for the workflow service.
 
@@ -26,4 +26,4 @@ Each release with wasm integration authorities or bound host HTTP connections ad
 The deploy resolves each authority to its explicit TCP port or the default socket port for its scheme.
 For a host HTTP connection, `connectionPorts` holds the ports of its primary authority and its OAuth `token_authority`.
 Policies add up across releases and Helm removes a release's policy on uninstall.
-The public IPv4 rule excludes fixed private and special-use ranges. wash-runtime enforces each integration's `allowedHosts`.
+The app chart receives the fixed IPv4 exclusions from the platform. wash-runtime enforces each integration's `allowedHosts`.

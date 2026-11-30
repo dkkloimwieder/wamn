@@ -209,7 +209,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let endpoint = format!("https://{address}/identity");
-        let client = UserClient::with_token_file(
+        let client = UserClient::new(
             &endpoint,
             &write_input("ca.pem", &ca.pem()),
             &write_input("token", "fixture-token"),

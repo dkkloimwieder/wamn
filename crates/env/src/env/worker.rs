@@ -173,14 +173,14 @@ async fn execute(
 }
 
 /// The two distinct Jobs submitted by control for a phased operation.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhaseJobs {
     project: String,
     env: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     ProjectOperation {

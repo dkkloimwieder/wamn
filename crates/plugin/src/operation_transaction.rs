@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use wamn_app::database::{Claim, CommitFailure, DatabaseTarget};
 use wamn_package::canonical_name::CanonicalName;
 
-use super::operation_sql::Transaction;
+use super::operation_sql::{Claim, CommitFailure, DatabaseTarget, Transaction};
 use super::types::into_guest_error;
 use super::{OperationHost, PgError};
 use super::{operation_sql, scope_registry};

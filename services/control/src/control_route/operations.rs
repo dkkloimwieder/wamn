@@ -4,8 +4,8 @@ use anyhow::Context as _;
 use serde_json::{Value, json};
 pub(crate) use wamn_env::env::worker::{Operation, Request};
 use wamn_identity_protocol::PrincipalId;
-use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_routes::HostAttachment;
+use wamn_routes::host_wire::DeclaredRefusal;
 
 use super::{ControlRoutes, Refusal};
 
@@ -13,10 +13,9 @@ const TARGET: &str = "wamn.dev/operation-target";
 const OPERATION: &str = "wamn.dev/operation";
 
 fn invalid(field: &'static str) -> Refusal {
-    Refusal::Declared {
-        code: "invalid_input",
-        detail: json!({"field":field}),
-    }
+    Refusal::from(DeclaredRefusal::InvalidInput {
+        field: json!(field),
+    })
 }
 
 impl ControlRoutes<'_> {
@@ -58,26 +57,22 @@ impl ControlRoutes<'_> {
                 .await?
                 .is_none()
         {
-            return Err(Refusal::Declared {
-                code: "env_not_found",
-                detail: json!({"field":"env"}),
-            });
+            return Err(Refusal::from(DeclaredRefusal::EnvNotFound {
+                field: json!("env"),
+            }));
         }
         let namespace =
             wamn_env::registry::deployment::namespace(&mut transaction, self.org, &request.env)
                 .await?
-                .ok_or_else(|| Refusal::Declared {
-                    code: "env_not_found",
-                    detail: json!({"field":"env"}),
+                .ok_or_else(|| {
+                    Refusal::from(DeclaredRefusal::EnvNotFound {
+                        field: json!("env"),
+                    })
                 })?;
         transaction.commit().await?;
         drop(writer);
 
-        let mut api = if let Some(api) = self.operation_jobs {
-            api.clone()
-        } else {
-            KubernetesApi::in_cluster().map_err(anyhow::Error::from)?
-        };
+        let mut api = self.execution.handlers.operation_jobs.clone();
         api.namespace = namespace;
         let Some(operation) = operation else {
             if request.app.is_some() || request.release.is_some() || request.revision.is_some() {
@@ -111,9 +106,7 @@ impl ControlRoutes<'_> {
             }
             return Ok(status);
         };
-        let worker = self
-            .worker
-            .context("installed operation worker is absent")?;
+        let worker = &self.execution.handlers.worker;
         let name = format!("op-{}", uuid::Uuid::new_v4());
         let mut job = manifest(
             &name,
@@ -122,7 +115,7 @@ impl ControlRoutes<'_> {
             &api.namespace,
             &coordinate,
             worker,
-            self.registry_token_metadata,
+            self.execution.handlers.registry_token_metadata,
         );
         let mut input = json!({"type":"project_operation","operation":operation,"request":request});
         if operation.has_env_phase() {
@@ -134,7 +127,7 @@ impl ControlRoutes<'_> {
                 &api.namespace,
                 &coordinate,
                 worker,
-                self.registry_token_metadata,
+                self.execution.handlers.registry_token_metadata,
             );
             let phase_task = json!({
                 "type":"project_env_phase", "operation":operation,

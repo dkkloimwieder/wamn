@@ -13,13 +13,13 @@ use wamn_package::manifest::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint, package_workspace};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
 use wamn_scalar::postgres_type;
 use wamn_schema::ir::CatalogIr;
-use wamn_schema::ir::authored_object_name;
 
-use crate::authoring::{COMPILED_MANIFEST_NAME, compile_authored_manifest};
+use crate::authoring::compile_authored_manifest;
 use crate::build_database::{self, HistoryTable};
 pub use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::describe_cache::{self, Evidence};
@@ -165,7 +165,7 @@ pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
 /// `apps/target/wamn` for both applications and nested platform packages.
 #[must_use]
 pub fn default_output_root(package_root: &Path) -> PathBuf {
-    crate::output::package_workspace(package_root).join("target/wamn")
+    package_workspace(package_root).join("target/wamn")
 }
 
 /// The build output directory of `package` below `output_root`.
@@ -284,7 +284,7 @@ pub async fn generate_prepared(
         }
     }
     let canonical = canonical_json_bytes(&serde_json::to_value(&manifest)?);
-    crate::fingerprint::invalidate(&output)?;
+    fingerprint::invalidate(&output)?;
     let outputs = write_outputs(&output, &canonical, &files)?;
     Ok((manifest, outputs))
 }
@@ -456,14 +456,12 @@ async fn generate_live(
             .collect();
         let manifest = apply_statement_types(authored.clone(), &described)?;
         let catalog = introspect_with_manifest(url, &manifest, &sql).await?;
-        let columns = build_database::ordered_columns(url, &manifest).await?;
         let evidence = Evidence {
             inputs: input,
             postgres,
             catalog,
             statements: described,
             sql: sql_digests,
-            columns,
         };
         generate_from_evidence(generation, manifest, evidence, Some(url)).await
     }
@@ -500,7 +498,7 @@ async fn generate_from_evidence(
     let catalog = &evidence.catalog;
     crate::generate::derive_model(catalog, &mut manifest, &authored_sql, bases)
         .context("derive the statement relations")?;
-    for warning in missing_paged_query_indexes(catalog, &manifest, &evidence.columns)? {
+    for warning in missing_paged_query_indexes(catalog, &manifest)? {
         eprintln!("warning: {warning}");
     }
     for (name, operation) in &manifest.custom_operations {
@@ -538,10 +536,6 @@ async fn generate_from_evidence(
             "stale describe entry for {path}; run wamn build --refresh-describe"
         );
     }
-    ensure!(
-        evidence.columns.keys().eq(manifest.models.keys()),
-        "describe cache has missing or extra history column facts; run wamn build --refresh-describe"
-    );
     verdicts.described = std::mem::take(&mut evidence.statements);
     let input =
         GenerationInput::new(catalog, &authored_sql, &verdicts).with_output_paths(output, output);
@@ -565,7 +559,7 @@ async fn generate_from_evidence(
         .into_iter()
         .map(|(path, bytes)| (path, bytes.to_vec()))
         .collect::<BTreeMap<_, _>>();
-    let history = crate::history::render(root, &manifest, &evidence.columns).await?;
+    let history = crate::history::render(root, &manifest, catalog).await?;
     let migrations = crate::history::migrations(root, &history).await?;
     let mut appended_history = false;
     for (relative, bytes) in &migrations {
@@ -593,10 +587,6 @@ async fn generate_from_evidence(
 fn missing_paged_query_indexes(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
-    columns: &BTreeMap<
-        wamn_package::manifest::source_name::SourceName,
-        Vec<crate::history::RelationColumn>,
-    >,
 ) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for (model_name, model) in &manifest.models {
@@ -646,19 +636,8 @@ fn missing_paged_query_indexes(
             }) {
                 continue;
             }
-            let columns = columns
-                .get(model_name)
-                .context("missing ordered columns")?
-                .iter()
-                .filter(|column| column.name == field || column.name == tie_breaker)
-                .map(|column| column.name.clone())
-                .collect::<Vec<_>>();
-            let name = authored_object_name(table.name(), &columns, "idx");
             warnings.push(format!(
-                "{operation} on {}.{} has no index for ORDER BY ({field}, {tie_breaker}). \
-                 Add to the package's migrations: CREATE INDEX {name} ON {}.{} ({field}, {tie_breaker});",
-                table.schema(),
-                table.name(),
+                "{operation} has no index on {}.{} ({field}, {tie_breaker})",
                 table.schema(),
                 table.name(),
             ));

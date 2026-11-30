@@ -108,7 +108,8 @@ pub fn write(output: &Path, fingerprint: &Fingerprint) -> Result<()> {
     write_atomic(&path(output)?, &serde_json::to_vec(fingerprint)?)
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Replace a file atomically with the supplied bytes.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("atomic output has no parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(bytes)?;

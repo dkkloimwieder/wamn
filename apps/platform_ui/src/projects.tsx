@@ -19,7 +19,7 @@ import {
 } from "./control-client";
 import { MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
-import { value } from "./outcome";
+import { errorMessage, value } from "./outcome";
 import { ControlHome } from "./control-home";
 import { Environment } from "./env";
 import { envSegment } from "./address";
@@ -115,7 +115,7 @@ function CreateProject(props: ScreenProps): JSX.Element {
         if (!context.signal.aborted) props.open("projects?created=1");
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: String(error) } };
+        return { ok: false, errors: { form: errorMessage(error) } };
       }
     },
   });
@@ -442,7 +442,7 @@ function MemberPage(props: ScreenProps): JSX.Element {
                 ]}
                 cells={{
                   env: (cell) => (
-                    <RecordLink screen={props} path={`${projectBase}/${encodeURIComponent(cell.row)}`}>
+                    <RecordLink screen={props} path={`${projectBase()}/${envSegment(cell.row)}`}>
                       {cell.row}
                     </RecordLink>
                   ),

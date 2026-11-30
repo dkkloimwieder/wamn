@@ -10,14 +10,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-use wamn_app::database::Claim;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{authorize_registered_operation, bounded_node_deadline_ms};
 use wamn_edge_document::ServingRoute;
 use wamn_engine::entry_operation::operation::{self, Refusal};
 use wamn_engine::entry_operation::postgres_types::PgError;
 use wamn_engine::operation::logged::{
-    self, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
+    self, Claim, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
 };
 use wamn_engine::operation::node_types::{self, ErrorDetail, NodeError};
 use wamn_package::canonical_name::CanonicalName;

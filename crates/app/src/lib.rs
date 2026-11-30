@@ -4,12 +4,9 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 pub mod app_config;
-pub mod database;
 pub mod ingress;
 pub mod native_routes;
 pub mod result_signing;
-pub mod session_identity;
-pub mod workload;
 
 /// Maximum duration of a guest attempt or host call in milliseconds.
 pub const MAX_HOST_CALL_MS: u64 = 30_000;

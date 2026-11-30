@@ -506,7 +506,10 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
                 args.user_config.display()
             )
         })?;
-    let pools = Arc::new(WamnPostgres::from_host_config(settings.projects)?);
+    let pools = Arc::new(WamnPostgres::from_host_config(
+        settings.projects,
+        wamn_app::MAX_HOST_CALL_MS,
+    )?);
     let envelope = settings
         .oauth_encryption
         .as_ref()

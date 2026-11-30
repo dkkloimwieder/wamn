@@ -1,6 +1,7 @@
 import { createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DashboardPanel, type DashboardShellProps } from "@wfe/components/layout";
+import { Button } from "@wfe/components/fields";
 import { control, controlHolds, member, type ControlMineResult } from "./control-client";
 import { createTransport, keepSession, type SessionState, type Transport } from "@wamn/web-runtime";
 import { createAddress, type Address } from "./address";
@@ -9,6 +10,7 @@ import { canAdministerControl } from "./host-client";
 import { identityPage, SignInForm } from "./identity";
 import { Landing } from "./landing";
 import { EntryPage, Frame, NotFound, NotFoundBoundary } from "./page";
+import { errorMessage, value } from "./outcome";
 
 const Layout = lazy(() => import("./layout"));
 
@@ -49,14 +51,13 @@ interface View {
 }
 
 async function controlView(transport: Transport, sections: readonly ShellSection[]): Promise<View> {
-  const outcome = await control.mine(transport, [{}]);
-  if (outcome.status !== "completed" || !canAdministerControl(outcome.value))
-    return { holds: () => false, sections: [] };
-  const projects = outcome.value.projects.filter((entry) => entry.project_admin).map((entry) => entry.project);
-  const holds = controlHolds(outcome.value);
+  const mine = value(await control.mine(transport, [{}]));
+  if (!canAdministerControl(mine)) return { holds: () => false, sections: [] };
+  const projects = mine.projects.filter((entry) => entry.project_admin).map((entry) => entry.project);
+  const holds = controlHolds(mine);
   return {
     holds,
-    controlMine: outcome.value,
+    controlMine: mine,
     sections: sections
       .map((section) => ({
         ...section,
@@ -104,6 +105,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   const [state, setState] = createSignal<SessionState | null>(null);
   const [view, setView] = createSignal<View>();
   const [trouble, setTrouble] = createSignal<string>();
+  const [signOutError, setSignOutError] = createSignal<string>();
   const homePath = `/${props.aud}`;
   const userId = () => {
     const current = state();
@@ -144,17 +146,31 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
         signedIn = true;
         const current = ++generation;
         setTrouble(undefined);
+        setSignOutError(undefined);
         controlView(transport, sections).then(
           (shown) => {
             if (active && generation === current) show(shown);
           },
           (error: unknown) => {
-            if (active && generation === current) setTrouble(String(error));
+            if (active && generation === current) setTrouble(errorMessage(error));
           },
         );
       }
     },
   });
+  let signingOut = false;
+  const signOut = async () => {
+    if (signingOut) return;
+    signingOut = true;
+    setSignOutError(undefined);
+    try {
+      await keeper.signOut();
+    } catch {
+      if (active) setSignOutError("Sign out failed. Try again.");
+    } finally {
+      signingOut = false;
+    }
+  };
   void Layout.preload();
   onCleanup(() => {
     active = false;
@@ -184,7 +200,9 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
             aud={props.aud}
             transport={transport}
             orgAdmin={view()?.controlMine?.org_admin === true}
-            signOut={keeper.signOut}
+            controlError={trouble()}
+            signOut={signOut}
+            signOutError={signOutError()}
             openApp={(url) => window.location.replace(url)}
           />
         }
@@ -194,7 +212,15 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
           fallback={
             <Frame header={<span>{props.title}</span>}>
               <DashboardPanel>
-                <Show when={trouble()}>{(text) => <p role="alert">{text()}</p>}</Show>
+                <Show when={trouble()}>
+                  {(text) => (
+                    <>
+                      <p role="alert">{text()}</p>
+                      <Show when={signOutError()}>{(message) => <p role="alert">{message()}</p>}</Show>
+                      <Button onClick={() => void signOut()}>Sign out</Button>
+                    </>
+                  )}
+                </Show>
               </DashboardPanel>
             </Frame>
           }
@@ -212,7 +238,8 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
                     controlMine={shown().controlMine}
                     transport={transport}
                     address={props.address}
-                    signOut={keeper.signOut}
+                    signOut={signOut}
+                    signOutError={signOutError()}
                     routes={sections}
                   />
                 </NotFoundBoundary>

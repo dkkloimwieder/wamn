@@ -1,12 +1,11 @@
 //! Operation identity and transaction authority stored in invocation scopes.
 
 use crate::{OperationTransaction, PgError};
-use wamn_app::session_identity::SessionIdentity;
-pub use wamn_app::session_identity::{valid_runner, valid_schema};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_engine::invocation_scope::InvocationScopes;
 use wamn_event::Causation;
+use wamn_postgres::{SessionIdentity, valid_runner, valid_schema};
 use wamn_registry::DEFAULT_PROJECT;
 
 pub fn validate_context(

@@ -129,7 +129,11 @@ export function hostOperations(document: unknown) {
 }
 
 export function outcomeMessage(outcome: Exclude<Outcome<unknown>, { status: "completed" }>): string {
-  if (outcome.status === "refused") return outcome.text ?? outcome.code ?? "The operation was refused.";
+  if (outcome.status === "refused") {
+    if (outcome.text) return outcome.text;
+    const words = outcome.code?.replace(/[_-]+/g, " ").trim();
+    return words ? `${words.charAt(0).toUpperCase()}${words.slice(1)}.` : "The operation was refused.";
+  }
   if (outcome.status === "uncertain") return `The result is unknown: ${outcome.reason}`;
   return `The operation completed in part: ${JSON.stringify(outcome.failedOutcome)}`;
 }

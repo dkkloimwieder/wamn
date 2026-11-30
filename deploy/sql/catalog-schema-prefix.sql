@@ -8,7 +8,4 @@
 
 CREATE SCHEMA catalog AUTHORIZATION CURRENT_USER;
 
-
 GRANT USAGE ON SCHEMA catalog TO wamn_app;
-
-CREATE FUNCTION catalog.reject_immutable_row_change()

@@ -23,7 +23,7 @@ import {
 import { MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { envSegment } from "./address";
-import { value } from "./outcome";
+import { errorMessage, value } from "./outcome";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 function Users(props: ScreenProps): JSX.Element {
@@ -107,7 +107,7 @@ function InviteUser(props: ScreenProps): JSX.Element {
         if (!context.signal.aborted) props.open(`users?invitation=${invited.invited ? "invited" : "enrolled"}`);
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: String(error) } };
+        return { ok: false, errors: { form: errorMessage(error) } };
       }
     },
   });

@@ -18,10 +18,12 @@ import { MissingPage, Page } from "./page";
 import { DashboardPanel } from "@wfe/components/layout";
 import { EnvironmentTiles } from "./status-tiles";
 import { createLoad, Records } from "./records";
-import { value } from "./outcome";
+import { errorMessage, value } from "./outcome";
 import type { ScreenProps } from "./shell";
 
 const workloadFields = controlFields.status.workloads.items.properties;
+// Match the operation Job deadline in crates/kubernetes/src/job.rs.
+const JOB_POLL_LIMIT_MINUTES = 15;
 
 type OperationTarget = { project: string; env: string };
 const operationDefaults = { app: "", release: "", revision: "" };
@@ -112,10 +114,19 @@ function JobStatus(props: {
   const [observed, setObserved] = createSignal<OperationStatusResult>({ job, state: "pending", log: "" });
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => {
+  const stop = () => {
     controller.abort();
     clearTimeout(timer);
-  });
+    clearTimeout(deadline);
+  };
+  const finish = (error?: string) => {
+    stop();
+    props.onDone(error);
+  };
+  const deadline = setTimeout(() => {
+    finish(`The Job did not report a final status within ${JOB_POLL_LIMIT_MINUTES} minutes.`);
+  }, JOB_POLL_LIMIT_MINUTES * 60_000);
+  onCleanup(stop);
   const poll = async () => {
     try {
       const next = value(
@@ -126,10 +137,10 @@ function JobStatus(props: {
       if (next.state === "pending" || next.state === "running") {
         timer = setTimeout(() => void poll(), 1000);
       } else {
-        props.onDone();
+        finish();
       }
     } catch (error) {
-      if (!controller.signal.aborted) props.onDone(String(error));
+      if (!controller.signal.aborted) finish(errorMessage(error));
     }
   };
   void untrack(poll);
@@ -193,7 +204,7 @@ function OperationControls(props: ScreenProps) {
                 const result = value(await entry.send(snapshot, crypto.randomUUID()));
                 if (!controller.signal.aborted) setJob(result.job);
               } catch (error) {
-                if (!controller.signal.aborted) finish(String(error));
+                if (!controller.signal.aborted) finish(errorMessage(error));
               }
             };
             const form = createForm({
@@ -334,7 +345,7 @@ export function Environment(
       value(await (state() === "active" ? envRoutes.deactivate : envRoutes.activate)(props.transport, [config]));
       await refresh();
     } catch (error) {
-      if (active()) setTrouble(String(error));
+      if (active()) setTrouble(errorMessage(error));
     } finally {
       if (active()) setPending(false);
     }

@@ -22,7 +22,7 @@ pub fn fixture_artifact_digest(root: &Path) -> anyhow::Result<wamn_digest::Diges
         context.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
         context.update(bytes);
     };
-    let manifest_path = wamn_codegen::package_manifest_path(root);
+    let manifest_path = wamn_build_output::package_manifest_path(root);
     frame(
         &std::fs::read(&manifest_path)
             .with_context(|| format!("read {}", manifest_path.display()))?,

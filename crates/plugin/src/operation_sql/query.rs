@@ -3,12 +3,11 @@
 use futures_util::TryStreamExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
-use wamn_app::database::{SqlError, SqlRows, SqlValue};
+use wamn_postgres::{ConnectionGuard, SqlError, map_pg_error};
 
 use super::transaction::{SharedTxnState, restore_connection};
 use super::values::{PgParam, columns_of, decode_row};
-use wamn_postgres::ConnectionGuard;
-use wamn_postgres::map_pg_error;
+use super::{SqlRows, SqlValue};
 
 const STREAM_BATCH_ROWS: usize = 500;
 

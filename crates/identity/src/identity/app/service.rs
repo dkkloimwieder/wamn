@@ -125,15 +125,14 @@ pub async fn disable(
     })
 }
 
-/// The injected project writer used when creating a connection.
+/// Write the service principal of a new connection.
 pub async fn write_connection_service(
-    system: &mut sqlx::PgConnection,
+    domain: &PlatformDomain,
     project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     subject: &str,
     display_name: &str,
 ) -> Result<PrincipalId, ServiceError> {
-    let domain = platform_domain(system).await?;
-    write_service(project, &domain, subject, display_name).await
+    write_service(project, domain, subject, display_name).await
 }
 
 /// Issue a token for an active service in the current project transaction.

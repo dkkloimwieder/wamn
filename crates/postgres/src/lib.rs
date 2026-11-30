@@ -27,12 +27,13 @@ pub use executor::{
 };
 
 mod sql_error;
-pub use sql_error::{connection_lost, map_pg_error, postgres_error_detail};
+pub use sql_error::{SqlError, connection_lost, map_pg_error, postgres_error_detail};
 
 mod transaction_identity;
 pub use transaction_identity::{
-    BoundIdentity, TransactionIdentity, bind_transaction_identity, prepare_identity,
-    transaction_identity_sql,
+    BoundIdentity, SessionIdentity, TransactionIdentity, bind_transaction_identity,
+    grant_identity_surface_sql, prepare_identity, record_history_sql, transaction_identity_sql,
+    valid_runner, valid_schema,
 };
 
 mod checkout;

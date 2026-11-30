@@ -441,7 +441,7 @@ A generated query returns its page as one result: its rows, and the keyset curso
 For a cursor, SQL compares the sort field and ID as one row, so a matching index starts at that cursor.
 `wamn build` looks for a `(field, id)` index for each allowed sort field.
 When the sort field is `id`, its primary-key index suffices.
-For a missing index, the build warns and gives the operation, table, and exact `CREATE INDEX` line.
+For a missing index, the warning lists the operation, table, and index key columns in order.
 Its typed `run` export returns the page. The host converts it to a JSON outcome and retains the WAL position.
 The generated `query` action declares a `limit` that defaults to 100 and accepts 1 to 100.
 The query's typed export fills the default and refuses a limit below 1.
@@ -677,7 +677,7 @@ A stamp column needs no default, because the trigger sets every selected value.
 ### Stamp trigger
 
 [`deploy/sql/record-history.sql`](../../deploy/sql/record-history.sql) creates schema `wamn_history` and the trigger function `wamn_history.stamp_row`.
-The `CATALOG_SCHEMA_SQL` composition carries the file, and the file applies again without error.
+The catalog bootstrap includes the file. The file applies again without error.
 The function reads the actor from `wamn_authority.current_principal_id()` and the time from `transaction_timestamp()`.
 Every stamp in one transaction carries the same instant, and that instant is not the commit time.
 
@@ -699,7 +699,7 @@ Generated statements read it too: a create fills each actor field, an update fil
 
 The compiler emits each selected stamp function and trigger in an immutable migration under `history/`.
 The trigger runs before each inserted or updated row and calls `wamn_history.<schema>__<relation>_stamp()`.
-The compiler reads columns from its verification database and writes the function once for that migration version.
+The compiler reads columns from the describe catalog and orders them by name in the generated functions.
 A later column or stamp declaration change appends another migration.
 That migration replaces the selected functions and removes triggers that the declaration no longer needs.
 SQLx executes authored and generated migrations in one version sequence under the restricted migration login.
@@ -712,8 +712,9 @@ Each relation whose retention is not `"none"` keeps a log in its own history tab
 The history table is `<relation>_history` in the schema of the relation.
 `wamn_history.create_history_table` in `record-history.sql` is the one definition of the table shape.
 A package relation gets no `project_id` column.
-`wamn_history.log_row_change` is the `AFTER INSERT OR UPDATE OR DELETE` row trigger function that writes one entry for each row change.
-It writes the entry in the same transaction as the change.
+Platform relations use `wamn_history.log_row_change` as their `AFTER INSERT OR UPDATE OR DELETE` row trigger function.
+Package relations use a generated function named `wamn_history.<schema>__<relation>_log()`.
+These functions write history entries in the same transaction as the change.
 It writes with the authority of the writer, so the `current_user` project base grants also governs the entry.
 
 An entry has these columns:
@@ -726,7 +727,7 @@ An entry has these columns:
 - `changed_by`: the actor, from `wamn_authority.current_principal_id()`.
 - `changed_at`: the one time of the entry, from `transaction_timestamp()`. Retention expires entries by this time.
 - `transaction_id`: the 64-bit value of `pg_current_xact_id()`, stored as `bigint`.
-- `before` and `after`: the JSONB images. A package relation keeps the `to_jsonb` spelling, and a platform relation keeps the spelling of `wamn_history.row_image`.
+- `before` and `after` hold JSONB images of the row or its changed columns.
 
 Every column is `NOT NULL`, and the primary key is `(row_key, position)`.
 A CHECK on `operation` accepts three shapes only: an operation token, `wamn:<component>`, and `admin:<kebab-purpose>`.
@@ -755,16 +756,15 @@ The event envelope `txid` holds the low 32 bits of the entry transaction id.
 The join from an event to its entries is therefore exact within one transaction id epoch.
 Causation stays on the event, and the entry does not record it.
 
-`wamn_history.row_image(record)` renders both images of an entry and the current row of a [history read](#history-read).
-It sets `TimeZone` to UTC inside the function.
-It spells each `timestamptz` column as the platform canonicalizer spells it: UTC RFC 3339 with exactly six fractional digits and a `Z`.
+`wamn_history.row_image(record)` renders full row images for entries and [history reads](#history-read).
+Generated log functions use `wamn_history.timestamptz_image` for timestamp values in update images and keys.
+Both functions render finite `timestamptz` values as UTC RFC 3339 with exactly six fractional digits and a `Z`.
 Every other value keeps the `to_jsonb` spelling.
 The log function and the stamp function compare row values as JSONB text, so a change of numeric scale alone is a change.
 The generated functions of a package relation compare each column as text, with the same result.
 
 `platform.credential_history` keeps credential references and versions with unlimited retention.
 Among the project runtime logins, only the platform login can read it, as with `platform.pat_history`.
-Their images keep the `to_jsonb` spelling, so a `timestamptz` value carries the session offset.
 A primary key column of type `timestamptz` keeps the canonical spelling in `row_key`, so every entry of one row has one key.
 Such a change moves the stamps and writes an entry. A true no-op moves no stamp and writes no entry.
 
@@ -772,7 +772,7 @@ The log function calls `row_image` with the authority of the writer.
 `record-history.sql` therefore grants `USAGE` on `wamn_history` and `EXECUTE` on `row_image` and `timestamptz_image` to `wamn_db_owner`.
 Package provisioning grants the same history privileges and schema `CREATE` to the restricted migration login, which owns its generated functions.
 [`deploy/sql/record-history-app-grants.sql`](../../deploy/sql/record-history-app-grants.sql) grants the same three privileges to `wamn_app`.
-`CATALOG_SCHEMA_SQL` composes it after `record-history.sql`.
+The catalog bootstrap applies it after the record history schema and its transaction identity grants.
 Project initialization installs these shared helpers and grants before package migrations run.
 Package apply uses the installed helpers.
 The system database never applies it, so the system database has no `wamn_app` grant.
@@ -792,7 +792,8 @@ The exclusion row names the package that owns the relation, and its relation id 
 
 The generated migration installs one `wamn_record_history_log` trigger on each owned logged relation.
 The trigger runs `AFTER INSERT OR UPDATE OR DELETE` for each row and executes the generated function `wamn_history.<schema>__<relation>_log()` with one argument, the retention.
-The function names the primary key columns, every column of the relation, and the history table as static SQL, so a write reads no catalog and plans no dynamic statement.
+The function names the primary key columns, the relation columns, and the history table in static SQL.
+For inserts, deletes, and primary-key changes, it calls `row_image`, which reads `pg_type` and `pg_attribute` to find timestamp columns.
 It ignores the argument, which the retention run reads. A platform relation runs `wamn_history.log_row_change` with the same argument.
 A retention of `"none"` removes the trigger, and the history table and its entries stay.
 A retention change produces a new generated migration that replaces the log trigger.
@@ -1103,9 +1104,8 @@ Project reactivation explicitly deletes capture gaps before deleting the old rea
 The system logs changes to the identity authority relations listed above and to `identity.password_credential`.
 History keeps the actor, operation, and row changes. A control route binds its sealed operation id.
 
-The `SYSTEM_SCHEMA_SQL` composition in [platform installation](../../crates/platform-install/src/lib.rs) installs `record-history.sql` before [`deploy/sql/system-schema.sql`](../../deploy/sql/system-schema.sql).
+Platform installation installs the record history schema and its transaction identity grants before the system schema. [Platform installation](../../crates/platform-install/src/lib.rs), [System schema](../../deploy/sql/system-schema.sql)
 Initialization creates the `NOLOGIN` owner roles before installing these helpers.
-`SYSTEM_SCHEMA_SQL` does not carry `record-history-app-grants.sql`.
 
 `identity.principal.type` is `user` or `platform`.
 A `platform` row carries its `wamn:<component>` name in `subject` and `display_name`.

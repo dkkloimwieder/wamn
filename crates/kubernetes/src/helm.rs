@@ -1,6 +1,7 @@
 //! The shared Helm command runner.
 pub(super) mod plan;
 use anyhow::{Context as _, ensure};
+use k8s_openapi::jiff::Timestamp;
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::{
@@ -17,7 +18,7 @@ use crate::{
     Target,
     web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION},
 };
-use plan::{Recovery, app_recovery_revision, recovery};
+use plan::{Recovery, recovery};
 
 /// The Helm storage namespace for releases owned by an org or env namespace.
 pub fn org_release_namespace(org_namespace: &str) -> Cow<'_, str> {
@@ -213,19 +214,17 @@ pub async fn update_values(
     stdout(output, "helm").map(drop)
 }
 
-/// An application upgrade failed and its previous release was restored.
+/// An application upgrade failed and Helm restored its previous release.
 #[derive(Debug)]
 pub struct UpgradeRolledBack {
     release: String,
-    revision: u32,
     source: anyhow::Error,
 }
 
 impl UpgradeRolledBack {
-    pub fn new(namespace: &str, release: &str, revision: u32, source: anyhow::Error) -> Self {
+    pub fn new(namespace: &str, release: &str, source: anyhow::Error) -> Self {
         Self {
             release: format!("{namespace}/{release}"),
-            revision,
             source,
         }
     }
@@ -235,8 +234,8 @@ impl fmt::Display for UpgradeRolledBack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Helm upgrade for {} failed and rolled back to revision {}",
-            self.release, self.revision
+            "Helm upgrade for {} failed and rolled back",
+            self.release
         )
     }
 }
@@ -311,168 +310,63 @@ pub async fn upgrade(
         Install::SkipCrds => arguments.push("--skip-crds".as_ref()),
         Install::ExistingNamespace => {}
     }
-    let previous = if matches!(wait, Wait::WatcherUntil { .. }) {
+    if matches!(wait, Wait::WatcherUntil { .. }) {
         arguments.extend([OsStr::new("--output"), OsStr::new("json")]);
-        release_row(target, namespace, name, &["--deployed"])
-            .await?
-            .as_ref()
-            .map(release_revision)
-            .transpose()?
-    } else {
-        None
-    };
-    // Helm can restore the previous revision itself when the upgrade fails.
-    if let Some(revision) = previous {
-        app_revision_manifest(target, name, revision).await?;
     }
+    let started = Timestamp::now();
     let (output, phase_end) =
         mutation_output(target, namespace, name, "upgrade", &arguments, wait).await?;
     let output = match stdout(output, "helm") {
         Ok(output) => output,
         Err(source) => {
-            if let (Some(revision), Wait::WatcherUntil { deadline, .. }) = (previous, wait)
+            let attempt = started..=Timestamp::now();
+            if let Wait::WatcherUntil { deadline, .. } = wait
                 && let Ok(Ok(history)) = timeout_at(
                     deadline - Duration::from_secs(1),
                     release_history(target, namespace, name),
                 )
                 .await
-                && helm_rolled_back(&history, revision)
+                // Helm records the failed upgrade and then creates a new revision for rollback.
+                && matches!(history.as_slice(), [.., failed, restored]
+                    if failed.status == "failed"
+                        && restored.status == "deployed"
+                        && failed.updated.is_some_and(|time| attempt.contains(&time))
+                        && restored.updated.is_some_and(|time| attempt.contains(&time)))
             {
-                return Err(UpgradeRolledBack::new(namespace, name, revision, source).into());
+                return Err(UpgradeRolledBack::new(namespace, name, source).into());
             }
-            // Helm reports the upgrade error and any rollback error together on stderr.
             return Err(source);
         }
     };
-    let Wait::WatcherUntil {
-        deadline,
-        readiness,
-    } = wait
-    else {
-        return Ok(());
-    };
-    let rollout = async {
+    if let Wait::WatcherUntil { readiness, .. } = wait {
         let candidate =
             serde_json::from_slice::<Value>(&output).context("decode the upgraded Helm release")?;
         let manifest = candidate["manifest"]
             .as_str()
             .context("upgraded Helm release has no manifest")?;
-        wait_app(
+        check_app_replica_sets(
             target,
             name,
             manifest.as_bytes(),
             phase_end.min(Instant::now() + readiness),
         )
-        .await
+        .await?;
     }
-    .await;
-    let Err(upgrade) = rollout else {
-        return Ok(());
-    };
-    // Leave a second before the Job deadline to report both failures.
-    let deadline = deadline - Duration::from_secs(1);
-    let wait = Wait::WatcherUntil {
-        deadline,
-        readiness,
-    };
-    let restore = timeout_at(deadline, async {
-        match previous {
-            Some(revision) => rollback(target, namespace, name, Some(revision), wait).await,
-            None => uninstall(target, namespace, name, wait).await,
-        }
-    })
-    .await
-    .context("Job budget expired restoring the Helm release")
-    .flatten();
-    let action = if previous.is_some() {
-        "rollback"
-    } else {
-        "failed install cleanup"
-    };
-    match (restore, previous) {
-        (Ok(()), Some(revision)) => {
-            Err(UpgradeRolledBack::new(namespace, name, revision, upgrade).into())
-        }
-        (Ok(()), None) => Err(upgrade.context(format!(
-            "Helm upgrade did not become Ready and {action} completed"
-        ))),
-        (Err(restore), _) => anyhow::bail!(
-            "Helm upgrade did not become Ready: {upgrade:#}\nHelm {action} failed: {restore:#}"
-        ),
-    }
+    Ok(())
 }
 
-fn helm_rolled_back(history: &[Value], previous: u32) -> bool {
-    let Some(latest) = history.iter().max_by_key(|row| row["revision"].as_u64()) else {
-        return false;
-    };
-    let Some(failed) = latest["revision"].as_u64().and_then(|n| n.checked_sub(1)) else {
-        return false;
-    };
-    // A successful Helm rollback appends a deployed revision with its target
-    // in the description. The failed upgrade is the preceding revision.
-    failed > u64::from(previous)
-        && latest["status"] == "deployed"
-        && latest["description"] == format!("Rollback to {previous}")
-        && history
-            .iter()
-            .any(|row| row["revision"].as_u64() == Some(failed) && row["status"] == "failed")
-}
-
-async fn wait_app(
-    target: &Target,
-    release: &str,
-    manifest: &[u8],
-    deadline: Instant,
-) -> anyhow::Result<()> {
-    timeout_at(
-        deadline,
-        crate::deployment_components::wait_app_ready(target, manifest),
-    )
-    .await
-    .with_context(|| {
-        format!("release {release} did not serve its selected template before the rollout deadline")
-    })?
-}
-
-async fn release_row(
-    target: &Target,
-    namespace: &str,
-    name: &str,
-    states: &[&str],
-) -> anyhow::Result<Option<Value>> {
-    let filter = format!("^{name}$");
-    let mut arguments = target_arguments(
-        target,
-        namespace,
-        &[
-            "list".as_ref(),
-            "--filter".as_ref(),
-            filter.as_ref(),
-            "-o".as_ref(),
-            "json".as_ref(),
-        ],
-    );
-    arguments.extend(states.iter().map(OsStr::new));
-    let listed = run_text(&arguments).await?;
-    let releases: Vec<Value> = serde_json::from_str(&listed).context("decode helm list")?;
-    Ok(releases.into_iter().find(|release| release["name"] == name))
-}
-
-fn release_revision(row: &Value) -> anyhow::Result<u32> {
-    row["revision"]
-        .as_str()
-        .context("Helm release revision is absent")?
-        .parse()
-        .context("invalid Helm release revision")
+#[derive(serde::Deserialize)]
+struct ReleaseStatus {
+    status: String,
+    updated: Option<Timestamp>,
 }
 
 async fn release_history(
     target: &Target,
     namespace: &str,
     name: &str,
-) -> anyhow::Result<Vec<Value>> {
-    let history = run_text(&target_arguments(
+) -> anyhow::Result<Vec<ReleaseStatus>> {
+    let output = run(&target_arguments(
         target,
         namespace,
         &[
@@ -483,13 +377,47 @@ async fn release_history(
         ],
     ))
     .await?;
-    serde_json::from_str(&history).context("decode Helm history")
+    serde_json::from_slice(&output).context("decode Helm history")
+}
+
+async fn check_app_replica_sets(
+    target: &Target,
+    release: &str,
+    manifest: &[u8],
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    timeout_at(
+        deadline,
+        crate::deployment_components::check_app_replica_sets(target, manifest),
+    )
+    .await
+    .with_context(|| format!("timed out checking current replica sets for release {release}"))?
+}
+
+async fn release_row(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Option<Value>> {
+    let filter = format!("^{name}$");
+    let arguments = target_arguments(
+        target,
+        namespace,
+        &[
+            "list".as_ref(),
+            "--filter".as_ref(),
+            filter.as_ref(),
+            "-o".as_ref(),
+            "json".as_ref(),
+            "--pending".as_ref(),
+        ],
+    );
+    let listed = run_text(&arguments).await?;
+    let releases: Vec<Value> = serde_json::from_str(&listed).context("decode helm list")?;
+    Ok(releases.into_iter().find(|release| release["name"] == name))
 }
 
 /// Recover an interrupted release operation under its lifecycle lock.
-///
-/// Also recover failed application revisions and deployed application revisions
-/// whose templates are missing or unready.
 ///
 /// # Errors
 ///
@@ -500,42 +428,14 @@ pub async fn recover_pending(
     name: &str,
     wait: Wait,
 ) -> anyhow::Result<()> {
-    let app = matches!(wait, Wait::WatcherUntil { .. });
-    let filters: &[_] = if app {
-        &["--pending", "--failed", "--deployed"]
-    } else {
-        &["--pending"]
-    };
-    let Some(entry) = release_row(target, namespace, name, filters).await? else {
+    let Some(entry) = release_row(target, namespace, name).await? else {
         return Ok(());
     };
     let status = entry["status"].as_str().unwrap_or_default();
-    match recovery(status, app) {
-        Some(Recovery::Uninstall) => return uninstall(target, namespace, name, wait).await,
-        Some(Recovery::Rollback) if !app => {
-            return rollback(target, namespace, name, None, wait).await;
-        }
-        None if !app || status != "deployed" => return Ok(()),
-        _ => {}
-    }
-
-    let interrupted = release_revision(&entry)?;
-    if status == "deployed" {
-        let manifest = get(target, "manifest", name, interrupted)
-            .await?
-            .with_context(|| {
-                format!("Helm release manifest for revision {interrupted} is absent")
-            })?;
-        if crate::deployment_components::app_serves(target, &manifest).await? {
-            return Ok(());
-        }
-    }
-    let history = release_history(target, namespace, name).await?;
-    match app_recovery_revision(&history, interrupted)
-        .with_context(|| format!("recover Helm release {namespace}/{name}"))?
-    {
-        Some(revision) => rollback(target, namespace, name, Some(revision), wait).await,
-        None => uninstall(target, namespace, name, wait).await,
+    match recovery(status) {
+        Some(Recovery::Uninstall) => uninstall(target, namespace, name, wait).await,
+        Some(Recovery::Rollback) => rollback(target, namespace, name, None, wait).await,
+        None => Ok(()),
     }
 }
 
@@ -546,8 +446,7 @@ pub(crate) async fn rollback(
     revision: Option<u32>,
     wait: Wait,
 ) -> anyhow::Result<()> {
-    let readiness = if let Wait::WatcherUntil { readiness, .. } = wait {
-        let revision = revision.context("application rollback requires a Helm revision")?;
+    let app = if let (Some(revision), Wait::WatcherUntil { readiness, .. }) = (revision, wait) {
         Some((
             readiness,
             app_revision_manifest(target, name, revision).await?,
@@ -567,8 +466,8 @@ pub(crate) async fn rollback(
     let (output, phase_end) =
         mutation_output(target, namespace, name, "rollback", &arguments, wait).await?;
     stdout(output, operation)?;
-    if let Some((readiness, manifest)) = readiness {
-        wait_app(
+    if let Some((readiness, manifest)) = app {
+        check_app_replica_sets(
             target,
             name,
             &manifest,
@@ -712,46 +611,11 @@ mod tests {
     }
 
     #[test]
-    fn pending_and_failed_operations_are_recovered() {
-        assert_eq!(recovery("pending-install", true), Some(Recovery::Uninstall));
-        assert_eq!(recovery("pending-upgrade", true), Some(Recovery::Rollback));
-        assert_eq!(recovery("pending-rollback", true), Some(Recovery::Rollback));
-        assert_eq!(recovery("deployed", true), None);
-        assert_eq!(recovery("failed", false), None);
-        assert_eq!(recovery("failed", true), Some(Recovery::Rollback));
-    }
-
-    #[test]
-    fn app_recovery_restores_the_last_success_after_an_interrupted_rollback() {
-        let history = [
-            json!({"revision":1,"status":"superseded","description":"Install complete"}),
-            json!({"revision":2,"status":"superseded","description":"Upgrade complete"}),
-            json!({"revision":3,"status":"superseded","description":"Upgrade \"app\" failed: timeout"}),
-            json!({"revision":4,"status":"failed","description":"Rollback \"app\" failed: update"}),
-            json!({"revision":5,"status":"pending-rollback","description":"Rollback to 2"}),
-        ];
-        assert_eq!(app_recovery_revision(&history, 5).unwrap(), Some(2));
-    }
-
-    #[test]
-    fn app_recovery_uninstalls_a_failed_first_install() {
-        let first = json!({"revision":1,"status":"failed"});
-        assert_eq!(app_recovery_revision(&[first], 1).unwrap(), None);
-        let later = json!({"revision":2,"status":"failed"});
-        assert!(app_recovery_revision(&[later], 2).is_err());
-    }
-
-    #[test]
-    fn app_recovery_excludes_the_deployed_revision_that_does_not_serve() {
-        let history = [
-            json!({"revision":1,"status":"superseded","description":"Install complete"}),
-            json!({"revision":2,"status":"superseded","description":"Rollback to 1"}),
-            json!({"revision":3,"status":"failed","description":"Upgrade failed"}),
-            json!({"revision":4,"status":"deployed","description":"Upgrade complete"}),
-        ];
-        assert_eq!(app_recovery_revision(&history, 4).unwrap(), Some(2));
-
-        let first = json!({"revision":1,"status":"deployed","description":"Install complete"});
-        assert_eq!(app_recovery_revision(&[first], 1).unwrap(), None);
+    fn interrupted_operations_are_recovered() {
+        assert_eq!(recovery("pending-install"), Some(Recovery::Uninstall));
+        assert_eq!(recovery("pending-upgrade"), Some(Recovery::Rollback));
+        assert_eq!(recovery("pending-rollback"), Some(Recovery::Rollback));
+        assert_eq!(recovery("deployed"), None);
+        assert_eq!(recovery("failed"), None);
     }
 }

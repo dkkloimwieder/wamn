@@ -4,7 +4,6 @@ use anyhow::Context as _;
 use hyper::{Method, Request, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_platform_install::provision_org::{
     CONTROL_AUDIENCE, CONTROL_TOKEN_PATH, FIRST_OWNER_PATH, INVITATION_ACCOUNT,
 };
@@ -20,22 +19,21 @@ struct Invitation<'a> {
 
 pub(crate) async fn respond(
     handlers: &HostRouteHandlers,
-    api: Option<&KubernetesApi>,
     request: Request<crate::body::HttpBody>,
 ) -> StatusCode {
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED;
     }
-    let Some((api, token)) = api.zip(
-        request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer ")),
-    ) else {
+    let Some(token) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
         return StatusCode::UNAUTHORIZED;
     };
-    match api
+    match handlers
+        .operation_jobs
         .review_service_account_token(token, CONTROL_AUDIENCE)
         .await
     {

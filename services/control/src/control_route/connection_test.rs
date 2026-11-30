@@ -6,6 +6,7 @@ use wamn_connection::administration::validates;
 use wamn_identity_protocol::PrincipalId;
 use wamn_routes::HostAttachment;
 use wamn_routes::host_wire::ConnectionTest;
+use wamn_routes::host_wire::DeclaredRefusal;
 
 use crate::connections::{
     administration,
@@ -29,17 +30,16 @@ impl ControlRoutes<'_> {
         .await
         {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(
-                error @ (Refusal::Delivery(_)
-                | Refusal::Declared {
-                    code: "connection_inactive",
-                    ..
-                }),
-            )) => Err(error),
-            Ok(Err(Refusal::Declared { code, detail })) => test_outcome(Err(format!(
-                "{code}: {}",
-                detail["field"].as_str().unwrap_or("value")
-            ))),
+            Ok(Err(error @ Refusal::Delivery(_))) => Err(error),
+            Ok(Err(Refusal::Declared(error))) => {
+                if matches!(*error, DeclaredRefusal::ConnectionInactive { .. }) {
+                    return Err(Refusal::Declared(error));
+                }
+                let error = serde_json::to_value(error).map_err(anyhow::Error::from)?;
+                let code = error["code"].as_str().unwrap_or("invalid_input");
+                let field = error["detail"]["field"].as_str().unwrap_or("value");
+                test_outcome(Err(format!("{code}: {field}")))
+            }
             Ok(Err(Refusal::Failed(_))) => {
                 test_outcome(Err("connection health unavailable".into()))
             }
@@ -53,9 +53,10 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: &str,
     ) -> Result<Value, Refusal> {
-        let invalid = |field| Refusal::Declared {
-            code: "invalid_input",
-            detail: json!({"field":field}),
+        let invalid = |field| {
+            Refusal::from(DeclaredRefusal::InvalidInput {
+                field: json!(field),
+            })
         };
         let mut request: Value = serde_json::from_str(payload).map_err(|_| invalid("value"))?;
         administration::validate_request("connection.test", &request)?;
@@ -74,7 +75,7 @@ impl ControlRoutes<'_> {
             .env
             .as_ref()
             .expect("connection request requires an environment");
-        let (context, pin) = {
+        let (context, facts) = {
             let mut writer = self.writer.lock().await?;
             let mut authorized = self
                 .begin_in(&mut writer, attachment, caller, Some(&project))
@@ -89,71 +90,75 @@ impl ControlRoutes<'_> {
             authorized.commit().await?;
             let login = self.login(&project, env).await?;
             let mut client = wamn_postgres::connect(login).await?;
+            let mut facts = administration::read_system_facts(
+                &mut writer,
+                &mut client,
+                *caller,
+                self.org,
+                env,
+                "connection.test",
+                &request,
+            )
+            .await?;
+            facts.required_version = pin;
             let mut transaction =
                 wamn_identity::identity::transaction::read_connection(&mut client, caller).await?;
-            let mut database = Administration::new(&mut transaction, &mut writer, None);
-            let administration::Outcome::Other(context) = administration::configure(
-                &mut database,
-                self.org,
-                "connection.test",
-                &json!({"project":project,"env":env,"name":request["name"]}),
-            )
-            .await?
+            let mut database = Administration::new(&mut transaction);
+            let administration::Outcome::Test(context) =
+                administration::configure(&mut database, &facts, "connection.test", &request)
+                    .await?
             else {
                 unreachable!("connection.test always returns health context");
             };
             transaction.rollback().await?;
-            (context, pin)
+            (context, facts)
         };
-        if matches!(context["runtime_type"].as_str(), Some("wasm" | "native")) {
+        let pin = facts.required_version;
+        let integration = facts.integration.expect("test reads its integration facts");
+        let metadata = integration.metadata.ok_or(sqlx::Error::RowNotFound)?;
+        if matches!(metadata.runtime_type.as_str(), "wasm" | "native") {
             return test_outcome(Err(
                 "integration health unavailable outside an application workload".into(),
             ));
         }
-        let schemas = context["schemas"]
-            .as_array()
-            .ok_or_else(|| invalid("version"))?;
+        let versions = &integration.versions;
+        if versions.is_empty() {
+            return Err(invalid("version"));
+        }
+        let schemas: Vec<_> = versions
+            .iter()
+            .map(|version| &version.parameter_schema)
+            .collect();
         administration::validate_connection_parameters(
             &request["parameters"],
-            context.get("parameters"),
-            schemas,
-            &context["auth_schema"],
+            Some(&context.parameters),
+            &schemas,
+            &metadata.auth_schema,
         )?;
-        let versions = context["versions"]
-            .as_object()
-            .ok_or_else(|| invalid("version"))?;
+        let version = |wanted| {
+            versions
+                .iter()
+                .find(|version| version.version == wanted)
+                .ok_or_else(|| invalid("version"))
+        };
         let requested = request["version"]
             .as_i64()
             .and_then(|version| i32::try_from(version).ok());
         if let Some(pin) = pin.filter(|pin| requested.is_some_and(|requested| requested != *pin)) {
-            let pinned = versions
-                .get(&pin.to_string())
-                .ok_or_else(|| invalid("version"))?;
             administration::validate_version_parameters(
                 &request["parameters"],
-                &pinned["parameter_schema"],
+                &version(pin)?.parameter_schema,
             )?;
         }
         let selected = requested
             .or(pin)
-            .or_else(|| {
-                versions
-                    .values()
-                    .filter_map(|version| version["version"].as_i64())
-                    .max()
-                    .and_then(|version| i32::try_from(version).ok())
-            })
-            .ok_or_else(|| invalid("version"))?;
-        let version = versions
-            .get(&selected.to_string())
+            .or_else(|| versions.last().map(|version| version.version))
             .ok_or_else(|| invalid("version"))?;
         administration::validate_version_parameters(
             &request["parameters"],
-            &version["parameter_schema"],
+            &version(selected)?.parameter_schema,
         )?;
-        let auth = context["auth_type"]
-            .as_str()
-            .ok_or_else(|| invalid("auth_type"))?;
+        let auth = &context.auth_type;
         let credential = match credential {
             Some(value) => Some(
                 value
@@ -161,52 +166,48 @@ impl ControlRoutes<'_> {
                     .ok_or_else(|| invalid("credential"))?
                     .to_owned(),
             ),
-            None if context["credential"].is_object() => {
-                let stored = &context["credential"];
-                let namespace = self.logins.namespace(env).await?;
-                let bytes = KubernetesStore::in_namespace(&namespace)
-                    .read(
-                        stored["ref"]
-                            .as_str()
-                            .ok_or_else(|| invalid("credential"))?,
-                        stored["version"]
-                            .as_str()
-                            .ok_or_else(|| invalid("credential"))?,
-                    )
-                    .await
-                    .map_err(|_| invalid("credential"))?;
-                Some(String::from_utf8(bytes).map_err(|_| invalid("credential"))?)
-            }
-            None => None,
+            None => match context.credential() {
+                Some((reference, version)) => {
+                    let namespace = self.logins.namespace(env).await?;
+                    let bytes = KubernetesStore::in_namespace(&namespace)
+                        .read(reference, version)
+                        .await
+                        .map_err(|_| invalid("credential"))?;
+                    Some(String::from_utf8(bytes).map_err(|_| invalid("credential"))?)
+                }
+                None => None,
+            },
         };
         if let Some(value) = &credential {
             let value: Value = serde_json::from_str(value).map_err(|_| invalid("credential"))?;
-            if auth == "none" || !validates(&value, &context["credential_schema"]) {
+            if auth == "none" || !validates(&value, &metadata.credential_schema) {
                 return Err(invalid("credential"));
             }
         } else if auth != "none" {
             return Err(invalid("credential"));
         }
-        let health = self
-            .connection_health
-            .ok_or_else(|| invalid("integration_type"))?;
-        let integration_type = context["integration_type"]
-            .as_str()
-            .ok_or_else(|| invalid("integration_type"))?
+        let integration_type = context
+            .integration_type
             .parse::<wamn_registry::integration_code::IntegrationCode>()
             .map_err(|_| invalid("integration_type"))?;
         let parameters = &request["parameters"];
         let credential = credential.as_deref();
-        let result = health
+        let result = self
+            .connection_health
             .probe(
                 integration_type.as_str(),
-                context["runtime_type"]
-                    .as_str()
-                    .ok_or_else(|| invalid("integration_type"))?,
+                &metadata.runtime_type,
                 parameters,
                 auth,
                 credential,
-                || wamn_storage::client::health(&integration_type, parameters, credential),
+                || {
+                    wamn_storage::client::health(
+                        &integration_type,
+                        parameters,
+                        credential,
+                        wamn_app::MAX_HOST_CALL_DURATION,
+                    )
+                },
             )
             .await;
         test_outcome(result)

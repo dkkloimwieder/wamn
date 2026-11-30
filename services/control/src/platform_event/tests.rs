@@ -15,9 +15,11 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
         .await?;
     let url = wamn_test_infrastructure::identity::system(&postgres).await;
     let mut admin = wamn_postgres::connect(url.as_str()).await?;
-    sqlx::raw_sql(include_str!("../../../../deploy/sql/apply-grants.sql"))
-        .execute(&mut admin)
-        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        wamn_platform_install::apply_grants_sql(),
+    ))
+    .execute(&mut admin)
+    .await?;
     let org = "journal".parse()?;
     let control = create_org_control_login(&mut admin, &org, SYSTEM_DATABASE).await?;
     let worker = create_env_worker_login(&mut admin, &org, &"dev".parse()?, false, None).await?;
@@ -28,8 +30,12 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
     let mut control = wamn_postgres::connect(control_url.as_str()).await?;
     let mut worker = wamn_postgres::connect(worker_url.as_str()).await?;
     let actor = PlatformComponent::Provisioning.principal_id();
-    let command = command("env.configure", actor, r#"{"env":"dev","project":"stock"}"#)
-        .expect("environment configure is journaled");
+    let command = command(
+        "env.configure",
+        actor,
+        &serde_json::json!({"env":"dev","project":"stock"}),
+    )
+    .expect("environment configure is journaled");
     let job = ("worker-namespace", "op-fixture");
     record(&mut control, &org, &command, Outcome::Started, None).await?;
     record(

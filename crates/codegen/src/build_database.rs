@@ -11,19 +11,16 @@ use sqlx::{
     AssertSqlSafe, Column as _, Connection as _, Either, Executor as _, Row as _, SqlSafeStr as _,
     TypeInfo as _, migrate::Migrator,
 };
-use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::CONTROL_OWNED_RELATION_TABLES;
-use wamn_package::manifest::source_name::SourceName;
 use wamn_schema::ir::CatalogIr;
 
 use crate::catalog::read_catalog_excluding_relations;
 use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::generate::AuthoredSql;
-use crate::history::RelationColumn;
 use wamn_postgres::package_migrations::migrator;
+use wamn_postgres::record_history_sql;
 use wamn_postgres::{connect, database_configuration, identity, pool};
 
-const RECORD_HISTORY_SQL: &str = include_str!("../../../deploy/sql/record-history.sql");
 const RECORD_HISTORY_APP_GRANTS_SQL: &str =
     include_str!("../../../deploy/sql/record-history-app-grants.sql");
 
@@ -271,39 +268,6 @@ pub(crate) async fn read_catalog(
     result
 }
 
-pub(crate) async fn ordered_columns(
-    database_url: &str,
-    manifest: &PackageManifest,
-) -> Result<BTreeMap<SourceName, Vec<RelationColumn>>> {
-    let client = pool(database_url, 4).await?;
-    let result = async {
-        let mut columns = BTreeMap::new();
-        for (id, model) in &manifest.models {
-            let rows = sqlx::query(SELECT_RELATION_COLUMNS_SQL)
-                .bind(model.schema.as_str())
-                .bind(model.table.as_str())
-                .fetch_all(&client)
-                .await?;
-            columns.insert(
-                id.clone(),
-                rows.iter()
-                    .map(|row| {
-                        Ok(RelationColumn {
-                            name: row.try_get(0)?,
-                            primary_key: row.try_get(1)?,
-                            timestamptz: row.try_get(2)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, sqlx::Error>>()?,
-            );
-        }
-        Ok(columns)
-    }
-    .await;
-    client.close().await;
-    result
-}
-
 fn migration_records(migrator: Migrator) -> Vec<Migration> {
     migrator
         .migrations
@@ -334,7 +298,7 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
     .execute(client)
     .await
     .context("create the application role")?;
-    sqlx::raw_sql(RECORD_HISTORY_SQL)
+    sqlx::raw_sql(AssertSqlSafe(record_history_sql()))
         .execute(client)
         .await
         .context("apply record-history.sql")?;
@@ -373,18 +337,6 @@ async fn register_verification_principal(client: &sqlx::PgPool) -> Result<()> {
     .await?;
     Ok(())
 }
-
-/// Each column of one relation in attribute order: its name, whether the
-/// primary key holds it, and whether its type is `timestamptz`.
-const SELECT_RELATION_COLUMNS_SQL: &str = "\
-SELECT a.attname::text, \
-       COALESCE(a.attnum = ANY (i.indkey), false), \
-       a.atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype \
-  FROM pg_catalog.pg_attribute AS a \
-  LEFT JOIN pg_catalog.pg_index AS i ON i.indrelid = a.attrelid AND i.indisprimary \
- WHERE a.attrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::text, $2::text)) \
-   AND a.attnum > 0 AND NOT a.attisdropped \
- ORDER BY a.attnum";
 
 async fn execute_on_server(server_url: &str, sql: &str) -> Result<()> {
     let client = pool(server_url, 4)

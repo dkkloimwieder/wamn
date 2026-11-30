@@ -7,17 +7,14 @@ import { emailError } from "./email";
 import { enroll, recover, resetPassword } from "@wamn/web-runtime";
 import type { Address } from "./address";
 import { EntryPage, NavigationLink } from "./page";
+import { errorMessage } from "./outcome";
 
 interface IdentityProps {
   readonly address: Address;
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function signInFailed(error: unknown): string {
-  return `Sign in failed: ${message(error)}.`;
+  return `Sign in failed: ${errorMessage(error)}.`;
 }
 
 type Credentials = { email: string; password: string };
@@ -105,7 +102,7 @@ function NewPassword(
         if (!context.signal.aborted) props.address.navigate("/", true);
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: `${props.failed}: ${message(error)}.` } };
+        return { ok: false, errors: { form: `${props.failed}: ${errorMessage(error)}.` } };
       }
     },
   });
@@ -174,7 +171,7 @@ function RecoverPassword(props: IdentityProps): JSX.Element {
         await recover(snapshot.email);
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: `Recovery failed: ${message(error)}.` } };
+        return { ok: false, errors: { form: `Recovery failed: ${errorMessage(error)}.` } };
       }
     },
   });
