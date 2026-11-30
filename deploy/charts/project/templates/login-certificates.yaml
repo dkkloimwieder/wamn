@@ -1,4 +1,4 @@
-{{- if not .Values.recovery }}
+{{- if and (not .Values.deleteData) (not .Values.recovery) }}
 {{- with .Values.cluster }}
 {{- $namespace := include "project.namespace" $ }}
 {{- $cluster := .name }}
@@ -10,9 +10,7 @@ kind: Issuer
 metadata:
   name: {{ $selfSigned }}
   namespace: {{ $namespace | quote }}
-  {{- if not $.Values.deleteData }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   selfSigned: {}
 ---
@@ -21,9 +19,7 @@ kind: Certificate
 metadata:
   name: {{ $root }}
   namespace: {{ $namespace | quote }}
-  {{- if not $.Values.deleteData }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   secretName: {{ $root }}
   commonName: {{ $root }}
@@ -38,9 +34,7 @@ kind: Issuer
 metadata:
   name: {{ $root }}
   namespace: {{ $namespace | quote }}
-  {{- if not $.Values.deleteData }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   ca:
     secretName: {{ $root }}
@@ -50,9 +44,7 @@ kind: Certificate
 metadata:
   name: {{ $server }}
   namespace: {{ $namespace | quote }}
-  {{- if not $.Values.deleteData }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   secretName: {{ $server }}
   secretTemplate:
@@ -75,9 +67,7 @@ kind: Certificate
 metadata:
   name: {{ .certificateSecret }}
   namespace: {{ $namespace | quote }}
-  {{- if not $.Values.deleteData }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   secretName: {{ .certificateSecret }}
   {{- if eq .name "streaming_replica" }}

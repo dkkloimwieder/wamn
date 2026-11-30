@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::{Org, PortForward, host, request::until, secret_key};
+use common::{Org, PLATFORM, PortForward, host, request::until, secret_key};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -25,14 +25,12 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
-const PLATFORM: &str = "platform";
 const POOLER: &str = "wamn-pg-control";
 const TLS_SECRET: &str = "wamn-pg-control-tls";
 const OPERATOR: &str = "cnpg-controller-manager";
 const POSTGRES_PORT: u16 = 5432;
 // PostgreSQL SSLRequest length (8) and code (80877103) in network byte order.
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
-const SETUP: Duration = Duration::from_mins(20);
 const API: Duration = Duration::from_secs(30);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const RECONCILE: Duration = Duration::from_secs(180);
@@ -41,11 +39,7 @@ type Fingerprint = [u8; 32];
 
 common::journey! {
     async fn the_control_pooler_serves_its_renewed_certificate() -> anyhow::Result<()> {
-        let env = timeout(SETUP, async {
-            Org::create().await?.apply(host::FIXTURE).await
-        })
-        .await
-        .context("create the renewal test environment")??;
+        let env = Org::create().await?.apply(host::FIXTURE).await?;
         let client = &env.org.cluster.client;
         let pods = Api::namespaced(client.clone(), PLATFORM);
         let (selector, tls, old_secret) = timeout(API, async {

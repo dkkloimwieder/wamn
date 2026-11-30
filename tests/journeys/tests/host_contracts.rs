@@ -1,5 +1,5 @@
 //! Host contracts through product deployment: probes, the host's NATS user, the stop
-//! and status path, and the project cache configuration.
+//! and status path, and project grant revocation.
 
 mod common;
 
@@ -27,10 +27,6 @@ const SECOND: &str = "second-fixture";
 const HOST_DEADLINE: Duration = Duration::from_secs(300);
 /// How long the operator takes to see a Workload change on the Host object.
 const RUNTIME_DEADLINE: Duration = Duration::from_secs(180);
-/// The project cache lifetime the test deploys.
-const REVOCATION_SECONDS: u64 = 5;
-/// Additional time for the authority projection and the call to reach the host.
-const REVOCATION_MARGIN: Duration = Duration::from_secs(10);
 
 common::journey! {
     /// The host pod becomes Ready through the startup and readiness probes that its pod spec
@@ -378,30 +374,10 @@ common::journey! {
 }
 
 common::journey! {
-    /// A projected project admin grant reaches the host on its next read.
-    /// The deployment supplies the configured cache lifetime for other project facts.
-    async fn a_revoked_grant_is_refused_within_the_revocation_lifetime() -> anyhow::Result<()> {
+    /// The host refuses access on the first call after control revokes the grant.
+    async fn a_revoked_grant_is_refused_on_the_next_call() -> anyhow::Result<()> {
         let env = Org::create().await?.apply(FIXTURE).await?;
-        reapply(&env, |file| {
-            file["revocation_seconds"] = REVOCATION_SECONDS.into();
-        })
-        .await?;
         env.deploy(&fixture(), FIXTURE).await?;
-        let workloads = app_objects(
-            &env,
-            "WorkloadDeployment",
-            "workloaddeployments",
-            FIXTURE,
-        )
-        .await?;
-        let configuration = workloads
-            .iter()
-            .filter_map(|workload| workload.data["spec"]["template"]["spec"]["components"].as_array())
-            .flatten()
-            .find_map(|component| component["localResources"]["config"]["wamn.app"].as_str())
-            .context("the deployed workload has no wamn.app configuration")?;
-        let configuration: serde_json::Value = serde_json::from_str(configuration)?;
-        assert_eq!(configuration["grant-cache-seconds"], REVOCATION_SECONDS);
         let org = &env.org;
         let (principal, token) = member(org, &format!("member-{}@example.com", org.name)).await?;
         let call = || app_get(&env, FIXTURE, "role.list", &token);
@@ -426,11 +402,8 @@ common::journey! {
             "the first call after the grant answered {status}"
         );
         control(org, "project_admin.revoke", grant()).await?;
-        until(
-            Duration::from_secs(REVOCATION_SECONDS) + REVOCATION_MARGIN,
-            "the refusal after the revoke",
-            || async { Ok(refused(call().await?).then_some(())) },
-        )
-        .await
+        let status = call().await?;
+        ensure!(refused(status), "the first call after the revoke answered {status}");
+        Ok(())
     }
 }

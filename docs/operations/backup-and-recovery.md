@@ -137,10 +137,7 @@ Make sure that the live database contains the expected rows before you resume wr
 `wamn env deactivate-project ORG/ENV/PROJECT` keeps the Cluster and ObjectStore for a manual dump.
 The next `wamn env apply` creates a new database generation with a new Cluster.
 When you no longer need the kept data, run `wamn env deactivate-project ORG/ENV/PROJECT --data`.
-The command removes the kept resources and lists each one it deletes.
-If you already applied the environment again, `--data` also deletes the new generation.
-
-If the Cluster is already gone, delete its ObjectStore by name with `kubectl -n "$namespace" delete objectstore.barmancloud.cnpg.io "${cluster}-store" --ignore-not-found`.
+If an older instance's Cluster is gone, its other kept resources remain.
 
 ## Recover after total loss of the live Cluster
 

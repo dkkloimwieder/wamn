@@ -8,13 +8,11 @@ mod common;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::App;
 use common::host::{FIXTURE as APP, FIXTURE_PACKAGE, fixture};
 use common::request;
+use common::{App, fixture_operation_tokens};
 use serde_json::{Value, json};
 
-const LIST: &str = "platform-fixture:widget/list@2.1.3";
-const ISSUE: &str = "platform-fixture:number/issue@2.1.3";
 /// A schedule each minute admits its first run within two minutes.
 const SCHEDULE_DEADLINE: Duration = Duration::from_secs(150);
 const RUN_DEADLINE: Duration = Duration::from_secs(120);
@@ -110,7 +108,11 @@ common::journey! {
     /// W1 to W5: a Request graph that reads runs inline, one that writes runs durably, Run
     /// now admits a run, a minute Schedule admits a run, and a Data change admits a run.
     async fn each_trigger_runs_its_workflow() -> anyhow::Result<()> {
-        let app = App::prepare(&fixture(), APP).await?;
+        let source = fixture();
+        let app = App::prepare(&source, APP).await?;
+        let operation_token = fixture_operation_tokens(&source)?;
+        let list = operation_token("widget.list")?;
+        let issue_token = operation_token("number.issue")?;
         let workflows = Workflows {
             app: &app,
             scratch: tempfile::tempdir()?,
@@ -122,7 +124,7 @@ common::journey! {
                 &graph(
                     "minute",
                     &json!({"schedule": {"cron": "* * * * *"}}),
-                    ISSUE,
+                    issue_token.as_str(),
                     false,
                 ),
                 Some("admin"),
@@ -131,14 +133,14 @@ common::journey! {
         let change =
             json!({"data-change": {"package": FIXTURE_PACKAGE, "entity": "counter", "ops": ["insert"]}});
         workflows
-            .enable(&graph("change", &change, ISSUE, false), Some("admin"))
+            .enable(&graph("change", &change, issue_token.as_str(), false), Some("admin"))
             .await?;
         workflows
             .enable(
                 &graph(
                     "inline",
                     &json!({"request": {"path": "/inline"}}),
-                    LIST,
+                    list.as_str(),
                     true,
                 ),
                 None,
@@ -149,7 +151,7 @@ common::journey! {
                 &graph(
                     "durable",
                     &json!({"request": {"path": "/durable"}}),
-                    ISSUE,
+                    issue_token.as_str(),
                     true,
                 ),
                 None,

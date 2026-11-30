@@ -165,6 +165,7 @@ A target sits in the tier of its strongest resource.
 | --- | --- |
 | `docker` | A running Docker daemon. The test starts its own containers. |
 | `bin:helm` | `helm` on `PATH`. The test renders chart templates with `helm template`. |
+| `bin:cargo` | `cargo` on `PATH`. The test builds a guest workspace. |
 | `bin:docker` | The `docker` command on `PATH`. |
 | `cluster` | An installed platform on a kind cluster. |
 | `env:NAME` | The environment variable `NAME`, set to the input that the test reads. |
@@ -289,9 +290,10 @@ The `wamn dev` tests in `services/cli/tests/dev_command.rs` check only that the 
 
 The journey tests in `wamn-journey-tests` run on a local kind cluster through product commands.
 The `smoke` and `waits` targets deploy the platform fixture.
-Each test has the marker `requires: cluster, bin:helm`.
+Every journey requires the cluster and Helm. The `installed_digest` target also requires Docker and Cargo.
 Read stored results through a read-only login and a port-forward.
 The `control_logins` target uses that login to observe the deployment worker's environment lock.
+The `control_logins` target needs a kind node that reaches `https://example.com/`.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.
 

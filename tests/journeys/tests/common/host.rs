@@ -194,16 +194,21 @@ pub async fn control_reply(org: &Org, operation: &str, value: Value) -> anyhow::
     Ok(answer)
 }
 
+pub fn control_route(operation: &str) -> anyhow::Result<&'static wamn_routes::HostAttachment> {
+    wamn_routes::HostRouteSet::Control
+        .attachments()
+        .find(|(_, attachment)| attachment.route.operation.name() == operation)
+        .map(|(_, attachment)| attachment)
+        .with_context(|| format!("no control route {operation}"))
+}
+
 /// Call the control route and keep its HTTP status and body.
 pub async fn control_response(
     org: &Org,
     operation: &str,
     value: Value,
 ) -> anyhow::Result<HttpResponse> {
-    let (_, attachment) = wamn_routes::HostRouteSet::Control
-        .attachments()
-        .find(|(_, attachment)| attachment.route.operation.name() == operation)
-        .with_context(|| format!("no control route {operation}"))?;
+    let attachment = control_route(operation)?;
     let path = attachment.path().context("control route path")?;
     let outputs = &org.cluster.outputs;
     let client = web()?;
