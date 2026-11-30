@@ -3,21 +3,20 @@
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, path::PathBuf, time::Duration};
-use wamn_kubernetes::{Target, env_resources, helm, job, org_resources};
+use wamn_kubernetes::{Target, helm, job, org_resources};
 use wamn_kubernetes_client::client::{ready, resource, wait_named};
-use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR};
+use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
     env_install::EnvSqlStep,
     org::{OrgInputs, SYSTEM_DATABASE_CA, control_image, field},
-    provision_org::{
-        CONTROL_AUDIENCE, CONTROL_SECRET, INVITATION_ACCOUNT, OrgActivity, SQL_ACCOUNT,
-    },
+    provision_org::{CONTROL_AUDIENCE, INVITATION_ACCOUNT, OrgActivity, SQL_ACCOUNT},
 };
 
 pub(crate) const PLATFORM: &str = "platform";
 const ORG_INPUTS: &str = "wamn-org-inputs";
+const ORG_RELEASE: &str = "wamn-org";
 const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
 pub(crate) const PROVISION_JOB: &str = "wamn-provision-org";
 /// Path to the mounted system database configuration.
@@ -75,13 +74,13 @@ impl OrgInstaller {
 
         let storage = helm::org_release_namespace(org.as_str());
         if org_resources::namespace_exists(target, &storage).await? {
-            helm::recover_pending(target, &storage, "wamn-org", helm::Wait::Provision).await?;
+            helm::recover_pending(target, &storage, ORG_RELEASE, helm::Wait::Provision).await?;
         }
         helm::upgrade(
             target,
             &storage,
             &self.chart,
-            "wamn-org",
+            ORG_RELEASE,
             &[values_file.path()],
             helm::Wait::Provision,
             helm::Install::CreateNamespace,
@@ -103,8 +102,6 @@ impl OrgInstaller {
         image: &str,
         database: &ConnectionConfig,
     ) -> anyhow::Result<String> {
-        let secret = env_resources::login_secret(org.as_str(), CONTROL_SECRET);
-        env_resources::create_secret(&self.target, &secret).await?;
         job::run_exclusive(
             &self.target,
             &provision_job(org, image, database),
@@ -140,7 +137,23 @@ impl OrgInstaller {
         org: &OrgId,
         sql_job_uid: &str,
     ) -> anyhow::Result<()> {
-        org_resources::reload_control(&self.target, org, sql_job_uid, DEADLINE).await
+        // Control reads the mounted login at startup.
+        let values = tempfile::NamedTempFile::new().context("create a file for the SQL Job UID")?;
+        serde_json::to_writer(
+            values.as_file(),
+            &json!({"control": {"credentialJobUid": sql_job_uid}}),
+        )
+        .context("write the SQL Job UID")?;
+        let storage = helm::org_release_namespace(org.as_str());
+        helm::update_values(
+            &self.target,
+            &storage,
+            &self.chart,
+            ORG_RELEASE,
+            values.path(),
+        )
+        .await?;
+        org_resources::wait_control_rollout(&self.target, org, sql_job_uid, DEADLINE).await
     }
 
     pub(crate) async fn invite_owner(
@@ -280,7 +293,7 @@ fn platform_sql_job(
     ]);
     spec["containers"][0]["volumeMounts"] = json!([
         {"name": "configuration", "mountPath": "/etc/wamn/system-sql", "readOnly": true},
-        {"name": "database", "mountPath": DATABASE_DIR, "readOnly": true},
+        {"name": "database", "mountPath": database.credential_root, "readOnly": true},
     ]);
     sql
 }
@@ -313,7 +326,7 @@ fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
     json!({
         "apiVersion": "batch/v1", "kind": "Job", "metadata": {"generateName": format!("{account}-")},
         "spec": {
-            "activeDeadlineSeconds": DEADLINE.as_secs(), "ttlSecondsAfterFinished": 3600,
+            "activeDeadlineSeconds": DEADLINE.as_secs(), "ttlSecondsAfterFinished": job::JOB_TTL,
             "backoffLimit": 0,
             "template": {
                 "metadata": {"labels": {"app.kubernetes.io/component": account}},
@@ -344,7 +357,6 @@ mod tests {
         let image = "registry.example/control";
         let database = configuration(
             "platform",
-            "database",
             "database".into(),
             5432,
             "system".into(),

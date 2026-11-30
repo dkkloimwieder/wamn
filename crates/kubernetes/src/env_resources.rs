@@ -34,18 +34,8 @@ pub async fn publish_login(
     Ok(())
 }
 
-/// Prepare a basic-auth Secret for a database provisioning Job.
-pub fn login_secret(namespace: &str, name: &str) -> Value {
-    // A basic-auth Secret requires at least one login field.
-    json!({
-        "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/basic-auth",
-        "metadata": {"name": name, "namespace": namespace},
-        "data": {"username": STANDARD.encode("pending")},
-    })
-}
-
 /// Create a Secret once, preserving all data if it already exists.
-pub async fn create_secret(target: &Target, object: &Value) -> anyhow::Result<()> {
+async fn create_secret(target: &Target, object: &Value) -> anyhow::Result<()> {
     let secret = Secret::deserialize(object)?;
     let namespace = secret
         .metadata

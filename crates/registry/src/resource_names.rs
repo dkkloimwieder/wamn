@@ -2,6 +2,9 @@
 
 use wamn_digest::sha256;
 
+/// The workload component that serves application HTTP routes.
+pub const INGRESS_COMPONENT: &str = "ingress";
+
 /// A scheduled application's service principal.
 pub fn app_subject(key: &crate::ProjectEnvKey, package: &wamn_package::PackageName) -> String {
     format!("wamn-app-{key}--{package}")

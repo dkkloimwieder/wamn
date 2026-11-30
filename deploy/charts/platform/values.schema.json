@@ -3,10 +3,6 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "projectOperationAdmission": {
-      "type": "string",
-      "enum": ["Warn", "Deny"]
-    },
     "workloadNetwork": {
       "type": "object",
       "additionalProperties": false,

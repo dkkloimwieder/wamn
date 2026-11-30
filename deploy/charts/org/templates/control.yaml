@@ -7,10 +7,14 @@
 {{- $configuration := .Values.control.configuration }}
 {{- $_ := required "Set control.configuration.identity_issuer to the platform identity issuer." $configuration.identity_issuer }}
 {{- $_ := required "Set control.configuration.nats_url to the platform NATS address." $configuration.nats_url }}
-{{- $settings := merge (dict "public_origin" (printf "https://%s" $host)) $configuration | toJson }}
 {{- $database := $configuration.database }}
-{{- $login := required "Set control.configuration.database.credentials.name." $database.credentials.name }}
+{{- $databaseRoot := "/etc/wamn/db" }}
+{{- $identityCa := "/etc/identity-ca/ca.crt" }}
+{{- $login := include "org.controlLoginSecret" . }}
+{{- $_ := set $database.credentials "name" $login }}
+{{- $_ := set $database "credential_root" $databaseRoot }}
 {{- $ca := required "Set control.configuration.database.server_ca.name." $database.server_ca.name }}
+{{- $settings := merge (dict "public_origin" (printf "https://%s" $host) "identity_ca" $identityCa) $configuration | toJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,6 +44,9 @@ spec:
       labels: {app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/component: wamn-control}
       annotations:
         checksum/settings: {{ $settings | sha256sum | quote }}
+        {{- with .Values.control.credentialJobUid }}
+        wamn.dev/control-credential-job: {{ . | quote }}
+        {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -67,8 +74,8 @@ spec:
           volumeMounts:
             - {name: configuration, mountPath: /etc/wamn/control, readOnly: true}
             - {name: work, mountPath: /work}
-            - {name: database, mountPath: /etc/wamn/db, readOnly: true}
-            - {name: identity-ca, mountPath: /etc/identity-ca, readOnly: true}
+            - {name: database, mountPath: {{ $databaseRoot | quote }}, readOnly: true}
+            - {name: identity-ca, mountPath: {{ dir $identityCa | quote }}, readOnly: true}
             - {name: identity-token, mountPath: /var/run/secrets/wamn-identity, readOnly: true}
             - {name: registry, mountPath: /credentials/registry, readOnly: true}
       volumes:
@@ -88,7 +95,10 @@ spec:
                   name: {{ $ca | quote }}
                   items:
                     - {key: ca.crt, path: {{ printf "%s/ca.crt" $login | quote }}}
-        - {name: identity-ca, configMap: {name: identity-ca}}
+        - name: identity-ca
+          configMap:
+            name: identity-ca
+            items: [{key: ca.crt, path: {{ base $identityCa | quote }}}]
         - name: identity-token
           projected:
             sources:

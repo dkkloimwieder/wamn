@@ -7168,6 +7168,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "postgres-protocol",
  "ring",
  "serde",
  "serde_json",

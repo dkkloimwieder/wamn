@@ -5,12 +5,14 @@
 {{- $nats := required "Set natsUrl." .Values.natsUrl }}
 {{- $issuer := required "Set identityIssuer." .Values.identityIssuer }}
 {{- $drain := required "Set drainBoundSeconds." .Values.drainBoundSeconds }}
+{{- $identityCa := "/etc/identity-ca/ca.crt" }}
+{{- $databaseRoot := "/etc/wamn/db" }}
 {{- $settingsName := printf "%s-settings" $name }}
 {{- $registry := ternary (dict "configMap" (dict "name" "wamn-registry-helper")) (dict "secret" (dict "secretName" "wamn-registry-pull" "items" (list (dict "key" ".dockerconfigjson" "path" "config.json")))) .Values.registryTokenMetadata }}
-{{- $volumes := list (dict "name" "settings" "configMap" (dict "name" $settingsName)) (dict "name" "identity-ca" "configMap" (dict "name" "identity-ca")) (merge (dict "name" "registry") $registry) }}
+{{- $volumes := list (dict "name" "settings" "configMap" (dict "name" $settingsName)) (dict "name" "identity-ca" "configMap" (dict "name" "identity-ca" "items" (list (dict "key" "ca.crt" "path" (base $identityCa))))) (merge (dict "name" "registry") $registry) }}
 {{- $mounts := list
     (dict "name" "settings" "mountPath" "/etc/wamn/host" "readOnly" true)
-    (dict "name" "identity-ca" "mountPath" "/etc/identity-ca" "readOnly" true)
+    (dict "name" "identity-ca" "mountPath" (dir $identityCa) "readOnly" true)
     (dict "name" "registry" "mountPath" "/etc/wamn/registry" "readOnly" true)
 }}
 {{- $token := dict "audience" "wamn-identity" "path" "token" "expirationSeconds" 3600 }}
@@ -34,19 +36,17 @@
 {{- range $project, $database := .Values.projects }}
 {{- $_ := set $projects $project (pick $database "host" "port" "database" "logins") }}
 {{- $streams = append $streams $database.stream }}
-{{- $caItems := list }}
 {{- range $login := $database.logins }}
 {{- $items := list
     (dict "key" "tls.crt" "path" (printf "%s/tls.crt" $login))
     (dict "key" "tls.key" "path" (printf "%s/tls.key" $login))
+    (dict "key" "ca.crt" "path" (printf "%s/ca.crt" $login))
 }}
 {{- $sources = append $sources (dict "secret" (dict "name" $login "items" $items)) }}
-{{- $caItems = append $caItems (dict "key" "ca.crt" "path" (printf "%s/ca.crt" $login)) }}
 {{- end }}
-{{- $sources = append $sources (dict "secret" (dict "name" $database.serverCa "items" $caItems)) }}
 {{- end }}
 {{- $volumes = append $volumes (dict "name" "project-database" "projected" (dict "defaultMode" 256 "sources" $sources)) }}
-{{- $mounts = append $mounts (dict "name" "project-database" "mountPath" "/etc/wamn/db" "readOnly" true) }}
+{{- $mounts = append $mounts (dict "name" "project-database" "mountPath" $databaseRoot "readOnly" true) }}
 
 {{- $broker := required "Set envNats." .Values.envNats }}
 {{- $ca := "/etc/wamn/nats-ca/ca.crt" }}
@@ -65,7 +65,7 @@
     (dict "id" "wasmcloud-nats" "workloadConfig" "deny" "config" $natsConfig "bindings" $bindings)
 }}
 
-{{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "drain_bound_seconds" $drain "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "projects" $projects | toJson }}
+{{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "identity_ca" $identityCa "drain_bound_seconds" $drain "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "database_credential_root" $databaseRoot "projects" $projects | toJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

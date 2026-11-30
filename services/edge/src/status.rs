@@ -1,10 +1,10 @@
 //! The status of a running edge: `GET /status` on a Unix socket beside the
 //! run-state file (docs/plan/edge-diagnostics.md).
 //!
-//! The answer is one JSON object: the dropped frames of the device loop, the
-//! credential failures of the forward and whether it stopped at
-//! `credential_bound`, the pending sample count, and the key, capture time and
-//! reason of each refused sample that no operator resolved. It carries no
+//! The answer is one JSON object with the dropped frame and failed device call
+//! counts. It includes the forward's credential failures and whether it stopped
+//! at `credential_bound`. It also includes the pending sample count and the key,
+//! capture time, and reason of each unresolved sample refusal. It carries no
 //! sample body. The socket has no port and no key, so nothing off the device
 //! reaches it, and it tests no credential, as the host's probe listener
 //! tests none. Its own accept loop keeps it apart from the release routes,
@@ -56,7 +56,7 @@ pub(crate) fn run_state_dir(db: &Path) -> anyhow::Result<PathBuf> {
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
     pub(crate) started_at: String,
-    pub(crate) dropped_frames: Option<Arc<AtomicU64>>,
+    pub(crate) device: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
     pub(crate) forward: Option<(Arc<AtomicU64>, Arc<AtomicBool>)>,
     pub(crate) samples: SampleStore,
 }
@@ -80,8 +80,11 @@ impl Facts {
             .collect();
         Ok(json!({
             "started_at": self.started_at,
-            "device": self.dropped_frames.as_ref().map(|dropped| {
-                json!({"dropped_frames": dropped.load(Ordering::Relaxed)})
+            "device": self.device.as_ref().map(|(dropped, failed)| {
+                json!({
+                    "dropped_frames": dropped.load(Ordering::Relaxed),
+                    "failed_calls": failed.load(Ordering::Relaxed),
+                })
             }),
             "forward": self.forward.as_ref().map(|(failures, stopped)| {
                 json!({
@@ -95,7 +98,7 @@ impl Facts {
 }
 
 /// Bind the socket at `path`, before the host takes work, so a failure fails
-/// the start. The caller holds the run-state file, so a socket file left
+/// the start. The caller holds the run-state lock, so a socket file left
 /// there belongs to a stopped edge, and is removed.
 pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     match std::fs::remove_file(path) {
@@ -181,41 +184,44 @@ fn text(status: StatusCode, body: String) -> Response<Full<Bytes>> {
 ///
 /// # Errors
 ///
-/// Fails when no edge serves the socket, or when the edge does not answer
-/// the status.
+/// Fails when no edge serves the socket or when the status request fails or times out.
 pub async fn read(db: &Path) -> anyhow::Result<Value> {
-    let path = socket_path(db)?;
-    let stream = UnixStream::connect(&path).await.with_context(|| {
-        format!(
-            "connect to {}; the edge serves the status only while it runs",
-            path.display()
-        )
-    })?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .context("open the status connection")?;
-    tokio::spawn(connection);
-    let request = Request::get(STATUS_PATH)
-        .header(HOST, "localhost")
-        .body(Empty::<Bytes>::new())
-        .context("build the status request")?;
-    let response = sender
-        .send_request(request)
-        .await
-        .context("send the status request")?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .context("read the status answer")?
-        .to_bytes();
-    anyhow::ensure!(
-        status == StatusCode::OK,
-        "the edge answered {status}: {}",
-        String::from_utf8_lossy(&body).trim_end()
-    );
-    serde_json::from_slice(&body).context("parse the status answer")
+    tokio::time::timeout(CONNECTION_TIMEOUT, async {
+        let path = socket_path(db)?;
+        let stream = UnixStream::connect(&path).await.with_context(|| {
+            format!(
+                "connect to {}; the edge serves the status only while it runs",
+                path.display()
+            )
+        })?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("open the status connection")?;
+        tokio::spawn(connection);
+        let request = Request::get(STATUS_PATH)
+            .header(HOST, "localhost")
+            .body(Empty::<Bytes>::new())
+            .context("build the status request")?;
+        let response = sender
+            .send_request(request)
+            .await
+            .context("send the status request")?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .context("read the status answer")?
+            .to_bytes();
+        anyhow::ensure!(
+            status == StatusCode::OK,
+            "the edge answered {status}: {}",
+            String::from_utf8_lossy(&body).trim_end()
+        );
+        serde_json::from_slice(&body).context("parse the status answer")
+    })
+    .await
+    .context("timed out reading edge status")?
 }
 
 /// The text of one status answer.
@@ -223,7 +229,7 @@ pub fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
     let mut output = String::new();
     writeln!(output, "started_at\t{}", plain(&status["started_at"]))?;
     for (section, fields) in [
-        ("device", &["dropped_frames"][..]),
+        ("device", &["dropped_frames", "failed_calls"][..]),
         ("forward", &["credential_failures", "stopped"][..]),
     ] {
         if status[section].is_null() {

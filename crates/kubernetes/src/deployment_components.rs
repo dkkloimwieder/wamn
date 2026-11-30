@@ -225,40 +225,6 @@ fn kept_by_release(object: &kube::api::DynamicObject, release: &str) -> bool {
         })
 }
 
-async fn delete_database_certificate_secrets(
-    target: &Target,
-    database: &str,
-    logins: &[&str],
-    deadline: Instant,
-) -> anyhow::Result<()> {
-    // Also remove older Secrets that lack cert-manager's Certificate owner reference.
-    let cluster = name::project_cluster(database);
-    let root = format!("{cluster}-login-ca");
-    let certificates = resource(
-        target.client.client(),
-        &target.namespace,
-        "cert-manager.io",
-        "v1",
-        "Certificate",
-        "certificates",
-    );
-    anyhow::ensure!(
-        request(certificates.get_opt(&root)).await?.is_none(),
-        "cannot remove database certificate Secrets while Certificate {root} exists"
-    );
-    let secrets: Vec<_> = logins
-        .iter()
-        .copied()
-        .map(|login| name::project_login_certificate(database, login))
-        .chain([root, format!("{cluster}-client-repl")])
-        .collect();
-    let api = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
-    for name in secrets {
-        delete_named(&api, &name, Some(DELETE_WAIT), deadline).await?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn check_app_replica_sets(target: &Target, manifest: &[u8]) -> anyhow::Result<()> {
     let expected = app_workloads(target, manifest)?;
     let deployments = workloads(target.client.client(), &target.namespace);
@@ -383,53 +349,8 @@ async fn workload_annotations(
     Ok(workload.map(|item| item.metadata.annotations.unwrap_or_default()))
 }
 
-/// Copy only `ca.crt` of the cluster's server CA Secret into the ConfigMap
-/// that control reads. The Cluster owns the copy, so deleting it removes both.
-pub async fn copy_server_ca(
-    target: &Target,
-    cluster: &str,
-    source: &str,
-    cluster_uid: String,
-) -> anyhow::Result<()> {
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
-
-    let secrets = Api::<Secret>::namespaced(target.client.client(), &target.namespace);
-    let pem = request(secrets.get(source))
-        .await
-        .with_context(|| format!("read Secret {source}"))?
-        .data
-        .and_then(|mut data| data.remove("ca.crt"))
-        .with_context(|| format!("Secret {source} has no ca.crt"))?;
-    let name = name::project_server_ca_copy(cluster);
-    let copy = ConfigMap {
-        metadata: ObjectMeta {
-            name: Some(name.clone()),
-            namespace: Some(target.namespace.clone()),
-            owner_references: Some(vec![OwnerReference {
-                api_version: "postgresql.cnpg.io/v1".into(),
-                kind: "Cluster".into(),
-                name: cluster.into(),
-                uid: cluster_uid,
-                ..OwnerReference::default()
-            }]),
-            ..ObjectMeta::default()
-        },
-        data: Some([("ca.crt".into(), String::from_utf8(pem.0)?)].into()),
-        ..ConfigMap::default()
-    };
-    let maps = Api::<ConfigMap>::namespaced(target.client.client(), &target.namespace);
-    request(maps.patch(
-        &name,
-        &PatchParams::apply(APPLY_MANAGER),
-        &Patch::Apply(copy),
-    ))
-    .await
-    .with_context(|| format!("apply ConfigMap {name}"))?;
-    Ok(())
-}
-
 impl Target {
-    pub async fn wait_database_cluster_uid(&self, cluster: &str) -> anyhow::Result<String> {
+    pub async fn wait_database_cluster(&self, cluster: &str) -> anyhow::Result<()> {
         let clusters = resource(
             self.client.client(),
             &self.namespace,
@@ -439,10 +360,9 @@ impl Target {
             "clusters",
         );
         wait_named(&clusters, cluster, Duration::from_secs(120), |object| {
-            Ok(object.filter(ready).map(|object| object.metadata.uid))
+            Ok(object.filter(ready).map(drop))
         })
-        .await?
-        .with_context(|| format!("Cluster {cluster} has no uid"))
+        .await
     }
 
     pub async fn has_reader_deployment(&self, triple: &Triple) -> Result<bool, kube::Error> {
@@ -517,10 +437,6 @@ async fn read_credentials(
 }
 
 impl Target {
-    pub fn namespace(&self) -> &str {
-        &self.namespace
-    }
-
     pub async fn host_pods(&self, name: &str) -> anyhow::Result<Value> {
         host_pods(self, name).await
     }
@@ -577,6 +493,18 @@ impl Target {
             Some(DELETE_WAIT),
             deadline - JOB_RESULT_TIME,
         )
+        .await
+    }
+
+    /// Wait for Helm to remove a Secret within the operation deadline.
+    pub async fn wait_secret_deleted(&self, name: &str, deadline: Instant) -> anyhow::Result<()> {
+        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
+        let timeout = (deadline - JOB_RESULT_TIME)
+            .saturating_duration_since(Instant::now())
+            .min(DELETE_WAIT);
+        wait_named(&secrets, name, timeout, |object| {
+            Ok(object.is_none().then_some(()))
+        })
         .await
     }
 
@@ -660,16 +588,6 @@ impl Target {
         deadline: Instant,
     ) -> anyhow::Result<Vec<String>> {
         delete_kept_project_resources(self, triple, release, deadline - JOB_RESULT_TIME).await
-    }
-
-    pub async fn delete_database_certificate_secrets(
-        &self,
-        database: &str,
-        logins: &[&str],
-        deadline: Instant,
-    ) -> anyhow::Result<()> {
-        delete_database_certificate_secrets(self, database, logins, deadline - JOB_RESULT_TIME)
-            .await
     }
 
     pub async fn database_exists(&self, database: &str) -> anyhow::Result<bool> {

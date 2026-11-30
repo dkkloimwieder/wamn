@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use bytes::Bytes;
 use wamn_component_policy::AdmittedComponent;
 use wash_runtime::engine::Engine;
 use wash_runtime::engine::dispatch::DispatchTarget;
@@ -28,7 +29,7 @@ mod tests;
 #[derive(Debug)]
 pub struct NativeComponent {
     pub fact: AdmittedComponent,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
 }
 
 /// The specification of the release workload.
@@ -211,7 +212,7 @@ pub(super) async fn load_native_workload(
         }
         let component = Component {
             name: name.clone(),
-            bytes: input.bytes.into(),
+            bytes: input.bytes,
             digest: Some(input.fact.component_digest.to_string()),
             ..Component::default()
         };

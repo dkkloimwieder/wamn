@@ -183,8 +183,10 @@ struct Settings {
     namespace: String,
     drain_bound_seconds: u64,
     identity_issuer: Option<String>,
+    identity_ca: PathBuf,
     insecure_registry: bool,
     oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
+    database_credential_root: PathBuf,
     projects: BTreeMap<wamn_registry::ProjectId, wamn_postgres::HostProject>,
 }
 
@@ -335,8 +337,9 @@ async fn connect_scheduler_nats(
     args: &HostArgs,
     name: &str,
     issuer: &str,
+    identity_ca: &Path,
 ) -> anyhow::Result<async_nats::Client> {
-    let (signed, key) = host_user_credentials(issuer).await?;
+    let (signed, key) = host_user_credentials(issuer, identity_ca).await?;
     let mut opts = async_nats::ConnectOptions::new()
         .name(name)
         .jwt(signed.jwt, move |nonce| {
@@ -477,6 +480,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         &args,
         args.host_name.as_deref().unwrap_or(&router_owner),
         issuer,
+        &settings.identity_ca,
     )
     .await?;
     let host_memory = host_memory(&args)?;
@@ -649,6 +653,7 @@ async fn plugins(
         })?;
     let pools = Arc::new(WamnPostgres::from_host_config(
         std::mem::take(&mut settings.projects),
+        std::mem::take(&mut settings.database_credential_root),
         wamn_app::MAX_HOST_CALL_MS,
     )?);
     let envelope = settings
@@ -702,7 +707,11 @@ async fn plugins(
         .identity_issuer
         .as_deref()
         .map(|issuer| {
-            wamn_authentication::access_token::org_access_token_verifier(issuer, &settings.org)
+            wamn_authentication::access_token::org_access_token_verifier(
+                issuer,
+                &settings.org,
+                &settings.identity_ca,
+            )
         })
         .transpose()?;
     let authentication = Arc::new(

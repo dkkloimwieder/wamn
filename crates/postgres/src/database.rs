@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Root of the database credential mounts in deployed processes.
+/// Root of the database credential staging volume in operation Jobs.
 pub const DATABASE_DIR: &str = "/etc/wamn/db";
 
 /// A named credential source in the database’s namespace.
@@ -23,6 +23,8 @@ pub struct ConnectionConfig {
     pub port: u16,
     pub database: String,
     pub username: wamn_role::LoginName,
+    /// Mount path that contains the login directory.
+    pub credential_root: PathBuf,
     pub credentials: SecretRef,
     pub server_ca: SecretRef,
 }
@@ -48,26 +50,24 @@ pub fn credential_directory(root: &Path, name: &str) -> anyhow::Result<PathBuf> 
 
 pub fn configuration(
     namespace: &str,
-    cluster: &str,
     host: String,
     port: u16,
     database: String,
     username: wamn_role::LoginName,
     secret: String,
 ) -> ConnectionConfig {
+    let credentials = SecretRef {
+        namespace: namespace.into(),
+        name: secret,
+    };
     ConnectionConfig {
         host,
         port,
         database,
         username,
-        credentials: SecretRef {
-            namespace: namespace.into(),
-            name: secret,
-        },
-        server_ca: SecretRef {
-            namespace: namespace.into(),
-            name: wamn_registry::name::project_server_ca(cluster),
-        },
+        credential_root: DATABASE_DIR.into(),
+        server_ca: credentials.clone(),
+        credentials,
     }
 }
 
@@ -84,7 +84,6 @@ pub fn connection_for(
     let certificate = name::project_login_certificate(&database, owner.as_str());
     configuration(
         namespace,
-        &name::project_cluster(&database),
         name::project_database_host(&database, namespace),
         5432,
         database,
@@ -98,6 +97,7 @@ pub fn capture_configuration(mut config: ConnectionConfig) -> anyhow::Result<Con
     config.username = wamn_role::CDC_LOGIN.parse()?;
     config.credentials.name =
         wamn_registry::name::project_login_certificate(&config.database, config.username.as_str());
+    config.server_ca.name.clone_from(&config.credentials.name);
     Ok(config)
 }
 

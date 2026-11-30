@@ -45,7 +45,7 @@ spec:
             - {{ required "Set platformDomain to the platform email domain." .Values.platformDomain | quote }}
           volumeMounts:
             - {name: configuration, mountPath: /etc/wamn/system-sql, readOnly: true}
-            - {name: database, mountPath: /etc/wamn/db, readOnly: true}
+            - {name: database, mountPath: {{ $system.credentialRoot | quote }}, readOnly: true}
       volumes:
         - name: configuration
           configMap:

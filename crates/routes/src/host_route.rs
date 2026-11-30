@@ -44,7 +44,7 @@ use wamn_package::canonical_name::CanonicalName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use wamn_package::{OperationType, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE};
+use wamn_package::{AttachmentAuthPolicy, OperationType};
 use wamn_package::{operation_token, sealed_operation_reference};
 
 const PACKAGE: &str = "wamn_control";
@@ -81,10 +81,13 @@ pub fn is_host_route_operation(operation: &str) -> bool {
 /// route that an authored role holds through a stored permission row
 /// ([`HostRouteAuthority::Granted`]), such as `number_counter.set`.
 pub fn is_granted_host_route_operation(operation: &str) -> bool {
-    ATTACHMENTS.values().any(|attachment| {
-        attachment.route.authority == HostRouteAuthority::Granted
-            && (attachment.reference == operation || attachment.operation.as_str() == operation)
-    })
+    ATTACHMENTS
+        .values()
+        .flat_map(BTreeMap::values)
+        .any(|attachment| {
+            attachment.route.authority == HostRouteAuthority::Granted
+                && (attachment.reference == operation || attachment.operation.as_str() == operation)
+        })
 }
 
 /// The path prefix of JSON host routes, with its closing `/`. Publish
@@ -762,7 +765,7 @@ pub struct HostAttachment {
     pub reference: String,
     /// The JSON route definition. Native-only operations have no JSON route.
     pub definition: Value,
-    pub auth_policy: Value,
+    pub auth_policy: AttachmentAuthPolicy,
 }
 
 impl HostAttachment {
@@ -787,7 +790,7 @@ impl HostAttachment {
 /// Every host route by its set and attachment id. The two sets are served
 /// under different audiences, so a route of each set can derive one id, as
 /// `user.list` does.
-static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachment>> =
+static ATTACHMENTS: LazyLock<BTreeMap<HostRouteSet, BTreeMap<CanonicalName, HostAttachment>>> =
     LazyLock::new(|| {
         ROUTES
             .iter()
@@ -808,12 +811,10 @@ static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachm
                         .expect("fixed local host operation"),
                 )
                 .expect("fixed registered host operation");
-                let modes = match route.operation.set() {
-                    HostRouteSet::App => {
-                        json!([PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE])
-                    }
+                let auth_policy = match route.operation.set() {
+                    HostRouteSet::App => AttachmentAuthPolicy::PatAndSession,
                     // A control audience is for browser sessions only.
-                    HostRouteSet::Control => json!([SESSION_AUTHENTICATION_MODE]),
+                    HostRouteSet::Control => AttachmentAuthPolicy::Session,
                 };
                 let attachment = HostAttachment {
                     route,
@@ -832,11 +833,17 @@ static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachm
                             },
                         })
                     },
-                    auth_policy: json!({ "modes": modes }),
+                    auth_policy,
                 };
                 ((route.operation.set(), id), attachment)
             })
-            .collect()
+            .fold(
+                BTreeMap::<_, BTreeMap<_, _>>::new(),
+                |mut sets, ((set, id), attachment)| {
+                    sets.entry(set).or_default().insert(id, attachment);
+                    sets
+                },
+            )
     });
 
 impl HostRouteSet {
@@ -908,16 +915,36 @@ impl HostRouteSet {
     pub fn attachments(
         self,
     ) -> impl Iterator<Item = (&'static CanonicalName, &'static HostAttachment)> {
-        ATTACHMENTS
-            .iter()
-            .filter(move |((set, _), _)| *set == self)
-            .map(|((_, id), attachment)| (id, attachment))
+        ATTACHMENTS.get(&self).into_iter().flatten()
     }
 
     /// One route of this set by attachment id.
     pub fn attachment(self, id: &CanonicalName) -> Option<&'static HostAttachment> {
-        self.attachments()
-            .find_map(|(key, attachment)| (key == id).then_some(attachment))
+        ATTACHMENTS.get(&self)?.get(id)
+    }
+
+    /// One JSON route of this set by its HTTP path.
+    pub fn attachment_by_path(
+        self,
+        path: &str,
+    ) -> Option<(&'static CanonicalName, &'static HostAttachment)> {
+        type Paths = BTreeMap<&'static str, (&'static CanonicalName, &'static HostAttachment)>;
+        static BY_PATH: LazyLock<BTreeMap<HostRouteSet, Paths>> = LazyLock::new(|| {
+            ATTACHMENTS
+                .iter()
+                .map(|(&set, attachments)| {
+                    let paths = attachments
+                        .iter()
+                        .filter_map(|(id, attachment)| {
+                            let path = attachment.definition["route"]["path"].as_str()?;
+                            Some((path, (id, attachment)))
+                        })
+                        .collect();
+                    (set, paths)
+                })
+                .collect()
+        });
+        BY_PATH.get(&self)?.get(path).copied()
     }
 }
 
@@ -999,12 +1026,7 @@ mod tests {
             app.definition["route"]["path"],
             "/wamn_control/permission/mine"
         );
-        {
-            let observed = &(app.auth_policy);
-            assert_eq!(observed["modes"].as_array().expect("array").len(), 2);
-            assert_eq!(observed["modes"][0], serde_json::json!("pat"));
-            assert_eq!(observed["modes"][1], serde_json::json!("session"));
-        };
+        assert_eq!(app.auth_policy, AttachmentAuthPolicy::PatAndSession);
 
         let control = HostRouteSet::Control
             .attachment(&"wamn-control-control-mine-http".parse().unwrap())
@@ -1013,11 +1035,7 @@ mod tests {
             control.operation,
             "wamn-control:control/mine@0.10.0".parse().unwrap()
         );
-        {
-            let observed = &(control.auth_policy);
-            assert_eq!(observed["modes"].as_array().expect("array").len(), 1);
-            assert_eq!(observed["modes"][0], serde_json::json!("session"));
-        };
+        assert_eq!(control.auth_policy, AttachmentAuthPolicy::Session);
         assert!(
             HostRouteSet::App
                 .attachment(&"wamn-control-control-mine-http".parse().unwrap())

@@ -37,6 +37,8 @@ spec:
     size: {{ .storage | quote }}
   {{- if not $recovery }}
   certificates:
+    serverCASecret: {{ include "project.serverCertificate" $name }}
+    serverTLSSecret: {{ include "project.serverCertificate" $name }}
     {{- /* The replication Secret carries the public client CA in ca.crt. */}}
     clientCASecret: {{ include "project.replicationCertificate" $name }}
     replicationTLSSecret: {{ include "project.replicationCertificate" $name }}

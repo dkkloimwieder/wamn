@@ -18,13 +18,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
-use wamn_routes::HostAttachment;
-use wamn_routes::HostOperation;
 use wamn_routes::host_operations as routes;
 pub(crate) use wamn_routes::host_wire::FileExposeRequestExposure as Exposure;
 use wamn_routes::host_wire::{
     FileDeleteRequest, FileDeleteResult, FileExposeRequest, FileExposeResult, FilePutResult,
 };
+use wamn_routes::{HostAttachment, HostOperation, HostRouteSet};
 use wasmtime_wasi_http::WasiBody;
 
 use serde_json::{Value, json};
@@ -33,9 +32,7 @@ use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, RoutePolicy};
 use wamn_app::native_routes::FILE_UNAVAILABLE;
 use wamn_blobstore::client::ObjectStorage;
-use wamn_blobstore::files::{
-    FileStorageError, FileStorageErrorType, MAX_URL_LIFETIME, StoredFiles,
-};
+use wamn_blobstore::files::{FileStorageError, FileStorageErrorType, StoredFiles};
 use wamn_engine::ingress::IngressRouting;
 use wamn_http::native_routes::{error_response, json_response};
 use wamn_identity_protocol::PrincipalId;
@@ -149,6 +146,11 @@ struct FileConnection {
     id: Uuid,
     generation: i64,
     read_only: bool,
+}
+
+struct UploadMetadata<'a> {
+    name: &'a str,
+    media_type: &'a str,
 }
 
 /// File handlers of one released application environment.
@@ -279,7 +281,7 @@ impl FileRoutes {
         principal: &PrincipalId,
         app: &wamn_registry::AppName,
         id: Uuid,
-        action: &str,
+        attachment: &HostAttachment,
     ) -> Result<FileRecord, FileError> {
         if app != &self.context.release.app {
             return Err(refused(FileRefusal::NotFound, "file_id"));
@@ -288,7 +290,7 @@ impl FileRoutes {
             &self.database,
             &self.context.release.project,
             principal,
-            &file_operation(action),
+            &file_operation(attachment),
             app,
             id,
         )
@@ -303,10 +305,31 @@ impl FileRoutes {
         binding: &wamn_package::canonical_name::CanonicalName,
         name: &str,
         media_type: &str,
+        body: impl AsyncRead + Unpin + Send,
+    ) -> Result<Uuid, FileError> {
+        let (_, attachment) = file_attachment(HostOperation::FilePut);
+        let principal = principal(caller, attachment)?;
+        self.put_file(
+            &principal,
+            attachment,
+            app,
+            binding,
+            UploadMetadata { name, media_type },
+            body,
+        )
+        .await
+    }
+
+    async fn put_file(
+        &self,
+        principal: &PrincipalId,
+        attachment: &HostAttachment,
+        app: &wamn_registry::AppName,
+        binding: &CanonicalName,
+        UploadMetadata { name, media_type }: UploadMetadata<'_>,
         mut body: impl AsyncRead + Unpin + Send,
     ) -> Result<Uuid, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let principal = principal(caller, "put")?;
         if name.is_empty() || name.contains(['\0', '\r', '\n']) || !valid_media_type(media_type) {
             return Err(refused(FileRefusal::InvalidInput, "metadata"));
         }
@@ -317,8 +340,8 @@ impl FileRoutes {
         file_catalog::insert(
             &self.database,
             &self.context.release.project,
-            &principal,
-            &file_operation("put"),
+            principal,
+            &file_operation(attachment),
             FileInsert {
                 id,
                 app,
@@ -341,16 +364,17 @@ impl FileRoutes {
     /// Only a session with file.get reaches the application URL, including public files.
     async fn get(
         &self,
-        caller: &AuthenticatedCaller,
+        principal: &PrincipalId,
+        attachment: &HostAttachment,
+        credential: CredentialType,
         app: &wamn_registry::AppName,
         id: Uuid,
     ) -> Result<hyper::Response<WasiBody>, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let principal = principal(caller, "get")?;
-        if caller.credential_type() != CredentialType::Session {
+        if credential != CredentialType::Session {
             return Err(refused(FileRefusal::PermissionDenied, "session"));
         }
-        let row = self.record(&principal, app, id, "get").await?;
+        let row = self.record(principal, app, id, attachment).await?;
         require_exposure(row.exposure)?;
         let (_, store) = self
             .store(app, None, Some(row.connection_id), false, deadline)
@@ -376,15 +400,16 @@ impl FileRoutes {
     async fn delete(
         &self,
         caller: &AuthenticatedCaller,
+        attachment: &HostAttachment,
         request: FileDeleteRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let file_id = file_id(&request.file_id)?;
-        let principal = principal(caller, "delete")?;
+        let principal = principal(caller, attachment)?;
         let _lock =
             file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
         let row = self
-            .record(&principal, &request.app, file_id, "delete")
+            .record(&principal, &request.app, file_id, attachment)
             .await?;
         let (_, store) = self
             .store(
@@ -399,7 +424,7 @@ impl FileRoutes {
             &self.database,
             &self.context.release.project,
             &principal,
-            &file_operation("delete"),
+            &file_operation(attachment),
             &request.app,
             file_id,
         )
@@ -422,15 +447,16 @@ impl FileRoutes {
     async fn expose(
         &self,
         caller: &AuthenticatedCaller,
+        attachment: &HostAttachment,
         request: FileExposeRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
         let file_id = file_id(&request.file_id)?;
-        let principal = principal(caller, "expose")?;
+        let principal = principal(caller, attachment)?;
         let _lock =
             file_catalog::lock(&self.database, &self.context.release.project, file_id).await?;
         let row = self
-            .record(&principal, &request.app, file_id, "expose")
+            .record(&principal, &request.app, file_id, attachment)
             .await?;
         let (_, store) = self
             .store(
@@ -457,7 +483,7 @@ impl FileRoutes {
             &self.database,
             &self.context.release.project,
             &principal,
-            &file_operation("expose"),
+            &file_operation(attachment),
             FileExposure {
                 app: &request.app,
                 id: file_id,
@@ -491,9 +517,9 @@ impl FileRoutes {
         lifetime: Duration,
         deadline: tokio::time::Instant,
     ) -> Result<String, FileError> {
-        let lifetime = signed_lifetime(lifetime)?;
         let app = &self.context.release.app;
-        let row = self.record(principal, app, id, "get").await?;
+        let (_, attachment) = file_attachment(HostOperation::FileGet);
+        let row = self.record(principal, app, id, attachment).await?;
         let (_, store) = self
             .store(app, None, Some(row.connection_id), false, deadline)
             .await?;
@@ -515,9 +541,9 @@ impl FileRoutes {
                     .parse(payload)
                     .map_err(|_| invalid_input())?;
                 let file_id = file_id(&request.file_id)?;
-                let principal = principal(caller, "get")?;
+                let principal = principal(caller, attachment)?;
                 let row = self
-                    .record(&principal, &request.app, file_id, "get")
+                    .record(&principal, &request.app, file_id, attachment)
                     .await?;
                 require_exposure(row.exposure)?;
                 routes::FILE_GET
@@ -531,6 +557,7 @@ impl FileRoutes {
             HostOperation::FileDelete => {
                 self.delete(
                     caller,
+                    attachment,
                     routes::FILE_DELETE
                         .parse(payload)
                         .map_err(|_| invalid_input())?,
@@ -540,6 +567,7 @@ impl FileRoutes {
             HostOperation::FileExpose => {
                 self.expose(
                     caller,
+                    attachment,
                     routes::FILE_EXPOSE
                         .parse(payload)
                         .map_err(|_| invalid_input())?,
@@ -570,17 +598,12 @@ impl FileRoutes {
         request: hyper::Request<WasiBody>,
         route: NativeRoute,
     ) -> Result<hyper::Response<WasiBody>, FileError> {
-        let action = match route {
-            NativeRoute::Upload { .. } => "put",
-            NativeRoute::Get { .. } => "get",
+        let operation = match route {
+            NativeRoute::Upload { .. } => HostOperation::FilePut,
+            NativeRoute::Get { .. } => HostOperation::FileGet,
             NativeRoute::Invalid => return Err(refused(FileRefusal::InvalidInput, "path")),
         };
-        let id = format!("wamn-control-file-{action}-http")
-            .parse()
-            .expect("file attachment");
-        let attachment = wamn_routes::HostRouteSet::App
-            .attachment(&id)
-            .expect("file attachment");
+        let (id, attachment) = file_attachment(operation);
         if request.method().as_str() != attachment.method() {
             return Ok(error_response(405, "method_not_allowed"));
         }
@@ -598,7 +621,7 @@ impl FileRoutes {
         let caller = match routing
             .authenticate_policy(
                 self.context.connections.project_env_key(),
-                &id,
+                id,
                 RoutePolicy {
                     policy: &attachment.auth_policy,
                 },
@@ -613,10 +636,13 @@ impl FileRoutes {
                 return Ok(error_response(error.status, &error.code));
             }
         };
-        principal(&caller, action)?;
+        let principal = principal(&caller, attachment)?;
         let response = match route {
             NativeRoute::Invalid => Err(refused(FileRefusal::InvalidInput, "path")),
-            NativeRoute::Get { app, id } => self.get(&caller, &app, id).await,
+            NativeRoute::Get { app, id } => {
+                self.get(&principal, attachment, caller.credential_type(), &app, id)
+                    .await
+            }
             NativeRoute::Upload { app } => {
                 let query = request
                     .uri()
@@ -641,12 +667,15 @@ impl FileRoutes {
                     .ok_or_else(|| refused(FileRefusal::InvalidInput, "media_type"))?
                     .to_owned();
                 let id = self
-                    .put(
-                        &caller,
+                    .put_file(
+                        &principal,
+                        attachment,
                         &app,
                         &query.binding,
-                        &query.name,
-                        &media_type,
+                        UploadMetadata {
+                            name: &query.name,
+                            media_type: &media_type,
+                        },
                         BodyReader {
                             body: request.into_body(),
                             chunk: Bytes::new(),
@@ -689,17 +718,26 @@ async fn change_exposure(
     }
 }
 
-fn file_operation(action: &str) -> CanonicalName {
-    format!(
-        "wamn-control:file/{action}@{}",
-        wamn_routes::host_route_version()
-    )
-    .parse()
-    .expect("file operation")
+fn file_attachment(operation: HostOperation) -> (&'static CanonicalName, &'static HostAttachment) {
+    HostRouteSet::App
+        .attachments()
+        .find(|(_, attachment)| attachment.route.operation == operation)
+        .expect("the file operation must have an app route")
 }
 
-fn principal(caller: &AuthenticatedCaller, action: &str) -> Result<PrincipalId, FileError> {
-    if !caller.permits(&format!("wamn-control:file/{action}")) {
+fn file_operation(attachment: &HostAttachment) -> CanonicalName {
+    attachment
+        .operation
+        .as_str()
+        .parse()
+        .expect("a registered operation must be a canonical name")
+}
+
+fn principal(
+    caller: &AuthenticatedCaller,
+    attachment: &HostAttachment,
+) -> Result<PrincipalId, FileError> {
+    if !caller.permits(&attachment.reference) {
         return Err(refused(FileRefusal::PermissionDenied, "operation"));
     }
     Ok(*caller.principal_id())
@@ -734,14 +772,6 @@ fn require_exposure(exposure: Exposure) -> Result<(), FileError> {
         Ok(())
     }
 }
-fn signed_lifetime(requested: Duration) -> Result<Duration, FileError> {
-    if requested.is_zero() {
-        Err(refused(FileRefusal::InvalidInput, "lifetime"))
-    } else {
-        Ok(requested.min(MAX_URL_LIFETIME))
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum NativeRoute {
     Invalid,
@@ -823,7 +853,6 @@ impl AsyncRead for BodyReader {
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
-    use wamn_routes::HostRouteSet;
 
     pub(crate) async fn open_file_binding(
         files: &FileRoutes,
@@ -838,17 +867,17 @@ pub(crate) mod tests {
     }
 
     fn caller(
-        action: Option<&str>,
+        permission: Option<&str>,
         admin: bool,
         credential: CredentialType,
     ) -> AuthenticatedCaller {
         AuthenticatedCaller::new(
-            "wamn-control-file-get-http".parse().unwrap(),
+            file_attachment(HostOperation::FileGet).0.clone(),
             "22222222-2222-4222-8222-222222222222".parse().unwrap(),
             credential,
             admin,
-            action
-                .map(|action| format!("wamn-control:file/{action}"))
+            permission
+                .map(str::to_owned)
                 .into_iter()
                 .collect::<HashSet<_>>(),
             None,
@@ -885,19 +914,19 @@ pub(crate) mod tests {
     #[test]
     fn every_file_operation_requires_a_grant() {
         for (_, attachment) in HostRouteSet::App.attachments() {
-            let Some(action) = attachment.reference.strip_prefix("wamn-control:file/") else {
+            if !attachment.route.operation.name().starts_with("file.") {
                 continue;
-            };
+            }
             assert_eq!(
-                principal(&caller(None, false, CredentialType::Session), action)
+                principal(&caller(None, false, CredentialType::Session), attachment)
                     .unwrap_err()
                     .refusal,
                 Some(FileRefusal::PermissionDenied)
             );
             assert!(
                 principal(
-                    &caller(Some(action), false, CredentialType::Session),
-                    action
+                    &caller(Some(&attachment.reference), false, CredentialType::Session),
+                    attachment
                 )
                 .is_ok()
             );
@@ -905,7 +934,8 @@ pub(crate) mod tests {
     }
     #[test]
     fn private_exposure_refuses_even_after_an_administrator_passes_the_acl() {
-        assert!(principal(&caller(None, true, CredentialType::Session), "get").is_ok());
+        let (_, attachment) = file_attachment(HostOperation::FileGet);
+        assert!(principal(&caller(None, true, CredentialType::Session), attachment).is_ok());
         assert_eq!(
             require_exposure(Exposure::Private).unwrap_err().refusal,
             Some(FileRefusal::Private)
@@ -914,17 +944,5 @@ pub(crate) mod tests {
             assert!(require_exposure(exposure).is_ok());
         }
         assert!(serde_json::from_str::<Exposure>("\"Private\"").is_err());
-    }
-    #[test]
-    fn signed_lifetimes_refuse_zero_and_preserve_shorter_requests() {
-        assert!(signed_lifetime(Duration::ZERO).is_err());
-        assert_eq!(
-            signed_lifetime(Duration::from_secs(1)).unwrap(),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            signed_lifetime(Duration::from_secs(901)).unwrap(),
-            Duration::from_mins(15)
-        );
     }
 }

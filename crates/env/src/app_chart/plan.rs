@@ -11,11 +11,11 @@ use wamn_package::canonical_name::CanonicalName;
 use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_package::{ComponentConnectionType, OperationType, PackageName};
 use wamn_registry::configuration::Client;
+use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wamn_routes::http_route_data::RouteDefinition;
 
 use super::binding::Binding;
 
-const INGRESS_BINDING: &str = "ingress";
 const WORKFLOW_BINDING: &str = "workflow";
 const NATS_VERSION: &str = "0.1.3";
 
@@ -79,7 +79,7 @@ pub fn roles(
         wamn_oci_reference::parse_component_artifact_base(integration_repository);
     let component_names: BTreeSet<_> = published_components(package_manifests)
         .map(|(package, component)| component_name(package, &component.descriptor.component))
-        .chain(std::iter::once(INGRESS_BINDING.to_owned()))
+        .chain(std::iter::once(INGRESS_COMPONENT.to_owned()))
         .collect();
     let mut typed_operations = BTreeSet::new();
     for (package_id, component) in published_components(package_manifests) {
@@ -431,10 +431,10 @@ pub fn values(input: &ValuesInput<'_>) -> anyhow::Result<Value> {
     );
     values.insert(
         "route".into(),
-        Value::Mapping(Mapping::from_iter([(
-            "config".into(),
-            Value::Mapping(input.route.config.clone()),
-        )])),
+        Value::Mapping(Mapping::from_iter([
+            ("name".into(), INGRESS_COMPONENT.into()),
+            ("config".into(), Value::Mapping(input.route.config.clone())),
+        ])),
     );
     values.insert(
         "components".into(),
@@ -608,7 +608,7 @@ mod tests {
         let packages = packages(&[component("a", &[], &[])]);
         let a = sibling(&packages, "a");
         render(&packages, &[binding("store", "c1", &a)]).unwrap();
-        for name in [a.as_str(), "ingress"] {
+        for name in [a.as_str(), super::INGRESS_COMPONENT] {
             assert!(
                 render(&packages, &[binding(name, "c1", &a)]).is_err(),
                 "{name}"

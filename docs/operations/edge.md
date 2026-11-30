@@ -14,6 +14,7 @@ Without `--config`, `WAMN_EDGE_CONFIG` names the file. [`edge.example.toml`](../
 The `[target]` keys `org`, `project`, and `env` name the environment of the device.
 The release names no environment key.
 The edge derives `project_env_key` as `<org>--<env>--<project>` from that coordinate.
+Send SIGINT or SIGTERM to stop the edge after the current device call finishes.
 
 ## Read the status of a running edge
 
@@ -23,7 +24,7 @@ Run this command on the device while the edge runs:
 wamn-edge --config <path> status
 ```
 
-The command reads `status.sock` in the directory of the run-state file. It prints the start time, the dropped frames, the credential failures of the forward, whether the forward stopped, the pending sample count, and one line per refused sample. If the forward stopped, renew the token file and restart the edge.
+The command reads `status.sock` in the directory of the run-state file. It prints the start time, dropped frames, and failed device calls. It also prints the forward's credential failures and stop status, the pending sample count, and one line per refused sample. If the forward stopped, renew the token file and restart the edge.
 
 A process on the device can also read the JSON answer. Use this command with the run-state path in `edge.example.toml`.
 
@@ -34,7 +35,7 @@ curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
 ## Resolve refused samples
 
 Stop the edge first, because a running edge holds the run-state file.
-After opening the store, the command waits for its SQLite connection to close before it returns.
+After opening the store, the command waits up to 30 seconds for its SQLite connection to close.
 
 ```bash
 wamn-edge --config <path> samples list

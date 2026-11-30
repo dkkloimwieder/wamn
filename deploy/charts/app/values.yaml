@@ -22,6 +22,7 @@ client: null
 # Project that owns the application.
 project: ""
 route:
+  name: ""
   config: {}
 # Application and integration sibling components pinned by OCI manifest digest.
 components: []

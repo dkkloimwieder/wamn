@@ -648,7 +648,7 @@ async fn serve_kubernetes(
     .bind(org.as_str())
     .fetch_all(control)
     .await?;
-    let mut resources = Vec::with_capacity(deployments.len() * 2);
+    let mut resources = Vec::with_capacity(deployments.len());
     for (project, env, instance, namespace) in deployments {
         let database = name::project_env_database_name(
             org,
@@ -657,23 +657,13 @@ async fn serve_kubernetes(
             &instance.parse()?,
         );
         let secret = name::project_login_certificate(&database, wamn_role::PLATFORM_LOGIN);
-        let ca = name::project_server_ca_copy(&name::project_cluster(&database));
         resources.push((
             format!("/api/v1/namespaces/{namespace}/secrets/{secret}"),
             json!({
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": {"name": secret, "namespace": namespace},
-                "data": {"tls.crt": "Zml4dHVyZQ==", "tls.key": "Zml4dHVyZQ=="}
-            }),
-        ));
-        resources.push((
-            format!("/api/v1/namespaces/{namespace}/configmaps/{ca}"),
-            json!({
-                "apiVersion": "v1",
-                "kind": "ConfigMap",
-                "metadata": {"name": ca, "namespace": namespace},
-                "data": {"ca.crt": "fixture"}
+                "data": {"tls.crt": "Zml4dHVyZQ==", "tls.key": "Zml4dHVyZQ==", "ca.crt": "Zml4dHVyZQ=="}
             }),
         ));
     }
@@ -961,17 +951,17 @@ async fn oauth_refresh_records_attempts_and_serializes_hosts() -> anyhow::Result
     let (resume, blocked) = tokio::sync::oneshot::channel();
     let first_refresh = oauth_token::get(fixture.request(&first, 2), &first_key, |_| async {
         let token = provider.fetch();
-        // The provider can use the only connection in the host's platform pool during a refresh.
-        let (mut pool_slot, _) = tokio::time::timeout(
+        // The provider can use the only pool connection during a refresh.
+        let (mut pool_connection, _) = tokio::time::timeout(
             Duration::from_secs(1),
             first_db.checkout_platform(first.project(), AuthorityClass::Platform),
         )
         .await??;
         sqlx::query("SELECT id FROM platform.connection WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
             .bind(fixture.connection)
-            .fetch_one(&mut *pool_slot)
+            .fetch_one(&mut *pool_connection)
             .await?;
-        drop(pool_slot);
+        drop(pool_connection);
         entered.send(()).expect("second host is waiting to start");
         blocked.await?;
         Ok(token)

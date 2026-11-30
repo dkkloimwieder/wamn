@@ -44,6 +44,7 @@ use kube::api::{
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, timeout_at};
 use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
@@ -517,6 +518,10 @@ pub async fn observe_project_cluster(
         .as_str()
         .context("the project Cluster has no initdb database")?
         .to_owned();
+    let server_ca_secret = spec["certificates"]["serverCASecret"]
+        .as_str()
+        .context("the project Cluster has no server CA Secret")?
+        .to_owned();
     let mut rules: Vec<String> = serde_json::from_value(spec["postgresql"]["pg_hba"].take())?;
     let outputs = &cluster.outputs;
     let role = &outputs.observer_role;
@@ -568,36 +573,52 @@ pub async fn observe_project_cluster(
         .into_iter()
         .find_map(|pod| pod.metadata.name)
         .with_context(|| format!("the project Cluster {name} has no primary pod"))?;
-    // The names come from the chart and journey-cluster; the password is URL-safe base64.
     let password = &outputs.observer_password;
-    let sql = format!(
-        r#"DO $$ BEGIN
-             IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN
-               CREATE ROLE "{role}";
-             END IF;
-           END $$;
-           ALTER ROLE "{role}" LOGIN BYPASSRLS PASSWORD '{password}';
-           ALTER ROLE "{role}" SET default_transaction_read_only = on;
-           GRANT pg_read_all_data, pg_read_all_stats TO "{role}";
-           GRANT CONNECT ON DATABASE "{database}" TO "{role}";"#
+    let sql = cluster_support::observer_role_sql(role, password, &database);
+    // psql diagnostics can include the script, which contains the password.
+    let params = AttachParams::default()
+        .container("postgres")
+        .stdin(true)
+        .stdout(false)
+        .stderr(false);
+    let mut process = pods
+        .exec(
+            &primary,
+            [
+                "psql",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-d",
+                "postgres",
+                "--single-transaction",
+                "-f",
+                "-",
+            ],
+            &params,
+        )
+        .await
+        .context("start psql to create the project observer role")?;
+    let mut stdin = process.stdin().context("project observer SQL input")?;
+    stdin
+        .write_all(sql.as_bytes())
+        .await
+        .context("write project observer SQL")?;
+    stdin
+        .shutdown()
+        .await
+        .context("close project observer SQL input")?;
+    let status = process
+        .take_status()
+        .context("project observer exit status")?;
+    process
+        .join()
+        .await
+        .map_err(|_| anyhow::anyhow!("wait for project observer psql"))?;
+    ensure!(
+        status.await.and_then(|status| status.status).as_deref() == Some("Success"),
+        "the project Cluster {name} refused the read-only observer role"
     );
-    exec(
-        &pods,
-        &primary,
-        &AttachParams::default().container("postgres"),
-        [
-            "psql",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-d",
-            "postgres",
-            "-c",
-            &sql,
-        ],
-    )
-    .await
-    .context("create the observer role in the project Cluster")?;
-    let server_ca = secret_key(client, namespace, &format!("{name}-ca"), "ca.crt").await?;
+    let server_ca = secret_key(client, namespace, &server_ca_secret, "ca.crt").await?;
     // CloudNativePG reloads pg_hba after the patch; the first accepted login is the event.
     let deadline = Instant::now() + OBSERVER_DEADLINE;
     loop {

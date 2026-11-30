@@ -59,7 +59,7 @@ fn component(name: &str, export: &str, import: Option<&str>, value: u32) -> Nati
             imports_fingerprint,
             effects: Vec::new(),
         },
-        bytes,
+        bytes: bytes.into(),
     }
 }
 

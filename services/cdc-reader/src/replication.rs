@@ -18,12 +18,13 @@ use sqlx::{
 use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
-use wamn_event::{Image, Op, UnavailableColumn};
+use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
 
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
 const FEEDBACK_INTERVAL: Duration = Duration::from_secs(5);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
@@ -333,12 +334,16 @@ impl ReplicationInput for ReplicationSession<'_> {
             .await?;
             anyhow::Ok(columns)
         };
-        lookup.await.map_err(|source| SessionFailure {
-            fate: SessionFate::Reopen,
-            source: source.context(format!(
-                "read CDC key columns for relation OID {relation_oid}"
-            )),
-        })
+        tokio::time::timeout(QUERY_TIMEOUT, lookup)
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten()
+            .map_err(|source| SessionFailure {
+                fate: SessionFate::Reopen,
+                source: source.context(format!(
+                    "read CDC key columns for relation OID {relation_oid}"
+                )),
+            })
     }
 
     fn decode_row(
@@ -418,25 +423,33 @@ const UNMAPPED_MANAGED_RELATION_REMEDY: &str =
 
 /// Resolve one relation OID to its package-owned CDC classification.
 /// The CDC role can read both maps through a short-lived SQL connection.
-/// A missing row or map returns a typed refusal. A connection or query failure
-/// ends the session so Kubernetes can restart the reader.
+/// A missing row or map returns a typed refusal.
+/// A connection or query timeout causes a session reopen.
 async fn resolve_relation_classification(
     source: &ReplicationSource,
     schema: &str,
     relation_oid: u32,
 ) -> Result<RelationClassification, ReplicationError> {
-    let mut client = source
-        .connect()
+    let lookup = async {
+        let mut client = source.connect().await.map_err(|e| {
+            ReplicationError::TransientConnection(format!("relation-map connect: {e}"))
+        })?;
+        Ok::<_, ReplicationError>(
+            sqlx::query(sqlx::AssertSqlSafe(relation_classification_lookup_sql(
+                schema,
+            )))
+            .bind(sqlx::postgres::types::Oid(relation_oid))
+            .fetch_one(&mut client)
+            .await,
+        )
+    };
+    match tokio::time::timeout(QUERY_TIMEOUT, lookup)
         .await
-        .map_err(|e| ReplicationError::TransientConnection(format!("relation-map connect: {e}")))?;
-
-    match sqlx::query(sqlx::AssertSqlSafe(relation_classification_lookup_sql(
-        schema,
-    )))
-    .bind(sqlx::postgres::types::Oid(relation_oid))
-    .fetch_one(&mut client)
-    .await
-    {
+        .map_err(|_| {
+            ReplicationError::TransientConnection(format!(
+                "CDC relation map lookup timed out for relation OID {relation_oid}"
+            ))
+        })?? {
         Ok(row) => {
             let entity_package = row
                 .try_get::<Option<String>, _>("entity_package_id")
@@ -446,7 +459,17 @@ async fn resolve_relation_classification(
                 .map_err(|error| {
                     ReplicationError::Config(format!("decode entity_package_id: {error}"))
                 })?;
-            let entity_id = row.get::<Option<String>, _>("entity_id");
+            let entity_id = row
+                .try_get::<Option<String>, _>("entity_id")
+                .map_err(|error| ReplicationError::Config(error.to_string()))?;
+            if entity_id
+                .as_deref()
+                .is_some_and(|id| !valid_subject_token(id))
+            {
+                return Err(ReplicationError::Config(format!(
+                    "invalid CDC entity ID for relation OID {relation_oid}"
+                )));
+            }
             let excluded_package = row
                 .try_get::<Option<String>, _>("excluded_package_id")
                 .map_err(|error| ReplicationError::Config(error.to_string()))?
@@ -455,7 +478,9 @@ async fn resolve_relation_classification(
                 .map_err(|error| {
                     ReplicationError::Config(format!("decode excluded_package_id: {error}"))
                 })?;
-            let excluded_relation = row.get::<Option<String>, _>("relation_id");
+            let excluded_relation = row
+                .try_get::<Option<String>, _>("relation_id")
+                .map_err(|error| ReplicationError::Config(error.to_string()))?;
             match (
                 entity_package,
                 entity_id,
@@ -651,17 +676,21 @@ fn confirmed_lsn_age_seconds(last_lsn_advance_ms: &AtomicI64) -> i64 {
 
 /// Poll WAL retention over a query connection and emit its health and progress.
 async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
-    let mut client = source.connect().await.context("slot-monitor connect")?;
-
-    let row = sqlx::query(
-        "SELECT wal_status::text, safe_wal_size, \
-             (pg_current_wal_lsn() - restart_lsn)::bigint \
-             FROM pg_replication_slots WHERE slot_name = $1",
-    )
-    .bind(&source.name)
-    .fetch_optional(&mut client)
-    .await
-    .context("slot-monitor query")?;
+    let lookup = async {
+        let mut client = source.connect().await.context("slot-monitor connect")?;
+        sqlx::query(
+            "SELECT wal_status::text, safe_wal_size, \
+                 (pg_current_wal_lsn() - restart_lsn)::bigint \
+                 FROM pg_replication_slots WHERE slot_name = $1",
+        )
+        .bind(&source.name)
+        .fetch_optional(&mut client)
+        .await
+        .context("slot-monitor query")
+    };
+    let row = tokio::time::timeout(QUERY_TIMEOUT, lookup)
+        .await
+        .context("WAL retention poll timed out")??;
     let confirmed_lsn_age_seconds = confirmed_lsn_age_seconds(&source.last_advance_ms);
     let Some(row) = row else {
         tracing::error!(

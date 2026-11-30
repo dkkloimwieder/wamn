@@ -12,7 +12,6 @@ use serde::{
     },
 };
 use url::Url;
-use wamn_identity_protocol::issuer::IDENTITY_CA_PATH;
 use wamn_identity_protocol::nats::{
     Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
     SignUser, SignedUser, UserRefusal,
@@ -58,13 +57,16 @@ impl NatsClient {
 }
 
 /// Create host NATS credentials using the projected service account token.
-pub async fn host_user_credentials(endpoint: &str) -> anyhow::Result<(SignedUser, nkeys::KeyPair)> {
+pub async fn host_user_credentials(
+    endpoint: &str,
+    ca: &Path,
+) -> anyhow::Result<(SignedUser, nkeys::KeyPair)> {
     let key = nkeys::KeyPair::new_user();
     let request = SignHostUser {
         public_key: key.public_key(),
     };
     let signed = async {
-        let http = IdentityHttp::new(Path::new(IDENTITY_CA_PATH), Path::new(TOKEN_PATH))?;
+        let http = IdentityHttp::new(ca, Path::new(TOKEN_PATH))?;
         let url = service_endpoint(endpoint, SIGN_HOST_USER_PATH.trim_start_matches('/'))?;
         post::<SignedUser>(&http, &url, &request).await
     }

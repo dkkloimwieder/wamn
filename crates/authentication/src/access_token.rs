@@ -11,7 +11,7 @@ use moka::sync::Cache;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use wamn_http_client::{EmptyTrustBundle, HttpClient, TrustConfigurationError};
-use wamn_identity_protocol::issuer::{IDENTITY_CA_PATH, JWKS_PATH};
+use wamn_identity_protocol::issuer::JWKS_PATH;
 use wamn_identity_protocol::records::AccessTokenClaims;
 use wamn_registry::{OrgId, name::org_audience};
 
@@ -290,13 +290,14 @@ fn https_url(value: &str) -> Option<url::Url> {
 pub fn org_access_token_verifier(
     issuer: &str,
     org: &OrgId,
+    ca_path: &Path,
 ) -> Result<AccessTokenVerifier, AccessTokenError> {
     access_token_verifier(
         issuer,
         &format!("{}{JWKS_PATH}", issuer.trim_end_matches('/')),
         &org_audience(org),
         &["EdDSA".into()],
-        Path::new(IDENTITY_CA_PATH),
+        ca_path,
     )
 }
 
@@ -578,7 +579,7 @@ mod tests {
                 .authenticate(AuthenticationRequest {
                     target: &target,
                     attachment_id: &attachment,
-                    policy: AttachmentAuthPolicy::Session,
+                    policy: &AttachmentAuthPolicy::Session,
                     headers: &[RequestHeader {
                         name: "authorization".to_owned(),
                         value: format!("Bearer {jwt}"),

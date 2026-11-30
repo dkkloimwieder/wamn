@@ -165,6 +165,7 @@ pub fn chart_inputs(
         "host": apply_host,
         "port": database.port,
         "database": database.database,
+        "credential_root": wamn_postgres::database::DATABASE_DIR,
         "credentials": {"namespace": namespace, "name": APPLY_SECRET},
         "server_ca": {"namespace": namespace, "name": crate::org::SYSTEM_DATABASE_CA},
     });
@@ -180,7 +181,7 @@ pub fn chart_inputs(
         "oauthSecret": OAUTH_SECRET,
         "sqlRole": ENV_SQL_COMPONENT,
         "sqlAccount": env_sql_account(&namespace),
-        "workerSettingsName": format!("{}-settings", name::control_resource(org)),
+        "workerSettingsName": name::control_settings(org),
         "workerSettings": configuration,
         "postgres": {"image": field(inputs, "postgresImage")?},
         "poolers": [service_name(apply_host)?, service_name(transaction_host)?],
@@ -389,7 +390,6 @@ mod tests {
         let env = "dev".parse()?;
         let database = wamn_postgres::database::configuration(
             PLATFORM,
-            "database",
             "database".into(),
             5432,
             "system".into(),

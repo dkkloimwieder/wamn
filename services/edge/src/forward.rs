@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::StatusCode;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use hyper_rustls::HttpsConnector;
@@ -48,6 +48,8 @@ use crate::samples::{Sample, SampleStore};
 
 /// The longest wait for one request and its answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest buffered answer to a request for one sample.
+const ANSWER_BYTES: usize = 1024 * 1024;
 /// The first wait after an attempt that did not reach the platform.
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 /// The longest wait between attempts.
@@ -337,7 +339,7 @@ impl Forwarder {
         if let Some(field) = &self.key_field
             && let Err(reason) = write_field(&mut request_element, field, key)
         {
-            return Answer::Refused(reason);
+            return Answer::Refused(bounded_reason(reason));
         }
         let body = Value::Array(vec![request_element]).to_string();
         let request = hyper::Request::post(self.url.clone())
@@ -351,7 +353,20 @@ impl Forwarder {
         let exchange = async {
             let response = self.client.request(request).await?;
             let status = response.status();
-            let body = response.into_body().collect().await?.to_bytes();
+            let body = match Limited::new(response.into_body(), ANSWER_BYTES)
+                .collect()
+                .await
+            {
+                Ok(body) => body.to_bytes(),
+                Err(error) if !status.is_success() && error.is::<LengthLimitError>() => {
+                    Bytes::from_static(b"answer exceeds the size limit")
+                }
+                Err(error) => {
+                    return Err(
+                        anyhow::Error::from_boxed(error).context("read the platform answer")
+                    );
+                }
+            };
             anyhow::Ok((status, body))
         };
         match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
@@ -414,7 +429,7 @@ fn answer(status: StatusCode, body: &[u8], key: &str) -> Answer {
     });
     match request_element {
         Some(request_element) if request_element.get("error").is_some() => {
-            Answer::Refused(request_element["error"].to_string())
+            Answer::Refused(bounded_reason(request_element["error"].to_string()))
         }
         Some(request_element) if request_element.get("value").is_some() => Answer::Accepted,
         _ => Answer::Unreachable(format!(
@@ -422,6 +437,11 @@ fn answer(status: StatusCode, body: &[u8], key: &str) -> Answer {
             text()
         )),
     }
+}
+
+fn bounded_reason(mut reason: String) -> String {
+    reason.truncate(reason.floor_char_boundary(REASON_BYTES));
+    reason
 }
 
 #[cfg(test)]
