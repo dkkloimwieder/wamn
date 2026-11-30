@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_codegen::build::prepare_source;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::CrudAction;
@@ -192,6 +193,7 @@ fn an_operation_assigned_with_equals_is_refused() {
 #[test]
 fn a_hand_written_wamn_json_beside_wamn_k_is_refused() {
     let package = Package::new(&source("", ""));
-    std::fs::write(package.root().join("wamn.json"), "{}").expect("write wamn.json");
+    std::fs::write(package.root().join(COMPILED_MANIFEST_NAME), "{}")
+        .expect("write the hand-written manifest");
     package.refusal();
 }

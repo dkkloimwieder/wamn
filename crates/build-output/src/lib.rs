@@ -12,7 +12,7 @@ pub const AUTHORED_MANIFEST: &str = "wamn.k";
 /// The compiled manifest path in a package artifact.
 pub const COMPILED_MANIFEST: &str = "generated/wamn.json";
 /// The compiled manifest file name in the package's [`output_root`].
-pub const COMPILED_MANIFEST_NAME: &str = "wamn.json";
+pub const COMPILED_MANIFEST_NAME: &str = COMPILED_MANIFEST.split_at("generated/".len()).1;
 
 /// Whether the package authors its manifest in `wamn.k`.
 #[must_use]

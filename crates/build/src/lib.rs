@@ -17,7 +17,10 @@ use anyhow::{Context as _, Result};
 pub use components::{GuestTarget, build_guest};
 pub use inputs::paths as build_inputs;
 use std::path::Path;
-use wamn_build_output::fingerprint::{self, Fingerprint};
+use wamn_build_output::{
+    COMPILED_MANIFEST_NAME,
+    fingerprint::{self, Fingerprint},
+};
 pub use wamn_codegen::build::{
     BuildRequest, DescribeMode, PreparedSource, default_output_root, package_output,
 };
@@ -97,7 +100,7 @@ pub async fn build_prepared(
         && marker.input == before
     {
         let (bytes, manifest_digest) =
-            fingerprint::read_artifact(&output, &marker, Path::new("wamn.json"))?;
+            fingerprint::read_artifact(&output, &marker, Path::new(COMPILED_MANIFEST_NAME))?;
         let manifest = PackageManifest::from_slice(&bytes)?;
         return Ok(BuiltPackage {
             package: manifest.package,
@@ -150,7 +153,7 @@ pub async fn build_prepared(
         key()? == expected,
         "package inputs changed during build; retry"
     );
-    let manifest_digest = outputs[Path::new("wamn.json")];
+    let manifest_digest = outputs[Path::new(COMPILED_MANIFEST_NAME)];
     fingerprint::write(
         &output,
         &Fingerprint {

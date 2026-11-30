@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use wamn_build_output::fingerprint;
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint};
 use wamn_component_policy::PackageManifest;
 use wamn_env::env::document::EnvDocument;
 use wamn_oci::package_artifact::PackageRegistry;
@@ -94,7 +94,8 @@ pub async fn publish_built_from_env(
         .to_owned();
     let read = |root: PathBuf| async move {
         let marker = fingerprint::read(&root)?;
-        let (bytes, _) = fingerprint::read_artifact(&root, &marker, Path::new("wamn.json"))?;
+        let (bytes, _) =
+            fingerprint::read_artifact(&root, &marker, Path::new(COMPILED_MANIFEST_NAME))?;
         let manifest = PackageManifest::from_slice(&bytes)?;
         Ok(BuiltSource { root, manifest })
     };

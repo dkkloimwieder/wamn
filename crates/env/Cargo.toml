@@ -53,6 +53,7 @@ wamn-release = { workspace = true }
 
 [dev-dependencies]
 hyper.workspace = true
+wamn-build-output.workspace = true
 wamn-scalar.workspace = true
 url = { workspace = true }
 object_store.workspace = true

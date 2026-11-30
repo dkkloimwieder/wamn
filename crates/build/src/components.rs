@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, ensure};
 use tokio::process::Command;
 
-const COMPILED_MANIFEST_NAME: &str = "wamn.json";
 use crate::{BuildMode, PreparedSource, package_output};
-use wamn_build_output::{COMPONENTS_DIRECTORY, component_path, fingerprint};
+use wamn_build_output::{
+    COMPILED_MANIFEST_NAME, COMPONENTS_DIRECTORY, component_path, fingerprint,
+};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_package::PackageName;

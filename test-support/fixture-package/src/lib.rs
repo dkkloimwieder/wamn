@@ -6,13 +6,12 @@
 //! migrations, and it builds the way every application builds. `wamn build`
 //! writes its output to `apps/target/wamn/<package>`, outside Git.
 //!
-//! This crate carries paths and file contents. It depends on no platform
-//! crate, so any crate in the workspace can take it as a dev-dependency
-//! without a dependency cycle.
+//! This crate provides fixture paths and file contents for platform tests.
 
 use std::path::{Path, PathBuf};
 
 use sqlx::PgConnection as Client;
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 
 /// The package id the fixture manifest declares.
 pub const PACKAGE_ID: &str = "platform_fixture";
@@ -50,7 +49,7 @@ pub fn manifest_path() -> PathBuf {
     repository_root()
         .join("apps/target/wamn")
         .join(PACKAGE_ID)
-        .join("wamn.json")
+        .join(COMPILED_MANIFEST_NAME)
 }
 
 /// The migrations directory, for a runner that takes `--migration-dir`.

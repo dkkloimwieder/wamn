@@ -45,6 +45,7 @@ use kube::api::{
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::local_operation::LocalOperation;
@@ -412,7 +413,7 @@ pub(super) async fn prepare_caller(
             .context("fixture workspace")?
             .join("target/wamn")
             .join(package)
-            .join("wamn.json"),
+            .join(COMPILED_MANIFEST_NAME),
     )?;
     let owners = wamn_package::manifest::OperationOwners::from_slice(&manifest)?;
     let document: Value = serde_json::from_slice(&manifest)?;

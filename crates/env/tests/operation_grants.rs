@@ -1,6 +1,7 @@
 //! Installed role constraints and the built-in administrator write.
 
 use sqlx::Connection as _;
+use wamn_build_output::COMPILED_MANIFEST;
 use wamn_env::apply_package::{ApplyPackageRequest, apply_package};
 use wamn_postgres::bind_platform_principal_sql;
 use wamn_principal::PlatformComponent;
@@ -25,7 +26,7 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
         std::fs::create_dir_all(path.join("generated"))?;
         std::fs::create_dir_all(path.join("migrations"))?;
         std::fs::write(
-            path.join("generated/wamn.json"),
+            path.join(COMPILED_MANIFEST),
             serde_json::to_vec(&serde_json::json!({
                 "package": {"id": package_id, "version": "1.0.0"},
                 "models": {}, "connections": {}, "components": {}

@@ -23,8 +23,9 @@ use crate::authoring::compile_authored_manifest;
 use crate::build_database::{self, HistoryTable};
 pub use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::describe_cache::{self, Evidence};
+use crate::generate::validation::authored_paths;
 use crate::generate::{AuthoredSql, GenerationInput, StatementTransactionality};
-use crate::materialize::{expected_files, introspect_with_manifest, write_files};
+use crate::materialize::{expected_files, introspect_with_manifest, read_sql_sources, write_files};
 use crate::publication::{ATTACHMENTS, COMPONENTS};
 
 /// Identity of the code and SQL helpers compiled into this generator.
@@ -201,7 +202,17 @@ pub async fn generate_prepared(
     }
     crate::migrations::validate_committed(&source.root, root).await?;
     crate::migrations::validate_history(root).await?;
-    let sql = load_sql(provisional, root)?;
+    let sql = read_sql_sources(
+        root,
+        authored_paths(
+            &provisional.models,
+            provisional
+                .custom_operations
+                .values()
+                .flat_map(|operation| operation.statements.values())
+                .map(|statement| statement.path.as_str()),
+        ),
+    )?;
     let output = package_output(&request.output_root, &provisional.package.id);
     let generation = Generation {
         root,
@@ -344,7 +355,7 @@ fn snapshot_source(root: &Path) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
 
 fn source_paths(root: &Path) -> Result<Vec<PathBuf>> {
     ensure!(
-        !root.join("wamn.json").exists(),
+        !root.join(COMPILED_MANIFEST_NAME).exists(),
         "{}: author the package in wamn.k",
         root.display()
     );
@@ -783,28 +794,4 @@ fn write_outputs(
         .into_iter()
         .map(|(path, bytes)| (path, bytes_sha256(bytes)))
         .collect())
-}
-
-fn load_sql(
-    manifest: &AuthoredManifest,
-    root: &Path,
-) -> Result<Vec<crate::materialize::SourceFile>> {
-    let paths = manifest
-        .models
-        .values()
-        .flat_map(|model| model.operations.values())
-        .filter_map(|operation| operation.authored_sql.as_ref())
-        .flat_map(|sql| {
-            std::iter::once(sql.default.as_str())
-                .chain(sql.variants.iter().map(|variant| variant.path.as_str()))
-        })
-        .chain(
-            manifest
-                .custom_operations
-                .values()
-                .flat_map(|operation| operation.statements.values())
-                .map(|statement| statement.path.as_str()),
-        )
-        .collect::<BTreeSet<_>>();
-    crate::materialize::read_sql_sources(root, paths)
 }
