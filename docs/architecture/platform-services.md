@@ -358,11 +358,14 @@ Identity limits each Job JWT to the verified Job deadline.
 A recovery JWT grants stream information and message reads for the Job's project.
 Each JWT authorizes its own reply inbox.
 
-Identity records project user public keys in `identity.nats_user`.
-Identity revokes the project keys on deactivation and publishes the revocations in the retained account JWT.
-Deactivation keeps the revoked credential in the Secret. The next apply for that project replaces it.
+Identity records the public keys of shared host users and project users in `identity.nats_user`.
+Project deactivation revokes its project user keys. The Secret keeps the revoked credential until the next apply for that project replaces it.
 The account key and shared host credentials stay when the last project deactivates.
-Environment deactivation keeps the namespace, account and streams and blocks new credentials.
+
+Environment deactivation revokes all recorded user keys for that environment and blocks new credentials.
+An issued `StreamAdmin` credential remains valid until its Job deadline.
+Identity publishes project and environment revocations in the retained account JWT. The environment keeps its namespace and streams.
+After reactivation, apply the environment again to replace revoked credentials.
 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
 The NATS plugin sets `workloadConfig: deny`.

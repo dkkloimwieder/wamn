@@ -45,11 +45,12 @@ use kube::api::{
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::local_operation::LocalOperation;
+use wamn_package::registered_operation::RegisteredOperation;
 use wamn_registry::{OrgId, Triple, name};
 
 pub(crate) mod cluster;
@@ -171,12 +172,19 @@ pub fn json_request(
 }
 
 macro_rules! journey {
-    ($(#[$attribute:meta])* async fn $name:ident() -> anyhow::Result<()> $body:block) => {
+    ($reason:literal, $(#[$attribute:meta])* async fn $name:ident() -> anyhow::Result<()> $body:block) => {
         $(#[$attribute])*
         #[tokio::test(flavor = "multi_thread")]
-        #[ignore = "requires: cluster, bin:helm"]
+        #[ignore = $reason]
         async fn $name() -> anyhow::Result<()> {
             $crate::common::capture(stringify!($name), || async move $body).await
+        }
+    };
+    ($(#[$attribute:meta])* async fn $name:ident() -> anyhow::Result<()> $body:block) => {
+        $crate::common::journey! {
+            "requires: cluster, bin:helm",
+            $(#[$attribute])*
+            async fn $name() -> anyhow::Result<()> $body
         }
     };
 }
@@ -416,6 +424,37 @@ impl App {
     }
 }
 
+fn compiled_manifest(source: &Path) -> anyhow::Result<Vec<u8>> {
+    let package = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("fixture directory name")?;
+    // `wamn deploy` builds the package into `<workspace>/target/wamn/<package>`.
+    Ok(std::fs::read(
+        source
+            .parent()
+            .context("fixture workspace")?
+            .join("target/wamn")
+            .join(package)
+            .join(COMPILED_MANIFEST_NAME),
+    )?)
+}
+
+/// Read the fixture package identity once and use it to resolve local operation tokens.
+pub(super) fn fixture_operation_tokens(
+    source: &Path,
+) -> anyhow::Result<impl Fn(&str) -> anyhow::Result<RegisteredOperation>> {
+    let package =
+        wamn_package::manifest::OperationOwners::from_slice(&compiled_manifest(source)?)?.package;
+    Ok(move |local: &str| {
+        Ok(wamn_package::operation_token(
+            &package.id,
+            &package.version,
+            &local.parse()?,
+        )?)
+    })
+}
+
 /// Grant the fixture's operations to a role and create an API service that holds it.
 pub(super) async fn prepare_caller(
     org: &Org,
@@ -424,19 +463,7 @@ pub(super) async fn prepare_caller(
     source: &Path,
     app_url: &str,
 ) -> anyhow::Result<(PrincipalId, String)> {
-    let package = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("fixture directory name")?;
-    // `wamn deploy` builds the package into `<workspace>/target/wamn/<package>`.
-    let manifest = std::fs::read(
-        source
-            .parent()
-            .context("fixture workspace")?
-            .join("target/wamn")
-            .join(package)
-            .join(COMPILED_MANIFEST_NAME),
-    )?;
+    let manifest = compiled_manifest(source)?;
     let owners = wamn_package::manifest::OperationOwners::from_slice(&manifest)?;
     let document: Value = serde_json::from_slice(&manifest)?;
     let reference = |package, version, local: &LocalOperation| {
@@ -485,14 +512,25 @@ fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObjec
 
 /// Resolve the active project Cluster from the registry generation (C2, C3, C6).
 pub async fn active_project_cluster(cluster: &Cluster, triple: &Triple) -> anyhow::Result<String> {
+    let database = active_project_database(cluster, triple).await?;
+    Ok(name::project_cluster(&database))
+}
+
+pub(super) async fn active_project_database(
+    cluster: &Cluster,
+    triple: &Triple,
+) -> anyhow::Result<String> {
     let mut system = cluster.observe_system().await?;
     let instance = wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
         .await
         .with_context(|| format!("read the active deployment for {triple}"))?
         .with_context(|| format!("{triple} has no active deployment"))?;
-    let database =
-        name::project_env_database_name(&triple.org, &triple.project, &triple.env, &instance);
-    Ok(name::project_cluster(&database))
+    Ok(name::project_env_database_name(
+        &triple.org,
+        &triple.project,
+        &triple.env,
+        &instance,
+    ))
 }
 
 /// Admit the read-only observer to the active project Cluster (C2, C3).
@@ -592,43 +630,49 @@ pub async fn observe_project_cluster(
         .stdin(true)
         .stdout(false)
         .stderr(false);
-    let mut process = pods
-        .exec(
-            &primary,
-            [
-                "psql",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-d",
-                "postgres",
-                "--single-transaction",
-                "-f",
-                "-",
-            ],
-            &params,
-        )
-        .await
-        .context("start psql to create the project observer role")?;
-    let mut stdin = process.stdin().context("project observer SQL input")?;
-    stdin
-        .write_all(sql.as_bytes())
-        .await
-        .context("write project observer SQL")?;
-    stdin
-        .shutdown()
-        .await
-        .context("close project observer SQL input")?;
-    let status = process
-        .take_status()
-        .context("project observer exit status")?;
-    process
-        .join()
-        .await
-        .map_err(|_| anyhow::anyhow!("wait for project observer psql"))?;
-    ensure!(
-        status.await.and_then(|status| status.status).as_deref() == Some("Success"),
-        "the project Cluster {name} refused the read-only observer role"
-    );
+    timeout(cluster::EXEC_DEADLINE, async {
+        let mut process = pods
+            .exec(
+                &primary,
+                [
+                    "psql",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-d",
+                    "postgres",
+                    "--single-transaction",
+                    "-f",
+                    "-",
+                ],
+                &params,
+            )
+            .await
+            .context("start psql to create the project observer role")?;
+        let mut stdin = process.stdin().context("project observer SQL input")?;
+        stdin
+            .write_all(sql.as_bytes())
+            .await
+            .context("write project observer SQL")?;
+        stdin
+            .shutdown()
+            .await
+            .context("close project observer SQL input")?;
+        let status = process
+            .take_status()
+            .context("project observer exit status")?
+            .await;
+        process
+            .join()
+            .await
+            .map_err(|_| anyhow::anyhow!("wait for project observer psql"))?;
+        ensure!(
+            status.and_then(|status| status.status).as_deref() == Some("Success"),
+            "the project Cluster {name} refused the read-only observer role"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .with_context(|| format!("psql in {primary} exceeded {:?}", cluster::EXEC_DEADLINE))??;
     let server_ca = secret_key(client, namespace, &server_ca_secret, "ca.crt").await?;
     // CloudNativePG reloads pg_hba after the patch; the first accepted login is the event.
     let deadline = Instant::now() + OBSERVER_DEADLINE;
@@ -1043,7 +1087,7 @@ async fn session(
     let session = identity
         .send(json_request(
             Request::post(format!("{base}/password/session")),
-            &json!({"email": email, "password": password, "aud": format!("urn:wamn:org:{org}")}),
+            &json!({"email": email, "password": password, "aud": name::org_audience(org)}),
         )?)
         .await?;
     let status = session.status;

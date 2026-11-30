@@ -491,9 +491,10 @@ Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deploy
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.
 It deletes encrypted connection credential values from the retained database.
 The next `wamn env apply` creates a new database generation with a new Cluster.
-Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove resources kept by an earlier deactivation. The command lists each one it deletes.
+Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove kept resources for the active instance and older instances with a kept Cluster.
+If the project release exists, the worker uninstalls it.
+For each instance, the worker reinstalls the same release with the keep policy off, then uninstalls it and waits for deletion.
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
-See [Recover after deactivation](backup-and-recovery.md#recover-after-deactivation) for cleanup when the Cluster is already gone.
 Deactivation stops the reader before it removes the stream, then removes the replication slot and publication.
 Identity revokes the project's NATS users and keeps the environment account. The old credential stays in the shared CDC Secret until the next apply for this project.
 For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
@@ -1048,7 +1049,7 @@ Control membership routes project committed authority into affected application 
 
 The identity Deployment in `platform` reads its database connection from the mounted settings file at startup.
 The chart rolls the Deployment when the settings file changes.
-The readiness probe checks that the database answers and that the issuer has an active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 
 ## Platform database initialization
 

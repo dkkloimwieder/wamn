@@ -1,4 +1,4 @@
-{{- with .Values.operations }}
+{{- with and (not .Values.deleteData) .Values.operations }}
 {{- $operation := . }}
 {{- $namespace := include "project.namespace" $ | quote }}
 {{- $name := printf "%s-operation" $operation.name }}

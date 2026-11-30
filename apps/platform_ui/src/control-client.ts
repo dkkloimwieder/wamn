@@ -1,8 +1,6 @@
 import document from "../../target/wamn/platform_ui/control.openapi.json";
-import type { Transport } from "@wamn/web-runtime";
 import type * as Api from "./generated/control/types.gen.js";
 import { hostOperations, requestFields, resultFields, type OperationResult } from "./host-client";
-import { value } from "./outcome";
 
 const { bind, controlHolds } = hostOperations(document);
 export { controlHolds };
@@ -77,35 +75,6 @@ export const project = {
 };
 export type ProjectListResultProjects = OperationResult<typeof project.list>["projects"][number];
 
-export interface AdministeredProjectCursor {
-  readonly operation: "control.mine" | "project.list";
-  readonly value: string;
-}
-
-export async function listAdministeredProjects(
-  transport: Transport,
-  { limit, cursor }: { limit?: number; cursor?: AdministeredProjectCursor } = {},
-) {
-  const page = limit === undefined ? {} : { limit };
-  const input = (operation: AdministeredProjectCursor["operation"]) =>
-    cursor?.operation === operation ? { ...page, cursor: cursor.value } : page;
-  const mine = value(await control.mine(transport, [input("control.mine")]));
-  if (mine.org_admin) {
-    const result = value(await project.list(transport, [input("project.list")]));
-    return {
-      ...result,
-      next_cursor: result.next_cursor ? { operation: "project.list" as const, value: result.next_cursor } : null,
-      restarted: cursor !== undefined && cursor.operation !== "project.list",
-    };
-  }
-  return {
-    ...mine,
-    projects: mine.projects.filter((entry) => entry.project_admin).map((entry) => ({ name: entry.project })),
-    next_cursor: mine.next_cursor ? { operation: "control.mine" as const, value: mine.next_cursor } : null,
-    restarted: cursor !== undefined && cursor.operation !== "control.mine",
-  };
-}
-
 export const projectAdmin = {
   grant: bind<Api.WamnControlProjectAdminGrant0100Data, Api.WamnControlProjectAdminGrant0100Response>(
     "project_admin.grant",
@@ -122,10 +91,12 @@ export const schema = {
 };
 
 export const user = {
+  access: bind<Api.WamnControlUserAccess0100Data, Api.WamnControlUserAccess0100Response>("user.access"),
   activate: bind<Api.WamnControlUserActivate0100Data, Api.WamnControlUserActivate0100Response>("user.activate"),
   deactivate: bind<Api.WamnControlUserDeactivate0100Data, Api.WamnControlUserDeactivate0100Response>("user.deactivate"),
   invite: bind<Api.WamnControlUserInvite0100Data, Api.WamnControlUserInvite0100Response>("user.invite"),
   list: bind<Api.WamnControlUserList0100Data, Api.WamnControlUserList0100Response>("user.list"),
 };
+export type UserAccessResult = OperationResult<typeof user.access>;
 export type UserListResult = OperationResult<typeof user.list>;
 export type UserListResultUsers = OperationResult<typeof user.list>["users"][number];

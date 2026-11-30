@@ -39,6 +39,14 @@ pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>>
     let namespace = entry["namespace"].as_str().context("chart namespace")?;
     let mut command = Command::new("helm");
     command.args(["template", name, chart, "--namespace", namespace, "-f", "-"]);
+    if let Some(versions) = entry.get("api_versions") {
+        for version in versions.as_array().context("chart API versions")? {
+            command.args([
+                "--api-versions",
+                version.as_str().context("chart API version")?,
+            ]);
+        }
+    }
     for template in show_only {
         command.args(["--show-only", template]);
     }

@@ -1,4 +1,4 @@
-{{- with .Values.cluster }}
+{{- with and (not .Values.deleteData) .Values.cluster }}
 {{- $namespace := include "project.namespace" $ }}
 {{- $database := $.Values.database }}
 {{- $recovery := $.Values.recovery }}
@@ -17,7 +17,7 @@ kind: Cluster
 metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
-  {{- if and (not $recovery) (not $.Values.deleteData) }}
+  {{- if not $recovery }}
   annotations:
     helm.sh/resource-policy: keep
   {{- end }}
@@ -120,7 +120,7 @@ kind: ObjectStore
 metadata:
   name: {{ $name }}-store
   namespace: {{ $namespace }}
-  {{- if and (not $recovery) (not $.Values.deleteData) }}
+  {{- if not $recovery }}
   annotations:
     helm.sh/resource-policy: keep
   {{- end }}

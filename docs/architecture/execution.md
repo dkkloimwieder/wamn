@@ -142,6 +142,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:app/mine@0.10.0` | Lists browser apps the caller can open in every active environment and returns the current eligible default. |
 | `wamn-control:app/default@0.10.0` | Sets or clears the caller's default app. The choice must be in the caller's list. [HTTP contract](control.md) |
 | `wamn-control:user/list@0.10.0` | Each member has `principal_id`, `email`, `display_name`, the org membership `status`, the global `principal_status` and `org_admin`. Org admins and project admins in the org can read it. |
+| `wamn-control:user/access@0.10.0` | Takes `principal_id`. Returns the user and their access in the projects that the caller can administer. |
 | `wamn-control:user/create@0.10.0` | Takes `email` and `display_name`. Creates or reuses a user and activates its org membership without sending mail. Answers `principal_id` and `enrolled`. |
 | `wamn-control:user/invite@0.10.0` | Takes `email`, `display_name` and the optional `org_admin`, `project_admins` and `memberships` (`project`, `env`). Answers `principal_id`, `enrolled` and `invited`. |
 | `wamn-control:user/disable@0.10.0` | Takes `principal_id` and disables the principal. Answers `principal_id` and `status: disabled`. Refuses with `user_in_another_org` if another org has an active membership for the user. |
@@ -187,7 +188,7 @@ The writes are the functions of [`wamn_authentication::administration`](../../cr
 An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
 The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
 Use the `wamn` role commands to manage application roles, user assignments, and permissions.
-The control lists `project.list`, `user.list`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
+The control reads `project.list`, `user.list`, `user.access`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
 Either member starts paging. `limit` accepts integers from 1 through 100 and defaults to 100 in paging mode.
 Explicit nulls refuse. A request with neither member returns every row.
 Each answer adds nullable `next_cursor` and `total` members. `control.mine` repeats `org_admin` on every page.
@@ -196,10 +197,17 @@ Later pages return null totals, even on the last page. No list runs a count quer
 `member.list` also accepts an optional `env` member. With it, the answer keeps only the users with a membership in that environment of the project, and each row's `envs` names only that environment.
 The query applies the filter before the keyset and the limit. An unknown environment returns an empty list. An explicit null or a blank name refuses with `invalid_input`, `detail.field` `env`.
 
+`user.access` reads one user and the projects the caller can administer. The optional `project` restricts the result to one project.
+Each active project includes its environments and the user's effective membership in each one.
+An org admin can see inactive projects with empty environment lists.
+If the user does not belong to the org, the result contains a null user and an empty project list.
+
 A cursor is an opaque token for the next page. Each query resumes after its last key and reads at most `limit + 1` rows.
 Projects sort by project identifier. Environments sort by environment name within the project.
 Users and members sort by email, then principal UUID. SQL comparisons use the same database collation as the order.
 Cursors encode canonical compact JSON as unpadded base64url and bind the operation, authenticated principal, org, applicable project, the `member.list` environment or its absence, and order.
+The `user.access` cursor also binds the addressed user and the caller's org admin status.
+If a valid cursor carries the caller's previous org admin status, `user.access` returns the first page and sets `restarted`.
 Malformed or mismatched cursors return `invalid_input` with `detail.field` set to `cursor`. Bad limits name `limit` in that field.
 Every page repeats authorization. Pages reflect current data, so an email change can move a user between pages.
 The native HTTP contract is version 0.10.0. `env.status` returns the whole result.
@@ -974,11 +982,11 @@ Password requests use `wamn_postgres::pool` with eight connections. SQLx flushes
 Rotation retains its dedicated database connection and issuer advisory lock.
 The web proxy sends password requests to a dedicated HTTPS listener. Its NetworkPolicy allows only the web proxy to reach that listener.
 The issuer listener returns 404 for password routes.
-Database counters enforce 60-second windows across replicas: 120 requests globally, 20 per source address, and five per account.
+Database counters enforce 60-second windows for password requests across replicas.
+The limits are 120 requests globally, 20 per source address, and five per account.
 Enrollment uses the principal ID for its account counter. Login uses a digest of the normalized email.
 The web proxy sends the client address in `X-Forwarded-For`. Identity uses the last address in that header on the dedicated listener and falls back to the TLS peer address if the header is absent.
-The issuer listener always uses the TLS peer address for its source counter.
-Refused attempts do not extend the window. Counters older than two minutes are removed during admission.
+Refused attempts do not extend the window. Password admission removes counters older than two minutes.
 Identity records at most one rate-limit refusal per bucket in each window.
 Password requests expire after ten seconds and accept at most 8,192 body bytes.
 User management and NATS signing use projected service account tokens with audience `wamn-identity`.
@@ -990,7 +998,8 @@ A project operation account can request a recovery JWT for its active project de
 The `wamn-host-<org>--<env>` service account can request a scheduler user at `POST /nats/host-user`.
 The request body contains only the public key. Identity takes the pod name from TokenReview and refuses a token without it.
 The scheduler JWT has no expiry. A restarted container can request another JWT with a fresh key for the same pod.
-User management shares the password request limits and uses the TLS peer address.
+User management has its own limit of 120 requests per org every 60 seconds.
+Identity records the TLS peer address for invitation requests.
 `POST /invitations` takes an active member's `principal_id` and requires mail configuration.
 The service sends the one-time secret through Resend to that principal's stored email.
 A successful provider response means accepted for delivery, not confirmed inbox delivery.
@@ -1096,12 +1105,14 @@ If a key fetch fails or the refresh limit blocks it, the application host answer
 The host answers 401 `unauthorized` if it rejects a token, including when a newly fetched key set lacks the token's key ID.
 
 On startup, identity creates the first key and active pointer for a new issuer in one transaction.
-Readiness requires a working database connection and an active key.
+Readiness requires that identity can read the public key set.
+The public key endpoint stays available while rotation prepares a replacement for a removed key.
 During rotation, identity commits the new public key and waits at least 330 seconds before activation.
 That interval is the 300-second JWKS cache lifetime plus a 30-second margin.
 A transaction lock establishes the stop-signing boundary before retirement.
 Public keys remain available for 930 seconds after that boundary.
-An emergency key removal does not activate a replacement.
+After emergency removal of the active key, scheduled rotation publishes a replacement if needed.
+Rotation activates the replacement once it meets the same 330-second publication delay.
 Previously cached keys can still authenticate for their remaining 300-second freshness window.
 
 Private signing keys are encrypted by `wamn-envelope` with the same provider and wrapping key as OAuth tokens.
@@ -1120,7 +1131,6 @@ The identity service runs signing key rotation on a persisted schedule.
 `keyRotationSeconds` in the identity chart sets the interval. Its configured value is 2,592,000 seconds, or 30 days.
 The service calls the existing publish, activate and retire operations.
 Replicas serialize rotation with an issuer lock. Restarting a replica does not restart the schedule.
-An issuer without an active key requires explicit activation, including after removal of a compromised key.
 The previous public key stays available for the longest token lifetime plus clock tolerance after its signing cutoff.
 
 The [key cache](../../crates/authentication/src/access_token.rs) and [key owner](../../crates/identity/src/identity/session_keys.rs) define these bounds.

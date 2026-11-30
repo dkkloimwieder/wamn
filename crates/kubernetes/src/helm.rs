@@ -131,13 +131,15 @@ pub enum Wait {
         deadline: Instant,
         readiness: Duration,
     },
+    /// Poll for each resource to disappear within the operation Job deadline.
+    DeleteUntil(Instant),
 }
 
 fn timeout_seconds(operation: &str, wait: Wait, now: Instant) -> anyhow::Result<u64> {
     const DEFAULT_TIMEOUT_SECONDS: u64 = 600;
     const MINIMUM_UPGRADE_BUDGET_SECONDS: u64 = 120;
     let seconds = match wait {
-        Wait::WatcherUntil { deadline, .. } => {
+        Wait::WatcherUntil { deadline, .. } | Wait::DeleteUntil(deadline) => {
             let remaining = deadline.saturating_duration_since(now).as_secs();
             let wait_budget = remaining.saturating_sub((PROCESS_GRACE + JOB_RESULT_TIME).as_secs());
             let budget = if operation == "upgrade" {
@@ -165,8 +167,10 @@ fn mutation_arguments<'a>(
     wait: Wait,
     timeout: &'a str,
 ) -> Vec<&'a OsStr> {
-    if !matches!(wait, Wait::None | Wait::Provision) {
-        args.push(OsStr::new("--wait=watcher"));
+    match wait {
+        Wait::None | Wait::Provision => {}
+        Wait::DeleteUntil(_) => args.push(OsStr::new("--wait=legacy")),
+        _ => args.push(OsStr::new("--wait=watcher")),
     }
     if operation == "upgrade" {
         match wait {
@@ -641,6 +645,18 @@ mod tests {
         assert_eq!(timeout("upgrade", 1800).unwrap(), 600);
         assert_eq!(timeout("rollback", 119).unwrap(), 109);
         assert_eq!(timeout("uninstall", 119).unwrap(), 109);
+    }
+
+    #[test]
+    fn project_data_uninstall_polls_within_the_job_deadline() -> anyhow::Result<()> {
+        let now = Instant::now();
+        let wait = Wait::DeleteUntil(now + Duration::from_secs(90));
+        let seconds = timeout_seconds("uninstall", wait, now)?;
+        let timeout = format!("{seconds}s");
+        let arguments = mutation_arguments(Vec::new(), "uninstall", wait, &timeout);
+        assert!(arguments.contains(&OsStr::new("--wait=legacy")));
+        assert_eq!(seconds, 80);
+        Ok(())
     }
 
     #[test]

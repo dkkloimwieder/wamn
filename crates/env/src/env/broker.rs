@@ -27,9 +27,11 @@ pub(super) async fn configure(
         ensure_user(
             platform,
             &identity,
-            org,
-            env,
-            &name::env_nats_secret(org, env, purpose_name),
+            (org, env),
+            (
+                &name::env_nats_secret(org, env, purpose_name),
+                CREDENTIALS_KEY,
+            ),
             user,
         )
         .await?;
@@ -43,34 +45,16 @@ pub(super) async fn configure_project(
 ) -> anyhow::Result<String> {
     let identity = identity_client(&platform.identity_issuer)?;
     let (secret, entry) = cdc_secret_entry(triple);
-    let request = |public_key| SignUser {
-        org: triple.org.clone(),
-        env: triple.env.clone(),
-        purpose: UserPurpose::Cdc {
+    ensure_user(
+        platform,
+        &identity,
+        (&triple.org, &triple.env),
+        (&secret, &entry),
+        UserPurpose::Cdc {
             project: triple.project.clone(),
         },
-        public_key,
-    };
-    if let Some(creds) = read_user(platform, &secret, &entry).await? {
-        let inbox = credentials_inbox(&creds)?;
-        let (_, public_key) = inbox
-            .rsplit_once('.')
-            .context("CDC credentials have no NATS user key")?;
-        let existing = request(public_key.to_owned());
-        match identity.sign_user(&existing).await {
-            Ok(_) => return Ok(existing.public_key),
-            Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
-                // A project may be active again while its previous key stays revoked.
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let key = nkeys::KeyPair::new_user();
-    let request = request(key.public_key());
-    let signed = identity.sign_user(&request).await?;
-    let creds = credentials(&key, &signed)?;
-    patch_user(platform, &secret, &entry, &creds).await?;
-    Ok(request.public_key)
+    )
+    .await
 }
 
 pub(super) fn cdc_secret_entry(triple: &Triple) -> (String, String) {
@@ -109,47 +93,40 @@ async fn set_limit(
 async fn ensure_user(
     platform: &Platform,
     identity: &NatsClient,
-    org: &OrgId,
-    env: &EnvName,
-    secret_name: &str,
+    (org, env): (&OrgId, &EnvName),
+    (secret, entry): (&str, &str),
     purpose: UserPurpose,
-) -> anyhow::Result<()> {
-    if read_user(platform, secret_name, CREDENTIALS_KEY)
-        .await?
-        .is_some()
-    {
-        return Ok(());
+) -> anyhow::Result<String> {
+    let mut request = SignUser {
+        org: org.clone(),
+        env: env.clone(),
+        purpose,
+        public_key: String::new(),
+    };
+    if let Some(creds) = read_user(platform, secret, entry).await? {
+        let inbox = credentials_inbox(&creds)?;
+        let (_, public_key) = inbox
+            .rsplit_once('.')
+            .context("credentials have no NATS user key")?;
+        request.public_key.push_str(public_key);
+        match identity.sign_user(&request).await {
+            Ok(_) => return Ok(request.public_key),
+            Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
+                // The previous key stays revoked after reactivation.
+            }
+            Err(error) => return Err(error),
+        }
     }
     let key = nkeys::KeyPair::new_user();
-    let signed = identity
-        .sign_user(&SignUser {
-            org: org.clone(),
-            env: env.clone(),
-            purpose,
-            public_key: key.public_key(),
-        })
-        .await?;
+    request.public_key = key.public_key();
+    let signed = identity.sign_user(&request).await?;
     let creds = credentials(&key, &signed)?;
-    patch_user(platform, secret_name, CREDENTIALS_KEY, &creds).await
-}
-
-async fn patch_user(
-    platform: &Platform,
-    secret: &str,
-    entry: &str,
-    credentials: &str,
-) -> anyhow::Result<()> {
     platform
         .cluster
         .client
-        .patch_namespaced_secret_data(
-            &platform.cluster.namespace,
-            secret,
-            entry,
-            credentials.as_bytes(),
-        )
+        .patch_namespaced_secret_data(&platform.cluster.namespace, secret, entry, creds.as_bytes())
         .await?;
-    Ok(())
+    Ok(request.public_key)
 }
 
 fn credentials(

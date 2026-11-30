@@ -333,13 +333,13 @@ impl IdentityService {
             match request.uri().path() {
                 "/readyz" => match tokio::time::timeout(IO_TIMEOUT, async {
                     let mut database = self.inner.database().await.map_err(|_| ())?;
-                    active_session_key_exists(&mut database.client, &self.inner.issuer)
+                    session_jwks(&mut database.client, &self.inner.issuer)
                         .await
                         .map_err(|_| ())
                 })
                 .await
                 {
-                    Ok(Ok(true)) => response(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
+                    Ok(Ok(_)) => response(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
                     _ => unavailable(),
                 },
                 JWKS_PATH => {

@@ -264,16 +264,21 @@ pub(super) async fn refresh_account(
     org: &OrgId,
     body: &[u8],
 ) -> Response<Full<Bytes>> {
-    let Some(state) = &inner.nats else {
-        return unavailable();
-    };
     let Ok(request) = serde_json::from_slice::<RefreshAccount>(body) else {
         return invalid();
     };
-    match publish_account(inner, state, client, org, &request.env, None).await {
-        Ok(_) => response(StatusCode::NO_CONTENT, "application/json", Vec::new()),
-        Err(error) => signing_error(&error),
+    if let Some(state) = &inner.nats {
+        if let Err(error) = publish_account(inner, state, client, org, &request.env, None).await {
+            return signing_error(&error);
+        }
+    } else {
+        match key_store::account_needs_refresh(client, &inner.issuer, org, &request.env).await {
+            Ok(false) => (),
+            Ok(true) => return unavailable(),
+            Err(error) => return signing_error(&error),
+        }
     }
+    response(StatusCode::NO_CONTENT, "application/json", Vec::new())
 }
 
 pub(super) fn scope_refused(event: &mut Event) -> Response<Full<Bytes>> {

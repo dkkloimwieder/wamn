@@ -3,6 +3,7 @@ import { createSignal, flush } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import { createTransport } from "@wamn/web-runtime";
 import { createAddress, matchPath } from "../src/address";
+import { user } from "../src/control-client";
 import { ControlNavigation } from "../src/control-navigation";
 import { Shell } from "../src/shell";
 // The shell loads its layout lazily. Loading it here keeps module transform
@@ -44,7 +45,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
     return members.filter((entry) => entry.envs.includes(env)).map((entry) => ({ ...entry, envs: [env] }));
   };
   const fetch: typeof globalThis.fetch = async (url, init) => {
-    const route = new URL(String(url), "http://localhost").pathname;
+    const { pathname: route, searchParams } = new URL(String(url), "http://localhost");
     calls.push(route);
     if (/\/(grant|revoke)$/.test(route)) {
       const body = JSON.parse(String(init?.body))[0];
@@ -56,6 +57,24 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
             : entry,
         );
       return new Response(JSON.stringify([{ request_id: body.request_id, value: {} }]));
+    }
+    if (route.endsWith(user.access.route.template)) {
+      const selected = members.find((entry) => JSON.stringify(entry.principal_id) === searchParams.get("principal_id"));
+      const value = {
+        user: selected ? { ...selected, status: "active", principal_status: "active" } : null,
+        projects: selected
+          ? projects.map((project) => ({
+              project,
+              state: "active",
+              project_admin: selected.project_admin,
+              envs: selected.envs.map((name) => ({ name, state: "active", member: true })),
+            }))
+          : [],
+        next_cursor: null,
+        total: null,
+        restarted: false,
+      };
+      return new Response(JSON.stringify([{ value }]));
     }
     const value = route.endsWith("/project/list")
       ? { projects: projects.map((name) => ({ name, state: "active" })) }

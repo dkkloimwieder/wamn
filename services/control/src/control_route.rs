@@ -1,9 +1,9 @@
 //! The org and project routes of the control serving root
 //! (docs/architecture/execution.md#host-run-routes).
 //!
-//! Every org route needs a current `org-admin` row of the caller in the
-//! token's org. A project route needs that row or a current `project-admin`
-//! row of the caller in the project that the request names. A write runs in
+//! Org routes need a current `org-admin` grant in the token's org. User lists
+//! and user access also admit callers who administer a project. A project
+//! route needs an org or project admin grant for the named project. A write runs in
 //! one transaction on the org's `control` login, inserts the caller and
 //! the route's sealed operation id into its transaction identity, and tests
 //! the role again inside it. Membership and administration writes use
@@ -34,15 +34,15 @@
 //!
 use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
-use wamn_registry::{EnvName, ProjectId};
+use wamn_registry::{EnvName, OrgId, ProjectId};
 use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
     DeclaredRefusal, EnvListResult, EnvListResultEnv, EnvListResultEnvState, MemberGrantResult,
     MemberListResult, MemberListResultMember, OrgAdminGrantResult, ProjectAdminGrantResult,
-    ProjectCreated, ProjectListResult, ProjectStatus, UserActivateResult, UserListResult,
-    UserListResultUser,
+    ProjectCreated, ProjectListResult, ProjectStatus, UserAccessRequest, UserActivateResult,
+    UserListResult,
 };
 use wamn_routes::{HostAttachment, HostRouteContract};
 mod connection_test;
@@ -245,6 +245,9 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: Value,
     ) -> Result<Value, Refusal> {
+        if attachment.route.operation == HostOperation::UserAccess {
+            return self.user_access(attachment, caller, &payload).await;
+        }
         let command = platform_event::command(attachment.route.operation.name(), *caller, &payload);
         if command.is_some() {
             let active = self
@@ -325,23 +328,12 @@ impl ControlRoutes<'_> {
                 .await?
             }
             HostRouteAuthority::OrgOrProjectAdmin => {
-                let org_admin = self
+                return self
                     .read(caller, async |connection| {
-                        self.admits(connection, caller, None).await
+                        self.org_admin_scope(connection, attachment, caller).await
                     })
-                    .await?;
-                control_admission::admits_member(
-                    org_admin,
-                    self.read(caller, async |connection| {
-                        Ok(
-                            !control_projects_page(connection, caller, self.org, None, Some(1))
-                                .await
-                                .map_err(identity_refusal)?
-                                .is_empty(),
-                        )
-                    }),
-                )
-                .await?
+                    .await
+                    .map(|_| ());
             }
             authority @ (HostRouteAuthority::Member
             | HostRouteAuthority::Admin
@@ -420,6 +412,7 @@ impl ControlRoutes<'_> {
                             page.after(0),
                             page.after_principal(),
                             page.read_limit(),
+                            None,
                         )
                         .await
                         .map_err(identity_refusal)
@@ -429,17 +422,7 @@ impl ControlRoutes<'_> {
                     page.answer(users, |row| json!([row.email, row.principal_id]));
                 Ok(routes::USER_LIST
                     .answer(UserListResult {
-                        users: users
-                            .into_iter()
-                            .map(|row| UserListResultUser {
-                                principal_id: row.principal_id.to_string(),
-                                email: row.email,
-                                display_name: row.display_name,
-                                status: row.status,
-                                principal_status: row.principal_status,
-                                org_admin: row.org_admin,
-                            })
-                            .collect(),
+                        users: users.into_iter().map(users::user_result).collect(),
                         next_cursor,
                         total,
                     })
@@ -894,9 +877,9 @@ impl ControlRoutes<'_> {
         }
         .await;
 
-        // Finish any pending revocations before a retry can make the project active again.
-        if env.is_none() && active {
-            self.refresh_nats_revocations(&before).await?;
+        // Finish pending revocations before making the project or environment active again.
+        if active {
+            self.refresh_nats_revocations(env, &before).await?;
         }
         let activation_logins = if active {
             Some(logins)
@@ -943,21 +926,24 @@ impl ControlRoutes<'_> {
         if let Some(logins) = activation_logins {
             self.write_statuses(attachment, caller, &mirrors, logins?)
                 .await?;
-        } else if env.is_none() {
-            self.refresh_nats_revocations(&mirrors).await?;
+        } else {
+            self.refresh_nats_revocations(env, &mirrors).await?;
         }
         Ok(())
     }
 
     async fn refresh_nats_revocations(
         &self,
+        env: Option<&wamn_registry::EnvName>,
         mirrors: &[crate::control_sql::StatusMirror],
     ) -> Result<(), Refusal> {
-        for mirror in mirrors {
+        let mirrors = if env.is_some() { &[] } else { mirrors };
+        for env in env
+            .into_iter()
+            .chain(mirrors.iter().map(|mirror| &mirror.env))
+        {
             self.identity
-                .refresh_nats(&wamn_identity_protocol::nats::RefreshAccount {
-                    env: mirror.env.clone(),
-                })
+                .refresh_nats(&wamn_identity_protocol::nats::RefreshAccount { env: env.clone() })
                 .await?;
         }
         Ok(())
@@ -1200,6 +1186,30 @@ impl ControlRoutes<'_> {
                 .map_err(identity_refusal),
         }
     }
+
+    /// Admit an admin and report whether the caller administers the whole org.
+    async fn org_admin_scope(
+        &self,
+        connection: &mut Client,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+    ) -> Result<bool, Refusal> {
+        let org_admin = self.admits(connection, caller, None).await?;
+        if control_admission::admits_member(org_admin, async {
+            Ok::<_, Refusal>(
+                !control_projects_page(connection, caller, self.org, None, Some(1))
+                    .await
+                    .map_err(identity_refusal)?
+                    .is_empty(),
+            )
+        })
+        .await?
+        {
+            Ok(org_admin)
+        } else {
+            Err(denied(attachment))
+        }
+    }
 }
 
 async fn app_counts(
@@ -1287,7 +1297,9 @@ async fn write_status(
 
 pub(crate) fn page_order(handler: HostOperation) -> Order {
     match handler {
-        HostOperation::ControlMine | HostOperation::ProjectList => Order::Project,
+        HostOperation::ControlMine | HostOperation::ProjectList | HostOperation::UserAccess => {
+            Order::Project
+        }
         HostOperation::EnvList => Order::Env,
         HostOperation::UserList | HostOperation::MemberList => Order::Principal,
         _ => unreachable!("paged control route {handler:?} needs a comparison order"),
@@ -1376,6 +1388,39 @@ pub(crate) fn control_page(
     Ok(ControlPage { page, project, env })
 }
 
+fn user_access_page(
+    request: &UserAccessRequest,
+    attachment: &HostAttachment,
+    caller: &PrincipalId,
+    org: &OrgId,
+    org_admin: bool,
+) -> Result<(ListPage, bool), Refusal> {
+    let binding = |scope| {
+        json!({"principal": caller, "org": org, "project": request.project,
+               "subject": request.principal_id, "org_admin": scope})
+    };
+    let page = |scope| {
+        ListPage::new(
+            request.limit,
+            request.cursor.as_deref(),
+            attachment.operation.as_str(),
+            binding(scope),
+            page_order(attachment.route.operation),
+        )
+    };
+    match page(org_admin) {
+        Ok(page) => Ok((page, false)),
+        Err(error) => {
+            if request.cursor.is_some()
+                && let Ok(prior) = page(!org_admin)
+            {
+                return Ok((prior.restart(binding(org_admin)), true));
+            }
+            Err(identity_refusal(error))
+        }
+    }
+}
+
 fn parse_principal(principal_id: &str) -> Result<PrincipalId, Refusal> {
     principal_id
         .parse()
@@ -1437,8 +1482,15 @@ mod tests {
                 if uses_project {
                     input["project"] = json!(project);
                 }
-                control_page(&input, attachment, &principal, &org.parse().unwrap())
-                    .map(|result| result.page)
+                let org = org.parse().unwrap();
+                if attachment.route.operation == HostOperation::UserAccess {
+                    input["principal_id"] = json!(principal);
+                    let request = decode_route(&routes::USER_ACCESS, &input)?;
+                    user_access_page(&request, attachment, &principal, &org, false)
+                        .map(|(page, _)| page)
+                } else {
+                    control_page(&input, attachment, &principal, &org).map(|result| result.page)
+                }
             };
             let first = page(json!({"limit": 1}), "acme", &project).unwrap();
             let key = match page_order(attachment.route.operation) {

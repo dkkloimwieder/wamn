@@ -97,7 +97,7 @@ impl UserClient {
         Ok(())
     }
 
-    /// Publish pending project revocations in an environment of the control org.
+    /// Publish pending revocations of recorded NATS user keys for an environment and its projects.
     pub async fn refresh_nats(&self, request: &RefreshAccount) -> anyhow::Result<()> {
         let response = self.http.post(&self.refresh_nats, encode(request)?).await?;
         let status = response.status();

@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
+use common::cluster::SYSTEM_DATABASE;
 use common::cluster::pooler::{APPLY, APPLY_TRANSACTION, CONTROL, Pooler, ready_pooler};
 use common::request::until;
 use common::{Env, Org, PLATFORM, PortForward, exec};
@@ -19,10 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use wamn_http_client::HttpClient;
 
-const DATABASE: &str = "wamn_system";
 const METRICS_PORT: u16 = 9127;
-/// Time for org creation and environment apply through their CLI waits.
-const PROVISION_DEADLINE: Duration = Duration::from_mins(15);
 /// Time for a Pooler pod to report Ready or for all held sessions to open.
 const READY_DEADLINE: Duration = Duration::from_secs(60);
 /// Time for credential reads, a port-forward setup, or an individual request.
@@ -111,11 +109,7 @@ async fn backend_limit(pods: &Api<Pod>, pod: &str) -> anyhow::Result<usize> {
 }
 
 async fn provision() -> anyhow::Result<Env> {
-    timeout(PROVISION_DEADLINE, async {
-        Org::create().await?.apply(common::host::FIXTURE).await
-    })
-    .await
-    .with_context(|| format!("apply the test environment within {PROVISION_DEADLINE:?}"))?
+    Org::create().await?.apply(common::host::FIXTURE).await
 }
 
 fn platform_pods(org: &Org) -> Api<Pod> {
@@ -281,8 +275,9 @@ async fn queue_counts(
         .context("read Pooler metrics")?;
     let text = String::from_utf8_lossy(&body);
     let count = |name| -> anyhow::Result<usize> {
-        let sample =
-            format!(r#"cnpg_pgbouncer_pools_{name}{{database="{DATABASE}",user="{username}"}} "#);
+        let sample = format!(
+            r#"cnpg_pgbouncer_pools_{name}{{database="{SYSTEM_DATABASE}",user="{username}"}} "#
+        );
         text.lines()
             .find_map(|line| line.strip_prefix(&sample))
             .with_context(|| {
