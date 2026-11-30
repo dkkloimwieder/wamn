@@ -11,6 +11,7 @@ use uuid::Uuid;
 use wamn_envelope::encryption::{Encrypted, Envelope, Plaintext};
 use wamn_registry::ProjectEnvKey;
 
+use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::{ConnectionFact, bounded};
 use crate::project_connections::store::ConnectionGeneration;
 
@@ -120,6 +121,7 @@ impl CredentialReader {
         &self,
         key: Key,
         rejected: Option<&Arc<Secret>>,
+        borrowed_session: bool,
         load: impl FnOnce() -> F,
     ) -> anyhow::Result<Arc<Secret>>
     where
@@ -138,7 +140,20 @@ impl CredentialReader {
                 }
                 self.values.invalidate(&key);
             }
-            Arc::clone(pending.entry(key.clone()).or_default())
+            if borrowed_session {
+                None
+            } else {
+                Some(Arc::clone(pending.entry(key.clone()).or_default()))
+            }
+        };
+        let Some(read) = read else {
+            // A borrowed session cannot wait for a shared read that needs a checkout.
+            let value = match Box::pin(load()).await {
+                Ok(value) => Arc::new(value),
+                Err(source) => return Err(ReadError { key, source }.into()),
+            };
+            self.values.insert(key, Arc::clone(&value));
+            return Ok(value);
         };
         let pending = PendingRead {
             reader: self,
@@ -320,21 +335,29 @@ impl ConnectionCredentials {
         env: &wamn_registry::EnvName,
         credential: Uuid,
         rejected: Option<&Arc<Secret>>,
+        source: &mut ConnectionSource<'_>,
     ) -> anyhow::Result<Arc<Secret>> {
         let reader = self
             .secrets
             .as_ref()
             .context("credential reader unavailable")?;
+        let borrowed_session = matches!(source, ConnectionSource::Session(_));
+        let load = || async move {
+            let database = self.project_connections(project, env)?;
+            let encrypted = crate::project_connections::encrypted_credential(
+                &database, project, credential, source,
+            )
+            .await?
+            .context("credential unavailable")?;
+            decrypt_credential(&reader.envelope, credential, &encrypted).await
+        };
         reader
-            .read((key.to_owned(), credential), rejected, || async {
-                let database = self.project_connections(project, env)?;
-                let encrypted = crate::project_connections::encrypted_credential(
-                    &database, project, credential,
-                )
-                .await?
-                .context("credential unavailable")?;
-                decrypt_credential(&reader.envelope, credential, &encrypted).await
-            })
+            .read(
+                (key.to_owned(), credential),
+                rejected,
+                borrowed_session,
+                load,
+            )
             .await
     }
 

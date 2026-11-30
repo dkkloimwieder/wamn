@@ -16,5 +16,4 @@ pub fn palette_package() -> PackageCoordinate {
             .parse()
             .expect("valid palette package version"),
     )
-    .expect("valid palette package coordinate")
 }

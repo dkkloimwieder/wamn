@@ -8,6 +8,7 @@ use std::{error::Error, fmt, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use uuid::Uuid;
+use wamn_connection::connection_facts::ConnectionSource;
 use wamn_storage::store::{self, ObjectError, ObjectPath, ObjectSigner, ObjectStream};
 
 use crate::intake::MAX_OBJECT_BYTES;
@@ -192,9 +193,14 @@ impl StoredFiles {
             })?
     }
 
-    async fn permit(&self, operation: &'static str, write: bool) -> Result<(), FileStorageError> {
+    async fn permit(
+        &self,
+        operation: &'static str,
+        write: bool,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), FileStorageError> {
         self.bound
-            .permit_connection(operation)
+            .permit_connection_from(operation, source)
             .await
             .map_err(|error| {
                 FileStorageError::new(FileStorageErrorType::Refused, operation, error)
@@ -235,7 +241,8 @@ impl StoredFiles {
         mut body: impl AsyncRead + Unpin + Send,
     ) -> Result<StagedFile, FileStorageError> {
         self.run("stage", async {
-            self.permit("put", true).await?;
+            let mut source = ConnectionSource::Pool;
+            self.permit("put", true, &mut source).await?;
             let path = self.path(&staging_key(&live_key(&self.env, id)))?;
             // Server-side copies retain this attribute, including the public copy.
             let cache_control = "max-age=3600";
@@ -271,13 +278,13 @@ impl StoredFiles {
                     .await
                     .map_err(|error| backend("stage", error))?;
             }
-            self.permit("put", true).await?;
+            self.permit("put", true, &mut source).await?;
             if size == 0 {
                 upload
                     .abort()
                     .await
                     .map_err(|error| backend("abort empty multipart", error))?;
-                self.permit("put", true).await?;
+                self.permit("put", true, &mut source).await?;
                 self.bound
                     .store
                     .put_empty(&path, cache_control)
@@ -299,8 +306,12 @@ impl StoredFiles {
         .await
     }
 
-    async fn remove_key(&self, key: &str) -> Result<(), FileStorageError> {
-        self.permit("delete", false).await?;
+    async fn remove_key(
+        &self,
+        key: &str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), FileStorageError> {
+        self.permit("delete", false, source).await?;
         match self.bound.store.delete(&self.path(key)?).await {
             Ok(()) => Ok(()),
             Err(error) if error.is_not_found() => Ok(()),
@@ -308,14 +319,18 @@ impl StoredFiles {
         }
     }
 
-    async fn repair(&self, blob_key: &str) -> Result<(), FileStorageError> {
-        self.permit("repair", false).await?;
+    async fn repair(
+        &self,
+        blob_key: &str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), FileStorageError> {
+        self.permit("repair", false, source).await?;
         let live = self.path(blob_key)?;
         let staged = self.path(&staging_key(blob_key))?;
         match self.bound.store.copy(&staged, &live).await {
-            Ok(()) => self.remove_key(&staging_key(blob_key)).await,
+            Ok(()) => self.remove_key(&staging_key(blob_key), source).await,
             Err(error) if error.is_not_found() => {
-                self.permit("repair", false).await?;
+                self.permit("repair", false, source).await?;
                 self.bound
                     .store
                     .head(&live)
@@ -327,11 +342,15 @@ impl StoredFiles {
         }
     }
 
-    async fn require_live(&self, blob_key: &str) -> Result<(), FileStorageError> {
-        self.permit("head", false).await?;
+    async fn require_live(
+        &self,
+        blob_key: &str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), FileStorageError> {
+        self.permit("head", false, source).await?;
         match self.bound.store.head(&self.path(blob_key)?).await {
             Ok(_) => Ok(()),
-            Err(error) if error.is_not_found() => self.repair(blob_key).await,
+            Err(error) if error.is_not_found() => self.repair(blob_key, source).await,
             Err(error) => Err(backend("head", error)),
         }
     }
@@ -340,11 +359,12 @@ impl StoredFiles {
     pub async fn get(&self, blob_key: &str) -> Result<ObjectStream, FileStorageError> {
         let result = self
             .run("get", async {
-                self.permit("get", false).await?;
+                let mut source = ConnectionSource::Pool;
+                self.permit("get", false, &mut source).await?;
                 match self.bound.store.get(&self.path(blob_key)?).await {
                     Ok(result) => Ok(result),
                     Err(error) if error.is_not_found() => {
-                        self.permit("get staging", false).await?;
+                        self.permit("get staging", false, &mut source).await?;
                         let staged = self
                             .bound
                             .store
@@ -352,7 +372,7 @@ impl StoredFiles {
                             .await
                             .map_err(|error| backend("get staging", error))?;
                         // Repair is a storage recovery action, also permitted for a read binding.
-                        self.repair(blob_key).await?;
+                        self.repair(blob_key, &mut source).await?;
                         Ok(staged)
                     }
                     Err(error) => Err(backend("get", error)),
@@ -365,27 +385,36 @@ impl StoredFiles {
     /// After metadata commit, copy staging to live and remove staging. Retries are safe.
     pub async fn finish(&self, id: Uuid) -> Result<(), FileStorageError> {
         self.run("finish", async {
-            self.permit("put", true).await?;
-            self.repair(&live_key(&self.env, id)).await
+            let mut source = ConnectionSource::Pool;
+            self.permit("put", true, &mut source).await?;
+            self.repair(&live_key(&self.env, id), &mut source).await
         })
         .await
     }
 
     /// Delete public, live, and staged objects after the metadata deletion succeeds.
-    pub async fn delete(&self, blob_key: &str) -> Result<(), FileStorageError> {
+    pub async fn delete(
+        &self,
+        blob_key: &str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), FileStorageError> {
         self.run("delete", async {
-            self.permit("delete", true).await?;
-            self.remove_key(&public_key(blob_key)).await?;
-            self.remove_key(blob_key).await?;
-            self.remove_key(&staging_key(blob_key)).await
+            self.permit("delete", true, source).await?;
+            self.remove_key(&public_key(blob_key), source).await?;
+            self.remove_key(blob_key, source).await?;
+            self.remove_key(&staging_key(blob_key), source).await
         })
         .await
     }
 
     /// Copy to the public namespace and return its generation's CDN URL.
-    pub async fn expose(&self, blob_key: &str) -> Result<String, FileStorageError> {
+    pub async fn expose(
+        &self,
+        blob_key: &str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<String, FileStorageError> {
         self.run("expose", async {
-            self.permit("expose", true).await?;
+            self.permit("expose", true, source).await?;
             let mut url = self.cdn_host.clone().ok_or_else(|| {
                 FileStorageError::new(
                     FileStorageErrorType::Refused,
@@ -394,9 +423,9 @@ impl StoredFiles {
                 )
             })?;
             // Establish the live object through the same staging recovery path.
-            self.require_live(blob_key).await?;
+            self.require_live(blob_key, source).await?;
             let key = public_key(blob_key);
-            self.permit("expose", false).await?;
+            self.permit("expose", false, source).await?;
             self.bound
                 .store
                 .copy(&self.path(blob_key)?, &self.path(&key)?)
@@ -409,10 +438,14 @@ impl StoredFiles {
     }
 
     /// Remove the public origin object immediately. Retries are safe.
-    pub async fn unexpose(&self, blob_key: &str) -> Result<(), FileStorageError> {
+    pub async fn unexpose(
+        &self,
+        blob_key: &str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), FileStorageError> {
         self.run("unexpose", async {
-            self.permit("unexpose", true).await?;
-            self.remove_key(&public_key(blob_key)).await
+            self.permit("unexpose", true, source).await?;
+            self.remove_key(&public_key(blob_key), source).await
         })
         .await
     }
@@ -424,7 +457,8 @@ impl StoredFiles {
         lifetime: Duration,
     ) -> Result<String, FileStorageError> {
         self.run("signed URL", async {
-            self.permit("signed URL", false).await?;
+            let mut source = ConnectionSource::Pool;
+            self.permit("signed URL", false, &mut source).await?;
             if lifetime.is_zero() {
                 return Err(FileStorageError::new(
                     FileStorageErrorType::Refused,
@@ -432,8 +466,8 @@ impl StoredFiles {
                     "URL lifetime must be positive",
                 ));
             }
-            self.require_live(blob_key).await?;
-            self.permit("signed URL", false).await?;
+            self.require_live(blob_key, &mut source).await?;
+            self.permit("signed URL", false, &mut source).await?;
             self.signer
                 .signed_get(&self.path(blob_key)?, lifetime.min(MAX_URL_LIFETIME))
                 .await
@@ -465,6 +499,7 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::io::ReadBuf;
+    use wamn_connection::connection_facts::ConnectionSource::Pool;
 
     fn store(
         connection: &ActiveConnection,
@@ -525,11 +560,11 @@ mod tests {
         assert!(backend.head(&live).await.is_ok());
         files.finish(id).await.unwrap();
         files
-            .expose(&live_key(&"dev".parse().unwrap(), id))
+            .expose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         files
-            .expose(&live_key(&"dev".parse().unwrap(), id))
+            .expose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         let public = Path::from(format!(
@@ -538,11 +573,11 @@ mod tests {
         ));
         backend.head(&public).await.unwrap();
         files
-            .unexpose(&live_key(&"dev".parse().unwrap(), id))
+            .unexpose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         files
-            .unexpose(&live_key(&"dev".parse().unwrap(), id))
+            .unexpose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         assert!(matches!(
@@ -550,11 +585,11 @@ mod tests {
             Err(object_store::Error::NotFound { .. })
         ));
         files
-            .delete(&live_key(&"dev".parse().unwrap(), id))
+            .delete(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         files
-            .delete(&live_key(&"dev".parse().unwrap(), id))
+            .delete(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         assert_eq!(
@@ -812,7 +847,7 @@ mod tests {
         assert!(files.path("../other/secret").is_err());
         files.finish(id).await.unwrap();
         files
-            .expose(&live_key(&"dev".parse().unwrap(), id))
+            .expose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
             .await
             .unwrap();
         files.bound.clear().await.unwrap();
@@ -848,19 +883,19 @@ mod tests {
         assert!(files.finish(id).await.is_err());
         assert!(
             files
-                .delete(&live_key(&"dev".parse().unwrap(), id))
+                .delete(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
                 .await
                 .is_err()
         );
         assert!(
             files
-                .expose(&live_key(&"dev".parse().unwrap(), id))
+                .expose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
                 .await
                 .is_err()
         );
         assert!(
             files
-                .unexpose(&live_key(&"dev".parse().unwrap(), id))
+                .unexpose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
                 .await
                 .is_err()
         );
@@ -1037,7 +1072,7 @@ mod tests {
                 .await
                 .unwrap();
             files
-                .expose(&live_key(&"dev".parse().unwrap(), id))
+                .expose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
                 .await
                 .unwrap();
             {
@@ -1098,7 +1133,7 @@ mod tests {
         let id = Uuid::new_v4();
         assert_eq!(
             files
-                .expose(&live_key(&"dev".parse().unwrap(), id))
+                .expose(&live_key(&"dev".parse().unwrap(), id), &mut Pool)
                 .await
                 .unwrap_err()
                 .type_,
@@ -1176,7 +1211,10 @@ mod tests {
         let (files, backend) = store(&connection, false, None);
         assert_eq!(
             files
-                .expose(&live_key(&"dev".parse().unwrap(), Uuid::new_v4()))
+                .expose(
+                    &live_key(&"dev".parse().unwrap(), Uuid::new_v4()),
+                    &mut Pool
+                )
                 .await
                 .unwrap_err()
                 .type_,

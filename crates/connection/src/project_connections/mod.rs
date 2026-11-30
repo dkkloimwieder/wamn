@@ -7,6 +7,7 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::ConnectionFact;
 use crate::oauth_token::{Available, Error, Fetch, Refresh};
 use anyhow::Context as _;
@@ -97,7 +98,13 @@ pub(crate) async fn encrypted_credential(
     pools: &WamnPostgres,
     project: &ProjectId,
     id: Uuid,
+    source: &mut ConnectionSource<'_>,
 ) -> anyhow::Result<Option<wamn_envelope::encryption::Encrypted>> {
+    if let ConnectionSource::Session(connection) = source {
+        return crate::connection_credentials::read_encrypted_credential(connection, id)
+            .await
+            .context("read encrypted credential");
+    }
     let mut guard = ProjectDatabase { pools, project }
         .platform_connection()
         .await?;

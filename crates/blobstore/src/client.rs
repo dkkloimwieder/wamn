@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use wamn_app::MAX_HOST_CALL_DURATION;
-use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition, ConnectionFacts};
+use wamn_connection::connection_facts::{
+    ConnectionAnswer, ConnectionDefinition, ConnectionFacts, ConnectionSource,
+};
 use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_connection_type::{
@@ -44,14 +46,17 @@ impl ObjectStorage {
         id: uuid::Uuid,
         read_only: bool,
     ) -> anyhow::Result<Arc<BoundContainer>> {
-        let answer = active_answer(facts, &id)
+        let mut source = ConnectionSource::Pool;
+        let answer = active_answer(facts, &id, &mut source)
             .await?
             .context("connection disabled")?;
         anyhow::ensure!(
             facts.runtime_type(&id) == Some(RuntimeType::Host),
             "not a native store"
         );
-        let (container, _, _) = self.bind(facts, id, read_only, &answer).await?;
+        let (container, _, _) = self
+            .bind(facts, id, read_only, &answer, &mut source)
+            .await?;
         Ok(Arc::new(container))
     }
 
@@ -62,6 +67,7 @@ impl ObjectStorage {
         id: uuid::Uuid,
         read_only: bool,
         deadline: tokio::time::Instant,
+        source: &mut ConnectionSource<'_>,
     ) -> Result<StoredFiles, FileStorageError> {
         let open = async {
             let release = &context.release;
@@ -75,10 +81,11 @@ impl ObjectStorage {
                     ),
                 "file connection target mismatch"
             );
-            let answer = active_answer(facts, &id)
+            let answer = active_answer(facts, &id, source)
                 .await?
                 .context("file connection disabled")?;
-            let (container, client, bound) = self.bind(facts, id, read_only, &answer).await?;
+            let (container, client, bound) =
+                self.bind(facts, id, read_only, &answer, source).await?;
             Ok::<_, anyhow::Error>(StoredFiles::new(
                 container,
                 client.signer.clone(),
@@ -108,6 +115,7 @@ impl ObjectStorage {
         id: uuid::Uuid,
         read_only: bool,
         answer: &'a ConnectionAnswer,
+        source: &mut ConnectionSource<'_>,
     ) -> anyhow::Result<(BoundContainer, Arc<StoreClient>, &'a BlobstoreDefinition)> {
         let ConnectionDefinition::Blobstore(bound) = &answer.definition else {
             return Err(ConnectionDefinitionError::not_storage_integration().into());
@@ -115,7 +123,7 @@ impl ObjectStorage {
         let bound = bound
             .as_ref()
             .map_err(|error| anyhow::Error::new(Arc::clone(error)))?;
-        let client = self.client(facts, id, answer, bound).await?;
+        let client = self.client(facts, id, answer, bound, source).await?;
         let container = BoundContainer::new(
             client.store.clone(),
             Arc::clone(&bound.container),
@@ -136,6 +144,7 @@ impl ObjectStorage {
         id: uuid::Uuid,
         answer: &ConnectionAnswer,
         bound: &BlobstoreDefinition,
+        source: &mut ConnectionSource<'_>,
     ) -> anyhow::Result<Arc<StoreClient>> {
         let key = (id, answer.fact.active_generation);
         if let Some(client) = self.stores.get(&key) {
@@ -144,12 +153,13 @@ impl ObjectStorage {
         let client = match &bound.provider {
             BlobstoreProvider::S3 { endpoint } => {
                 let secret = facts
-                    .secret(
+                    .secret_from(
                         answer
                             .fact
                             .credential_id
                             .context("storage credential unavailable")?,
                         None,
+                        source,
                     )
                     .await?;
                 self.stores.try_get_with(key, || {
@@ -175,9 +185,10 @@ impl ObjectStorage {
 async fn active_answer(
     facts: &ConnectionFacts,
     id: &uuid::Uuid,
+    source: &mut ConnectionSource<'_>,
 ) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
     Ok(facts
-        .answer(id)
+        .answer_from(id, source)
         .await?
         .filter(|answer| answer.fact.status == ConnectionStatus::Active))
 }

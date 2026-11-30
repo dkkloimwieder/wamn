@@ -44,7 +44,7 @@ pub async fn load_applied_package(
             row.try_get::<String, _>(1)?
                 .try_into()
                 .context("decode package_version")?,
-        )?,
+        ),
         artifact_digest: row
             .try_get::<Option<&str>, _>(0)?
             .map(str::parse)

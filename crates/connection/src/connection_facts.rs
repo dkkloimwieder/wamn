@@ -8,7 +8,7 @@ use anyhow::Context as _;
 
 use crate::connection_credentials::{ConnectionCredentials, Secret};
 use crate::connection_memory::{ConnectionFact, EnvConnections};
-use crate::project_connections::store::ConnectionGeneration;
+use crate::project_connections::store::{ConnectionGeneration, ConnectionStore};
 use wamn_authority::connection_authority::{
     AuthorityError, HttpConnectionAuthority, parse_http_definition,
 };
@@ -72,6 +72,15 @@ pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
         answer: Arc<ConnectionAnswer>,
     );
     fn invalidate(&self, project: &wamn_registry::ProjectEnvKey, id: &uuid::Uuid);
+}
+
+/// Selects where to read connection rows.
+#[derive(Debug)]
+pub enum ConnectionSource<'a> {
+    /// Read through the project platform pool.
+    Pool,
+    /// A platform session for the same project, with no open transaction.
+    Session(&'a mut sqlx::PgConnection),
 }
 
 /// Project-owned connection reader, also used by incoming authentication and file routes.
@@ -138,11 +147,27 @@ impl ConnectionFacts {
     }
     /// Read the live connection fact before reusing cached generation metadata.
     pub async fn answer(&self, id: &uuid::Uuid) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
-        let Some(fact) = self
-            .reader
-            .connection_fact(&self.project, &self.env, id)
-            .await?
-        else {
+        self.answer_from(id, &mut ConnectionSource::Pool).await
+    }
+
+    /// Read live connection metadata from the selected project session or pool.
+    pub async fn answer_from(
+        &self,
+        id: &uuid::Uuid,
+        source: &mut ConnectionSource<'_>,
+    ) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
+        let fact = match source {
+            ConnectionSource::Pool => {
+                self.reader
+                    .connection_fact(&self.project, &self.env, id)
+                    .await?
+            }
+            ConnectionSource::Session(connection) => ConnectionStore::new(connection)
+                .fact(id)
+                .await
+                .context("read connection fact")?,
+        };
+        let Some(fact) = fact else {
             return Ok(None);
         };
         if let Some(answer) = self
@@ -153,11 +178,18 @@ impl ConnectionFacts {
         {
             return Ok(Some(answer));
         }
-        let generation = self
-            .reader
-            .connection_generation(&self.project, &self.env, id, fact.active_generation)
-            .await?
-            .context("connection generation unavailable")?;
+        let generation = match source {
+            ConnectionSource::Pool => {
+                self.reader
+                    .connection_generation(&self.project, &self.env, id, fact.active_generation)
+                    .await?
+            }
+            ConnectionSource::Session(connection) => ConnectionStore::new(connection)
+                .generation(id, fact.active_generation)
+                .await
+                .context("read connection generation")?,
+        }
+        .context("connection generation unavailable")?;
         let answer = Arc::new(ConnectionAnswer::new(fact, generation));
         if answer.fact.status == crate::connection_memory::ConnectionStatus::Active
             && let Some(cache) = &self.cache
@@ -203,6 +235,17 @@ impl ConnectionFacts {
         id: uuid::Uuid,
         rejected: Option<&Arc<Secret>>,
     ) -> anyhow::Result<Arc<Secret>> {
+        self.secret_from(id, rejected, &mut ConnectionSource::Pool)
+            .await
+    }
+
+    /// Read a credential using the selected source for its encrypted value.
+    pub async fn secret_from(
+        &self,
+        id: uuid::Uuid,
+        rejected: Option<&Arc<Secret>>,
+        source: &mut ConnectionSource<'_>,
+    ) -> anyhow::Result<Arc<Secret>> {
         self.reader
             .credential_value(
                 &self.project_env_key,
@@ -210,6 +253,7 @@ impl ConnectionFacts {
                 &self.env,
                 id,
                 rejected,
+                source,
             )
             .await
     }

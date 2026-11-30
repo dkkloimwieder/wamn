@@ -515,7 +515,7 @@ pub(crate) async fn package_baselines(
                     row.try_get::<String, _>(1)?
                         .try_into()
                         .context("decode package_version")?,
-                )?,
+                ),
                 artifact_digest: row
                     .try_get::<Option<&str>, _>(2)?
                     .map(str::parse)

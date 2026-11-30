@@ -11,8 +11,8 @@ They do not create separate package versions or authority.
 WAMN-owned source identifiers use `snake_case` where their language or wire contract requires it.
 Generated language types use the language's naming convention.
 Third-party protocol fields retain their required spelling.
-Package names use `[a-z][a-z0-9]*(_[a-z0-9]+)*`. The name `wamn` is reserved.
-`wamn_catalog::PackageName` owns this rule. Storage keeps underscores.
+Package names use `[a-z][a-z0-9]*(_[a-z0-9]+)*` and exclude the [reserved package IDs](#reserved-names).
+`wamn_package::PackageName` owns this rule. Storage keeps underscores.
 WIT operation exports replace them with hyphens.
 
 Application names use the [registry coordinate syntax](#environment-names).
@@ -78,8 +78,12 @@ Generation refuses a model table, an internal relation, or a custom operation wr
 apply-package refuses a migration that creates such a table.
 [Data access](data-access.md#history-tables-and-the-log-trigger) owns the history table rules.
 
-The platform reserves the package id `wamn`, because its operation tokens start with `wamn:`.
-The package-name constructor refuses it.
+The platform reserves three package IDs for its own use.
+The package-name constructor refuses all three.
+
+- `wamn` for the platform namespace.
+- `wamn_control` for native control routes.
+- `wamn_workflow` for workflow references.
 
 The platform reserves the principal namespace `wamn:`.
 A platform component writes under the `platform."user"` row named `wamn:<component>`.

@@ -195,8 +195,9 @@ The host reads both objects and applies the selected scheme.
 HTTP Basic authentication sends the username and password in `Authorization`.
 An API key uses the declared header or query parameter.
 AWS SigV4 signs the request for the declared region and service.
-The `custom` scheme gives the credential to the integration implementation through `bound.credential()`.
-Other schemes keep credentials inside the host. The `none` scheme applies no authentication.
+Native integrations keep credentials inside the host. The `none` scheme applies no authentication.
+
+For a Wasm integration, `bound.begin()` succeeds only when the connection is active. The call exposes no credential to the guest.
 
 HMAC is a signature that uses a shared secret.
 The host signs the exact outbound body bytes and injects `sha256=<lowercase hex>` in the declared header.

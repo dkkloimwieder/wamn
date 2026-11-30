@@ -91,7 +91,8 @@ A host-run route is a route that the host answers with a fixed handler instead o
 It follows the same rules for routing, credentials, browser request checks and operation grants.
 The fixed route sets live in [`wamn-routes`](../../crates/routes/src/host_route.rs) and are built with the platform.
 An edge serving manifest names the sets it serves in `host-routes` and leaves out the member when the list is empty.
-The native route table declares its package id `wamn_control`, its version and its route prefixes in [`host_route.rs`](../../crates/routes/src/host_route.rs).
+The package crate reserves the `wamn_control` id for native routes and the `wamn_workflow` id for workflow references.
+The native route table uses the `wamn_control` id and declares its version and path prefix in [`host_route.rs`](../../crates/routes/src/host_route.rs).
 A host route derives its sealed operation ID and attachment ID from those constants.
 A JSON host route also derives its path from the route prefix.
 For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wamn_control/permission/mine`, with the attachment id `wamn-control-permission-mine-http`.
@@ -708,10 +709,12 @@ It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.
 
 One credential reader serves the whole host process.
-The reader caches decrypted values by project coordinate and credential UUID.
+The reader keeps a bounded cache of decrypted values by project coordinate and credential UUID.
 If the cache misses or an integration rejects the value, the reader loads the encrypted row through the project platform login.
-The reader returns the connection to the pool before it decrypts the value with the OAuth envelope provider.
-Concurrent loads for the same credential share one read and decryption.
+Calls through the project pool share one read and decryption for concurrent misses on the same credential.
+These calls return the connection to the pool before they decrypt the value with the OAuth envelope provider.
+On a cache miss, file delete and expose read the encrypted row on the connection that holds their file lock.
+These calls decrypt the value after the query ends, without waiting for a read from the pool.
 Credential rotation writes a new UUID, which the host sees when it reloads the current connection fact.
 An HTTP API response of 401 or 403 tells the host to reload that fact and refresh the credential before one retry.
 

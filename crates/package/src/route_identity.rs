@@ -12,13 +12,24 @@ pub fn operation_token(
     crate::registered_operation::RegisteredOperation,
     crate::registered_operation::ParseRegisteredOperationError,
 > {
+    operation_token_from_wit_name(&package.wit_name(), version, local)
+}
+
+/// Build a sealed operation token from a package name in WIT's kebab case.
+pub fn operation_token_from_wit_name(
+    package: &str,
+    version: &crate::package_version::PackageVersion,
+    local: &crate::local_operation::LocalOperation,
+) -> Result<
+    crate::registered_operation::RegisteredOperation,
+    crate::registered_operation::ParseRegisteredOperationError,
+> {
     let (module, action) = local
         .as_str()
         .split_once('.')
         .expect("a parsed local operation has one separator");
     format!(
-        "{}:{}/{}@{version}",
-        package.wit_name(),
+        "{package}:{}/{}@{version}",
         module.replace('_', "-"),
         action.replace('_', "-")
     )

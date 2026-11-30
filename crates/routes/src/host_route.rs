@@ -45,18 +45,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use wamn_package::{AttachmentAuthPolicy, OperationType};
-use wamn_package::{operation_token, sealed_operation_reference};
+use wamn_package::{CONTROL_PACKAGE_ID, operation_token_from_wit_name, sealed_operation_reference};
 
-const PACKAGE: &str = "wamn_control";
+const PACKAGE: &str = CONTROL_PACKAGE_ID;
 const VERSION: &str = "0.10.0";
 const PATH_PREFIX: &str = "/wamn_control/";
-static PACKAGE_WIT_NAME: LazyLock<String> = LazyLock::new(|| host_route_package().wit_name());
+static PACKAGE_WIT_NAME: LazyLock<String> =
+    LazyLock::new(|| host_route_package().replace('_', "-"));
 
 /// The package of every host route. No application package has this id.
-pub fn host_route_package() -> &'static wamn_package::PackageName {
-    static ID: LazyLock<wamn_package::PackageName> =
-        LazyLock::new(|| PACKAGE.parse().expect("fixed native package id"));
-    &ID
+pub const fn host_route_package() -> &'static str {
+    PACKAGE
 }
 
 /// The authored version of the host route contract.
@@ -823,8 +822,8 @@ static ATTACHMENTS: LazyLock<BTreeMap<HostRouteSet, BTreeMap<CanonicalName, Host
                 .split_once('.')
                 .expect("a host route names its model and action");
             let id = route_attachment_id(PACKAGE_WIT_NAME.as_str(), model, action);
-            let operation = operation_token(
-                host_route_package(),
+            let operation = operation_token_from_wit_name(
+                PACKAGE_WIT_NAME.as_str(),
                 host_route_version(),
                 &route
                     .operation
@@ -1046,7 +1045,7 @@ mod tests {
                 .is_none(),
             "an application release never serves a control route"
         );
-        assert_eq!(host_route_package(), &"wamn_control".parse().unwrap());
+        assert_eq!(host_route_package(), "wamn_control");
         assert!(is_host_route_operation("wamn-control:role/create"));
         assert!(is_host_route_operation("wamn-control:role/create@0.10.0"));
         assert!(!is_host_route_operation("wamn-receiving:receipt/get"));

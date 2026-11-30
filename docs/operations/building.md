@@ -148,7 +148,13 @@ The native host image includes `wamn-cdc-reader`.
 The component builder runs Cargo separately for each guest. It builds the HTTP route and palette for `wasm32-wasip2` and the workflow service for `wasm32-wasip3`.
 It publishes the HTTP route and workflow guests as OCI components under `<registry>/wamn/ingress` and `<registry>/wamn/workflow`.
 
+It builds the Modbus integration before it accesses the registry.
+It publishes Modbus under `<registry>/wamn/integrations` when its OCI manifest digest matches the pin in `deploy/sql/system-schema.sql`.
+If a build reports an expected digest change, copy the built digest from the error into the Modbus row.
+Run the build again.
+
 The registry must already be available and authenticated through the Docker configuration.
+If `WAMN_REGISTRY_AUTH_FILE` is set, the Modbus push uses credentials from that file.
 For local deployment, use the registry address in `deploy/charts/platform/values-kind.yaml`.
 The output directory must not exist.
 
@@ -168,7 +174,7 @@ To stamp artifacts that already exist, run:
 cargo xtask build-platform --stamp-only --registry localhost:5001 --out /var/tmp/wamn-platform-chart-restamped
 ```
 
-Stamping reads every selected digest from the registry and refuses a missing artifact.
+Stamping reads every selected digest from the registry, including the pinned Modbus manifest, and refuses a missing artifact.
 The application chart holds the pinned host image and guest components in `values.yaml`.
 The org chart holds the control image. The platform chart holds the control, identity, and edge web images.
 The HTTP route uses `platform.roles.ingress.image`. The workflow service uses `platform.workflow.image`.

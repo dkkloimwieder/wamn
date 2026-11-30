@@ -58,7 +58,7 @@ pub fn package_metadata<D: serde::de::DeserializeOwned>(
     directory: &PackageDirectory,
 ) -> anyhow::Result<PackageMetadata> {
     let manifest = PackageManifest::<D>::from_slice(&directory.manifest_bytes)?;
-    let coordinate = PackageCoordinate::new(manifest.package.id, manifest.package.version)?;
+    let coordinate = PackageCoordinate::new(manifest.package.id, manifest.package.version);
     let mut models = Vec::new();
     let mut cdc_excluded_relations = Vec::new();
     for (model_id, model) in manifest.models {
