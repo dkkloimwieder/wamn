@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::samples::OperatorDecision;
 use crate::store::EdgeStore;
@@ -16,9 +17,15 @@ use anyhow::{Context as _, bail};
 use crate::samples::SampleStore;
 
 /// How to call the samples commands.
-pub const USAGE: &str = "usage: wamn-edge [--config <path>] samples list, or wamn-edge \
-     [--config <path>] samples resolve <sample_key> \
-     <external-evidence|counterparty-confirmation|operator-judgment>";
+pub static USAGE: LazyLock<String> = LazyLock::new(|| {
+    let decisions = OperatorDecision::ALL
+        .map(OperatorDecision::as_str)
+        .join("|");
+    format!(
+        "usage: wamn-edge [--config <path>] samples list, or wamn-edge \
+         [--config <path>] samples resolve <sample_key> <{decisions}>"
+    )
+});
 
 /// Run one samples command over the run-state file at `db`, and return its
 /// output.
@@ -54,7 +61,7 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
                 samples.resolve(sample_key, basis).await?;
                 Ok(format!("resolved sample {sample_key} by {basis}\n"))
             }
-            _ => bail!(USAGE),
+            _ => bail!(USAGE.as_str()),
         }
     }
     .await;

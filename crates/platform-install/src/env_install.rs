@@ -205,7 +205,7 @@ pub fn manifests(
         service_name(transaction_pooler)?,
     ];
     let mut objects = vec![workloads, releases];
-    objects.extend(boundary(org, &namespace, &storage, &settings.quota));
+    objects.extend(boundary(org, env, &namespace, &storage, &settings.quota));
     objects.extend(network_policies(
         &namespace,
         apply_poolers,

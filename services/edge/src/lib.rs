@@ -38,6 +38,6 @@ mod status;
 mod store;
 
 pub use config::{CONFIG_VARIABLE, EdgeConfig};
-pub use refusals::run as run_refusals;
+pub use refusals::{USAGE as REFUSALS_USAGE, run as run_refusals};
 pub use serve::serve;
 pub use status::{read as read_status, text_of as format_status};

@@ -40,7 +40,9 @@ spec:
     - name: isService
       expression: request.resource.group == ''
     - name: isPolicy
-      expression: request.resource.group == 'networking.k8s.io'
+      expression: >-
+        request.resource.group == 'networking.k8s.io' &&
+        object.metadata.name.endsWith('-allow-public-integration-ports')
     - name: excluded
       expression: {{ .Values.workloadNetwork.excludedIpv4Ranges | toJson | quote }}
   validations:

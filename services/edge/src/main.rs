@@ -10,10 +10,9 @@ use std::path::PathBuf;
 use anyhow::{Context as _, bail};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
-use wamn_edge::{CONFIG_VARIABLE, EdgeConfig, format_status, read_status, run_refusals, serve};
-
-const USAGE: &str =
-    "usage: wamn-edge [--config <path>] [status|samples list|samples resolve <key> <basis>]";
+use wamn_edge::{
+    CONFIG_VARIABLE, EdgeConfig, REFUSALS_USAGE, format_status, read_status, run_refusals, serve,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,8 +26,17 @@ async fn main() -> anyhow::Result<()> {
         .log_internal_errors(false)
         .init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let usage = || {
+        format!(
+            "usage: wamn-edge [--config <path>] [status]\n{}",
+            REFUSALS_USAGE.as_str()
+        )
+    };
     let path = if args.first().map(String::as_str) == Some("--config") {
-        let path = args.get(1).filter(|path| !path.is_empty()).context(USAGE)?;
+        let path = args
+            .get(1)
+            .filter(|path| !path.is_empty())
+            .with_context(usage)?;
         let path = PathBuf::from(path);
         args.drain(..2);
         path
@@ -36,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
         std::env::var_os(CONFIG_VARIABLE)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .context(USAGE)?
+            .with_context(usage)?
     };
     let config = EdgeConfig::load(&path)?;
     match args.split_first() {
@@ -53,6 +61,6 @@ async fn main() -> anyhow::Result<()> {
             print!("{}", run_refusals(rest, &config.store.db).await?);
             Ok(())
         }
-        Some(_) => bail!(USAGE),
+        Some(_) => bail!(usage()),
     }
 }

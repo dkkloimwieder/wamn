@@ -132,17 +132,8 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
         host_memory_budgets(MEMORY_CAP_BYTES, core_instances)?,
         GuestMemoryMode::Count,
         EgressMode::Enforce,
-        &compile_cache_dir(db)?,
+        &status::run_state_dir(db)?.join(COMPILE_CACHE_DIR),
     )
-}
-
-/// The absolute compile cache path beside `db`.
-fn compile_cache_dir(db: &Path) -> anyhow::Result<PathBuf> {
-    let db = std::path::absolute(db).context("resolve the run-state file path")?;
-    Ok(db
-        .parent()
-        .context("the run-state file has no directory")?
-        .join(COMPILE_CACHE_DIR))
 }
 
 /// Load the pinned release, serve its routes, and run the device loop when

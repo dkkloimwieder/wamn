@@ -113,7 +113,7 @@ impl EdgeRelease {
 
         let http_routes = wamn_edge_document::http_routes::route_data(
             release.manifest(),
-            &release.release().manifest_digest,
+            release.manifest_digest(),
             wamn_app::MAX_HOST_CALL_MS,
         )
         .context("project ingress routes")?;

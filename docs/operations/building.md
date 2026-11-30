@@ -369,9 +369,9 @@ Unpacking places the package document at `generated/wamn.json` and extracts the 
 Unpacked dev artifacts keep the timestamp in `artifact-created-at` so that an offline repack reproduces the published digest.
 
 
-## The edge box binary
+## The edge device binary
 
-The edge box is an aarch64 Linux computer, for example a Raspberry Pi 3B.
+The edge device is an aarch64 Linux computer, for example a Raspberry Pi 3B.
 Build its release binary with the Dockerfile target `edge`:
 
 ```bash

@@ -56,11 +56,11 @@ Job status is visible only through the authorized target and operation annotatio
 Control writes command starts and dispatch refusals or failures to `provisioning.platform_event`. Workers use the apply login to write the result of a command they run.
 
 The project chart creates the `<coordinate>-operation` account for application, schema, and capture-gap operations.
-The account stages files from named database Secrets and manages declared application resources.
+The account stages files from named database Secrets. It manages declared application resources and can upgrade the project and host releases.
 Environment apply and project deactivation use `wamn-env`.
-Deploy, schema apply, schema reset, and capture-gap recovery and close also have a companion Job under `wamn-env` for project and host chart changes.
-The companion holds the environment lifecycle lock through both phases. Each project has a ConfigMap for exchanging requests and replies for the active operation.
-The project Job is the operation ID and reports the outcome after its requested environment steps succeed.
+Control submits one Job for each project operation.
+The Job holds the environment lifecycle lock on its system database session. It runs the SQL, Helm, and reader steps under that lock.
+The Job name identifies the operation. The Job records its outcome before it releases the lock.
 On failure, committed SQL and completed Helm steps stay applied. The normal retry or rollback procedure applies.
 
 Workers select managed database logins from the project placement and write their ServiceAccount kubeconfig under `/work`.

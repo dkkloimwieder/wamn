@@ -31,7 +31,6 @@ use wamn_release::release_package::{OpenedPackage, open_package_digest};
 use super::{
     Platform, bindings,
     document::{EnvDocument, WorkloadRelease},
-    operation_phase::{Phase, Step},
     sql, stage, write,
 };
 use crate::apply_package::{ApplyPackageRequest, apply_package};
@@ -184,171 +183,147 @@ async fn recover_release(
 /// Execute an application operation using its applied project document.
 pub(super) async fn app(
     platform: &Platform,
+    system: &LifecycleLock,
+    triple: &Triple,
     mut document: EnvDocument,
     name: &AppName,
     operation: App<'_>,
-    phase: Option<&Phase<'_>>,
     journal_release: &mut Option<WorkloadRelease>,
 ) -> anyhow::Result<Value> {
-    let triple = document.triple();
-    Box::pin(LifecycleLock::hold(
-        if phase.is_some() {
-            DatabaseConnection::EnvPhase(&platform.system_transaction_url)
-        } else {
-            DatabaseConnection::Direct(&platform.system_database_url)
-        },
-        &triple,
-        async |system| {
-            ensure!(
-                document.apps.contains_key(name),
-                "application {name} is not declared"
-            );
-            let connection = env_sql_effects::connection(system, &triple).await?;
-            platform.prepare_database(&connection).await?;
-            let owner = connection.to_json()?;
-            let release = wamn_registry::resource_names::app_release_name(
-                &triple.org,
-                &triple.project,
-                &triple.env,
+    ensure!(
+        document.apps.contains_key(name),
+        "application {name} is not declared"
+    );
+    let connection = env_sql_effects::connection(system, triple).await?;
+    platform.prepare_database(&connection).await?;
+    let owner = connection.to_json()?;
+    let release = wamn_registry::resource_names::app_release_name(
+        &triple.org,
+        &triple.project,
+        &triple.env,
+        name,
+    );
+    let connection_mode = if matches!(operation, App::Deploy { .. }) {
+        DatabaseConnection::Wait {
+            input: &owner,
+            database: &connection.database,
+        }
+    } else {
+        DatabaseConnection::Direct(&owner)
+    };
+    LifecycleLock::hold(connection_mode, triple, async |project| match operation {
+        App::Deploy {
+            digest,
+            integration_base,
+            component_base,
+            chart,
+        } => {
+            let (deadline, readiness) = recover_release(platform, &document, &release).await?;
+            let packages = Packages::open(platform, digest).await?;
+            let selection = document.apps.get_mut(name).expect("declared application");
+            selection.current = Some(digest);
+            selection.packages = packages.manifests.keys().cloned().collect();
+            let platform_domain = env_sql_effects::platform_domain(system).await?;
+            let bindings =
+                bindings::analyse(system, project, &document, packages.manifests.values()).await?;
+            let mut values = write::release_values(
+                &document,
+                &platform.cluster.namespace,
                 name,
-            );
-            let connection_mode = if matches!(operation, App::Deploy { .. }) {
-                DatabaseConnection::Wait {
-                    input: &owner,
-                    database: &connection.database,
+                &packages.manifests,
+                &digest,
+                &bindings,
+                integration_base,
+                component_base,
+            )?;
+            values["workloadNetwork"] = serde_yaml::to_value(&platform.workload_network)?;
+            let pod_registry = platform.pod_registry.as_ref();
+            use_pod_registry(chart, &mut values, pod_registry)?;
+            for image in write::workload_images(&values, chart)? {
+                ensure!(image.contains('/'), "image {image} is missing its registry");
+                let insecure_registry = registry_uses_http(image, pod_registry);
+                platform
+                    .packages
+                    .require_image(image, insecure_registry)
+                    .await?;
+            }
+            let app = app_config(&values)?;
+            let sequences =
+                stage::sequence_defaults(&document.membership(), packages.manifests.values())?;
+            env_sql_effects::check_workflows(project, &app).await?;
+            apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
+            env_sql_effects::materialize_app_principals(
+                &platform_domain,
+                &owner,
+                &wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env),
+                &packages.manifests,
+            )
+            .await?;
+            env_sql_effects::create_number_sequences(project, &sequences).await?;
+            super::release::apply_app(
+                &platform.cluster,
+                chart.directory(),
+                &release,
+                &values,
+                deadline,
+                readiness,
+            )
+            .await?;
+            match super::document::workload_release(&platform.cluster, triple, name).await {
+                Ok(release) => {
+                    *journal_release = release.filter(|release| release.package_digest == digest);
                 }
+                Err(error) => {
+                    tracing::warn!(%error, "read the deployed revision for the platform journal");
+                }
+            }
+            Ok(json!({"release":digest}))
+        }
+        App::Apply(digest) => {
+            let packages = Packages::open(platform, digest).await?;
+            apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
+            Ok(json!({"release":digest}))
+        }
+        App::Diff(digest) => {
+            let digest = if let Some(digest) = digest {
+                digest
             } else {
-                DatabaseConnection::Direct(&owner)
+                super::document::workload_release(&platform.cluster, triple, name)
+                    .await?
+                    .context("application has no deployed package")?
+                    .package_digest
             };
-            LifecycleLock::hold(connection_mode, &triple, async |project| match operation {
-                App::Deploy {
-                    digest,
-                    integration_base,
-                    component_base,
-                    chart,
-                } => {
-                    let (deadline, readiness) =
-                        recover_release(platform, &document, &release).await?;
-                    let packages = Packages::open(platform, digest).await?;
-                    let selection = document
-                        .apps
-                        .get_mut(name)
-                        .expect("declared application");
-                    selection.current = Some(digest);
-                    selection.packages = packages.manifests.keys().cloned().collect();
-                    let platform_domain = env_sql_effects::platform_domain(system).await?;
-                    let bindings =
-                        bindings::analyse(system, project, &document, packages.manifests.values())
-                            .await?;
-                    let mut values = write::release_values(
-                        &document,
-                        &platform.cluster.namespace,
-                        name,
-                        &packages.manifests,
-                        &digest,
-                        &bindings,
-                        integration_base,
-                        component_base,
-                    )?;
-                    values["workloadNetwork"] = serde_yaml::to_value(&platform.workload_network)?;
-                    let pod_registry = platform.pod_registry.as_ref();
-                    use_pod_registry(chart, &mut values, pod_registry)?;
-                    for image in write::workload_images(&values, chart)? {
-                        ensure!(
-                            image.contains('/'),
-                            "image {image} is missing its registry"
-                        );
-                        let insecure_registry = registry_uses_http(image, pod_registry);
-                        platform
-                            .packages
-                            .require_image(image, insecure_registry)
-                            .await?;
-                    }
-                    let app = app_config(&values)?;
-                    let sequences = stage::sequence_defaults(
-                        &document.membership(),
-                        packages.manifests.values(),
-                    )?;
-                    env_sql_effects::check_workflows(project, &app).await?;
-                    apply_sql(
-                        platform, system, &triple, &connection, &owner, &packages,
-                        phase.context("deploy or schema apply needs an environment phase")?,
-                    ).await?;
-                    env_sql_effects::materialize_app_principals(
-                        &platform_domain,
-                        &owner,
-                        &wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env),
-                        &packages.manifests,
-                    )
-                    .await?;
-                    env_sql_effects::create_number_sequences(project, &sequences).await?;
-                    super::release::apply_app(
-                        &platform.cluster,
-                        chart.directory(),
-                        &release,
-                        &values,
-                        deadline,
-                        readiness,
-                    )
-                    .await?;
-                    match super::document::workload_release(&platform.cluster, &triple, name).await {
-                        Ok(release) => *journal_release = release.filter(|release| release.package_digest == digest),
-                        Err(error) => tracing::warn!(%error, "read the deployed revision for the platform journal"),
-                    }
-                    Ok(json!({"release":digest}))
-                }
-                App::Apply(digest) => {
-                    let packages = Packages::open(platform, digest).await?;
-                    apply_sql(
-                        platform, system, &triple, &connection, &owner, &packages,
-                        phase.context("deploy or schema apply needs an environment phase")?,
-                    ).await?;
-                    Ok(json!({"release":digest}))
-                }
-                App::Diff(digest) => {
-                    let digest = if let Some(digest) = digest {
-                        digest
-                    } else {
-                        super::document::workload_release(&platform.cluster, &triple, name)
-                            .await?
-                            .context("application has no deployed package")?
-                            .package_digest
-                    };
-                    let packages = Packages::open(platform, digest).await?;
-                    let candidates = packages
-                        .order()?
-                        .into_iter()
-                        .map(|artifact| sql::schema::Candidate::source(artifact.package_root()))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let key =
-                        wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env);
-                    let state = sql::schema::database_state(&owner, &key).await?;
-                    let diff =
-                        sql::schema::plan(&document, name, Some(digest), &candidates, &state)
-                            .await?;
-                    Ok(serde_json::to_value(diff)?)
-                }
-                App::Rollback(revision) => {
-                    let (deadline, readiness) =
-                        recover_release(platform, &document, &release).await?;
-                    let revision =
-                        rollback::target(platform, &triple, name, &release, revision).await?;
-                    let (digest, app) = rollback::app(platform, &release, revision).await?;
-                    *journal_release = Some(WorkloadRelease { package_digest: digest, revision });
-                    let packages = Packages::open(platform, digest).await?;
-                    rollback::verify_package_components(&app, &packages.manifests)?;
-                    env_sql_effects::check_workflows(project, &app).await?;
-                    rollback::run(platform, &release, revision, deadline, readiness).await?;
-                    Ok(json!({"release":digest,"revision":revision}))
-                }
-                App::Stop => {
-                    super::drain::stop(platform, project, &triple.env, name, &release).await?;
-                    Ok(json!({"stopped":name}))
-                }
-            })
-            .await
-        },
-    ))
+            let packages = Packages::open(platform, digest).await?;
+            let candidates = packages
+                .order()?
+                .into_iter()
+                .map(|artifact| sql::schema::Candidate::source(artifact.package_root()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env);
+            let state = sql::schema::database_state(&owner, &key).await?;
+            let diff =
+                sql::schema::plan(&document, name, Some(digest), &candidates, &state).await?;
+            Ok(serde_json::to_value(diff)?)
+        }
+        App::Rollback(revision) => {
+            let (deadline, readiness) = recover_release(platform, &document, &release).await?;
+            let revision = rollback::target(platform, triple, name, &release, revision).await?;
+            let (digest, app) = rollback::app(platform, &release, revision).await?;
+            *journal_release = Some(WorkloadRelease {
+                package_digest: digest,
+                revision,
+            });
+            let packages = Packages::open(platform, digest).await?;
+            rollback::verify_package_components(&app, &packages.manifests)?;
+            env_sql_effects::check_workflows(project, &app).await?;
+            rollback::run(platform, &release, revision, deadline, readiness).await?;
+            Ok(json!({"release":digest,"revision":revision}))
+        }
+        App::Stop => {
+            super::drain::stop(platform, project, &triple.env, name, &release).await?;
+            Ok(json!({"stopped":name}))
+        }
+    })
     .await
 }
 
@@ -394,7 +369,6 @@ async fn apply_sql(
     connection: &wamn_postgres::database::ConnectionConfig,
     owner: &str,
     packages: &Packages,
-    phase: &Phase<'_>,
 ) -> anyhow::Result<()> {
     let order = packages.order()?;
     let schemas = publication_schemas(platform, owner, &packages.manifests).await?;
@@ -410,7 +384,7 @@ async fn apply_sql(
         })
         .await?;
     }
-    phase.publication(&schemas).await?;
+    let wait_for_reader = update_publication(platform, system, triple, &schemas).await?;
     if !schemas.is_empty() {
         let instance = env_sql_effects::instance(system, triple).await?;
         let publication = wamn_registry::name::cdc_object_name(
@@ -430,10 +404,13 @@ async fn apply_sql(
         )
         .await?;
     }
-    phase.request(Step::WaitReader).await
+    if wait_for_reader {
+        platform.cluster.wait_reader_ready(triple).await?;
+    }
+    Ok(())
 }
 
-pub(super) async fn update_publication(
+async fn update_publication(
     platform: &Platform,
     system: &LifecycleLock,
     triple: &Triple,
@@ -486,52 +463,52 @@ async fn publication_schemas(
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.
 pub(super) async fn reset(
     platform: &Platform,
-    document: &EnvDocument,
-    phase: &Phase<'_>,
+    system: &LifecycleLock,
+    triple: &Triple,
 ) -> anyhow::Result<Value> {
-    let triple = document.triple();
-    // Reset has no application selection. Its SQL application sources are the
-    // exact installed artifact digests of the whole database.
-    Box::pin(LifecycleLock::hold(
-        DatabaseConnection::EnvPhase(&platform.system_transaction_url),
-        &triple,
-        async |system| {
-            let disposable = env_sql_effects::disposable(system, &triple).await?;
-            ensure!(disposable, "environment is not recorded as disposable");
-            let conn = env_sql_effects::connection(system, &triple).await?;
-            platform.prepare_database(&conn).await?;
-            let owner = conn.to_json()?;
-            LifecycleLock::hold(
-                DatabaseConnection::Direct(&owner),
-                &triple,
-                async |project| {
-                    let unfinished =
-                        env_sql_effects::unfinished_runs(project, &triple.env, None).await?;
-                    ensure!(
-                        unfinished.is_empty(),
-                        "{}",
-                        super::drain::describe(&unfinished)
-                    );
-                    let installed = env_sql_effects::installed_packages(project).await?;
-                    let mut packages = Packages {
-                        manifests: BTreeMap::new(),
-                        artifacts: BTreeMap::new(),
-                    };
-                    for (id, artifact, manifest) in stage::open(platform, installed).await? {
-                        packages.manifests.insert(id.clone(), manifest);
-                        packages.artifacts.insert(id, artifact);
-                    }
-                    packages.order()?;
-                    phase.request(Step::SuspendHost).await?;
-                    let migration = wamn_postgres::migration_scope::project_configuration(&owner)?;
-                    env_sql_effects::reset_database(system, &owner, &migration, &triple).await?;
-                    apply_sql(platform, system, &triple, &conn, &owner, &packages, phase).await?;
-                    phase.request(Step::ResumeHost).await?;
-                    Ok(json!({"reset":triple.project}))
-                },
+    // Reset uses the installed package digests for the entire database.
+    let disposable = env_sql_effects::disposable(system, triple).await?;
+    ensure!(disposable, "environment is not recorded as disposable");
+    let connection = env_sql_effects::connection(system, triple).await?;
+    platform.prepare_database(&connection).await?;
+    let owner = connection.to_json()?;
+    LifecycleLock::hold(
+        DatabaseConnection::Direct(&owner),
+        triple,
+        async |project| {
+            let unfinished = env_sql_effects::unfinished_runs(project, &triple.env, None).await?;
+            ensure!(
+                unfinished.is_empty(),
+                "{}",
+                super::drain::describe(&unfinished)
+            );
+            let installed = env_sql_effects::installed_packages(project).await?;
+            let mut packages = Packages {
+                manifests: BTreeMap::new(),
+                artifacts: BTreeMap::new(),
+            };
+            for (id, artifact, manifest) in stage::open(platform, installed).await? {
+                packages.manifests.insert(id.clone(), manifest);
+                packages.artifacts.insert(id, artifact);
+            }
+            packages.order()?;
+            super::ensure::suspend_project(platform, system, triple, None).await?;
+            let migration = wamn_postgres::migration_scope::project_configuration(&owner)?;
+            env_sql_effects::reset_database(system, &owner, &migration, triple).await?;
+            apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
+            let values = super::ensure::read_host_values(
+                platform,
+                system,
+                &triple.org,
+                &triple.env,
+                &[],
+                None,
+                None,
             )
-            .await
+            .await?;
+            super::ensure::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+            Ok(json!({"reset":triple.project}))
         },
-    ))
+    )
     .await
 }

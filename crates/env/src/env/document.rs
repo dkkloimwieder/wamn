@@ -6,6 +6,7 @@ pub(super) mod plan;
 pub use file::{EnvFile, Project, schema_json};
 
 use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, ensure};
@@ -25,11 +26,10 @@ pub use plan::{Schema, SchemaMode};
 
 impl EnvDocument {
     /// Read applied configuration by coordinate from the registry.
-    pub async fn read(platform: &super::Platform, triple: &Triple) -> anyhow::Result<Self> {
-        let configuration =
-            env_sql_effects::read_env_configuration(&platform.system_transaction_url, triple)
-                .await?
-                .with_context(|| format!("environment {triple} has no applied configuration"))?;
+    pub(super) async fn read(system: &LifecycleLock, triple: &Triple) -> anyhow::Result<Self> {
+        let configuration = env_sql_effects::read_locked_configuration(system, triple)
+            .await?
+            .with_context(|| format!("environment {triple} has no applied configuration"))?;
         let document = Self::from_configuration(configuration);
         document.require_valid()?;
         Ok(document)

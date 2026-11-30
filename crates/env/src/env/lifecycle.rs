@@ -20,7 +20,7 @@ pub async fn configure(
     app: Option<&wamn_registry::AppName>,
     disposable: Option<bool>,
 ) -> anyhow::Result<()> {
-    super::runtime::resolve_platform(platform)?;
+    super::runtime::resolve_platform(platform).await?;
     let lock = LifecycleLock::open(
         DatabaseConnection::Direct(&platform.system_database_url),
         &document.org,

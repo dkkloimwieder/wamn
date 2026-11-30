@@ -42,11 +42,14 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// The status socket of the edge whose run-state file is `db`.
 pub fn socket_path(db: &Path) -> anyhow::Result<PathBuf> {
-    let db = std::path::absolute(db).context("resolve the run-state file path")?;
-    Ok(db
-        .parent()
-        .context("the run-state file has no directory")?
-        .join(SOCKET_FILE))
+    Ok(run_state_dir(db)?.join(SOCKET_FILE))
+}
+
+/// The absolute directory of the run-state file.
+pub(crate) fn run_state_dir(db: &Path) -> anyhow::Result<PathBuf> {
+    let mut db = std::path::absolute(db).context("resolve the run-state file path")?;
+    anyhow::ensure!(db.pop(), "the run-state file has no directory");
+    Ok(db)
 }
 
 /// What the status reads, shared with the device loop and the forward.

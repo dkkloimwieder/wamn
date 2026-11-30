@@ -5,7 +5,8 @@ The PostgreSQL container memory limit follows the project memory request.
 
 The chart creates the project's CloudNativePG Cluster, Database, login Secrets, publication, and operation ServiceAccount. The operation Role names project login Secrets and declared application resources. A RoleBinding in the environment's Helm namespace grants access to release records.
 That ServiceAccount reads the named login Secrets, the project CA Secret and the system database CA ConfigMap. It can read each declared application's workload to resolve the live package digest.
-The environment worker runs operations that use Helm.
+The environment worker uses Helm for environment apply and project deactivation.
+During reset, the project operation Job uses Helm to upgrade the project and host releases.
 CloudNativePG creates the database at bootstrap. The Database resource installs the extensions.
 `env apply` derives the Cluster name and login Secret names from the registered project generation.
 It sets connection limits for four managed logins. The application and platform limits depend on the host replica count.

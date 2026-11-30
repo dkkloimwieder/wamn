@@ -33,13 +33,7 @@ pub struct ServingContext {
     manifest: ServingManifest,
     target: ReleaseTarget,
     components: Arc<[AdmittedComponent]>,
-    release: CarriedRelease,
-}
-
-/// The content identity of the serving manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CarriedRelease {
-    pub manifest_digest: wamn_digest::Digest,
+    manifest_digest: wamn_digest::Digest,
 }
 
 impl ServingContext {
@@ -49,14 +43,12 @@ impl ServingContext {
         for component in &components {
             verify_stored_effect_projection(component)?;
         }
-        let release = CarriedRelease {
-            manifest_digest: manifest.digest(),
-        };
+        let manifest_digest = manifest.digest();
         Ok(Self {
             manifest,
             target,
             components: components.into(),
-            release,
+            manifest_digest,
         })
     }
 
@@ -72,8 +64,8 @@ impl ServingContext {
     pub fn components(&self) -> &Arc<[AdmittedComponent]> {
         &self.components
     }
-    /// The manifest content identity retained by deferred readers.
-    pub fn release(&self) -> &CarriedRelease {
-        &self.release
+    /// The content digest of the serving manifest.
+    pub fn manifest_digest(&self) -> &wamn_digest::Digest {
+        &self.manifest_digest
     }
 }

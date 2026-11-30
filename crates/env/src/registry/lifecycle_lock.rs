@@ -19,7 +19,7 @@ pub const DEPLOYMENT_IN_PROGRESS: &str = "deployment in progress";
 /// one-second heartbeat so PostgreSQL does not expire its idle session.
 pub struct LifecycleLock {
     client: Arc<tokio::sync::Mutex<Client>>,
-    guard: Option<LockGuard>,
+    guard: LockGuard,
 }
 
 struct LockGuard {
@@ -51,9 +51,6 @@ impl LifecycleLock {
             DatabaseConnection::Direct(input) => {
                 Self::acquire_env(connect(input).await?, org, env).await
             }
-            DatabaseConnection::EnvPhase(input) => {
-                Ok(Self::under_companion_lock(connect(input).await?))
-            }
             DatabaseConnection::Wait { input, database } => {
                 let client =
                     crate::platform_database::wait_project_connection(input, database).await?;
@@ -84,9 +81,7 @@ impl LifecycleLock {
         // Keep the guarded SQL futures out of the worker's stack frame.
         let operation = Box::pin(operation);
         async move {
-            let Some(mut lost) = self.guard.as_ref().map(|guard| guard.lost.clone()) else {
-                return operation.await;
-            };
+            let mut lost = self.guard.lost.clone();
             tokio::select! {
                 biased;
                 _ = lost.wait_for(|lost| *lost) => anyhow::bail!("lifecycle lock lost; operation stopped"),
@@ -105,14 +100,6 @@ impl LifecycleLock {
             bail!("{DEPLOYMENT_IN_PROGRESS}: environment {org}/{env}");
         }
         Ok(lock)
-    }
-
-    /// Use transaction pooling when the companion Job already owns the lock.
-    fn under_companion_lock(client: Client) -> Self {
-        Self {
-            client: Arc::new(tokio::sync::Mutex::new(client)),
-            guard: None,
-        }
     }
 
     async fn start(mut client: Client) -> anyhow::Result<Self> {
@@ -137,7 +124,7 @@ impl LifecycleLock {
         });
         Ok(Self {
             client,
-            guard: Some(LockGuard { heartbeat, lost }),
+            guard: LockGuard { heartbeat, lost },
         })
     }
 
@@ -164,9 +151,7 @@ impl LifecycleLock {
 
     /// Release the lock before the verb returns, without waiting for session expiry.
     pub async fn release(self) {
-        let Some(guard) = &self.guard else {
-            return;
-        };
+        let guard = &self.guard;
         guard.heartbeat.abort();
         if *guard.lost.borrow() {
             return;

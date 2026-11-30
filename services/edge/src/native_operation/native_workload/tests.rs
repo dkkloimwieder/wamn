@@ -7,8 +7,6 @@ use wamn_component_policy::{
     AdmittedComponent, AdmittedComponentOperation, ComponentPackageCoordinate,
 };
 use wash_runtime::observability::{MeterKind, Meters};
-use wash_runtime::plugin::PluginBindings;
-use wash_runtime::types::LocalResources;
 use wash_runtime::wit::WitInterface;
 
 use super::{NativeComponent, NativeWorkload, NativeWorkloadSpec, load_native_workload};
@@ -80,13 +78,11 @@ async fn load_with_reuse(
             namespace: "test".into(),
             name: "native-import-admission-test".into(),
             components,
-            local_resources: LocalResources::default(),
             // Host policy implements nested calls. Declaring an interface here
             // must not bypass the admitted provider uniqueness test.
             host_interfaces,
         },
         &HashMap::default(),
-        &PluginBindings::new(),
         &Meters::new(MeterKind::Off),
     )
     .await
