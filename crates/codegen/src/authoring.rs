@@ -19,9 +19,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_package::manifest::AuthoredManifest;
-use wamn_package::manifest::{
-    CommandIdempotence, CrudAction, ENVELOPE, PAGE_LIMIT, RAW_BODY_MAXIMUM,
-};
+use wamn_package::manifest::{CommandIdempotence, ENVELOPE, RAW_BODY_MAXIMUM};
 
 const SCHEMA_MODULE: &str = include_str!("../kcl/manifest/manifest.k");
 const SCHEMA_MODULE_DECLARATION: &str = include_str!("../kcl/manifest/kcl.mod");
@@ -47,11 +45,6 @@ pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<AuthoredM
         crate::kcl::compile_package(package_root, SCHEMA_MODULE_DECLARATION, SCHEMA_MODULE)?;
     let mut manifest: AuthoredManifest =
         serde_json::from_slice(&bytes).context("parse the authored manifest")?;
-    for model in manifest.models.values_mut() {
-        if let Some(query) = model.operations.get_mut(&CrudAction::Query) {
-            query.limit.get_or_insert(PAGE_LIMIT);
-        }
-    }
     for operation in manifest.custom_operations.values_mut() {
         if operation.idempotent_by == Some(CommandIdempotence::Claim) {
             operation

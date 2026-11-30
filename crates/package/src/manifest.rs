@@ -20,13 +20,6 @@ use crate::local_operation::LocalOperation;
 use crate::schema::FilterMatch;
 pub use manifest_error::{ManifestError, ManifestErrorType};
 
-/// Default page size and accepted page range.
-pub const PAGE_LIMIT: LimitDeclaration = LimitDeclaration {
-    default: 100,
-    minimum: 1,
-    maximum: 100,
-};
-
 /// Accepted request element count for the public envelope.
 pub const ENVELOPE: CountLimitDeclaration = CountLimitDeclaration {
     minimum: 1,
@@ -2300,10 +2293,7 @@ mod tests {
                 "default_sort": {"field": "id", "direction": "ascending"},
                 "audit_log": {"columns": [], "retention": "none"},
                 "operations": {"query": {
-                    "permission": "document.query", "result": "page", "feed": false,
-                    "pagination": {
-                        "tie_breaker": {"field": "id"}
-                    }
+                    "permission": "document.query", "result": "page", "feed": false
                 }}
             }}, "connections": {}, "components": {"files": {}},
             "custom_operations": {"file.read": {
@@ -2744,10 +2734,6 @@ pub struct OperationDeclaration {
     pub display_field: Option<String>,
     #[serde(default)]
     pub sort: Option<SortDeclaration>,
-    #[serde(default)]
-    pub pagination: Option<PaginationDeclaration>,
-    #[serde(default)]
-    pub limit: Option<LimitDeclaration>,
     /// Authored screen text for the operation itself. A component exports the
     /// label, and the page that places the component decides where it goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2856,13 +2842,6 @@ pub struct SortDeclaration {
     pub directions: Vec<CursorDirection>,
 }
 
-/// Keyset pagination and opaque cursor contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PaginationDeclaration {
-    pub tie_breaker: TieBreakerDeclaration,
-}
-
 /// One field and direction used by deterministic keyset ordering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2876,15 +2855,6 @@ pub struct SortKey {
 #[serde(deny_unknown_fields)]
 pub struct TieBreakerDeclaration {
     pub field: String,
-}
-
-/// Request limit contract enforced before SQL execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LimitDeclaration {
-    pub default: u32,
-    pub minimum: u32,
-    pub maximum: u32,
 }
 
 /// Closed sort direction vocabulary.
