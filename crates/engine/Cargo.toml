@@ -35,8 +35,7 @@ wasmtime-wasi.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util"] }
-# The engine tests encode their guests from WAT in-process. Same exact pins as
-# wamn-oci.
+# The engine tests encode their guests from WAT in the test process.
 wat = "=1.254.2"
 wit-component = { workspace = true, features = ["dummy-module"] }
 wit-parser = { workspace = true }

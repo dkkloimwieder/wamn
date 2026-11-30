@@ -41,10 +41,7 @@ impl fmt::Debug for IssuedSessionToken {
 }
 
 /// Bound signing to the original validation start, never the resume time.
-pub(crate) fn signing_times(
-    validation_started_at: i64,
-    signing_at: i64,
-) -> Result<(i64, i64), IdentityError> {
+fn signing_times(validation_started_at: i64, signing_at: i64) -> Result<(i64, i64), IdentityError> {
     let expires_at = validation_started_at
         .checked_add(MAXIMUM_LIFETIME)
         .ok_or_else(refused)?;

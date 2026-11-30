@@ -35,7 +35,7 @@ An attachment with auth policy `none` or `signature` has no principal, so it can
 [Route deployment](../../crates/release/src/publish_release.rs) refuses an anonymous attachment to a registered operation or an operation that begins a host transaction.
 
 An authored attachment selects signature authentication with `{"modes":["signature"],"header":"X-Signature","credential":"<handle>"}` in its `auth-policy`.
-The host resolves the handle under its own project through `WamnCredentials`.
+The host resolves the handle through the connection facts reader for its project.
 The secret is `{"hmac":{"algorithm":"sha256","secret":"…"}}`.
 
 The ingress reads the body under the route and adapter limits before authentication.
@@ -114,8 +114,12 @@ A route of authority `Granted` passes `admin` and any role that holds the operat
 `permission.grant` writes such a row, and `permission.list` marks the operation `grantable`.
 A JSON host route takes one request item and returns one outcome.
 A read carries its input as the item, and a write carries `request_id` and its input under `value`.
-The answer is `[{"request_id", "value"}]`, or `[{"request_id", "error": {"code", "detail"}}]` for a declared refusal, with no `request_id` for a read.
-Any other payload answers 400 `delivery-invalid-payload`.
+On success, the host returns HTTP 200 with `[{"request_id", "value"}]`.
+A declared refusal also returns HTTP 200 with `[{"request_id", "error": {"code", "detail"}}]`.
+A read has no `request_id`.
+The host returns HTTP 400 `malformed-json` for malformed JSON.
+For `DeliveryError::InvalidPayload`, the host returns HTTP 400 `invalid-input` on a file JSON route and HTTP 503 `execution-failed` on other routes.
+The host returns HTTP 403 `permission-denied` for a route grant refusal.
 
 Native file upload uses `POST /api/<app>/files` with a byte stream and requires the `wamn-control:file/put` permission.
 
@@ -132,7 +136,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:permission/revoke@0.10.0` | Takes `role` and `operation`, and removes that permission row. Answers an empty object. |
 | `wamn-control:user-role/grant@0.10.0` | Takes `user_id` of an application user and `role`, and gives the role. Answers `granted`. |
 | `wamn-control:user-role/revoke@0.10.0` | Takes `user_id` and `role`, and takes the role. Direct `admin` grants and revokes refuse. Administration comes from the system project or org role. Answers `revoked`. |
-| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Refusals: `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live` and `idempotency_conflict`. |
+| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Declared refusals include `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`. |
 | `workflow.author` | Application admin. Takes a format 0.3 `graph` and optional `execution_role`. Stores a disabled immutable version. |
 | `workflow.enable`, `workflow.disable` | Application admin. Take `workflow_id` and `version`. Change which version accepts new runs. |
 | `workflow.list` | Application admin. Lists workflow versions for the application. |
@@ -166,8 +170,8 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:project/deactivate@0.10.0` | Takes `project` and clears its active flag. Answers `project` and `status`. |
 
 `env.status` also answers three nullable `int32` members.
-`users_with_role` counts human users with at least one role, once per user.
-`roles` counts all roles in the environment.
+`users_with_role` counts each `platform."user"` row of type `user` with at least one active role.
+`roles` counts the active roles in the project environment.
 `memberships` counts explicit rows in `identity.project_env_membership` for the selected project and environment on the control connection.
 Inherited administration adds no membership row.
 
@@ -290,11 +294,11 @@ The guest receives the type and fields as data, without application-specific nam
 The route projection caps the declared page maximum of a base read at the platform ceiling of 50,000 rows.
 The entry refuses a read whose limit is above that maximum before it authorizes the operation.
 Host routes and graph attachments carry no entry ceiling.
-`route-definition.read-limits` carries page bounds, their JSON type, and whether the limit accepts `null`.
+`RouteDefinition.read_limits` carries page bounds, their JSON type, and whether the limit accepts `null`.
 It also carries required band starts from the released input schema.
 The entry enforces those bounds and keeps the existing HTTP 400 pointer response.
 
-`route-definition.operation-deadline-ms` carries the host operation limit.
+`RouteDefinition.operation_deadline_ms` carries the host operation limit.
 The entry measures one shared budget with its monotonic clock.
 An unreached item receives `timeout` with the message `not reached before deadline` and claims no key.
 The host epoch deadline remains the hard execution bound.
@@ -518,7 +522,6 @@ Retryable and rate-limited node errors get three attempts by default.
 The host creates an authority handle for each Request or run.
 The handle specifies who executes, their role, and the lease for a durable run.
 
-Format 0.2 gives each node one purpose: entry, call or response.
 A public Request path is relative to `/<project>/<app>/api/flow`.
 Web forwards it under `/api/<app>/flow` on the app Service.
 The host accepts POST with JSON and authenticates the bearer token.
@@ -557,7 +560,7 @@ Admission records the actor from the changed record's history when the actor is 
 The queue lease stores the owner, generation and expiry.
 Only the current owner and generation can renew, record the Response checkpoint or finish the run.
 A recovered run loads its original workflow version and calls components from the live workload.
-It can resume from the checkpoint in `runs.state_json`.
+It can resume from the checkpoint in `wamn_run.run.state_json`.
 
 The environment chart deploys one PostgreSQL change data capture (CDC) reader for each project.
 The reader loads the publication and slot names from `reader.json` and the replication connection from `connection.json`.
@@ -916,8 +919,6 @@ The fixed application-administration operations are **not grantable** to authore
 `admin` is the only built-in application role.
 
 A service principal has no user active role, even when it holds an application permission.
-Principal and grant writes record `AuthDrops`, and their callers publish the deletions after commit.
-A failed deletion is logged without retry. The auth cache TTL bounds stale access.
 
 Every other role:
 
@@ -971,7 +972,7 @@ A restricted database function locks a principal without granting permission to 
 Invitation secrets contain 32 random bytes and expire after 24 hours.
 Reset secrets use the same implementation with a separate prefix, reset purpose, and 15-minute expiry.
 The database stores their SHA-256 digests as `sha256:` and 64 lowercase hex digits, with an explicit purpose. It never stores the bearer secret.
-Password hashes use Argon2id version 19 with 19 MiB, two iterations, one lane, and independent 16-byte salts.
+Password hashes use Argon2id version 19 with 19 MiB, two iterations, a parallelism of one, and independent 16-byte salts.
 These parameters meet the [OWASP minimum profile](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id).
 One shared worker budget permits two jobs, with no waiting queue, for 38 MiB of Argon2 working memory.
 Cancellation retains the permit until the blocking worker ends.
@@ -1129,7 +1130,7 @@ Identity signs only if the same key is still active and has no signing cutoff.
 If the exchange reaches signing and any of these steps fails, identity answers that signing is unavailable.
 The public endpoint exposes only public key material.
 The identity service runs signing key rotation on a persisted schedule.
-`keyRotationSeconds` in the identity chart sets the interval. Its configured value is 2,592,000 seconds, or 30 days.
+The identity service uses the code default `DEFAULT_KEY_ROTATION` for the interval.
 The service calls the existing publish, activate and retire operations.
 Replicas serialize rotation with an issuer lock. Restarting a replica does not restart the schedule.
 The previous public key stays available for the longest token lifetime plus clock tolerance after its signing cutoff.
@@ -1215,7 +1216,6 @@ The [wfe icon](../../web/wfe/packages/components/src/components/Icon.tsx) is dec
 State toggles keep text, including Activate and Grant org admin in [Users](../../apps/platform_ui/src/users.tsx).
 Toolbar actions and form buttons also keep text.
 
-The platform UI shell runs on `@wfe/shell` at the wfe commit `fdeaacc55e5e6582ee4d117e656c1d29a7be8b84`.
 [Layout](../../apps/platform_ui/src/layout.tsx) binds the accepted audience and page through `defineShell` and `ShellView`.
 Its header override keeps the literal ALL CAPS breadcrumbs and User menu without another heading or audience selector.
 Its navigation override keeps the organization, project, and environment hierarchy.
@@ -1332,7 +1332,6 @@ The [native alignment page](native-alignment.md#current-limits) retains the unre
 
 A generated `query` with history defaults to a change feed.
 Its operation can opt out with `feed = false`.
-Authored reads do not support feeds yet.
 The feed is the `query` operation with its feed part, `feed: { cursor, limit }`, on the same GET route, so it has the list's grant and no permission row of its own.
 Its value is `{ rows, next_cursor, complete }`. Each row carries `id`, `row_version` and `deleted`, and a row that is not deleted carries `data`.
 The page of such a `query` also carries `cursor`, which starts the feed at the page's snapshot.
@@ -1368,7 +1367,7 @@ The device sizes its [Wasmtime allocator](../../services/edge/src/serve.rs) for 
 
 One native runtime serves every project of its org and environment.
 The environment is the shared execution trust group. Each project is its own data, ownership, and recovery boundary.
-The environment chart projects the allowed project names through `--projects`.
+The environment chart writes the allowed projects to the host settings file.
 Each project has its own database connection configuration, connection reader, and event client certificate.
 The host refuses a workload outside that project set before it loads components.
 Project preparation retries independently. A failed project or release does not stop another project's queues.

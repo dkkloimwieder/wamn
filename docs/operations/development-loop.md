@@ -27,17 +27,18 @@ The platform and local publication inputs must use the same stamped artifacts.
 ## Build and deploy
 
 The environment document selects one application for the development session.
-The source package and its declared bases supply the package closure.
+The source package and its declared bases supply the packages to build.
 The loop builds each base before the overlay.
 
 ```bash
-"$CARGO_TARGET_DIR/debug/wamn" publish apps/platform_fixture --env env.yaml
+"$CARGO_TARGET_DIR/debug/wamn" build apps/platform_fixture
+"$CARGO_TARGET_DIR/debug/wamn" publish apps/target/wamn/platform_fixture
 "$CARGO_TARGET_DIR/debug/wamn" schema apply platform-fixture --release <published-digest> --env env.yaml
 "$CARGO_TARGET_DIR/debug/wamn" dev --env env.yaml --overlay-root apps/platform_fixture --watch
 ```
 
 Without `--watch`, the command builds, publishes, and deploys once.
-The watcher includes the source closure, shared platform sources, shared WIT sources, and the environment document.
+The watcher includes the package and base sources, shared platform sources, shared WIT sources, and the environment document.
 It excludes generated output and Git-ignored directories.
 Changes that arrive during a deployment wait for the next pass.
 A failed pass reports its error. A later source change retries the product operation.
@@ -68,7 +69,7 @@ Run the three phases separately:
 
 ```bash
 /usr/bin/time -f 'build %e seconds' "$CARGO_TARGET_DIR/debug/wamn" build apps/platform_fixture
-/usr/bin/time -f 'publication %e seconds' "$CARGO_TARGET_DIR/debug/wamn" publish apps/platform_fixture --env env.yaml
+/usr/bin/time -f 'publication %e seconds' "$CARGO_TARGET_DIR/debug/wamn" publish apps/target/wamn/platform_fixture
 /usr/bin/time -f 'deployment %e seconds' "$CARGO_TARGET_DIR/debug/wamn" deploy --app platform-fixture --release <published-digest> --env env.yaml
 ```
 

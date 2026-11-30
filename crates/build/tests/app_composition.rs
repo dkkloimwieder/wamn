@@ -43,10 +43,9 @@ fn composition_preserves_overlay_exports_that_use_base_types() {
     let world = resolve
         .select_world(&[overlay_package], None)
         .expect("resolve overlay");
-    let app = wamn_build::composer::compose(component(&resolve, world), vec![base])
+    let composed = wamn_build::composer::compose(component(&resolve, world), vec![base])
         .expect("compose the typed overlay");
-    let composed = app;
     let engine = wamn_engine::build_engine(&[]).expect("build inspection engine");
-    wash_runtime::wasmtime::component::Component::new(engine.inner(), composed)
+    wasmtime::component::Component::new(engine.inner(), composed)
         .expect("the typed application wrapper compiles");
 }

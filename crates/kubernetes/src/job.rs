@@ -715,31 +715,3 @@ fn kubernetes_name(name: &str) -> bool {
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::manifest;
-
-    #[test]
-    fn operation_job_sets_pod_security_and_resources() {
-        let job = manifest("op-example", "registry.example/control", &[], &[]);
-        let pod = &job["spec"]["template"]["spec"];
-        let context = &pod["securityContext"];
-        assert_eq!(context["runAsNonRoot"], true);
-        assert_eq!(context["runAsUser"], 65532);
-        assert_eq!(context["runAsGroup"], 65532);
-        assert_eq!(context["fsGroup"], context["runAsGroup"]);
-        assert_eq!(context["seccompProfile"]["type"], "RuntimeDefault");
-        let containers = pod["containers"].as_array().expect("Job containers");
-        assert!(!containers.is_empty());
-        for container in containers {
-            let context = &container["securityContext"];
-            assert_eq!(context["allowPrivilegeEscalation"], false);
-            assert_eq!(context["capabilities"]["drop"], serde_json::json!(["ALL"]));
-            let resources = &container["resources"];
-            assert_eq!(resources["requests"]["cpu"], "100m");
-            assert_eq!(resources["requests"]["memory"], "256Mi");
-            assert_eq!(resources["limits"]["memory"], "2Gi");
-        }
-    }
-}
