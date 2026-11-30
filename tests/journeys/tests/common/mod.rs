@@ -248,60 +248,48 @@ impl Org {
     }
 
     /// Provision an env through the operator command.
-    pub async fn create_env(&self, env: &wamn_registry::EnvName) -> anyhow::Result<()> {
+    pub async fn create_env(&self, file: &Path) -> anyhow::Result<()> {
+        let document = wamn_env::env::document::EnvFile::compile(file)?;
         self.cluster
-            .prepare_inputs(&format!("{}/{env}", self.name))
+            .prepare_inputs(&format!("{}/{}", document.org, document.env))
             .await?;
-        run(self.cluster.env_create_command(&self.name, env))
-            .await
-            .map(drop)
-    }
-
-    /// Provision the primary environment at the org apex.
-    pub async fn create_prod_env(&self) -> anyhow::Result<()> {
-        self.cluster
-            .prepare_inputs(&format!("{}/{ENV}", self.name))
-            .await?;
-        let mut command = self.cluster.env_create_command(&self.name, &ENV.parse()?);
-        command.arg("--prod");
-        run(command).await.map(drop)
+        run(self.cluster.env_create_command(file)).await.map(drop)
     }
 
     /// Write an environment file with one project and one application, and run `wamn env apply`.
     pub async fn apply(self, app: &str) -> anyhow::Result<Env> {
-        self.create_prod_env().await?;
-        self.apply_created(app).await
+        let env = self.prepare_env(app)?;
+        env.org.create_env(&env.file).await?;
+        env.apply().await?;
+        Ok(env)
     }
 
-    /// Apply in an existing env, so a journey can start its watches before apply.
-    pub async fn apply_created(self, app: &str) -> anyhow::Result<Env> {
+    /// Write the production environment file for create and apply.
+    pub fn prepare_env(self, app: &str) -> anyhow::Result<Env> {
         let scratch = tempfile::tempdir()?;
         let file = scratch.path().join("env.yaml");
         // A JSON document is a YAML document.
         std::fs::write(
             &file,
-            serde_json::to_vec(&env_document(&self.name, ENV, app))?,
+            serde_json::to_vec(&env_document(&self.name, ENV, app, true))?,
         )?;
         let triple = Triple::new(self.name.clone(), ENV.parse()?, PROJECT.parse()?);
         failure::env(&triple);
         // The guard exists first, so a failed apply is also deleted.
-        let env = Env {
+        Ok(Env {
             org: self,
             file,
             triple,
             scratch,
-        };
-        let mut command = env.org.command();
-        command.args(["env", "apply", "--env"]).arg(&env.file);
-        run(command).await?;
-        Ok(env)
+        })
     }
 }
 
-fn env_document(org: &OrgId, env: &str, app: &str) -> Value {
+fn env_document(org: &OrgId, env: &str, app: &str, prod: bool) -> Value {
     json!({
         "org": org,
         "env": env,
+        "prod": prod,
         "target": "cloud",
         "revocation_seconds": 60,
         "database": {"instances": 1, "storage": "1Gi", "cpu": "100m", "memory": "256Mi"},
@@ -309,7 +297,7 @@ fn env_document(org: &OrgId, env: &str, app: &str) -> Value {
     })
 }
 
-/// One applied environment. Runs a plain `wamn env deactivate-project` after failure capture, if enabled.
+/// One test environment. Runs `wamn env deactivate-project` after failure capture, if enabled.
 pub struct Env {
     pub org: Org,
     pub file: PathBuf,
@@ -318,6 +306,13 @@ pub struct Env {
 }
 
 impl Env {
+    /// Apply the prepared environment file.
+    pub async fn apply(&self) -> anyhow::Result<()> {
+        let mut command = self.org.command();
+        command.args(["env", "apply", "--env"]).arg(&self.file);
+        run(command).await.map(drop)
+    }
+
     pub fn namespace(&self) -> String {
         name::env_key(&self.triple.org, &self.triple.env)
     }

@@ -567,12 +567,8 @@ CREATE TRIGGER wamn_record_history_stamp
 -- Deactivation retains the row. Re-adding the project replaces the suffix
 -- and the prior suffix remains in row history.
 --
--- `disposable` marks an environment whose admitted facts a development loop may
--- REPLACE (wamn-10yt.38). `wamn dev up` provisions its own target with it true;
--- every other provisioning leaves the `false` default, which is what keeps every
--- existing environment's admitted component fact immutable BY CONSTRUCTION
--- rather than by a caller remembering to withhold a flag. The condition is
--- anchored in THIS row, never in a CLI argument or a stage: the target decides.
+-- Each environment apply writes `disposable` from the environment file.
+-- A value of `true` permits schema reset.
 -- Lifecycle state belongs to registry.env. Project database state belongs to its deployment.
 --
 -- The active flag controls admission (docs/plan/platform-ui.md §5.4). Identity
@@ -684,8 +680,8 @@ BEGIN
             USING ERRCODE = '23505', CONSTRAINT = 'env_one_prod_per_org';
     END IF;
     IF stored_prod IS DISTINCT FROM requested_prod THEN
-        RAISE EXCEPTION 'env %/% was first provisioned %. Retry with the same choice.', org_id, env_name,
-            CASE WHEN stored_prod THEN 'with --prod' ELSE 'without --prod' END
+        RAISE EXCEPTION 'env %/% was first provisioned with prod=%. Retry with the same value in the environment file.',
+            org_id, env_name, stored_prod
             USING ERRCODE = '55000', CONSTRAINT = 'env_prod_immutable';
     END IF;
     RETURN registry.env_worker_login(org_id, env_name, current_database());
@@ -1203,6 +1199,8 @@ INSERT INTO registry.auth_type (code, credential_schema, parameter_schema) VALUE
      '{"type":"object","properties":{"client_id":{"type":"string"},"authorize_url":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","authorize_url","token_url","scopes"],"additionalProperties":false}'),
     ('aws_sigv4', '{"type":"object","properties":{"access_key_id":{"type":"string"},"secret_access_key":{"type":"string"}},"required":["access_key_id","secret_access_key"]}',
      '{"type":"object","properties":{"region":{"type":"string"},"service":{"type":"string"}},"required":["region","service"],"additionalProperties":false}'),
+    ('s3', '{"type":"object","properties":{"ACCESS_KEY_ID":{"type":"string"},"ACCESS_SECRET_KEY":{"type":"string"}},"required":["ACCESS_KEY_ID","ACCESS_SECRET_KEY"],"additionalProperties":false}',
+     '{"type":"object","properties":{},"additionalProperties":false}'),
     ('custom', '{"type":"object"}',
      '{"type":"object","properties":{},"additionalProperties":false}'),
     ('none', '{"type":"object","properties":{},"additionalProperties":false}',
@@ -1218,7 +1216,7 @@ INSERT INTO registry.integration_type_auth (integration_type, auth_type) VALUES
     ('http', 'aws_sigv4'),
     ('http', 'none'),
     ('gcs', 'custom'),
-    ('s3', 'custom'),
+    ('s3', 's3'),
     ('modbus', 'none');
 
 INSERT INTO registry.target (name, type) VALUES ('cloud', 'cloud');

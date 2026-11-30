@@ -1,7 +1,7 @@
 //! Inline publication schemas and OpenAPI from compiled operations.
 use super::client_fields::{FieldIr, FieldType, fields_of};
 use super::operations::CompiledOperation;
-use super::{OperationDescription, insert_json_line};
+use super::{OperationDescription, PAGE_LIMIT, insert_json_line};
 use crate::openapi::{add_route, document, scalar};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,8 +14,8 @@ use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::deploy::CompiledComponentDeclaration;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
-    ContractFieldDeclaration, ENVELOPE, ManifestErrorType, OperationVisibility, PAGE_LIMIT,
-    RAW_BODY_MAXIMUM, ResultClass, RoutesDeclaration,
+    ContractFieldDeclaration, ENVELOPE, ManifestErrorType, OperationVisibility, RAW_BODY_MAXIMUM,
+    ResultClass, RoutesDeclaration,
 };
 use wamn_package::registered_operation::RegisteredOperation;
 use wamn_package::{ComponentOperationDeclaration, ComponentPortDeclaration, PackageName};
@@ -665,11 +665,7 @@ mod tests {
                 "field_text": {"code": {"label": "Record code", "description": "External record code."}},
                 "server_owned_fields": ["revision"],
                 "operations": {"query": {
-                    "permission": "record.query", "result": "page", "filters": [{"field": "code"}],
-                    "pagination": {
-                        "tie_breaker": {"field": "id"}
-                    },
-                    "limit": {"default": 100, "minimum": 1, "maximum": 100}
+                    "permission": "record.query", "result": "page", "filters": [{"field": "code"}]
                 }, "update": {"permission": "record.update", "writable_fields": ["code", "other"], "revision_field": "revision", "result": "one"}}
             }},
             "connections": {}, "components": {"data": {}}

@@ -3,12 +3,11 @@
 use proc_macro2::Literal;
 use quote::quote;
 use std::collections::BTreeMap;
-use wamn_package::manifest::PAGE_LIMIT;
 use wamn_scalar::SqlValueType;
 
 use super::rust::projected_rust_type;
 use super::rust_source::{insert_rust, rust_ident};
-use super::{CatalogIr, sql};
+use super::{CatalogIr, PAGE_LIMIT, sql};
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{CustomOperationDeclaration, rust_type_identifier};
 use wamn_package::manifest::{

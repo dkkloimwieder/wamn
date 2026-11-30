@@ -38,6 +38,19 @@ use wamn_package::manifest::{
 };
 
 const CURSOR_VERSION: u8 = 1;
+/// Default page size and accepted page range.
+const PAGE_LIMIT: PageLimit = PageLimit {
+    default: 100,
+    minimum: 1,
+    maximum: 100,
+};
+
+struct PageLimit {
+    default: u32,
+    minimum: u32,
+    maximum: u32,
+}
+
 /// Insert the row and return it, including any database-generated key.
 const CREATE_STATEMENT: &str = "create";
 /// The change feed statement of a list read with a feed.
@@ -768,8 +781,8 @@ fn relation<'a>(catalog: &'a CatalogIr, model: &ModelDeclaration) -> Option<&'a 
 /// Give each model the value set of every text column whose CHECK has the form
 /// `col IN ('a', ...)`, unless the manifest states a list for that column.
 ///
-/// The compiled manifest carries the effective sets. Authored lists can narrow
-/// a database set but cannot repeat or widen it.
+/// The compiled manifest carries the effective sets. A list on the parsed
+/// model can match or narrow the CHECK set. Generation refuses a wider list.
 fn complete_enum_fields(
     catalog: &CatalogIr,
     manifest: &mut PackageManifest,
@@ -782,15 +795,13 @@ fn complete_enum_fields(
     Ok(())
 }
 
-/// The value set of each text column of the model's table, read from its
-/// CHECKs, with each authored list that narrows one.
+/// Read text value sets from the model table's CHECK constraints and parsed model.
 ///
 /// A CHECK that carries a quoted value is a value set, and it takes the form
 /// `col IN ('a', ...)`, which PostgreSQL stores as
 /// `(col = ANY (ARRAY['a'::text, ...]))`. Any other CHECK with a quoted value
-/// refuses with its name, and a CHECK without one is not a value set. An
-/// authored list equal to the CHECK's set is the derived set stated again, and
-/// one that names a value outside it widens it: both refuse.
+/// refuses with its name. A CHECK with no quoted value leaves the value set
+/// undefined. A list on the parsed model can match or narrow the CHECK's value set.
 fn model_enum_fields(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
@@ -833,14 +844,6 @@ fn model_enum_fields(
         if let Some(derived) = values.get(field) {
             let derived_set = derived.iter().collect::<BTreeSet<_>>();
             let declared_set = declared.iter().collect::<BTreeSet<_>>();
-            if declared_set == derived_set {
-                return Err(GenerateError::new(
-                    GenerateErrorType::InvalidModel,
-                    format!(
-                        "{model_name}.{field} states enum_fields that its CHECK already carries; remove it"
-                    ),
-                ));
-            }
             if !declared_set.is_subset(&derived_set) {
                 return Err(GenerateError::new(
                     GenerateErrorType::InvalidModel,

@@ -372,14 +372,6 @@ pub async fn push_archive(
                 repository.push_image_manifest(packed.manifest.clone())
                     .await
                     .with_context(|| format!("push web artifact {}", repository.reference()))?;
-                let pulled = repository.manifest().await?;
-                ensure!(
-                    pulled.as_ref().map(|(_, digest)| *digest) == Some(packed.digest),
-                    "pushed web artifact {} reads back as {}, not {}",
-                    repository.reference(),
-                    pulled.as_ref().map_or_else(|| "nothing".to_owned(), |(_, digest)| digest.to_string()),
-                    packed.digest
-                );
                 WebPushDisposition::Pushed
             }
         };
@@ -421,28 +413,19 @@ async fn pull_archive(
         .manifest()
         .await?
         .with_context(|| format!("web artifact {digest} does not exist"))?;
-    ensure!(
-        bytes_sha256(&bytes) == *digest,
-        "web artifact manifest does not hash to {digest}"
-    );
-    let (tar, layer_digest) = match repository
+    match repository
         .pull_single_layer(&bytes, artifact_type, WEB_TAR_MEDIA_TYPE)
         .await
     {
-        Ok(layer) => layer,
+        Ok((tar, _)) => Ok(tar),
         Err(SingleLayerError::ArtifactType) => {
             bail!("{digest} is not a {artifact_type} web artifact");
         }
         Err(SingleLayerError::Layers) => {
             bail!("web artifact {digest} must have one {WEB_TAR_MEDIA_TYPE} layer");
         }
-        Err(SingleLayerError::Read(source)) => return Err(source),
-    };
-    ensure!(
-        bytes_sha256(&tar) == layer_digest.parse::<wamn_digest::Digest>()?,
-        "web artifact {digest} layer does not hash to {layer_digest}"
-    );
-    Ok(tar)
+        Err(SingleLayerError::Read(source)) => Err(source),
+    }
 }
 
 #[cfg(test)]

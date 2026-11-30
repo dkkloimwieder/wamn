@@ -3,18 +3,18 @@
 use proc_macro2::{Ident, Literal, TokenStream};
 use quote::quote;
 
-use super::BTreeMap;
 use super::client_fields::{FieldIr, FieldType};
 use super::operations::{CustomDescription, ModelDescription, ModelOperation, ModelShape};
 use super::rust_source::{insert_rust, rust_ident};
 use super::typed_exports::{emit_error_mapper, emit_export_adapter, emit_row_adapter};
 use super::wit::{crud_is_keyed, custom_is_keyed, detail_name};
+use super::{BTreeMap, PAGE_LIMIT};
+use wamn_package::manifest::ENVELOPE;
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, OperationDeclaration,
     OperationErrorDetailDeclaration, OperationErrorDetailKey, rust_type_identifier,
 };
-use wamn_package::manifest::{ENVELOPE, PAGE_LIMIT};
 use wamn_package::schema::FilterMatch;
 use wamn_scalar::SqlValueType;
 

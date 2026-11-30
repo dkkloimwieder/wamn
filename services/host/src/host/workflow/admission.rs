@@ -14,8 +14,8 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::workflow_user_id;
 use wamn_plugin::operation_sql::executor_write;
 use wamn_plugin::run_store::{
-    Completion, CompletionResult, LeaseError, LeaseRenewal, LeaseResult, LeaseTurn,
-    PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
+    CheckpointResult, Completion, CompletionResult, LeaseError, LeaseRenewal, LeaseResult,
+    LeaseTurn, PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_plugin::workflow::admission::{self as stored, Definition};
 use wash_runtime::wasmtime::component::Accessor;
@@ -294,7 +294,7 @@ impl Workflow {
         let app = &workload.app;
         let result = executor_write(&self.database, &app.project, async |connection| {
             let mut runs = PostgresRunStore::new(connection);
-            runs.reap_exhausted(&app.app, &app.env, 0).await?;
+            runs.reap_exhausted(&app.app, &app.env).await?;
             let turn = runs
                 .lease_next(&workload.runner, &app.app, &app.env, LEASE_MS)
                 .await?;
@@ -480,7 +480,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             let (plugin, workload, authority, generation) = lease(service, &handle)?;
             let state = serde_json::from_str(&state_json)
                 .map_err(|_| Refusal::InvalidInput("invalid checkpoint JSON".into()))?;
-            let stored = executor_write(
+            let result = executor_write(
                 &plugin.database,
                 &workload.app.project,
                 async |connection| {
@@ -491,11 +491,16 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             )
             .await
             .map_err(|error| storage_error(&error))?;
-            if stored {
-                authority.responded.store(true, Ordering::Release);
-                Ok(())
-            } else {
-                Err(Refusal::LeaseLost)
+            match result {
+                CheckpointResult::Recorded => {
+                    authority.responded.store(true, Ordering::Release);
+                    Ok(())
+                }
+                CheckpointResult::AlreadyTerminal => Err(Refusal::InvalidAuthority),
+                CheckpointResult::LeaseLost | CheckpointResult::NotFound => Err(Refusal::LeaseLost),
+                CheckpointResult::CheckpointDiffers => Err(Refusal::InvalidInput(
+                    "checkpoint differs from stored state".into(),
+                )),
             }
         }
         .await)

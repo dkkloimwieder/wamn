@@ -21,6 +21,7 @@ wamn-app.workspace = true
 wamn-connection.workspace = true
 wamn-connection-type.workspace = true
 wamn-digest.workspace = true
+wamn-http.workspace = true
 wamn-registry.workspace = true
 wamn-storage.workspace = true
 

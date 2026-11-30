@@ -70,9 +70,11 @@ async fn host_replacement_routes_the_next_post_to_the_serving_host() {
             "project":"shop", "app":"stock", "digest":wamn_digest::bytes_sha256(b"release")
         });
         let objects = serde_json::json!({"metadata":{"resourceVersion":"2"},"items":[
-            {"metadata":{"name":"app-http","namespace":"acme--dev","annotations":{
-                (WEB_RELEASE_ANNOTATION):route.to_string()
-            }}}
+            {"metadata":{
+                "name":"app-http","namespace":"acme--dev",
+                "labels":{"wamn.dev/web-release":"true"},
+                "annotations":{(WEB_RELEASE_ANNOTATION):route.to_string()}
+            }}
         ]}).to_string();
         let namespaces = serde_json::json!({"metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":"acme--dev","labels":{
             "wamn.dev/env":"true","wamn.dev/org-workloads":"true","wamn.dev/org-name":"acme"

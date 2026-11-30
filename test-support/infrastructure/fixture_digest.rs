@@ -8,10 +8,9 @@ use anyhow::Context as _;
 /// The stand-in artifact digest of the package tree at `root`.
 ///
 /// No registry records it. It is the SHA-256 of the length-framed `wamn.json`
-/// and migration bytes, so a test that changes those bytes under one
-/// coordinate presents another digest, as a second push would. It is not the
-/// package artifact digest of the tree
-/// (`wamn_release::release_package::pack_package`).
+/// and migration bytes. A test can change those bytes to get a different
+/// digest for the same package coordinate.
+/// The published package digest comes from its OCI image manifest.
 ///
 /// # Errors
 ///

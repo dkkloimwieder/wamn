@@ -14,23 +14,24 @@ pub struct BuildArgs {
     #[command(flatten)]
     describe: RefreshDescribeArgs,
     /// Compare the committed SQL describe evidence with PostgreSQL.
-    #[arg(long, requires = "database_url", conflicts_with = "refresh_describe")]
+    #[arg(long, conflicts_with = "refresh_describe")]
     check_describe: bool,
 }
 
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct RefreshDescribeArgs {
-    /// PostgreSQL superuser URL for a disposable verification database.
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-    database_url: Option<String>,
-    /// Recreate the committed SQL describe evidence from PostgreSQL.
-    #[arg(long, requires = "database_url")]
+    /// Recreate the committed SQL describe evidence using DATABASE_URL.
+    #[arg(long)]
     pub(crate) refresh_describe: bool,
 }
 
 impl RefreshDescribeArgs {
-    pub(crate) fn mode(&self, check: bool) -> anyhow::Result<DescribeMode<'_>> {
-        DescribeMode::from_options(self.database_url.as_deref(), self.refresh_describe, check)
+    pub(crate) fn mode<'a>(
+        &self,
+        database_url: Option<&'a str>,
+        check: bool,
+    ) -> anyhow::Result<DescribeMode<'a>> {
+        DescribeMode::from_options(database_url, self.refresh_describe, check)
     }
 }
 
@@ -40,7 +41,10 @@ impl RefreshDescribeArgs {
 ///
 /// When a build fails. The packages before it keep their output.
 pub async fn run(args: BuildArgs) -> anyhow::Result<()> {
-    let describe = args.describe.mode(args.check_describe)?;
+    let database_url = std::env::var("DATABASE_URL").ok();
+    let describe = args
+        .describe
+        .mode(database_url.as_deref(), args.check_describe)?;
     for package in &args.packages {
         let output_root = default_output_root(package);
         let built = build_package(&BuildRequest::new(package, &output_root, describe)).await?;

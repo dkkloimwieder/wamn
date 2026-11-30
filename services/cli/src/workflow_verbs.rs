@@ -6,14 +6,14 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use wamn_package::canonical_name::CanonicalName;
 
-/// The application host and the administrator's bearer token.
+use crate::operation_verbs::ControlHost;
+
+/// The application host.
 #[derive(Debug, Args)]
 pub struct Host {
     /// Application API base URL, including /<project>/<app>/api.
     #[arg(long)]
     app_url: String,
-    #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
-    token: String,
 }
 
 /// One application workflow verb.
@@ -73,7 +73,6 @@ enum RunAs {
 }
 
 pub async fn run(command: WorkflowCommand) -> anyhow::Result<()> {
-    use crate::component_verbs::invoke;
     let (host, operation, input) = match command {
         WorkflowCommand::Author(args) => {
             let graph = read_json(&args.document)?;
@@ -104,7 +103,9 @@ pub async fn run(command: WorkflowCommand) -> anyhow::Result<()> {
             )
         }
     };
-    let answer = invoke(&host.app_url, &host.token, operation, &input).await?;
+    let answer = ControlHost::from_env(Some(host.app_url))?
+        .call(operation, &input)
+        .await?;
     if operation == "workflow.run" {
         println!(
             "{}",

@@ -39,7 +39,7 @@ impl fmt::Debug for ApiServiceArgs {
 pub async fn create_api_service(args: ApiServiceArgs) -> anyhow::Result<()> {
     output::ensure_secret_path(&args.emit_secret, "API service PAT")?;
     let target = project_coordinate(&args.env, args.project)?;
-    let token = ControlHost::for_org_from_env(None, &target.org)?.call("api_service.create", &json!({
+    let token = ControlHost::for_org_from_env(&target.org)?.call("api_service.create", &json!({
         "project":target.project,"env":target.env,"name":args.name,"display_name":args.display_name,
         "roles":args.role,"lifetime_seconds":args.lifetime_seconds,
     })).await?;
@@ -51,10 +51,6 @@ pub async fn create_api_service(args: ApiServiceArgs) -> anyhow::Result<()> {
 /// Arguments that name one existing user and one existing project environment.
 #[derive(Debug, Args)]
 pub struct ProjectEnvMembershipArgs {
-    /// The caller's session token.
-    #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
-    pub token: String,
-
     /// Project within the organization.
     #[arg(long)]
     pub project: wamn_registry::ProjectId,
@@ -80,7 +76,7 @@ pub async fn revoke(args: ProjectEnvMembershipArgs) -> anyhow::Result<()> {
 
 async fn membership(args: ProjectEnvMembershipArgs, operation: &str) -> anyhow::Result<()> {
     let target = project_coordinate(&args.env, args.project)?;
-    let host = ControlHost::for_org_from_env(Some(args.token), &target.org)?;
+    let host = ControlHost::for_org_from_env(&target.org)?;
     let result = host
         .call(
             operation,
@@ -103,7 +99,7 @@ mod tests {
         args: ProjectEnvMembershipArgs,
     }
 
-    fn membership_arguments() -> [&'static str; 9] {
+    fn membership_arguments() -> [&'static str; 7] {
         [
             "membership",
             "--project",
@@ -112,8 +108,6 @@ mod tests {
             "env.yaml",
             "--principal-id",
             "00112233-4455-6677-8899-aabbccddeeff",
-            "--token",
-            "session",
         ]
     }
 
@@ -122,7 +116,6 @@ mod tests {
         let args = MembershipCli::try_parse_from(membership_arguments())
             .unwrap()
             .args;
-        assert_eq!(args.token, "session");
         assert_eq!(args.project, "billing");
         assert_eq!(args.env, std::path::Path::new("env.yaml"));
         assert_eq!(
@@ -141,10 +134,5 @@ mod tests {
                 argument.get_id()
             );
         }
-        let token = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "token")
-            .unwrap();
-        assert_eq!(token.get_env().unwrap(), "WAMN_TOKEN");
     }
 }

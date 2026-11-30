@@ -25,6 +25,7 @@ pub use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::describe_cache::{self, Evidence};
 use crate::generate::validation::authored_paths;
 use crate::generate::{AuthoredSql, GenerationInput, StatementTransactionality};
+use crate::key::ID_FIELD;
 use crate::materialize::{expected_files, introspect_with_manifest, read_sql_sources, write_files};
 use crate::publication::{ATTACHMENTS, COMPONENTS};
 
@@ -51,7 +52,7 @@ impl<'a> DescribeMode<'a> {
         }
         let url = url
             .filter(|url| !url.is_empty())
-            .context("set --database-url or DATABASE_URL")?;
+            .context("set DATABASE_URL")?;
         if refresh {
             Ok(Self::Refresh(url))
         } else {
@@ -618,10 +619,6 @@ fn missing_paged_query_indexes(
                 "{model_name}.query"
             ))?,
         )?;
-        let pagination = query
-            .pagination
-            .as_ref()
-            .with_context(|| format!("{operation} requires keyset pagination"))?;
         let table = catalog
             .table(model.schema.as_str(), model.table.as_str())
             .with_context(|| {
@@ -634,9 +631,8 @@ fn missing_paged_query_indexes(
         if let Some(sort) = &query.sort {
             fields.extend(sort.fields.iter().map(String::as_str));
         }
-        let tie_breaker = pagination.tie_breaker.field.as_str();
         for field in fields {
-            if field == tie_breaker && crate::key::primary_key(table) == Some(field) {
+            if field == ID_FIELD && crate::key::primary_key(table) == Some(field) {
                 continue;
             }
             if table.indexes().iter().any(|index| {
@@ -644,13 +640,13 @@ fn missing_paged_query_indexes(
                     return false;
                 };
                 first.name() == field
-                    && second.name() == tie_breaker
+                    && second.name() == ID_FIELD
                     && first.direction() == second.direction()
             }) {
                 continue;
             }
             warnings.push(format!(
-                "{operation} has no index on {}.{} ({field}, {tie_breaker})",
+                "{operation} has no index on {}.{} ({field}, {ID_FIELD})",
                 table.schema(),
                 table.name(),
             ));

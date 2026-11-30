@@ -94,11 +94,7 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
             "operations": {
                 "get": {"permission": "location.get", "result": "one"},
                 "query": {
-                    "permission": "location.query", "result": "page", "feed": false,
-                    "pagination": {
-                        "tie_breaker": {"field": "id"}
-                    },
-                    "limit": {"default": 100, "minimum": 1, "maximum": 100}
+                    "permission": "location.query", "result": "page", "feed": false
                 }
             }
         }}, "components": {"data": {}}, "connections": {}

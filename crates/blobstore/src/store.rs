@@ -9,13 +9,12 @@ use wamn_storage::store::{ObjectError, ObjectPath, Objects};
 
 use crate::confinement::{self, KeyRefusal};
 use crate::files::{is_file_key, permit_raw_key};
-use crate::intake::IntakeError;
+use crate::intake::{IntakeError, MAX_OBJECT_BYTES};
 
 /// Why a store operation failed.
 ///
-/// Confinement and intake refusals are kept distinct from transport failures:
-/// the first two are decided here before anything leaves the host, and
-/// [`StoreError::Backend`] and [`StoreError::ResponseLost`] describe the remote.
+/// The host enforces confinement and intake limits.
+/// [`StoreError::Backend`] and [`StoreError::ResponseLost`] report storage failures.
 #[derive(Debug)]
 pub enum StoreError {
     /// The invocation deadline elapsed.
@@ -52,12 +51,8 @@ impl core::fmt::Display for StoreError {
             }
             Self::Intake(error) => write!(formatter, "{error}"),
             Self::NoSuchObject => formatter.write_str("no such object"),
-            Self::Backend(error) => write!(formatter, "object store failed: {error}"),
-            Self::ResponseLost(error) => write!(
-                formatter,
-                "the object was found and its body did not arrive, so re-read rather than \
-                 write again: {error}"
-            ),
+            Self::Backend(error) => error.fmt(formatter),
+            Self::ResponseLost(_) => formatter.write_str("object body did not arrive"),
             Self::Refused { verb, reason } => {
                 write!(formatter, "{verb} is refused by this platform: {reason}")
             }
@@ -65,7 +60,15 @@ impl core::fmt::Display for StoreError {
     }
 }
 
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Backend(error) => Some(error),
+            Self::ResponseLost(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// What the store knows about one object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +100,7 @@ impl BackendError {
 
 impl core::fmt::Display for BackendError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.source.fmt(formatter)
+        formatter.write_str("object store failed")
     }
 }
 
@@ -252,7 +255,11 @@ impl BoundContainer {
         self.store.put(&path, body).await.map_err(backend)
     }
 
-    /// Read an inclusive byte range without loading the complete object.
+    /// Read an inclusive byte range up to the object size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an intake error if the resulting range exceeds [`MAX_OBJECT_BYTES`].
     pub async fn get_range(
         &self,
         author_key: &str,
@@ -270,10 +277,18 @@ impl BoundContainer {
         if start >= to {
             return Ok(Vec::new());
         }
+        let observed = usize::try_from(to - start).unwrap_or(usize::MAX);
+        if observed > MAX_OBJECT_BYTES {
+            return Err(StoreError::Intake(IntakeError::TooLarge {
+                limit: MAX_OBJECT_BYTES,
+                observed,
+            }));
+        }
         self.permit_connection("get").await?;
         self.store
             .get_range(&path, start..to)
             .await
+            .map(Vec::from)
             .map_err(|error| StoreError::ResponseLost(error.into_source()))
     }
 
