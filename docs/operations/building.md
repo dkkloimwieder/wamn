@@ -99,7 +99,7 @@ Cargo then hashes relative package paths, including packages outside `apps/`.
 The builder preserves dependency declarations and remaps the source view to `/wamn`.
 It refreshes the copied lock file offline for that workspace before the locked build.
 The same sources, lockfile and toolchain produce the same bytes in different checkouts.
-The build refuses a built guest that contains `/home/`, the Cargo home, or the repository path.
+The build refuses a built guest that contains the Cargo home path or the repository path.
 A guest crate can hold a pin file beside its `Cargo.toml`, named for the artifact, for example `ingress.wasm.sha256`.
 The build refuses a guest that does not match its pin.
 If you change the router on purpose, write its new digest to `apps/guests/ingress/ingress.wasm.sha256`.

@@ -31,14 +31,14 @@ pub struct DevCommandArgs {
 /// Run the same source deployment as `wamn deploy` on each watch pass.
 /// A deployed release stays available after this command exits.
 pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
-    crate::operation_verbs::ControlHost::from_env(None)?;
+    let host = crate::operation_verbs::ControlHost::from_env(None)?;
     let build = SourceBuilder {
         describe: args.describe.mode(false),
     };
     let first = development::prepare(&args.env, &args.overlay_root).await?;
     let source = if args.watch {
         let git = GitSource::discover(&args.overlay_root).await?;
-        let inputs = development::watch_inputs(&first.1, &args.env)?;
+        let inputs = development::watch_inputs(&first, &args.env)?;
         let mut source =
             FilesystemInvalidationSource::new(inputs.roots, inputs.shared, git).await?;
         source.replace_configuration_files(inputs.files)?;
@@ -52,31 +52,20 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
     let mut first = Some(first);
     let operation = pin!(dev::run(source, receiver, async |source| {
         let result = async {
-            let (app, sources) = if let Some(pass) = first.take() {
+            let pass = if let Some(pass) = first.take() {
                 pass
             } else {
                 let pass = development::prepare(&args.env, &args.overlay_root).await?;
                 if let Some(source) = source {
                     source
-                        .replace_inputs(development::watch_inputs(&pass.1, &args.env)?)
+                        .replace_inputs(development::watch_inputs(&pass, &args.env)?)
                         .await?;
                 }
                 pass
             };
-            let (app, release) =
-                publish_development(&build, &publisher, &registry, &component_base, app, sources)
-                    .await?;
-            crate::app_verbs::deploy(
-                crate::app_verbs::DeployArgs {
-                    package: None,
-                    release: Some(release),
-                    app,
-                    env: args.env.clone(),
-                    describe: RefreshDescribeArgs::default(),
-                },
-                None,
-            )
-            .await
+            let (document, app, release) =
+                publish_development(&build, &publisher, &registry, &component_base, pass).await?;
+            crate::app_verbs::deploy_release(&host, &document, &app, release).await
         }
         .await;
         if args.watch

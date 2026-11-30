@@ -14,8 +14,10 @@ use wamn_release::release_package::RegistryPackagePublisher;
 
 use anyhow::{Context as _, ensure};
 
-use crate::source_build::SourceBuilder;
-use crate::{BuildMode, PreparedSource, default_output_root, package_output, prepare_source};
+use crate::source_build::{SourceBuilder, SourceInputs};
+use crate::{
+    BuildMode, PreparedSource, build_inputs, default_output_root, package_output, prepare_source,
+};
 
 /// Build and publish source using its committed database evidence.
 pub async fn publish_from_env(
@@ -26,17 +28,17 @@ pub async fn publish_from_env(
     document: &EnvDocument,
     root: &Path,
 ) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
-    let (app, sources) = sources(document, root).await?;
-    build_and_publish(
+    let app = selected_app(document)?.clone();
+    let digest = build_and_publish(
         build,
         publisher,
         registry,
         component_artifact_base,
-        app,
-        sources,
+        sources(root).await?,
         BuildMode::Published,
     )
-    .await
+    .await?;
+    Ok((app, digest))
 }
 
 /// Build and publish the source documents already compiled for this dev pass.
@@ -46,19 +48,19 @@ pub async fn publish_development(
     publisher: &RegistryPackagePublisher<'_>,
     registry: &PackageRegistry,
     component_artifact_base: &str,
-    app: wamn_registry::AppName,
-    sources: Vec<PreparedSource>,
-) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
-    build_and_publish(
+    pass: crate::dev::development::Pass,
+) -> anyhow::Result<(EnvDocument, wamn_registry::AppName, wamn_digest::Digest)> {
+    let app = selected_app(&pass.document)?.clone();
+    let digest = build_and_publish(
         build,
         publisher,
         registry,
         component_artifact_base,
-        app,
-        sources,
+        pass.sources,
         BuildMode::Development,
     )
-    .await
+    .await?;
+    Ok((pass.document, app, digest))
 }
 
 async fn build_and_publish(
@@ -66,18 +68,16 @@ async fn build_and_publish(
     publisher: &RegistryPackagePublisher<'_>,
     registry: &PackageRegistry,
     component_artifact_base: &str,
-    app: wamn_registry::AppName,
-    sources: Vec<PreparedSource>,
+    sources: Vec<SourceInputs>,
     mode: BuildMode,
-) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
+) -> anyhow::Result<wamn_digest::Digest> {
     let mut roots = Vec::with_capacity(sources.len());
     for source in sources {
         roots.push(build.build(&source, mode).await?);
     }
-    let digest = publisher
+    publisher
         .publish(registry, component_artifact_base, roots)
-        .await?;
-    Ok((app, digest))
+        .await
 }
 
 /// Publish the selected package's existing build output without rebuilding.
@@ -111,22 +111,23 @@ pub async fn publish_built_from_env(
         .await
 }
 
-/// Resolve and compile the source dependency set in dependency order.
-pub(crate) async fn sources(
-    document: &EnvDocument,
-    root: &Path,
-) -> anyhow::Result<(wamn_registry::AppName, Vec<PreparedSource>)> {
+/// Resolve the source dependency set and collect each package's build inputs.
+pub(crate) async fn sources(root: &Path) -> anyhow::Result<Vec<SourceInputs>> {
     let root = root
         .canonicalize()
         .context("resolve selected package root")?;
-    let app = selected_app(document)?.clone();
-    let sources = ordered_sources(
+    ordered_sources(
         prepare_source(&root)?,
         |root| async move { prepare_source(&root) },
         |id| wamn_build_output::source_root(&package_output(&default_output_root(&root), id)),
     )
-    .await?;
-    Ok((app, sources))
+    .await?
+    .into_iter()
+    .map(|source| {
+        let paths = build_inputs(&source)?;
+        Ok(SourceInputs { source, paths })
+    })
+    .collect()
 }
 
 fn selected_app(document: &EnvDocument) -> anyhow::Result<&wamn_registry::AppName> {
