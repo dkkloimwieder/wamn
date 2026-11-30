@@ -18,6 +18,7 @@ use wamn_connection::connection_credentials::Secret;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionFacts};
 use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_engine::invocation_scope::InvocationScopes;
+use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -29,9 +30,9 @@ mod bindings {
         path: [
             "../../wit/wamn-connection",
             "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres-0.4",
+            "../../wit/wamn-postgres",
             "../../wit/wamn-node",
-            "../../wit/wamn-operation-0.1",
+            "../../wit/wamn-operation",
             "../../wit/wasmcloud-blobstore",
             "wit",
         ],
@@ -293,7 +294,7 @@ impl HostPlugin for ConnectionHttp {
         let components = components.read().await;
         let route = components
             .values()
-            .find(|component| component.name() == "ingress")
+            .find(|component| component.name() == INGRESS_COMPONENT)
             .context("ingress missing")?;
         let app = wamn_engine::app::bound_app_config(&self.scopes, route.id())
             .context("wamn.app missing")?;

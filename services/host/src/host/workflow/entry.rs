@@ -12,9 +12,8 @@ use tokio::time::Instant;
 use wamn_app::app_config::check_authored_workflow;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_identity_protocol::{PrincipalId, workflow_user_id};
-use wamn_plugin::admission::RunTrigger;
 use wamn_plugin::operation_sql::executor_write;
-use wamn_plugin::run_store::ProductionLeaseError;
+use wamn_plugin::run_store::{LeaseError, RunTrigger};
 use wamn_plugin::workflow::admission::{self as stored, Definition};
 use wamn_routes::host_wire::WorkflowRunAs;
 use wash_runtime::engine::dispatch::{GuestCall, GuestCallFuture};
@@ -62,17 +61,17 @@ impl Workflow {
                     Err(error) => return Ok(Err(error)),
                 };
             let json = serde_json::from_str(&definition.graph)
-                .map_err(|error| ProductionLeaseError::invalid("decode Request workflow", error))?;
+                .map_err(|error| LeaseError::invalid("decode Request workflow", error))?;
             let graph = wamn_workflow_graph::WorkflowGraph::parse(&json)
-                .map_err(|error| ProductionLeaseError::invalid("parse Request workflow", error))?;
+                .map_err(|error| LeaseError::invalid("parse Request workflow", error))?;
             if graph.graph_hash() != definition.hash {
-                return Err(ProductionLeaseError::contract(
+                return Err(LeaseError::contract(
                     "load Request workflow",
                     "graph hash mismatch",
                 ));
             }
             let checked = check_authored_workflow(app, &graph, definition.role.as_deref())
-                .map_err(|error| ProductionLeaseError::invalid("check Request workflow", error))?;
+                .map_err(|error| LeaseError::invalid("check Request workflow", error))?;
             let key = uuid::Uuid::new_v4().to_string();
             if checked.can_write {
                 let role = String::from(role);
@@ -93,7 +92,7 @@ impl Workflow {
                     )
                     .await?
                 else {
-                    return Err(ProductionLeaseError::contract(
+                    return Err(LeaseError::contract(
                         "admit Request workflow",
                         "duplicate request identity",
                     ));

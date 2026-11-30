@@ -260,7 +260,8 @@ impl Walk {
             if attempt + 1 >= policy.attempts {
                 return Err(WalkError::node(FailureType::RetryExhausted, detail).at(&token.node));
             }
-            let delay = retry_after_ms.unwrap_or_else(|| policy.backoff_ms(attempt));
+            let delay = retry_after_ms
+                .map_or_else(|| policy.backoff_ms(attempt), |ms| ms.min(policy.cap_ms));
             monotonic_clock::wait_for(delay.saturating_mul(NANOS_PER_MS)).await;
             attempt += 1;
         }

@@ -181,7 +181,7 @@ If the Cluster is already gone, the command cannot find its ObjectStore, so dele
      umask 077
      kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.tls\.crt}' | base64 -d > "$new_tls/tls.crt"
      kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.tls\.key}' | base64 -d > "$new_tls/tls.key"
-     kubectl -n "$org" get secret "${new_cluster}-ca" --output jsonpath='{.data.ca\.crt}' | base64 -d > "$new_tls/ca.crt"
+     kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.ca\.crt}' | base64 -d > "$new_tls/ca.crt"
    )
    new_db_uri="host=${new_cluster}-rw.${org}.svc.cluster.local hostaddr=127.0.0.1 port=15433 dbname=$new_database user=$new_user sslmode=verify-full sslcert='$new_tls/tls.crt' sslkey='$new_tls/tls.key' sslrootcert='$new_tls/ca.crt'"
    ```

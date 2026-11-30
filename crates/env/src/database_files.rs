@@ -28,7 +28,7 @@ impl DatabaseFiles {
         Ok(Self(Arc::new(KubernetesApi::in_cluster()?)))
     }
 
-    /// Stage the project login and CA Secrets in the worker's database volume.
+    /// Stage the project login and CA from its Secret in the worker's database volume.
     pub async fn materialize(&self, config: &ConnectionConfig) -> Result<(), DatabaseFilesError> {
         self.materialize_from(config, CaSource::ProjectSecret).await
     }
@@ -72,18 +72,23 @@ impl DatabaseFiles {
         credential_directory(root, &config.server_ca.name)?;
         let ca = async {
             match source {
-                CaSource::SystemConfigMap => self.0.public_root(&config.server_ca.name).await,
+                CaSource::SystemConfigMap => {
+                    self.0.public_root(&config.server_ca.name).await.map(Some)
+                }
                 CaSource::ProjectSecret => {
-                    let secret = self.0.secret(&config.server_ca.name).await?;
-                    Ok(secret
-                        .data
-                        .and_then(|mut data| data.remove("ca.crt"))
-                        .with_context(|| format!("Secret {} lacks ca.crt", config.server_ca.name))?
-                        .0)
+                    anyhow::ensure!(
+                        config.server_ca.name == config.credentials.name,
+                        "the project login Secret must hold the server CA"
+                    );
+                    Ok(None)
                 }
             }
         };
         let (login, server_ca) = tokio::try_join!(self.0.secret(&config.credentials.name), ca)?;
+        let server_ca = match server_ca.as_deref() {
+            Some(pem) => pem,
+            None => secret_entry(&login, "ca.crt")?,
+        };
         let credentials = match login.type_.as_deref() {
             Some("kubernetes.io/tls") => [
                 ("tls.crt", secret_entry(&login, "tls.crt")?),
@@ -110,10 +115,7 @@ impl DatabaseFiles {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        for (name, bytes) in credentials
-            .into_iter()
-            .chain([("ca.crt", server_ca.as_slice())])
-        {
+        for (name, bytes) in credentials.into_iter().chain([("ca.crt", server_ca)]) {
             let path = directory.join(name);
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)

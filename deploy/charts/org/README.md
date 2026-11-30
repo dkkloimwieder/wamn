@@ -30,10 +30,9 @@ Set `control.configuration.platform_registry` to the platform origin for integra
 Pin `control.image` by digest. Set `control.platformUi` to publish the UI release at that host.
 The control Service publishes its release digest and UI pin in the `wamn.dev/web-release` annotation. Web serves them at the root of the org apex and each environment host.
 Control mounts its login from `wamn-control-db`.
-`wamn org create` creates the Secret after Helm installs the org namespace.
-For a direct Helm install, create the same basic-auth Secret before the org SQL Job runs.
-If the Secret is new, use a placeholder username.
-The org SQL Job in `platform` writes the database username and password.
+The org chart creates the Secret with type `Opaque` and no data.
+The SQL Job in `platform` writes the username and password.
+Then `wamn org create` upgrades the release with the Job UID to restart control.
 `wamn org create` copies the platform's `identity.oauthEncryption` to `control.configuration.oauth_encryption`.
 For local encryption, control reads `wamn-oauth` from the environment namespace.
 trust-manager writes the public identity, NATS, and system database roots to ConfigMaps in the org namespace.

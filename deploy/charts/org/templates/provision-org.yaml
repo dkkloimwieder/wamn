@@ -1,13 +1,19 @@
 {{- $org := .Values.org -}}
+{{- $secret := include "org.controlLoginSecret" . -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: wamn-org-invitation
   namespace: {{ $org | quote }}
 automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secret | quote }}
+  namespace: {{ $org | quote }}
+type: Opaque
 {{- if .Values.control.image }}
-{{- $database := .Values.control.configuration.database }}
-{{- $secret := required "Set the org database credentials name." $database.credentials.name }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

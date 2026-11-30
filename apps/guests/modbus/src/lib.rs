@@ -16,9 +16,13 @@ mod component {
 
     use exports::wamn::modbus::{read, write};
     use read::Error;
+    use wasi::clocks::monotonic_clock::subscribe_duration;
+    use wasi::io::poll::{Pollable, poll};
     use wasi::sockets::network::{
         ErrorCode, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress,
     };
+
+    const EXCHANGE_TIMEOUT_NS: u64 = 5_000_000_000;
 
     struct Modbus;
     export!(Modbus);
@@ -33,6 +37,13 @@ mod component {
             ErrorCode::Timeout => Error::Timeout,
             error => transport(error),
         }
+    }
+
+    fn wait(ready: &Pollable, deadline: &Pollable) -> Result<(), Error> {
+        if poll(&[deadline, ready]).contains(&0) {
+            return Err(Error::Timeout);
+        }
+        Ok(())
     }
 
     impl read::Guest for Modbus {
@@ -113,13 +124,16 @@ mod component {
         let network = wasi::sockets::instance_network::instance_network();
         let socket =
             wasi::sockets::tcp_create_socket::create_tcp_socket(family).map_err(socket_error)?;
+        let deadline = subscribe_duration(EXCHANGE_TIMEOUT_NS);
         socket
             .start_connect(&network, address)
             .map_err(socket_error)?;
+        let connect_ready = socket.subscribe();
         let (input, output) = loop {
+            wait(&connect_ready, &deadline)?;
             match socket.finish_connect() {
                 Ok(streams) => break streams,
-                Err(ErrorCode::WouldBlock) => socket.subscribe().block(),
+                Err(ErrorCode::WouldBlock) => {}
                 Err(error) => return Err(socket_error(error)),
             }
         };
@@ -131,9 +145,11 @@ mod component {
         } else {
             9 + usize::from(u16::from_be_bytes([frame[10], frame[11]])) * 2
         };
+        let read_ready = input.subscribe();
         while response.len() < size {
+            wait(&read_ready, &deadline)?;
             let bytes = input
-                .blocking_read((size - response.len()) as u64)
+                .read((size - response.len()) as u64)
                 .map_err(transport)?;
             if bytes.is_empty() {
                 continue;
