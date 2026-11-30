@@ -8,7 +8,7 @@ use tokio::process::Command;
 
 const COMPILED_MANIFEST_NAME: &str = "wamn.json";
 use crate::{BuildMode, PreparedSource, package_output};
-use wamn_codegen::{COMPONENTS_DIRECTORY, component_path, fingerprint};
+use wamn_build_output::{COMPONENTS_DIRECTORY, component_path, fingerprint};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_package::PackageName;
@@ -56,7 +56,7 @@ pub(crate) async fn compile_components(
     bases: &[(PathBuf, Digest)],
     rustflags: &str,
 ) -> Result<BTreeMap<PathBuf, Digest>> {
-    let workspace = wamn_codegen::package_workspace(root);
+    let workspace = wamn_build_output::package_workspace(root);
     if !workspace.join("Cargo.toml").is_file() {
         ensure!(
             manifest.components.is_empty(),
@@ -65,7 +65,7 @@ pub(crate) async fn compile_components(
         return Ok(BTreeMap::new());
     }
     ensure!(
-        output == wamn_codegen::output_root(root),
+        output == wamn_build_output::output_root(root),
         "component include paths require the package workspace output root"
     );
     let repository = workspace.join("..");

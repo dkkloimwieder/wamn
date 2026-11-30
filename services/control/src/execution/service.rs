@@ -1,47 +1,64 @@
 //! Service administration selects one project database through its platform login.
 
 use anyhow::Context as _;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 use std::time::Duration;
 use wamn_identity::api_service;
 use wamn_identity::identity::app::service;
 use wamn_identity_protocol::{PrincipalId, pat_prefix::PatPrefix};
-use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::{EnvName, ProjectId, Triple};
 use wamn_role::RoleName;
+use wamn_routes::host_wire::{
+    ApiServiceCreateRequest, PatIssueRequest, PatListRequest, PatRevokeRequest,
+    ServicePrincipalCreateRequest,
+};
 
 use super::Execution;
 
-#[derive(Deserialize)]
-struct Target {
-    project: ProjectId,
-    env: EnvName,
+pub(super) enum Request {
+    CreateApiService(ApiServiceCreateRequest),
+    CreatePrincipal(ServicePrincipalCreateRequest),
+    DisablePrincipal(PatListRequest),
+    IssuePat(PatIssueRequest),
+    ListPats(PatListRequest),
+    RevokePat(PatRevokeRequest),
 }
 
-impl Execution {
+impl Request {
+    pub(super) fn target(&self) -> (&str, &str) {
+        match self {
+            Self::CreateApiService(request) => (&request.project, &request.env),
+            Self::CreatePrincipal(request) => (&request.project, &request.env),
+            Self::DisablePrincipal(request) | Self::ListPats(request) => {
+                (&request.project, &request.env)
+            }
+            Self::IssuePat(request) => (&request.project, &request.env),
+            Self::RevokePat(request) => (&request.project, &request.env),
+        }
+    }
+}
+
+impl Execution<'_> {
     pub(super) async fn service(
         &self,
-        operation: &CanonicalName,
+        operation: &str,
         caller: &PrincipalId,
-        payload: &str,
+        project: ProjectId,
+        env: EnvName,
+        request: Request,
     ) -> anyhow::Result<Value> {
-        let target: Target = serde_json::from_str(payload)?;
-        let mut input: serde_json::Map<String, Value> = serde_json::from_str(payload)?;
-        input.remove("project");
-        input.remove("env");
-        let input = Value::Object(input);
-        wamn_registry::name::validate_project_env(&self.org, &target.project, &target.env)?;
+        let org = &self.handlers.org;
+        wamn_registry::name::validate_project_env(org, &project, &env)?;
         let mut system =
-            wamn_identity::identity::transaction::read_pool(&self.control, caller).await?;
-        let triple = Triple::new(self.org.clone(), target.env, target.project);
+            wamn_identity::identity::transaction::read_pool(&self.handlers.control, caller).await?;
+        let triple = Triple::new(org.clone(), env, project);
         let instance = wamn_env::registry::deployment::instance_suffix(&mut system, &triple)
             .await?
             .context("the project deployment does not exist")?;
         let domain = if matches!(
-            operation.as_str(),
-            "api_service.create" | "service_principal.create"
+            request,
+            Request::CreateApiService(_) | Request::CreatePrincipal(_)
         ) {
             Some(service::platform_domain(&mut system).await?)
         } else {
@@ -49,6 +66,7 @@ impl Execution {
         };
         system.commit().await?;
         let login = self
+            .handlers
             .logins
             .login(&triple, &instance)
             .await
@@ -57,59 +75,43 @@ impl Execution {
             .await
             .context("connect the project's administration login")?;
         let mut transaction = project.begin().await?;
-        if operation != "pat.list" {
-            let sealed = wamn_package::operation_token(
-                wamn_routes::host_route_package(),
-                wamn_routes::host_route_version(),
-                &operation.as_str().parse()?,
-            )?;
+        if !matches!(request, Request::ListPats(_)) {
             wamn_postgres::bind_transaction_identity(
                 &mut transaction,
                 caller,
                 "",
                 "",
-                Some(sealed.as_str()),
+                Some(operation),
                 None,
             )
             .await?;
         }
-        let result = match operation.as_str() {
-            "api_service.create" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Request {
-                    name: String,
-                    display_name: String,
-                    roles: Vec<RoleName>,
-                    lifetime_seconds: u64,
-                }
-                let request: Request = serde_json::from_value(input)?;
+        let result = match request {
+            Request::CreateApiService(request) => {
+                let roles: Vec<RoleName> = serde_json::from_value(request.roles)?;
                 let domain = domain.as_ref().expect("service creation read the domain");
-                let key = wamn_registry::project_env_key(&self.org, &triple.project, &triple.env);
+                let key = wamn_registry::project_env_key(
+                    &self.handlers.org,
+                    &triple.project,
+                    &triple.env,
+                );
                 let token = api_service::create(
                     &mut transaction,
                     &key,
                     domain,
                     &api_service::Request {
-                        org: &self.org,
+                        org: &self.handlers.org,
                         project: &triple.project,
                         name: &request.name,
                         display_name: &request.display_name,
-                        roles: &request.roles,
+                        roles: &roles,
                         lifetime: Duration::from_secs(request.lifetime_seconds),
                     },
                 )
                 .await?;
                 serde_json::to_value(token)?
             }
-            "service_principal.create" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Request {
-                    subject: String,
-                    display_name: String,
-                }
-                let request: Request = serde_json::from_value(input)?;
+            Request::CreatePrincipal(request) => {
                 let domain = domain.as_ref().expect("service creation read the domain");
                 let principal = service::write_service(
                     &mut transaction,
@@ -120,49 +122,31 @@ impl Execution {
                 .await?;
                 json!({"principal_id":principal})
             }
-            "service_principal.disable" | "pat.list" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Request {
-                    principal_id: PrincipalId,
-                }
-                let request: Request = serde_json::from_value(input)?;
-                if operation == "pat.list" {
-                    json!({"pats":service::list(&mut transaction, &request.principal_id).await?})
-                } else {
-                    service::disable(&mut transaction, &request.principal_id).await?;
-                    json!({"principal_id":request.principal_id,"status":"disabled"})
-                }
+            Request::DisablePrincipal(request) => {
+                let principal: PrincipalId = request.principal_id.parse()?;
+                service::disable(&mut transaction, &principal).await?;
+                json!({"principal_id":principal,"status":"disabled"})
             }
-            "pat.issue" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Request {
-                    principal_id: PrincipalId,
-                    label: String,
-                    lifetime_seconds: u64,
-                }
-                let request: Request = serde_json::from_value(input)?;
+            Request::ListPats(request) => {
+                let principal: PrincipalId = request.principal_id.parse()?;
+                json!({"pats":service::list(&mut transaction, &principal).await?})
+            }
+            Request::IssuePat(request) => {
+                let principal: PrincipalId = request.principal_id.parse()?;
                 let token = service::issue(
                     &mut transaction,
-                    &request.principal_id,
+                    &principal,
                     &request.label,
                     Duration::from_secs(request.lifetime_seconds),
                 )
                 .await?;
                 serde_json::to_value(token)?
             }
-            "pat.revoke" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Request {
-                    token_prefix: PatPrefix,
-                }
-                let request: Request = serde_json::from_value(input)?;
-                service::revoke(&mut transaction, &request.token_prefix).await?;
+            Request::RevokePat(request) => {
+                let prefix: PatPrefix = request.token_prefix.parse()?;
+                service::revoke(&mut transaction, &prefix).await?;
                 json!({"revoked":true})
             }
-            _ => unreachable!("the execution adapter selects service routes"),
         };
         transaction.commit().await?;
         Ok(result)

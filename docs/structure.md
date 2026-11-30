@@ -14,7 +14,7 @@ Control uses the stock wash-runtime authority parser. Keep that dependency inste
 | Portable | digest, registry, package, role, principal, scalar, routes, identity-protocol, connection-type, component-policy, event, workflow-graph, schema, number-pattern, oci-reference, app, edge-document, envelope, jsonata, guest | Portable crates can link other portable crates. They must link no input or output library. They must never access files or the network. |
 | Infrastructure | postgres kernel, kubernetes, kubernetes-client, oci, broker, http-client, storage, gcp-metadata, key, identity-client | Infrastructure can link portable crates, other infrastructure crates, and its own input or output library. It can hold WAMN identifiers and rules for storage or protocols. It must leave domain decisions and lifecycle steps to domain crates. |
 | Runtime domain | engine, plugin, authority, http, blobstore, connection, authentication | Runtime domain crates can call portable, infrastructure, and runtime domain crates directly. They can link SQLx and the host libraries `wash-runtime`, `wasmtime`, `hyper`, and `reqwest`. They own their SQL. |
-| Deployment domain | env, platform-install, release, component-admission, build, codegen, identity | Deployment domain crates can call any crate except a binary. They can link SQLx and own their SQL. The component admission crate also links `wash-runtime`. |
+| Deployment domain | env, platform-install, release, component-admission, build, build-output, codegen, identity | Deployment domain crates can call any crate except a binary. They can link SQLx and own their SQL. The component admission crate also links `wash-runtime`. |
 | Binary | Runtime binaries are host, edge, web, and cdc-reader. Deployment binaries are control, cli, identity-service, and xtask. | Binaries set up the process and connect its parts. They can own SQL that only they use. No crate can depend on a binary. |
 | App guests | `blob-put`, `device`, `fixture`, `fixture-overlay`, `http-page`, `http-request`, `ingress`, `jsonata-expression`, `label-render`, `modbus`, `netsuite`, `rest-connector`, `rest-consumer-fixture`, `transform`, `wamn-integration`, `workflow-service` | Guest components link only portable libraries and use WIT imports for effects. |
 | Tests | `wamn-fixture-package`, `wamn-grant-tests`, `wamn-journey-tests`, `wamn-test-infrastructure` | These packages support tests. The production dependency rule excludes test packages and development dependencies. |
@@ -34,6 +34,7 @@ The control service owns the HTTP body helpers, connection health checks, and pa
 `wamn-role` owns PostgreSQL role names. `wamn-event` owns shared event types. `wamn-connection-type` owns portable connection definitions and runtime type identifiers.
 `wamn-oci-reference` owns artifact references and their validation for `wamn-oci` and `wamn-edge`.
 `wamn-component-admission` checks component bytes. `wamn-release` checks packages and declarations. `wamn-release`, `wamn-env`, and `wamn-build` have no normal or build dependency on `wamn-engine`.
+`wamn-build-output` owns the paths and completion marker that the generator, build, and release crates share.
 Keep Wasmtime and `wash-runtime` out of `wamn-app`, `wamn-postgres`, and `wamn-cdc-reader`, including in the shared container build.
 
 ## Traits

@@ -1,6 +1,38 @@
 //! Convert PostgreSQL errors to the application SQL contract.
 
-use wamn_app::database::SqlError;
+use std::fmt;
+
+/// Database refusals exposed to an application SQL caller.
+#[derive(Debug)]
+pub enum SqlError {
+    SerializationFailure,
+    ConnectionUnavailable,
+    StatementTimeout,
+    UniqueViolation(String),
+    ForeignKeyViolation(String),
+    CheckViolation(String),
+    ExclusionViolation(String),
+    PermissionDenied,
+    QueryError((String, String)),
+}
+
+impl SqlError {
+    /// A transaction whose connection is already unavailable.
+    pub fn closed_transaction() -> Self {
+        Self::QueryError((
+            "WAMN2".into(),
+            "transaction already finished or connection lost".into(),
+        ))
+    }
+}
+
+impl fmt::Display for SqlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for SqlError {}
 
 /// Keep the database message and constraint and omit row-bearing DETAIL and HINT.
 pub fn postgres_error_detail(error: &sqlx::Error) -> String {

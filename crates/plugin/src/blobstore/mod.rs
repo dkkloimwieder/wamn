@@ -91,7 +91,7 @@ pub(super) fn blobstore_span(
     component_id: &str,
     operation: &'static str,
 ) -> tracing::Span {
-    let make_span = |identity: Option<&wamn_app::session_identity::SessionIdentity>| {
+    let make_span = |identity: Option<&wamn_postgres::SessionIdentity>| {
         effect_span!(
             "wamn.blobstore",
             EffectIdentity {

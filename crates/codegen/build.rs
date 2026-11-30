@@ -38,6 +38,7 @@ fn main() {
         "Cargo.toml",
         "src",
         "kcl",
+        "../build-output/src",
         "../package/src",
         "../routes/src/exposure.rs",
         "../routes/src/route_identity.rs",

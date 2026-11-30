@@ -323,7 +323,7 @@ The post-install script calls the create routes over HTTP with an access token, 
 | P4 — Cursor | A string key encodes and decodes without loss; keyset pages over text IDs with punctuation, digits and tied sort values return every row once, in both directions. |
 | P5 — Tests and docs | Generator tests for text-key get, query, update, delete and the create refusal. Cursor round trip. Generated get and query on this package are the live consumer. Document key support and that a text-key model's rows are created by commands, never by a client-generated id. |
 
-Cost: a generator change rebuilds the control and CLI images, which link it. The host does not link `wamn-codegen`. The guest crate change rebuilds every application component. No host image rebuild is expected (read from the manifests, not built).
+The `wamn` CLI binary rebuilds when `wamn-codegen` changes. The host does not link `wamn-codegen`. The guest crate change rebuilds every application component. No host image rebuild is expected (read from the manifests, not built).
 
 ### 9.1a Platform prerequisite: stamp keys
 
@@ -331,7 +331,7 @@ The catalog requires `created_by` and `updated_by` to reference `platform."user"
 
 ### 9.1b Platform prerequisite: `uuidv7()` defaults
 
-The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. Only `wamn-codegen` links `wamn-schema`, so the control and CLI images rebuild and the host does not. The work must be on main before slice A1.
+The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. The `wamn` CLI binary rebuilds because it links `wamn-schema` through `wamn-codegen`. The work must be on main before slice A1.
 
 ### 9.2 Catalog amendments and subset
 

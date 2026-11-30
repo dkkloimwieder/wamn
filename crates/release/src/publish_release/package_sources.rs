@@ -85,7 +85,7 @@ mod tests {
 
     fn fixture_route(reference: &str) -> RouteContract {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_fixture");
-        let bytes = std::fs::read(wamn_codegen::package_manifest_path(&root))
+        let bytes = std::fs::read(wamn_build_output::package_manifest_path(&root))
             .expect("read the compiled platform fixture");
         let manifest = wamn_component_policy::PackageManifest::from_slice(&bytes)
             .expect("parse the compiled platform fixture");

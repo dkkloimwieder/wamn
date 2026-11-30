@@ -10,20 +10,8 @@ pub type Object = sqlx::pool::PoolConnection<sqlx::Postgres>;
 
 use wamn_identity_protocol::AuthorityClass;
 
-use wamn_app::MAX_HOST_CALL_MS;
-
 pub(super) const HOST_GUEST_POOL_MAX_SIZE: usize = 16;
 pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
-pub(super) const HOST_WAIT_TIMEOUT_MS: u64 = 2_000;
-pub(super) const HOST_STATEMENT_TIMEOUT_MS: u64 = 5_000;
-
-pub(super) fn bounded_wait_timeout_ms(value: u64) -> u64 {
-    value.clamp(1, MAX_HOST_CALL_MS)
-}
-
-pub(super) fn bounded_statement_timeout_ms(value: u64) -> u32 {
-    u32::try_from(value.clamp(1, MAX_HOST_CALL_MS)).unwrap_or(u32::MAX)
-}
 
 // ---------------------------------------------------------------------------
 // Credential resolution (per-project connection + policy)

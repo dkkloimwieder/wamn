@@ -13,13 +13,14 @@ use wamn_package::manifest::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint, package_workspace};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
 use wamn_scalar::postgres_type;
 use wamn_schema::ir::CatalogIr;
 use wamn_schema::ir::authored_object_name;
 
-use crate::authoring::{COMPILED_MANIFEST_NAME, compile_authored_manifest};
+use crate::authoring::compile_authored_manifest;
 use crate::build_database::{self, HistoryTable};
 pub use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::describe_cache::{self, Evidence};
@@ -165,7 +166,7 @@ pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
 /// `apps/target/wamn` for both applications and nested platform packages.
 #[must_use]
 pub fn default_output_root(package_root: &Path) -> PathBuf {
-    crate::output::package_workspace(package_root).join("target/wamn")
+    package_workspace(package_root).join("target/wamn")
 }
 
 /// The build output directory of `package` below `output_root`.
@@ -284,7 +285,7 @@ pub async fn generate_prepared(
         }
     }
     let canonical = canonical_json_bytes(&serde_json::to_value(&manifest)?);
-    crate::fingerprint::invalidate(&output)?;
+    fingerprint::invalidate(&output)?;
     let outputs = write_outputs(&output, &canonical, &files)?;
     Ok((manifest, outputs))
 }

@@ -1,6 +1,5 @@
 //! Control user routes and their identity adapter calls.
 
-use anyhow::Context as _;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use wamn_authentication::identity_error::IdentityRefusal;
@@ -10,6 +9,7 @@ use wamn_identity_client::users::{DisableOutcome, UserClient, UserRefused};
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_identity_protocol::{PrincipalId, wire::UserResponse};
 use wamn_routes::HostAttachment;
+use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{
     UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult,
 };
@@ -17,12 +17,6 @@ use wamn_routes::host_wire::{
 use super::{ControlRoutes, Refusal, parse, principal};
 
 impl ControlRoutes<'_> {
-    fn identity_users(&self) -> Result<&UserClient, Refusal> {
-        Ok(self
-            .identity
-            .context("the control host has no identity user client")?)
-    }
-
     pub(super) async fn create_user(
         &self,
         attachment: &HostAttachment,
@@ -30,12 +24,7 @@ impl ControlRoutes<'_> {
         payload: &str,
     ) -> Result<Value, Refusal> {
         let request: UserCreateRequest = parse(payload)?;
-        let user = create_identity(
-            self.identity_users()?,
-            &request.email,
-            &request.display_name,
-        )
-        .await?;
+        let user = create_identity(self.identity, &request.email, &request.display_name).await?;
         let mut writer = self.writer.lock().await?;
         self.write_user_membership(
             &mut writer,
@@ -54,7 +43,8 @@ impl ControlRoutes<'_> {
 
     pub(super) async fn disable_user(&self, payload: &str) -> Result<Value, Refusal> {
         let principal = principal(payload)?;
-        let code = match self.identity_users()?.disable(&principal).await? {
+        let field = json!("principal_id");
+        let error = match self.identity.disable(&principal).await? {
             DisableOutcome::Disabled => {
                 return Ok(serde_json::to_value(UserActivateResult {
                     principal_id: principal.to_string(),
@@ -62,13 +52,10 @@ impl ControlRoutes<'_> {
                 })
                 .map_err(anyhow::Error::from)?);
             }
-            DisableOutcome::UserNotFound => "user_not_found",
-            DisableOutcome::UserInAnotherOrg => "user_in_another_org",
+            DisableOutcome::UserNotFound => DeclaredRefusal::UserNotFound { field },
+            DisableOutcome::UserInAnotherOrg => DeclaredRefusal::UserInAnotherOrg { field },
         };
-        Err(Refusal::Declared {
-            code,
-            detail: json!({"field": "principal_id"}),
-        })
+        Err(error.into())
     }
 
     async fn write_user_membership(
@@ -84,10 +71,9 @@ impl ControlRoutes<'_> {
             .await
             .map_err(|error| {
                 if error.refusal() == Some(IdentityRefusal::UserInAnotherOrg) {
-                    Refusal::Declared {
-                        code: "user_in_another_org",
-                        detail: json!({"field": "email"}),
-                    }
+                    Refusal::from(DeclaredRefusal::UserInAnotherOrg {
+                        field: json!("email"),
+                    })
                 } else {
                     error.into()
                 }
@@ -112,7 +98,7 @@ impl ControlRoutes<'_> {
         payload: &str,
     ) -> Result<Value, Refusal> {
         let request: UserInviteRequest = parse(payload)?;
-        let identity = self.identity_users()?;
+        let identity = self.identity;
         let user = create_identity(identity, &request.email, &request.display_name).await?;
         let grants = MemberGrants {
             org_admin: request.org_admin,
@@ -178,10 +164,9 @@ async fn create_identity(
 }
 
 fn user_refused() -> Refusal {
-    Refusal::Declared {
-        code: "user_refused",
-        detail: json!({"field": "email"}),
-    }
+    Refusal::from(DeclaredRefusal::UserRefused {
+        field: json!("email"),
+    })
 }
 
 /// Grant the first owner under the provisioning actor and invite them until enrolled.
@@ -218,13 +203,10 @@ pub(crate) async fn first_owner(
         return Ok(StatusCode::CONFLICT);
     }
 
-    let identity = handlers
-        .identity
-        .as_ref()
-        .context("control has no identity user client")?;
+    let identity = &handlers.identity;
     let user = match create_identity(identity, email, display_name).await {
         Ok(user) => user,
-        Err(Refusal::Declared { .. }) => return Ok(StatusCode::BAD_REQUEST),
+        Err(Refusal::Declared(_)) => return Ok(StatusCode::BAD_REQUEST),
         Err(Refusal::Failed(error)) => return Err(error),
         Err(Refusal::Delivery(_)) => unreachable!("identity creation does not route requests"),
     };

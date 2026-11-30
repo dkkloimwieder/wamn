@@ -15,6 +15,7 @@ use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventT
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, ProjectId};
 use wamn_routes::HostAttachment;
+use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{
     ConnectionAuthorizeResult, ConnectionEvent as WireEvent, ConnectionEventsResult,
     ConnectionGetResult, ConnectionListResult, ConnectionSummary,
@@ -22,18 +23,27 @@ use wamn_routes::host_wire::{
 
 impl From<ConnectionError> for Refusal {
     fn from(error: ConnectionError) -> Self {
-        if matches!(error.code, "database_error" | "store_error") {
-            Self::Failed(error.into())
-        } else {
-            let mut detail = json!({"field":error.field});
-            if let Some(reason) = error.reason() {
-                detail["reason"] = json!(reason);
+        let field = json!(error.field);
+        Self::from(match error.code {
+            "connection_inactive" => DeclaredRefusal::ConnectionInactive { field },
+            "immutable_field" => DeclaredRefusal::ImmutableField { field },
+            "invalid_input" => DeclaredRefusal::InvalidInput { field },
+            "not_found" => DeclaredRefusal::NotFound { field },
+            "referenced" => DeclaredRefusal::Referenced { field },
+            "resource_in_use" => DeclaredRefusal::ResourceInUse { field },
+            "unsupported_auth_type" => DeclaredRefusal::UnsupportedAuthType { field },
+            "exclusive_connection_requires_local_target" => {
+                DeclaredRefusal::ExclusiveConnectionRequiresLocalTarget {
+                    field,
+                    reason: json!(error.reason()),
+                }
             }
-            Self::Declared {
-                code: error.code,
-                detail,
-            }
-        }
+            "ipv6_authority_not_supported" => DeclaredRefusal::Ipv6AuthorityNotSupported {
+                field,
+                reason: json!(error.reason()),
+            },
+            _ => return Self::Failed(error.into()),
+        })
     }
 }
 
@@ -61,9 +71,10 @@ impl ControlRoutes<'_> {
     ) -> Result<Value, Refusal> {
         let target: ProjectTarget = parse(payload)?;
         let operation = attachment.route.operation;
-        let request: Value = serde_json::from_str(payload).map_err(|_| Refusal::Declared {
-            code: "invalid_input",
-            detail: json!({"field":"value"}),
+        let request: Value = serde_json::from_str(payload).map_err(|_| {
+            Refusal::from(DeclaredRefusal::InvalidInput {
+                field: json!("value"),
+            })
         })?;
         administration::validate_request(operation, &request)?;
         let mut authorized = self
@@ -75,9 +86,10 @@ impl ControlRoutes<'_> {
             authorized.commit().await?;
             return Ok(result);
         }
-        let env = target.env.as_ref().ok_or_else(|| Refusal::Declared {
-            code: "invalid_input",
-            detail: json!({"field":"env"}),
+        let env = target.env.as_ref().ok_or_else(|| {
+            Refusal::from(DeclaredRefusal::InvalidInput {
+                field: json!("env"),
+            })
         })?;
         if !attachment.route.type_.is_read() {
             let held: bool = sqlx::query_scalar(wamn_postgres::ENV_TRANSACTION_LOCK_SQL)
@@ -86,10 +98,9 @@ impl ControlRoutes<'_> {
                 .fetch_one(&mut *authorized)
                 .await?;
             if !held {
-                return Err(Refusal::Declared {
-                    code: "deployment_in_progress",
-                    detail: json!({"field":"env"}),
-                });
+                return Err(Refusal::from(DeclaredRefusal::DeploymentInProgress {
+                    field: json!("env"),
+                }));
             }
         }
         authorized.commit().await?;
@@ -115,6 +126,9 @@ impl ControlRoutes<'_> {
         let mut client = wamn_postgres::connect(login).await?;
         let mut event = None;
         let result = async {
+            let facts = administration::read_system_facts(
+                writer, &mut client, *caller, self.org, env, operation, &request,
+            ).await;
             let mut project = client.begin().await?;
             bind_actor(&mut project, attachment, caller).await?;
             let event_type = match operation {
@@ -142,7 +156,8 @@ impl ControlRoutes<'_> {
                     principal: Some(*caller),
                 });
             }
-            let mut database = Administration::new(&mut project, writer, None);
+            let mut facts = facts?;
+            let mut database = Administration::new(&mut project);
             let outcome = if matches!(
                 operation,
                 "connection.write"
@@ -153,12 +168,9 @@ impl ControlRoutes<'_> {
                 let write = administration::prepare_write(
                     &mut database,
                     wamn_http::wasm_authority::wasm_authority_port,
-                    administration::Request {
-                        caller: *caller,
-                        org: self.org,
-                        operation,
-                        payload: request,
-                    },
+                    operation,
+                    request,
+                    &mut facts,
                     source,
                 )
                 .await?;
@@ -171,20 +183,8 @@ impl ControlRoutes<'_> {
                 let mut project = client.begin().await?;
                 let result = async {
                     bind_actor(&mut project, attachment, caller).await?;
-                    let mut database = Administration::new(
-                        &mut project,
-                        writer,
-                        Some(|system, project, name, connection| {
-                            Box::pin(async move {
-                                wamn_identity::identity::app::service::write_connection_service(
-                                    system, project, name, connection,
-                                )
-                                .await
-                                .map_err(Into::into)
-                            })
-                        }),
-                    );
-                    Ok::<_, Refusal>(staged.publish(&mut database, env).await?)
+                    let mut database = Administration::new(&mut project);
+                    Ok::<_, Refusal>(staged.publish(&mut database, env, &mut facts).await?)
                 }
                 .await;
                 match result {
@@ -204,7 +204,7 @@ impl ControlRoutes<'_> {
                 }
             } else {
                 let outcome =
-                    administration::configure(&mut database, self.org, operation, &request).await?;
+                    administration::configure(&mut database, &facts, operation, &request).await?;
                 if matches!(outcome, Outcome::Authorize(_)) {
                     project.rollback().await?;
                 } else {
@@ -271,22 +271,24 @@ impl ControlRoutes<'_> {
                     project.commit().await?;
                     serde_json::to_value(ConnectionAuthorizeResult { authorization_url })
                 }
-                Outcome::Other(mut value) => {
-                    if let Some(credentials) = value
-                        .as_object_mut()
-                        .and_then(|row| row.remove("credentials"))
-                    {
-                        // Repeating deactivation can read the same immutable references.
-                        destroy_credentials(&credentials_store, &credentials).await?;
-                    }
-                    Ok(value)
+                Outcome::Test(_) => unreachable!("connection.test routes to candidate health"),
+                Outcome::Deactivated { id, name, principal_id, credentials } => {
+                    // A retry can read the same credential references.
+                    destroy_credentials(&credentials_store, &credentials).await?;
+                    serde_json::to_value(wamn_routes::host_wire::ConnectionStatusResult {
+                        id: id.to_string(),
+                        name,
+                        env: env.to_string(),
+                        principal_id: principal_id.to_string(),
+                    })
                 }
+                Outcome::Other(value) => Ok(value),
             };
             Ok(value.map_err(anyhow::Error::from)?)
         }.await;
         if let (Some(event), Err(error)) = (event, &result) {
             let outcome = match error {
-                Refusal::Declared { .. } => EventOutcome::Refused,
+                Refusal::Declared(_) => EventOutcome::Refused,
                 _ => EventOutcome::Failed,
             };
             record_refusal(&event, &mut client, outcome).await;

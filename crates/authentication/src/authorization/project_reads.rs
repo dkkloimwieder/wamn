@@ -6,12 +6,11 @@ use super::{ProjectPat, SessionIdentityError, SessionIdentityErrorType};
 use anyhow::Context as _;
 use sqlx::Row as _;
 use tracing::Instrument as _;
-use wamn_app::database::SqlError;
 use wamn_authority::auth_cache::PrincipalGrants;
 use wamn_identity_protocol::secret::PatToken;
 use wamn_identity_protocol::{AuthorityClass, PrincipalId};
 
-use wamn_postgres::WamnPostgres;
+use wamn_postgres::{SqlError, WamnPostgres};
 
 /// The project database admission mirror, which `wamn_app` reads under its
 /// database boundary.

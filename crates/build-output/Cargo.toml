@@ -1,0 +1,17 @@
+[package]
+name = "wamn-build-output"
+description = "Package build output paths and completion markers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+wamn-digest.workspace = true
+wamn-package.workspace = true
+
+[lints]
+workspace = true

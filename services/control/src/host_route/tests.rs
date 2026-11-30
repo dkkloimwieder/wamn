@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
 use std::time::Duration;
+use wamn_routes::host_wire::DeclaredRefusal;
 
 use anyhow::Context as _;
 use serde_json::Value;
@@ -26,6 +26,10 @@ use wamn_identity_protocol::{PlatformComponent, PrincipalId};
 use wamn_registry::{OrgId, Triple};
 use wamn_test_infrastructure::containers::Postgres;
 use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url};
+
+mod identity;
+
+use wamn_identity_client::{TOKEN_PATH, users::UserClient};
 
 use super::{Arc, HostRouteDelivery, HostRouteHandlers, Writer};
 
@@ -434,10 +438,21 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
         .await?;
     seed.commit().await?;
 
+    let identity_issuer = "https://identity.example.invalid";
+    let verifier = AccessTokenVerifier::new(
+        identity_issuer,
+        &format!("{identity_issuer}/.well-known/jwks.json"),
+        &wamn_registry::name::org_audience(&org),
+        &["EdDSA".into()],
+        |_| Ok(PublicKeys(serde_json::json!({"keys": []}))),
+    )?;
+    let identity = unused_identity_client(&control_url, identity_issuer)?;
     let delivery = control_delivery(
         control_url,
         org.clone(),
-        "https://identity.example.invalid",
+        identity_issuer,
+        ControlRouteAuthenticator::new(verifier),
+        identity,
         HashMap::new(),
     )
     .await?;
@@ -455,14 +470,14 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
     );
     let grant = async |project: &str| {
         let payload = serde_json::json!({"project": project, "principal_id": principal});
-        delivery
-            .handle(attachment, &caller, &payload.to_string())
-            .await
+        delivery.handle(attachment, &caller, payload).await
     };
     let missing = grant("nowhere").await;
     assert!(
-        matches!(&missing, Err(Refusal::Declared { code: "project_not_found", detail })
-            if detail["field"] == "project"),
+        matches!(&missing, Err(Refusal::Declared(refusal)) if matches!(
+            refusal.as_ref(),
+            DeclaredRefusal::ProjectNotFound { field } if *field == "project"
+        )),
         "{missing:?}"
     );
     let inactive = grant("paused").await;
@@ -654,11 +669,13 @@ async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Resul
         held,
         "the fixture worker could not acquire the environment lock"
     );
+    let identity = unused_identity_client(&control_url, identity_issuer)?;
     let (address, _server) = serve_control_http_with_projects(
         control_url,
         org,
         identity_issuer,
         authenticator,
+        identity,
         HashMap::from([(target, project)]),
     )
     .await?;
@@ -729,9 +746,16 @@ async fn project_deactivation_refuses_access_and_preserves_its_sibling() -> anyh
         wamn_postgres::connect(beta_db.clone()).await?,
     ];
     let logins = HashMap::from([(alpha_target.clone(), alpha_db), (beta_target, beta_db)]);
-    let (address, _server) =
-        serve_control_http_with_projects(control_url, org, identity_issuer, authenticator, logins)
-            .await?;
+    let (client, identity) = identity::start().await?;
+    let (address, _server) = serve_control_http_with_projects(
+        control_url,
+        org,
+        identity_issuer,
+        authenticator,
+        client,
+        logins,
+    )
+    .await?;
     let token = &tokens[0];
     let project_input = r#"[{"request_id":"project-status","value":{"project":"alpha"}}]"#;
     let env_input = r#"[{"request_id":"env-status","value":{"project":"beta","env":"dev"}}]"#;
@@ -788,20 +812,13 @@ async fn project_deactivation_refuses_access_and_preserves_its_sibling() -> anyh
     assert_eq!(request(address, token, alpha, "").await?.0, 200);
     command_status(address, token, env_activate, env_input, "active").await?;
     assert_mirrors(&mut mirrors, [true, true]).await?;
-    Ok(())
+    identity.finish().await
 }
 
 fn control_session_envelope() -> anyhow::Result<wamn_envelope::encryption::Envelope> {
-    let key_path = std::env::temp_dir().join(format!("wamn-wire-{}", uuid::Uuid::new_v4()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&key_path)?
-        .write_all(&[7; 32])?;
-    let envelope = wamn_key::from_file(&key_path);
-    std::fs::remove_file(key_path)?;
-    envelope.map_err(Into::into)
+    let mut key = tempfile::NamedTempFile::new_in(env!("CARGO_MANIFEST_DIR"))?;
+    key.write_all(&[7; 32])?;
+    Ok(wamn_key::from_file(key.path())?)
 }
 
 fn control_session_password() -> Password {
@@ -880,11 +897,13 @@ async fn serve_control_http(
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
 ) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
+    let identity = unused_identity_client(&database, identity_issuer)?;
     serve_control_http_with_projects(
         database,
         org,
         identity_issuer,
         authenticator,
+        identity,
         HashMap::new(),
     )
     .await
@@ -895,16 +914,23 @@ async fn serve_control_http_with_projects(
     org: OrgId,
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
+    identity: UserClient,
     logins: HashMap<Triple, PgConnectOptions>,
 ) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
     let delivery = Arc::new(
-        control_delivery(database, org, identity_issuer, logins)
-            .await?
-            .with_control_authenticator(Arc::new(authenticator)),
+        control_delivery(
+            database,
+            org,
+            identity_issuer,
+            authenticator,
+            identity,
+            logins,
+        )
+        .await?,
     );
+    let mut server = JoinSet::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let mut server = JoinSet::new();
     server.spawn(async move {
         loop {
             let (stream, _) = listener.accept().await?;
@@ -926,6 +952,8 @@ async fn control_delivery(
     database: String,
     org: OrgId,
     identity_issuer: &str,
+    authenticator: ControlRouteAuthenticator,
+    identity: UserClient,
     logins: HashMap<Triple, PgConnectOptions>,
 ) -> anyhow::Result<HostRouteDelivery> {
     let control = wamn_postgres::pool(&database, 3).await?;
@@ -933,7 +961,7 @@ async fn control_delivery(
         kube::Config::new("http://127.0.0.1:1".parse()?),
     )?;
     let mut project_logins =
-        crate::project_login::ProjectLogins::new(kubernetes, control.clone(), org.clone());
+        crate::project_login::ProjectLogins::new(kubernetes.clone(), control.clone(), org.clone());
     project_logins.test_logins = logins;
     let writer = wamn_postgres::connect(&database).await?;
     Ok(HostRouteDelivery::new(HostRouteHandlers {
@@ -941,9 +969,34 @@ async fn control_delivery(
         org,
         control,
         writer: Writer::new(database, writer),
-        identity: None,
+        identity,
         issuer: identity_issuer.into(),
+        control_authenticator: authenticator,
+        worker: wamn_kubernetes::job::Worker {
+            image: "registry.invalid/wamn-control:test".into(),
+            configuration: "control-test".into(),
+            service_account: "control-test".into(),
+        },
+        operation_jobs: kubernetes,
+        registry_token_metadata: false,
+        connection_health: crate::connection_health::ConnectionHealth::new(Arc::new(
+            wamn_http::transport::HttpTransport::new()?,
+        )),
+        oauth: None,
     }))
+}
+
+fn unused_identity_client(database: &str, issuer: &str) -> anyhow::Result<UserClient> {
+    let database = url::Url::parse(database)?;
+    let certificate = database
+        .query_pairs()
+        .find_map(|(name, value)| (name == "sslrootcert").then_some(value))
+        .context("test database trust certificate")?;
+    UserClient::new(
+        issuer,
+        Path::new(certificate.as_ref()),
+        Path::new(TOKEN_PATH),
+    )
 }
 
 struct OAuthRefreshFixture {
@@ -1121,7 +1174,7 @@ async fn oauth_refresh_records_attempts_and_serializes_hosts() -> anyhow::Result
     let (resume, blocked) = tokio::sync::oneshot::channel();
     let first_refresh = oauth_token::get(fixture.request(&first, 2), &first_key, |_| async {
         let token = provider.fetch();
-        // The provider can use the host's only platform pool slot while a refresh is in flight.
+        // The provider can use the only connection in the host's platform pool during a refresh.
         let (mut pool_slot, _) = tokio::time::timeout(
             Duration::from_secs(1),
             first_db.checkout_platform(first.project(), AuthorityClass::Platform),
