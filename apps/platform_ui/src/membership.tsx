@@ -2,9 +2,9 @@ import { createSignal, Show, untrack } from "solid-js";
 import { FieldError } from "@wfe/components/fields";
 import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { controlFields, envRoutes, listAdministeredProjects, member } from "./control-client";
-import { Page } from "./page";
-import { errorMessage, value } from "./outcome";
+import { controlFields, envRoutes, member, user } from "./control-client";
+import { MissingPage, Page } from "./page";
+import { errorMessage, invalidInputField, value } from "./outcome";
 import { createLoad } from "./records";
 import type { ScreenProps } from "./shell";
 
@@ -17,17 +17,25 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
   const [values, setValues] = createSignal(defaults);
   const [projects, setProjects] = createSignal<readonly { name: string; envs: readonly string[] }[]>([]);
   const [loaded, setLoaded] = createSignal(false);
+  const [missing, setMissing] = createSignal(false);
   const { trouble, run } = createLoad();
   run(async (current) => {
-    const names = props.params.project
-      ? [props.params.project]
-      : (await listAdministeredProjects(props.transport)).projects.map((entry) => entry.name);
-    const choices = await Promise.all(
-      names.map(async (name) => ({
-        name,
-        envs: value(await envRoutes.list(props.transport, [{ project: name }])).envs.map((env) => env.name),
-      })),
-    );
+    const project = defaults.project;
+    let choices;
+    if (project) {
+      const { envs } = value(await envRoutes.list(props.transport, [{ project }]));
+      choices = [{ name: project, envs: envs.map((env) => env.name) }];
+    } else {
+      const outcome = await user.access(props.transport, [{ principal_id: defaults.principal_id }]);
+      const result = invalidInputField(outcome) === "principal_id" ? undefined : value(outcome);
+      if (!result?.user) {
+        if (current()) setMissing(true);
+        return;
+      }
+      choices = result.projects
+        .filter((entry) => entry.state === "active")
+        .map((entry) => ({ name: entry.project, envs: entry.envs.map((env) => env.name) }));
+    }
     if (current()) {
       setProjects(choices);
       setLoaded(true);
@@ -53,6 +61,9 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
   });
   return (
     <Page title="Grant membership">
+      <Show when={missing()}>
+        <MissingPage />
+      </Show>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={loaded()}>
         <FormView

@@ -209,6 +209,7 @@ impl HostRouteDelivery {
             | HostOperation::ConnectionEvents
             | HostOperation::ConnectionGet
             | HostOperation::UserList
+            | HostOperation::UserAccess
             | HostOperation::UserCreate
             | HostOperation::UserInvite
             | HostOperation::UserDisable

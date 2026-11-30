@@ -8,22 +8,18 @@ import { emailError } from "./email";
 import { createForm } from "@wfe/form";
 import {
   controlFields,
-  envRoutes,
-  listAdministeredProjects,
   member,
   orgAdmin,
   projectAdmin,
   user,
-  type AdministeredProjectCursor,
-  type EnvListResultEnvs,
-  type MemberListResultMembers,
-  type ProjectListResultProjects,
+  type UserAccessResult,
   type UserListResultUsers,
 } from "./control-client";
 import { MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { envSegment } from "./address";
-import { errorMessage, value } from "./outcome";
+import { outcomeMessage } from "./host-client";
+import { errorMessage, invalidInputField, value } from "./outcome";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 function Users(props: ScreenProps): JSX.Element {
@@ -135,13 +131,6 @@ function InviteUser(props: ScreenProps): JSX.Element {
   );
 }
 
-interface ProjectAccess {
-  readonly project: string;
-  readonly state?: ProjectListResultProjects["state"];
-  readonly envs: readonly EnvListResultEnvs[];
-  readonly member?: MemberListResultMembers;
-}
-
 function userPath(principal: string): string {
   return `users/${encodeURIComponent(principal)}`;
 }
@@ -149,26 +138,40 @@ function userPath(principal: string): string {
 function createUserLoad(props: ScreenProps) {
   const loading = createLoad();
   const { active, setTrouble, run } = loading;
-  const [selectedUser, setSelectedUser] = createSignal<UserListResultUsers>();
+  const [access, setAccess] = createSignal<UserAccessResult>();
   const [missing, setMissing] = createSignal(false);
   let generation = 0;
-  const read = async () => {
+  const read = async (input: { limit?: number; cursor?: string } = {}) => {
     const request = ++generation;
-    const current = () => active() && request === generation;
     setTrouble(undefined);
-    const found = value(await user.list(props.transport, [{}])).users.find(
-      (entry) => entry.principal_id === props.params.principal,
-    );
-    if (!current()) return;
-    setMissing(!found);
-    if (!found) return;
-    setSelectedUser(found);
-    return current;
+    const project = props.params.project;
+    const outcome = await user.access(props.transport, [
+      { principal_id: props.params.principal!, ...(project === undefined ? {} : { project }), ...input },
+    ]);
+    if (!active() || request !== generation) return;
+    if (outcome.status === "refused") {
+      if (outcome.code === "permission-denied") {
+        setAccess(undefined);
+        setTrouble(outcomeMessage(outcome));
+      }
+      const field = invalidInputField(outcome);
+      if (field === "principal_id" || field === "project") {
+        setAccess(undefined);
+        setMissing(true);
+        return;
+      }
+    }
+    const result = value(outcome);
+    setAccess(result);
+    setMissing(!result.user || (project !== undefined && result.projects.length === 0));
+    return result;
   };
   const watch = (refresh: () => Promise<unknown>, reset?: () => void) => {
     createEffect(
       () => [props.transport, props.params.principal, props.params.project],
       () => {
+        setAccess(undefined);
+        setMissing(false);
         reset?.();
         const cancel = run(refresh);
         return () => {
@@ -178,33 +181,16 @@ function createUserLoad(props: ScreenProps) {
       },
     );
   };
-  return { ...loading, selectedUser, missing, setMissing, read, watch };
-}
-
-async function readAccess(props: ScreenProps, listed: readonly { name: string; state?: ProjectAccess["state"] }[]) {
-  const principal = props.params.principal;
-  return Promise.all(
-    listed.map(async ({ name, state }) => {
-      const [members, listedEnvs] = await Promise.all([
-        member.list(props.transport, [{ project: name }]),
-        envRoutes.list(props.transport, [{ project: name }]),
-      ]);
-      return {
-        project: name,
-        state,
-        envs: value(listedEnvs).envs,
-        member: value(members).members.find((entry) => entry.principal_id === principal),
-      };
-    }),
-  );
+  return { ...loading, access, selectedUser: () => access()?.user, missing, read, watch };
 }
 
 function UserPage(props: ScreenProps): JSX.Element {
   const principalId = () => props.params.principal!;
   const load = createUserLoad(props);
-  const { selectedUser, missing, trouble, read, watch } = load;
-  watch(read);
-  const { pending, write } = createWrite(load, read);
+  const { selectedUser, missing, trouble, watch } = load;
+  const refresh = () => load.read({ limit: 1 });
+  watch(refresh);
+  const { pending, write } = createWrite(load, refresh);
   return (
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
@@ -275,21 +261,25 @@ function UserPage(props: ScreenProps): JSX.Element {
 }
 
 function ProjectAccessTable(props: ScreenProps): JSX.Element {
-  const projectPage = createServerPage<ProjectAccess, AdministeredProjectCursor>(async (input) => {
-    const result = await listAdministeredProjects(props.transport, input);
-    return { ...result, rows: await readAccess(props, result.projects) };
+  const { selectedUser, missing, read, watch } = createUserLoad(props);
+  type ProjectAccess = UserAccessResult["projects"][number];
+  const projectPage = createServerPage<ProjectAccess>(async (input) => {
+    const result = await read(input);
+    return {
+      rows: result?.projects ?? [],
+      next_cursor: result?.next_cursor ?? null,
+      total: result?.total ?? null,
+      restarted: result?.restarted,
+    };
   });
-  const { selectedUser, missing, trouble, read, watch } = createUserLoad(props);
-  const refresh = async () => {
-    const current = await read();
-    if (!current?.()) return;
-    // The table shows its own page error.
-    await projectPage.refresh().catch(() => {});
-  };
+  const refresh = () => projectPage.refresh().catch(() => {});
+  const projectMember = (entry: ProjectAccess) => (entry.envs.some((env) => env.member) ? selectedUser() : undefined);
   watch(refresh, projectPage.reset);
   return (
     <Show when={!missing()} fallback={<MissingPage />}>
-      <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
+      <Show when={!selectedUser() && projectPage.error()}>
+        {(text) => <FieldError role="alert">{text()}</FieldError>}
+      </Show>
       <Show when={selectedUser()}>
         <div class="platform-table-screen">
           <Records
@@ -309,36 +299,36 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
               {
                 id: "display_name",
                 header: controlFields.member.display_name.title,
-                accessorFn: (entry) => entry.member?.display_name,
+                accessorFn: (entry) => projectMember(entry)?.display_name,
                 size: 180,
               },
               {
                 id: "email",
                 header: controlFields.member.email.title,
-                accessorFn: (entry) => entry.member?.email,
+                accessorFn: (entry) => projectMember(entry)?.email,
                 size: 250,
               },
               {
                 id: "principal_id",
                 header: controlFields.member.principal_id.title,
-                accessorFn: (entry) => entry.member?.principal_id,
+                accessorFn: (entry) => projectMember(entry)?.principal_id,
                 size: 120,
               },
               {
                 id: "org_admin",
                 header: controlFields.member.org_admin.title,
-                accessorFn: (entry) => entry.member?.org_admin,
+                accessorFn: (entry) => projectMember(entry)?.org_admin,
                 size: 100,
               },
               {
                 id: "project_admin",
                 header: controlFields.member.project_admin.title,
-                accessorFn: (entry) => entry.member?.project_admin ?? false,
+                accessorKey: "project_admin",
               },
               {
                 id: "memberships",
                 header: controlFields.member.envs.title,
-                accessorFn: (entry) => entry.member?.envs.length ?? 0,
+                accessorFn: (entry) => entry.envs.filter((env) => env.member).length,
               },
             ]}
             formats={{ principal_id: "short-hash", org_admin: "boolean-symbol", project_admin: "boolean-symbol" }}
@@ -361,23 +351,9 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
 
 function MembershipTable(props: ScreenProps): JSX.Element {
   const principalId = () => props.params.principal!;
-  const [projects, setProjects] = createSignal<readonly ProjectAccess[]>([]);
   const load = createUserLoad(props);
-  const { selectedUser, missing, setMissing, trouble, read, watch } = load;
-  const refresh = async () => {
-    const current = await read();
-    if (!current?.()) return;
-    const { projects: listed } = await listAdministeredProjects(props.transport);
-    if (!current()) return;
-    const project = props.params.project;
-    const selected = project ? listed.filter((entry) => entry.name === project) : listed;
-    if (project && !selected.length) {
-      setMissing(true);
-      return;
-    }
-    const access = await readAccess(props, selected);
-    if (current()) setProjects(access);
-  };
+  const { selectedUser, missing, trouble, read: refresh, watch } = load;
+  const projects = () => load.access()?.projects ?? [];
   watch(refresh);
   const { pending, write } = createWrite(load, refresh);
   const access = () => projects().find((entry) => entry.project === props.params.project);
@@ -395,24 +371,25 @@ function MembershipTable(props: ScreenProps): JSX.Element {
               title={entry().project}
               actions={
                 <Show
-                  when={props.holds(
-                    entry().member?.project_admin
-                      ? projectAdmin.revoke.route.operation
-                      : projectAdmin.grant.route.operation,
-                    entry().project,
-                  )}
+                  when={
+                    entry().state === "active" &&
+                    props.holds(
+                      entry().project_admin ? projectAdmin.revoke.route.operation : projectAdmin.grant.route.operation,
+                      entry().project,
+                    )
+                  }
                 >
                   <Button
                     disabled={pending()}
                     onClick={() =>
                       void write(() =>
-                        (entry().member?.project_admin ? projectAdmin.revoke : projectAdmin.grant)(props.transport, [
+                        (entry().project_admin ? projectAdmin.revoke : projectAdmin.grant)(props.transport, [
                           { project: entry().project, principal_id: principalId() },
                         ]),
                       )
                     }
                   >
-                    {entry().member?.project_admin ? "Revoke project admin" : "Grant project admin"}
+                    {entry().project_admin ? "Revoke project admin" : "Grant project admin"}
                   </Button>
                 </Show>
               }
@@ -425,16 +402,19 @@ function MembershipTable(props: ScreenProps): JSX.Element {
             id="user-envs"
             title="Memberships"
             create={
+              (props.params.project === undefined || access()?.state === "active") &&
               props.holds(member.grant.route.operation, props.params.project)
                 ? { label: "Grant membership", run: () => props.open(`${membershipPath()}/grant`) }
                 : undefined
             }
             rows={projects().flatMap((entry) =>
-              (entry.member?.envs ?? []).map((name) => ({
-                project: entry.project,
-                name,
-                state: entry.envs.find((env) => env.name === name)?.state,
-              })),
+              entry.envs
+                .filter((env) => env.member)
+                .map(({ name, state }) => ({
+                  project: entry.project,
+                  name,
+                  state,
+                })),
             )}
             rowKey={(env) => JSON.stringify([env.project, env.name])}
             columns={[
@@ -487,18 +467,18 @@ function MembershipTable(props: ScreenProps): JSX.Element {
 export const userPages = {
   list: { path: "users", label: "Users", operation: user.list.route.operation, component: Users, scroll: "content" },
   invite: { path: "invite-user", label: "Invite user", operation: user.invite.route.operation, component: InviteUser },
-  detail: { path: "users/:principal", operation: user.list.route.operation, component: UserPage },
+  detail: { path: "users/:principal", operation: user.access.route.operation, component: UserPage },
   projects: {
     path: "users/:principal/projects",
     label: "Project access",
-    operation: user.list.route.operation,
+    operation: user.access.route.operation,
     component: ProjectAccessTable,
     scroll: "content",
   },
   memberships: {
     path: "users/:principal/memberships",
     label: "Memberships",
-    operation: user.list.route.operation,
+    operation: user.access.route.operation,
     component: MembershipTable,
     scroll: "content",
   },
@@ -515,7 +495,7 @@ export const userSections: readonly ShellSection[] = [
       userPages.memberships,
       {
         path: "users/:principal/projects/:project",
-        operation: user.list.route.operation,
+        operation: user.access.route.operation,
         component: MembershipTable,
         scroll: "content",
       },

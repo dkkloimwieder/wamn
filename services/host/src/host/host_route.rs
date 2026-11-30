@@ -169,6 +169,7 @@ impl HostRouteDelivery {
             | HostOperation::AppDefault
             | HostOperation::ControlMine
             | HostOperation::UserList
+            | HostOperation::UserAccess
             | HostOperation::UserCreate
             | HostOperation::UserInvite
             | HostOperation::UserDisable
