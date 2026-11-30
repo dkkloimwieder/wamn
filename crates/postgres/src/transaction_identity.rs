@@ -24,7 +24,7 @@ pub struct SessionIdentity {
     pub project_env_key: Option<wamn_registry::ProjectEnvKey>,
     /// The selected project database. If absent, use the default project.
     pub project: Option<wamn_registry::ProjectId>,
-    /// The local search path. If absent, use the server's search path.
+    /// The local search path. If absent, use `public`.
     pub schema: Option<String>,
     pub runner: Option<String>,
     pub role: Option<String>,
@@ -263,7 +263,7 @@ pub fn prepare_identity(
         operation.map(CanonicalName::as_str),
         runner,
     );
-    let schema = schema.map(escape::escape_literal);
+    let schema = escape::escape_literal(schema.unwrap_or("public"));
     let mut batch = format!("{begin}; {bind} RETURNING pg_current_xact_id()::text;");
     if read {
         batch.push_str("SET TRANSACTION READ ONLY;");
@@ -271,10 +271,13 @@ pub fn prepare_identity(
     write!(
         batch,
         "SELECT set_config('statement_timeout', '{statement_timeout_ms}', true), \
-             set_config('search_path', COALESCE({}, current_setting('search_path')), true);",
-        schema.as_deref().unwrap_or("NULL"),
+             set_config('search_path', {schema}, true)",
     )
     .expect("writing transaction setup to String cannot fail");
+    if class == AuthorityClass::GuestSql {
+        batch.push_str(", set_config('client_connection_check_interval', '1s', true)");
+    }
+    batch.push(';');
     Ok(BoundIdentity { batch, class })
 }
 

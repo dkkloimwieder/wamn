@@ -373,10 +373,14 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         }
         let mut open = current.take().expect("authorized read exists");
         if let Some(transaction) = open.transaction()
-            && let Err(PgCommitFailure::RolledBack(error) | PgCommitFailure::Uncertain(error)) =
-                transaction.commit().await
+            && let Err(failure) = transaction
+                .commit(open.postgres.scopes.execution(open.scope()))
+                .await
         {
-            return Ok(Err(Refusal::Postgres(error)));
+            return Ok(Err(match failure {
+                PgCommitFailure::RolledBack(error) => Refusal::Postgres(error),
+                PgCommitFailure::Uncertain(_) => Refusal::OutcomeUnknown,
+            }));
         }
         open.record(DeliveryClass::Delivered);
         open.settled = true;
@@ -701,6 +705,14 @@ fn authorize_entry(
     if read && write {
         return Err(Refusal::ReadsClaimNothing);
     }
+    if !write
+        && matches!(
+            policy.type_,
+            Some(AppOperationType::Write | AppOperationType::Delete)
+        )
+    {
+        return Err(Refusal::GrantDenied);
+    }
     // A caller handle belongs to a configured route of this workload.
     if let Some(caller) = caller
         && postgres
@@ -815,10 +827,13 @@ async fn claim_operation(
 async fn complete_operation(open: &OpenOperation, result: String) -> Result<(), SettlementError> {
     if let Some(transaction) = open.transaction() {
         transaction.finish_opaque(&open.operation, &open.key, result);
-        transaction.commit().await.map_err(|error| match error {
-            PgCommitFailure::RolledBack(error) => SettlementError::RolledBack(error),
-            PgCommitFailure::Uncertain(_) => Refusal::OutcomeUnknown.into(),
-        })
+        transaction
+            .commit(open.postgres.scopes.execution(open.scope()))
+            .await
+            .map_err(|error| match error {
+                PgCommitFailure::RolledBack(error) => SettlementError::RolledBack(error),
+                PgCommitFailure::Uncertain(_) => Refusal::OutcomeUnknown.into(),
+            })
     } else {
         open.store()
             .complete(&open.operation, &open.key, result)
@@ -1194,7 +1209,10 @@ impl OperationHost {
             }
             if let Some(transaction) = transaction {
                 if outcome.is_ok() {
-                    if let Err(error) = transaction.commit().await {
+                    if let Err(error) = transaction
+                        .commit(self.scopes.execution(authority.id()))
+                        .await
+                    {
                         let message = error.to_string();
                         return Ok(Err(match error {
                             PgCommitFailure::RolledBack(_) => NodeError::Retryable(ErrorDetail {

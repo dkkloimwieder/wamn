@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
 
 use super::operation_sql::{Claim, CommitFailure, DatabaseTarget, Transaction};
@@ -71,9 +72,12 @@ impl OperationTransaction {
         self.session.wal_position().await.map_err(into_guest_error)
     }
 
-    pub async fn commit(&self) -> Result<(), PgCommitFailure> {
+    pub async fn commit(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), PgCommitFailure> {
         self.session
-            .commit()
+            .commit(execution)
             .await
             .map_err(|failure| match failure {
                 CommitFailure::RolledBack(error) => {

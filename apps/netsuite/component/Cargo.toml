@@ -2,18 +2,20 @@
 name = "netsuite"
 version.workspace = true
 edition.workspace = true
-description = "NetSuite workflow graphs with a composed integration state adapter"
+description = "NetSuite record, SuiteQL, RESTlet, and sync operations"
 license = "Apache-2.0"
 
 [package.metadata.cargo-machete]
 ignored = [
-    # The generated sync operation adapter calls wamn-guest.
+    # The generated operation adapters call wamn-guest.
     "wamn-guest",
 ]
 
 [dependencies]
 wamn-guest.workspace = true
 chrono = { workspace = true, features = ["std"] }
+percent-encoding = "2"
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 wit-bindgen.workspace = true
 

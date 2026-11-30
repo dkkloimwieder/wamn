@@ -34,3 +34,108 @@ interface finish {
 
   run: async func(ctx: node-context, input: list<finish-item>) -> result<list<finish-outcome>, node-error>;
 }
+
+interface pull {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type timestamp = string;
+  type uuid = string;
+
+  record customer-item {
+    key: string,
+    name: string,
+  }
+
+  record pull-request {
+    last-synced-at: option<timestamp>,
+    due: timestamp,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record upstream-error-detail {
+    observed: string,
+  }
+
+  variant pull-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+    upstream-error(upstream-error-detail),
+  }
+
+  record pull-item {
+    request-id: string,
+    input: result<pull-request, invalid-input-detail>,
+  }
+
+  record pull-result {
+    due: timestamp,
+    external-system-id: uuid,
+    items: list<customer-item>,
+  }
+
+  record pull-outcome {
+    request-id: string,
+    outcome: result<pull-result, pull-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<pull-item>) -> result<list<pull-outcome>, node-error>;
+}
+
+interface push {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  record push-request {
+    record-type: option<string>,
+    key: string,
+    name: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record upstream-error-detail {
+    observed: string,
+  }
+
+  variant push-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+    upstream-error(upstream-error-detail),
+  }
+
+  record push-item {
+    request-id: string,
+    input: result<push-request, invalid-input-detail>,
+  }
+
+  record push-result {
+    status: s32,
+    headers: json-value,
+    body: json-value,
+  }
+
+  record push-outcome {
+    request-id: string,
+    outcome: result<push-result, push-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<push-item>) -> result<list<push-outcome>, node-error>;
+}

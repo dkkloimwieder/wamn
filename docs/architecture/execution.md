@@ -529,7 +529,9 @@ It starts each leased run immediately and renews the lease while the run is acti
 At enable, the host creates one durable consumer in the environment account with one exact subject filter per declared operation.
 The host reads the current stream sequence before the enable LSN. The consumer starts at the next sequence.
 The service pulls from each enabled Data change workflow's consumer through the stock JetStream interface.
-It acknowledges each message after admission and then runs any workflow for which it received a lease.
+It acknowledges each admitted message and then runs any workflow for which it received a lease.
+It ends delivery when the host refuses invalid input or finds an idempotency conflict.
+JetStream retries other refusals.
 It sends JetStream progress acknowledgements during long deliveries.
 For Data change, the host verifies the subject and the `Nats-Msg-Id` against the CDC envelope.
 It checks the source package, entity, operation and optional JMESPath condition.

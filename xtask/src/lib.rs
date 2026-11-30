@@ -32,7 +32,7 @@ enum Task {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// Run the two NetSuite operator workflows with private credentials.
+    /// Call two NetSuite component operations with private credentials.
     NetsuiteLive(netsuite::Args),
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,

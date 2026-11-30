@@ -14,7 +14,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use wamn_identity_protocol::{PrincipalId, wire};
 
-use crate::{ProxyBody, boxed, remove_hop_headers};
+use crate::{PROXY_TIMEOUT, ProxyBody, boxed, empty, remove_hop_headers};
 
 const SESSION: &str = "__Host-wamn-session";
 const RENEWAL: &str = "__Host-wamn-renewal";
@@ -177,11 +177,14 @@ pub(super) async fn forward(
     }
 
     let body = if let Some(renewal_token) = renewal {
-        let bytes = Limited::new(body, MAX_PASSWORD_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|_| StatusCode::BAD_REQUEST)?
-            .to_bytes();
+        let bytes = tokio::time::timeout(
+            PROXY_TIMEOUT,
+            Limited::new(body, MAX_PASSWORD_BODY_BYTES).collect(),
+        )
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_bytes();
         let BrowserRenewal { aud } =
             serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
         let body = serde_json::to_vec(&IdentityRenewal { aud, renewal_token })
@@ -236,9 +239,15 @@ pub(super) async fn respond(
     response.headers_mut().remove(SET_COOKIE);
     match (route, response.status()) {
         (Some(PasswordRoute::Login | PasswordRoute::Renew), StatusCode::OK) => {
-            let bytes = Limited::new(response.into_body(), MAX_PASSWORD_BODY_BYTES)
-                .collect()
-                .await
+            let Ok(body) = tokio::time::timeout(
+                PROXY_TIMEOUT,
+                Limited::new(response.into_body(), MAX_PASSWORD_BODY_BYTES).collect(),
+            )
+            .await
+            else {
+                return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT)));
+            };
+            let bytes = body
                 .map_err(anyhow::Error::from_boxed)
                 .context("read identity session response")?
                 .to_bytes();
