@@ -32,7 +32,7 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_client::manifest::{OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageManifest};
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client as OciClient, Reference};
-use wamn_digest::bytes_sha256;
+use wamn_digest::{Digest, bytes_sha256};
 use wamn_oci_reference::{OciTag, parse_component_artifact_base};
 
 use crate::package_artifact::registry_credentials::{
@@ -46,13 +46,24 @@ pub const PACKAGE_ARTIFACT_TYPE: &str = "application/vnd.wamn.package.v3";
 /// Standard OCI timestamp used only by development package coordinates.
 pub const CREATED_ANNOTATION: &str = "org.opencontainers.image.created";
 
+const DEV_TAG_SUFFIX: &str = "-dev.h";
+const DEV_TAG_DIGEST_LENGTH: usize = 12;
+
+/// Append the development suffix to a base package version.
+pub fn development_tag(base: &str, digest: &Digest) -> String {
+    format!(
+        "{base}{DEV_TAG_SUFFIX}{}",
+        &digest.hex()[..DEV_TAG_DIGEST_LENGTH]
+    )
+}
+
 /// Whether a coordinate ends with the development content digest suffix.
 pub fn is_dev_tag(tag: &OciTag) -> bool {
     tag.as_str()
-        .rsplit_once("-dev.h")
+        .rsplit_once(DEV_TAG_SUFFIX)
         .is_some_and(|(prefix, hex)| {
             !prefix.is_empty()
-                && hex.len() == 12
+                && hex.len() == DEV_TAG_DIGEST_LENGTH
                 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
 }
@@ -541,6 +552,18 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_tags_require_a_content_digest() {
+        let digest = bytes_sha256(b"source");
+        let tag = development_tag("1.0.0", &digest);
+        assert_eq!(tag, format!("1.0.0-dev.h{}", &digest.hex()[..12]));
+        assert!(is_dev_tag(&tag.parse().unwrap()));
+
+        for tag in ["1.0.0", "1.0.0-dev.h123", "1.0.0-dev.h123456789abz"] {
+            assert!(!is_dev_tag(&tag.parse().unwrap()), "{tag}");
+        }
+    }
 
     #[test]
     fn ca_bundles_read_in_order_and_an_unreadable_path_refuses_by_name() {

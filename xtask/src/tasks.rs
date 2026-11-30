@@ -100,7 +100,7 @@ pub(crate) fn checkout_key(worktree: &Path) -> String {
     key
 }
 
-pub async fn start_checkout(worktree: &Path, print_only: bool) -> anyhow::Result<()> {
+pub async fn checkout_env(worktree: &Path, print_only: bool) -> anyhow::Result<()> {
     let worktree = worktree.canonicalize()?;
     ensure!(
         Path::new(

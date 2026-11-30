@@ -2,11 +2,9 @@
 //! with a CloudNativePG stand-in that applies the rendered chart resources.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +13,7 @@ use url::Url;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
 
-use crate::containers::{Postgres, start_postgres, validate_database_name};
+use crate::containers::{Postgres, render_platform_with, start_postgres, validate_database_name};
 
 /// The password that the stand-in gives each declared login.
 ///
@@ -36,9 +34,6 @@ enum Resource {
     },
     Database {
         spec: DatabaseSpec,
-    },
-    ConfigMap {
-        data: std::collections::BTreeMap<String, String>,
     },
     #[serde(other)]
     Other,
@@ -137,43 +132,27 @@ pub fn database_admin_url(postgres: &Postgres, database: &str) -> Result<Url> {
 fn render(
     chart: &str,
     release: (&str, &str),
-    values: Option<&Value>,
+    values: &Value,
     templates: &[&str],
 ) -> Result<Vec<Resource>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../deploy/charts")
         .join(chart);
-    let mut command = Command::new("helm");
-    command
-        .args(["template", release.0])
-        .arg(&path)
-        .args(["--namespace", release.1]);
-    let mut values_file = None;
-    if let Some(values) = values {
-        let mut file = tempfile::NamedTempFile::new()?;
-        serde_json::to_writer(&mut file, values)?;
-        file.flush()?;
-        command.arg("--values").arg(file.path());
-        values_file = Some(file);
-    }
-    for template in templates {
-        command.arg("--show-only").arg(template);
-    }
-    let output = command.output().context("run helm template")?;
-    drop(values_file);
-    ensure!(
-        output.status.success(),
-        "helm template {chart} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let text = String::from_utf8(output.stdout)?;
-    let mut documents = Vec::new();
-    for document in serde_yaml::Deserializer::from_str(&text) {
-        if let Some(resource) = Option::<Resource>::deserialize(document)? {
-            documents.push(resource);
-        }
-    }
-    Ok(documents)
+    let metadata: Value = serde_yaml::from_slice(&std::fs::read(path.join("Chart.yaml"))?)?;
+    crate::helm::template(
+        &json!({
+            "chart": path,
+            "version": metadata["version"],
+            "name": release.0,
+            "namespace": release.1,
+            "values": values,
+        }),
+        templates,
+    )?
+    .into_iter()
+    .map(serde_json::from_value)
+    .collect::<std::result::Result<_, _>>()
+    .map_err(Into::into)
 }
 
 /// The SQL that CloudNativePG runs for one managed role.
@@ -310,7 +289,7 @@ async fn apply_project_chart(
     let documents = render(
         "project",
         ("wamn", "default"),
-        Some(&values),
+        &values,
         &["templates/cluster.yaml", "templates/database.yaml"],
     )?;
     cloudnative_pg(postgres, &documents).await?;
@@ -429,7 +408,7 @@ fn render_system_database() -> Result<Vec<Resource>> {
     render(
         "infrastructure",
         ("wamn-infrastructure", "platform"),
-        None,
+        &json!({}),
         &["templates/system-database.yaml"],
     )
 }
@@ -448,18 +427,11 @@ pub async fn bootstrap_system(postgres: &Postgres) -> Result<Url> {
 pub async fn system() -> Result<System> {
     let postgres = start_postgres().await?;
     let documents = render_system_database()?;
-    let platform = render(
-        "platform",
-        ("wamn", "platform"),
-        None,
-        &["templates/identity-settings.yaml"],
-    )?;
+    let platform = render_platform_with(&json!({}), &["templates/identity-settings.yaml"])?;
     let identity_settings = platform
         .iter()
-        .find_map(|resource| match resource {
-            Resource::ConfigMap { data } => data.get("settings.json"),
-            _ => None,
-        })
+        .filter(|resource| resource["kind"] == "ConfigMap")
+        .find_map(|resource| resource["data"]["settings.json"].as_str())
         .context("the platform chart renders no identity settings")?;
     let identity_settings: IdentitySettings = serde_json::from_str(identity_settings)?;
     cloudnative_pg(&postgres, &documents).await?;

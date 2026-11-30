@@ -3,7 +3,8 @@
 use anyhow::Context as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
-use wamn_connection::connection_facts::{ConnectionCache, ConnectionFacts};
+use wamn_authentication::authorization::Authorization;
+use wamn_connection::connection_facts::ConnectionFacts;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -64,11 +65,11 @@ fn world() -> WitWorld {
 /// Fixed-interface host plugin; each sibling supplies its connection id.
 #[derive(Debug)]
 pub struct IntegrationBound {
-    cache: Arc<dyn ConnectionCache>,
+    cache: Arc<Authorization>,
     states: RwLock<HashMap<String, Arc<State>>>,
 }
 impl IntegrationBound {
-    pub fn new(cache: Arc<dyn ConnectionCache>) -> Self {
+    pub fn new(cache: Arc<Authorization>) -> Self {
         Self {
             cache,
             states: RwLock::default(),

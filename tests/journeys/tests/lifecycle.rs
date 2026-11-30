@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::host::{FIXTURE, FIXTURE_PACKAGE, fixture, ready, runtime};
-use common::request::{output, until, wamn};
+use common::request::{until, wamn};
 use common::{
-    App, Env, Org, Routes, active_project_cluster, observe_project_cluster, probe_image, run_job,
+    App, Env, Org, Routes, active_project_cluster, observe_project_cluster, probe_image,
+    probe_template, run, run_job,
 };
 use futures_util::future::try_join_all;
 use hyper::StatusCode;
-use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, PodTemplateSpec, Secret};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::Api;
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde::Deserialize;
@@ -246,7 +246,7 @@ common::journey! {
         let (complete, completion) = oneshot::channel();
         let rollout = async {
             let result = async {
-                within(COMMAND_DEADLINE, "roll back the fixture", output(command)).await?;
+                within(COMMAND_DEADLINE, "roll back the fixture", run(command)).await?;
                 let waiting = "version 1 WorkloadDeployment becomes Ready";
                 within(
                     OBSERVE_DEADLINE,
@@ -579,7 +579,7 @@ common::journey! {
         within(
             COMMAND_DEADLINE,
             "apply the same environment file again",
-            output(apply),
+            run(apply),
         )
         .await?;
         let after_apply = async {
@@ -599,23 +599,6 @@ common::journey! {
 
 async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyhow::Result<()> {
     const POSTGRES: u16 = 5432;
-    const PROBE: &str = r#"
-export LC_ALL=C
-host=$1 port=$2
-diagnostic=$(timeout 5s bash -c 'exec 3<>/dev/tcp/$1/$2' bash "$host" "$port" 2>&1)
-status=$?
-if (( status == 0 )); then
-    result=connected
-elif (( status == 124 )); then
-    result=timeout
-elif (( status == 1 )) && [[ $diagnostic == *'Connection refused'* ]]; then
-    result=refused
-else
-    result="error ($status) ${diagnostic//$'\n'/ }"
-fi
-printf '%s %s %s\n' "$host" "$port" "$result"
-"#;
-
     let triple = &env.triple;
     let namespace = &wamn_registry::name::env_key(&triple.org, &triple.env);
     let client = &env.org.cluster.client;
@@ -626,7 +609,7 @@ printf '%s %s %s\n' "$host" "$port" "$result"
         .with_context(|| format!("list primary pods for Cluster {namespace}/{project}"))?
         .items
         .into_iter()
-        .find(|pod| pod.metadata.deletion_timestamp.is_none() && ready(pod))
+        .find(ready)
         .with_context(|| format!("Cluster {namespace}/{project} has no Ready primary"))?;
     let ip = primary
         .status
@@ -643,29 +626,7 @@ printf '%s %s %s\n' "$host" "$port" "$result"
             name::env_host_name(&triple.org, &triple.env),
         ),
     ]);
-    let template = PodTemplateSpec {
-        metadata: Some(ObjectMeta {
-            labels: Some(labels),
-            ..ObjectMeta::default()
-        }),
-        spec: Some(PodSpec {
-            automount_service_account_token: Some(false),
-            containers: vec![Container {
-                name: "probe".into(),
-                image: Some(image),
-                command: Some(vec![
-                    "bash".into(),
-                    "-c".into(),
-                    PROBE.into(),
-                    "probe".into(),
-                    ip.to_string(),
-                    POSTGRES.to_string(),
-                ]),
-                ..Container::default()
-            }],
-            ..PodSpec::default()
-        }),
-    };
+    let template = probe_template(image, labels, [address]);
     let (exit, logs) =
         Box::pin(run_job(client, namespace, template, Duration::from_mins(2))).await?;
     ensure!(

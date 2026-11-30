@@ -7,7 +7,7 @@ Run `cargo xtask --help` from the repository root. The `justfile` provides short
 | Platform build and deployment | `build-platform`, `platform-ui-openapi`, `preflight` |
 | Repository policy and schema | `repo-lint`, `env-schema`, `machete` |
 | Tests | `prepare-tests`, `test-changes`, `require-test-result`, `netsuite-live` |
-| Local worktrees and clusters | `lane-start`, `kind-cluster-create`, `journey-cluster` |
+| Local worktrees and clusters | `checkout-env`, `kind-cluster-create`, `journey-cluster` |
 
 Run `mise install` to install KCL, Helm, OpenTofu, and cargo-deny.
 

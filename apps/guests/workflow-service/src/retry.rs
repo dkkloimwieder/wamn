@@ -9,7 +9,7 @@ pub(crate) struct RetryPolicy {
     pub(crate) attempts: u32,
     base_ms: u64,
     factor: f64,
-    cap_ms: u64,
+    pub(crate) cap_ms: u64,
 }
 
 impl RetryPolicy {

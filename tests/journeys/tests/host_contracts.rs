@@ -9,8 +9,9 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use common::host::{
     FIXTURE, Forward, app_get, app_objects, control, declare, fixture, host_object, identity_post,
-    member, ready_host_pod, reapply, until, workload_count,
+    member, ready_host_pod, reapply, workload_count,
 };
+use common::request::until;
 use common::{App, Org};
 use k8s_openapi::api::authentication::v1::{BoundObjectReference, TokenRequest, TokenRequestSpec};
 use k8s_openapi::api::core::v1::{ConfigMap, ServiceAccount};

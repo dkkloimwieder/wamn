@@ -8,7 +8,7 @@
     reason = "each journey target uses part of the shared test support"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{Ready, ready};
 use std::net::SocketAddr;
@@ -26,14 +26,14 @@ use hyper_util::client::legacy::{
     Client,
     connect::{HttpConnector, dns::Name},
 };
-use hyper_util::rt::TokioTimer;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
 };
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMap, Pod, PodSecurityContext, PodTemplateSpec, SeccompProfile,
+    Capabilities, Container, Pod, PodSecurityContext, PodSpec, PodTemplateSpec, SeccompProfile,
     SecurityContext, Service,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -119,15 +119,13 @@ pub fn https_client(pem: &[u8], address: SocketAddr) -> anyhow::Result<HttpsClie
     };
     let connector =
         wamn_http_client::tls_connector(tls, tcp, Schemes::HttpsOnly, Protocols::Http1AndHttp2);
-    Ok(HttpsClient(wamn_http_client::client(
-        connector,
-        |builder| {
-            builder
-                .timer(TokioTimer::new())
-                .pool_timer(TokioTimer::new())
-                .retry_canceled_requests(false);
-        },
-    )))
+    Ok(HttpsClient(
+        Client::builder(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .pool_timer(TokioTimer::new())
+            .retry_canceled_requests(false)
+            .build(connector),
+    ))
 }
 
 pub struct HttpsResponse {
@@ -274,14 +272,7 @@ impl Org {
         // A JSON document is a YAML document.
         std::fs::write(
             &file,
-            serde_json::to_vec(&json!({
-                "org": self.name,
-                "env": ENV,
-                "target": "cloud",
-                "revocation_seconds": 60,
-                "database": {"instances": 1, "storage": "1Gi", "cpu": "100m", "memory": "256Mi"},
-                "projects": [{"name": PROJECT, "apps": {app: {}}}],
-            }))?,
+            serde_json::to_vec(&env_document(&self.name, ENV, app))?,
         )?;
         let triple = Triple::new(self.name.clone(), ENV.parse()?, PROJECT.parse()?);
         failure::env(&triple);
@@ -297,6 +288,17 @@ impl Org {
         run(command).await?;
         Ok(env)
     }
+}
+
+fn env_document(org: &OrgId, env: &str, app: &str) -> Value {
+    json!({
+        "org": org,
+        "env": env,
+        "target": "cloud",
+        "revocation_seconds": 60,
+        "database": {"instances": 1, "storage": "1Gi", "cpu": "100m", "memory": "256Mi"},
+        "projects": [{"name": PROJECT, "apps": {app: {}}}],
+    })
 }
 
 /// One applied environment. Runs a plain `wamn env deactivate-project` after failure capture, if enabled.
@@ -469,29 +471,7 @@ pub(super) async fn prepare_caller(
             .args(["--role", CALLER_ROLE, "--operation", operation]);
         run(command).await?;
     }
-    let scratch = tempfile::tempdir()?;
-    let secret = scratch.path().join("caller.json");
-    let mut command = org.command();
-    command
-        .args(["create-api-service", "--project", triple.project.as_str()])
-        .arg("--env")
-        .arg(env_file)
-        .args(["--name", triple.env.as_str()])
-        .args(["--display-name", "Route fixture", "--role", CALLER_ROLE])
-        .args(["--lifetime-seconds", "900", "--emit-secret"])
-        .arg(&secret);
-    run(command).await?;
-    let mut service: Value = serde_json::from_slice(&std::fs::read(&secret)?)?;
-    std::fs::remove_file(&secret)?;
-    let bearer = match service["token"].take() {
-        Value::String(token) => token,
-        token => bail!("the API service secret has no token: {token}"),
-    };
-    let caller = service["principal_id"]
-        .as_str()
-        .context("the API service secret has no principal")?
-        .parse()?;
-    Ok((caller, bearer))
+    request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
 }
 
 fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObject> {
@@ -697,6 +677,56 @@ pub async fn scale_deployment(
     })
     .await
     .with_context(|| format!("{waiting} within {deadline:?}"))?
+}
+
+pub const PROBE: &str = r#"
+export LC_ALL=C
+while (( $# )); do
+    host=$1 port=$2
+    shift 2
+    diagnostic=$(timeout 5s bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$host" "$port" 2>&1)
+    status=$?
+    if (( status == 0 )); then
+        result=connected
+    elif (( status == 124 )); then
+        result=timeout
+    elif (( status == 1 )) && [[ $diagnostic == *'Connection refused'* ]]; then
+        result=refused
+    else
+        printf 'probe %s %s exited %s: %s\n' "$host" "$port" "$status" "$diagnostic" >&2
+        exit 1
+    fi
+    printf '%s %s %s\n' "$host" "$port" "$result"
+done
+exit 0
+"#;
+
+/// Build the pod template for a TCP probe Job.
+pub fn probe_template(
+    image: String,
+    labels: BTreeMap<String, String>,
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> PodTemplateSpec {
+    let mut command = vec!["bash".into(), "-c".into(), PROBE.into(), "probe".into()];
+    for address in addresses {
+        command.extend([address.ip().to_string(), address.port().to_string()]);
+    }
+    PodTemplateSpec {
+        metadata: Some(ObjectMeta {
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        }),
+        spec: Some(PodSpec {
+            automount_service_account_token: Some(false),
+            containers: vec![Container {
+                name: "probe".into(),
+                image: Some(image),
+                command: Some(command),
+                ..Container::default()
+            }],
+            ..PodSpec::default()
+        }),
+    }
 }
 
 /// Run one restricted PostgreSQL-image probe Job, collect its exit code and logs, and delete it.
@@ -964,28 +994,7 @@ async fn session(
     owner: &PrincipalId,
     invitation: &str,
 ) -> anyhow::Result<String> {
-    let (service, pods) = identity_pods(client).await?;
-    let pod = pods
-        .iter()
-        .find(|pod| host::ready(pod))
-        .context("no identity pod is ready")?;
-    let port = identity_port(pod, "password")?;
-    let pod_name = pod.metadata.name.as_deref().context("identity pod name")?;
-    let ca = Api::<ConfigMap>::namespaced(client.clone(), "hosts")
-        .get("identity-ca")
-        .await?
-        .data
-        .and_then(|mut data| data.remove("ca.crt"))
-        .context("the identity CA has no ca.crt")?;
-    let forward =
-        PortForward::start(Api::namespaced(client.clone(), PLATFORM), pod_name, port).await?;
-    // The serving certificate names the Service address.
-    let host = format!(
-        "{}.{PLATFORM}.svc.cluster.local",
-        service.metadata.name.context("identity Service name")?
-    );
-    let identity = https_client(ca.as_bytes(), forward.address)?;
-    let base = format!("https://{host}:{}", forward.address.port());
+    let (identity, base, _forward) = host::identity_client(client, "password").await?;
     let password = uuid::Uuid::new_v4().simple().to_string();
     let enrolled = identity
         .send(json_request(

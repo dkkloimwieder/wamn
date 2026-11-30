@@ -177,7 +177,7 @@ pub fn development_version(
         .split(['-', '+'])
         .next()
         .context("authored package version")?;
-    Ok(format!("{base}-dev.h{}", &digest.hex()[..12]).parse()?)
+    Ok(wamn_oci::package_artifact::development_tag(base, digest).parse()?)
 }
 
 /// Build the package's web client with Vite into `dist`.
@@ -263,20 +263,6 @@ pub fn source_dependencies(
                 .map(|path| path.as_std_path().to_owned())
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::development_version;
-
-    #[test]
-    fn development_versions_require_a_content_digest() {
-        let digest = wamn_digest::bytes_sha256(b"source");
-        let version = development_version(&"1.0.0".parse().unwrap(), &digest).unwrap();
-        assert!(wamn_oci::package_artifact::is_dev_tag(
-            &version.as_str().parse().unwrap()
-        ));
-    }
 }
 
 #[cfg(test)]

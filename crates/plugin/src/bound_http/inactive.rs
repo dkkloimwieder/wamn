@@ -7,7 +7,6 @@ use wamn_app::app_config::{
 };
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Response as HttpResponse};
 use wamn_connection::connection::ConnectionInvocation;
-use wamn_connection::connection_facts::ConnectionCache as _;
 use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::ConnectionMode;

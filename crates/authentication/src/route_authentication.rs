@@ -30,7 +30,7 @@ use wamn_connection::connection_memory::ConnectionStatus;
 #[derive(Debug)]
 pub struct PlatformRouteAuthenticator {
     postgres: Arc<Authorization>,
-    connection_cache: Option<Arc<dyn wamn_connection::connection_facts::ConnectionCache>>,
+    connection_cache: Option<Arc<Authorization>>,
     verifier: Option<AccessTokenVerifier>,
 }
 
@@ -44,10 +44,7 @@ impl PlatformRouteAuthenticator {
         }
     }
 
-    pub fn with_connection_cache(
-        mut self,
-        cache: Arc<dyn wamn_connection::connection_facts::ConnectionCache>,
-    ) -> Self {
+    pub fn with_connection_cache(mut self, cache: Arc<Authorization>) -> Self {
         self.connection_cache = Some(cache);
         self
     }

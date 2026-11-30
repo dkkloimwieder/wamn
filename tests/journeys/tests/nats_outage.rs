@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use common::host::{
     FIXTURE, app_objects, condition, declare, fixture, host_object, ready, ready_host_pod, reapply,
-    until,
 };
+use common::request::until;
 use common::{App, PortForward, Routes};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::Pod;

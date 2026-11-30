@@ -9,7 +9,6 @@ use anyhow::Context as _;
 use serde_json::value::RawValue;
 use wamn_app::app_config::AppConfig;
 use wamn_app::result_signing::{ResultSigning, ResultSigningError};
-use wamn_connection::connection_facts::ConnectionCache;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_package::{SignedFileField, SignedFileResultClass};
 

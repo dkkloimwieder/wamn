@@ -9,8 +9,8 @@ build-platform *args:
 repo-lint *args:
     cargo xtask repo-lint "$@"
 
-lane-start *args:
-    cargo xtask lane-start "$@"
+checkout-env *args:
+    cargo xtask checkout-env "$@"
 
 netsuite-live *args:
     cargo xtask netsuite-live "$@"

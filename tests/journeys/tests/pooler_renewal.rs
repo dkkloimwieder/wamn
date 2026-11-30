@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const PLATFORM: &str = "platform";
@@ -100,21 +100,22 @@ common::journey! {
 
         let mut last_served = old_served;
         let mut last_error = None;
-        timeout(RECONCILE, async {
-            loop {
-                match timeout(HANDSHAKE, served_fingerprint(&pods, &selector, &tls)).await {
-                    Ok(Ok(fingerprint)) if fingerprint == renewed => return,
-                    Ok(Ok(fingerprint)) => {
-                        last_served = fingerprint;
-                        last_error = None;
-                    }
-                    Ok(Err(error)) => last_error = Some(format!("{error:#}")),
-                    Err(error) => last_error = Some(error.to_string()),
+        let waiting = "the Pooler serves the renewed certificate";
+        timeout(RECONCILE, until(RECONCILE, waiting, async || {
+            match timeout(HANDSHAKE, served_fingerprint(&pods, &selector, &tls)).await {
+                Ok(Ok(fingerprint)) if fingerprint == renewed => return Ok(Some(())),
+                Ok(Ok(fingerprint)) => {
+                    last_served = fingerprint;
+                    last_error = None;
                 }
-                sleep(Duration::from_secs(1)).await;
+                Ok(Err(error)) => last_error = Some(format!("{error:#}")),
+                Err(error) => last_error = Some(error.to_string()),
             }
-        })
+            Ok(None)
+        }))
         .await
+        .map_err(anyhow::Error::from)
+        .flatten()
         .with_context(|| format!(
             "within {RECONCILE:?}, wanted {renewed:02x?}, last served {last_served:02x?}, last probe error {last_error:?}"
         ))?;
@@ -275,7 +276,7 @@ async fn restart_operator(client: &kube::Client) -> anyhow::Result<()> {
         .items;
     let old = before
         .iter()
-        .find(|pod| active_and_ready(pod))
+        .find(|pod| host::ready(pod))
         .context("the CloudNativePG Deployment has no Ready pod")?;
     let name = old
         .metadata
@@ -318,14 +319,10 @@ async fn ready_pod(
         .items
         .into_iter()
         .find(|pod| {
-            active_and_ready(pod)
+            host::ready(pod)
                 && pod.metadata.uid.is_some()
                 && previous
                     .iter()
                     .all(|old| old.metadata.uid != pod.metadata.uid)
         }))
-}
-
-fn active_and_ready(pod: &Pod) -> bool {
-    pod.metadata.deletion_timestamp.is_none() && host::ready(pod)
 }
