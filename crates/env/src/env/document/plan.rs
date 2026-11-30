@@ -1,6 +1,7 @@
 use super::{BTreeMap, Deserialize, EnvApps, Serialize, Triple, ensure};
+use crate::registry::configuration::EnvSettings;
 use anyhow::Context as _;
-use wamn_registry::configuration::EnvSettings;
+use wamn_app::app_config::MAX_GRANT_CACHE_SECONDS;
 
 /// One environment document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,16 +15,16 @@ pub struct EnvDocument {
     /// Time for the host to drain before shutdown.
     #[serde(default = "default_drain_bound_seconds")]
     pub drain_bound_seconds: i32,
-    /// Lifetime of cached positive project facts in seconds. Zero disables the cache.
+    /// Lifetime of cached environment status, subjects, and PATs in seconds.
+    /// Zero disables caching for these facts.
     pub revocation_seconds: u32,
     /// Application name to its selection and membership.
     #[serde(deserialize_with = "read_apps")]
     pub apps: BTreeMap<wamn_registry::AppName, AppSelection>,
 }
 
-pub use wamn_registry::configuration::{
-    Client, ConnectionReference, Integration, Schema, SchemaMode,
-};
+pub use crate::registry::configuration::{ConnectionReference, Integration, Schema, SchemaMode};
+pub use wamn_registry::configuration::Client;
 
 /// An application's deployment selection and declared membership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -160,12 +161,12 @@ pub(super) fn require_settings(
         "drain_bound_seconds must be positive"
     );
     ensure!(
-        revocation_seconds <= 3600,
-        "revocation_seconds must be between 0 and 3600"
+        revocation_seconds <= MAX_GRANT_CACHE_SECONDS,
+        "revocation_seconds must be between 0 and {MAX_GRANT_CACHE_SECONDS}"
     );
     for (name, integration) in integrations {
         ensure!(
-            wamn_registry::configuration::valid_connection_name(name) && integration.version > 0,
+            wamn_registry::name::valid_connection_name(name) && integration.version > 0,
             "integration {name} requires a valid connection name and positive version"
         );
     }

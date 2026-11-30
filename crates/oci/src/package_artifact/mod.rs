@@ -68,6 +68,9 @@ pub fn is_dev_tag(tag: &OciTag) -> bool {
         })
 }
 
+/// Environment variable for the registry credential file in the native commands.
+pub const REGISTRY_AUTH_FILE_ENV: &str = "WAMN_REGISTRY_AUTH_FILE";
+
 /// Environment variable for extra registry CA paths in the native commands.
 pub const REGISTRY_CA_PATHS_ENV: &str = "WAMN_OCI_CA_PATHS";
 

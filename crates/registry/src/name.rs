@@ -17,6 +17,15 @@ pub fn valid_resource_segment(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
+/// Whether a bare connection name follows the registry rules.
+pub fn valid_connection_name(name: &str) -> bool {
+    name.len() <= 63
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
 /// The public apex of an organization.
 pub fn org_host(org: &crate::OrgId, base: &PlatformDomain) -> String {
     format!("{org}.{base}")
@@ -84,13 +93,19 @@ pub fn env_key(org: &crate::OrgId, env: &crate::EnvName) -> String {
     format!("{org}--{env}")
 }
 
+/// Prefix of each project deployment's credential Secret.
+pub const CREDENTIAL_SECRET_PREFIX: &str = "wamn-credential-";
+
 /// The Secret that stores a project deployment's credential values.
 pub fn credential_secret_name(
     org: &crate::OrgId,
     project: &crate::ProjectId,
     env: &crate::EnvName,
 ) -> String {
-    format!("wamn-credential-{}", project_env_key(org, project, env))
+    format!(
+        "{CREDENTIAL_SECRET_PREFIX}{}",
+        project_env_key(org, project, env)
+    )
 }
 
 /// Name budget or prefix.

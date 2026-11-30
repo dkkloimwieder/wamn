@@ -9,9 +9,10 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::test_util::Observed;
-use wamn_connection::connection_credentials::{ConnectionCredentials, ConnectionGeneration};
+use wamn_connection::connection_credentials::ConnectionCredentials;
 use wamn_connection::connection_facts::ConnectionAnswer;
 use wamn_connection::connection_memory::{ConnectionFact, ConnectionStatus};
+use wamn_connection::project_connections::store::ConnectionGeneration;
 use wamn_plugin::host_policy::CONNECTION_HOST_POLICY;
 
 /// The project database is never read: a call without OAuth reads no connection row.

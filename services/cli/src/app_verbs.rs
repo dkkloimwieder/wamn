@@ -48,7 +48,7 @@ pub struct StatusArgs {
     pub env: PathBuf,
 }
 
-pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
+pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     anyhow::ensure!(
         args.package.is_some() || !args.describe.refresh_describe,
         "--refresh-describe requires a source package"
@@ -61,7 +61,8 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             let document =
                 env::analyse::select_app(&file.into_project(&triple.project)?, Some(&args.app))?;
             let describe = args.describe.mode(false)?;
-            let (registry, component_base) = crate::package_verbs::package_registry()?;
+            let (registry, component_base) =
+                crate::package_verbs::package_registry(registry_auth_file)?;
             let published = wamn_build::source_deploy::publish_from_env(
                 &SourceBuilder {
                     describe: Ok(describe),

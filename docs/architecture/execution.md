@@ -226,6 +226,7 @@ The provisional period is 60 seconds. An unavailable database does not stop the 
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
 Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.
 A deactivation commits the project database writes first. An activation commits the system row first.
+If control admits a connection administration request before a grant revoke or project deactivation commits, the request can finish.
 Data, membership and role rows do not change with the status, and CDC stays attached.
 Control calls identity over HTTPS with a projected service account token for the `wamn-identity` audience.
 `user.create` and `user.invite` call `POST /users` before writing the membership.
@@ -450,12 +451,13 @@ Workflow runs have no event ordering guarantee.
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
 Its statements read one snapshot.
-For a new logged update, the host runs `BEGIN`, the identity insert, and the write-log claim before the guest.
+For a new logged update, the host runs `BEGIN` and inserts the identity.
+If the call has causation, the host emits a transactional message before it claims the write-log key.
 A duplicate reads the stored claim and never runs the guest.
 The guest waits for its SQL result before it returns the value that the write log stores.
-The host then runs the write-log finish, the transactional causation message when present, and `COMMIT` in that order.
+The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-SQLx runs each statement on the same connection and waits for its result before it sends the next statement.
+SQLx sends transaction setup and causation in one batch on the operation connection.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 
@@ -639,7 +641,7 @@ A caller that holds `admin` holds every operation of the serving release. Any ot
 Missing, revoked, expired, or mismatched authority returns 401.
 An unavailable project identity or grant read refuses admission with 503.
 Logout, reset, account disablement, and membership removal prevent further renewal. Issued access tokens expire within 900 seconds.
-A revoked PAT stops authenticating when its cached PAT identity expires. A disabled service loses its grants on the next call.
+A revoked PAT stops authenticating when its cached PAT identity expires. The host refuses a disabled service on the next call.
 Already admitted work retains its caller. Revocation does not cancel that work or undo its effects.
 
 Create an API identity with `wamn create-api-service`.
@@ -655,13 +657,13 @@ Control creates or reuses the service, grants its roles, and issues its PAT in o
 Host authentication keeps positive project facts in its local Moka cache.
 A key includes its project environment, so one project's results cannot authorize another.
 Deploy reads the applied `revocation_seconds` from the registry and writes it into the workload's `wamn.app` configuration.
-The value sets the project cache lifetime and ranges from 0 to 3600 seconds. Zero disables caching.
+The value sets the cache lifetime for environment status, subjects, and PATs. It ranges from 0 to 60 seconds. Zero disables caching for these facts.
 
 The host verifies every session token. A positive subject lookup maps the issuer and subject to the active user UUID.
 A PAT cache key also includes the hash of the whole token. The host checks token expiry on every admission.
 One read of `platform."user"`, `platform.user_role`, `platform.role`, and `platform.permission` supplies the UUID's current permissions on each call.
 Invocation binds and workflow callers use the guest login. Route authentication uses the host's platform login.
-Cached facts expire on the local project lifetime. Token validity remains bounded by the issuer's expiry and signing keys.
+Connection answers expire after 60 seconds. Token validity remains bounded by the issuer's expiry and signing keys.
 
 The org audience is `urn:wamn:org:{org}`.
 One password login gives one access token for the org, shared by its environments and control routes.
@@ -696,7 +698,8 @@ The shared browser runtime signs in directly to the deployment's org and renews 
 
 The host reads the connection fact from the project database on each call.
 The connection ID and project coordinate identify the fact, which includes status, generation, credential UUID, and service principal.
-Within the project cache lifetime, the host reuses cached generation data when it matches the live fact.
+The host caches connection answers for 60 seconds, even when `revocation_seconds` is zero.
+It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.
 
 One credential reader serves the whole host process.
@@ -746,6 +749,7 @@ The host resolves metadata without creating a connection and rolls back its read
 
 HTTP opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
+An S3 probe uses HTTPS and tries only the addresses that it checked. It refuses endpoints whose DNS answers include a blocked address.
 Wasm and native health use the digest cache and a fresh store with candidate values.
 The route returns no credential and writes no generation or credential row.
 

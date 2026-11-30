@@ -24,7 +24,7 @@ use wamn_kubernetes_client::{
 
 use crate::Target;
 
-// Bound execution even if the caller exits. Kubernetes never retries these Jobs.
+// Bound operation Jobs even if the caller exits.
 const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
 
 /// Seconds that Kubernetes retains completed operation and provisioning Jobs.
@@ -118,7 +118,7 @@ pub async fn credential_expiry(
 }
 
 /// The wamn Job identity matches the stock host. The group grants access to mounted volumes.
-pub fn pod_security_context() -> Value {
+fn pod_security_context() -> Value {
     json!({
         "runAsNonRoot": true,
         "runAsUser": 65532,
@@ -129,12 +129,12 @@ pub fn pod_security_context() -> Value {
 }
 
 /// The container settings required for a wamn Job under restricted pod security.
-pub fn container_security_context() -> Value {
+fn container_security_context() -> Value {
     json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}})
 }
 
 /// Provisional resource requests and memory limit for a wamn Job container.
-pub fn container_resources() -> Value {
+fn container_resources() -> Value {
     json!({"requests":{"cpu":"100m","memory":"256Mi"},"limits":{"memory":"2Gi"}})
 }
 
@@ -199,7 +199,7 @@ fn state(job: &Job) -> State {
 }
 
 /// Wait for a named Job to reach a terminal condition within the caller's deadline.
-pub async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<()> {
+async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<()> {
     let result = wait_named(jobs, name, timeout, |job| {
         Ok(match job.as_ref().map(state) {
             Some(result @ (State::Succeeded | State::Failed)) => Some(result),
@@ -282,25 +282,41 @@ pub async fn run_exclusive(
     Ok(uid)
 }
 
+/// Run a generated Job and return its name and UID after it succeeds.
+pub async fn run(
+    target: &Target,
+    namespace: &str,
+    manifest: &Value,
+    timeout: Duration,
+    start_context: impl FnOnce() -> String,
+) -> anyhow::Result<(String, String)> {
+    let jobs = Api::<Job>::namespaced(target.client.client(), namespace);
+    let job = Job::deserialize(manifest).context("decode Job manifest")?;
+    let created = tokio::time::timeout(REQUEST_TIMEOUT, jobs.create(&PostParams::default(), &job))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+        .with_context(start_context)?;
+    let name = created.metadata.name.context("Job name is absent")?;
+    let uid = created.metadata.uid.context("Job UID is absent")?;
+    wait(&jobs, &name, timeout).await?;
+    Ok((name, uid))
+}
+
 /// Run a generated Job and read its successful container's termination message.
 pub async fn run_with_termination_message(
     target: &Target,
     manifest: &Value,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let jobs = Api::<Job>::namespaced(target.client.client(), &target.namespace);
-    let job = Job::deserialize(manifest).context("decode Job manifest")?;
-    let container = job
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.template.spec.as_ref())
-        .and_then(|spec| spec.containers.first())
-        .context("Job has no container")?;
-    let created =
-        tokio::time::timeout(REQUEST_TIMEOUT, jobs.create(&PostParams::default(), &job)).await??;
-    let name = created.metadata.name.context("Job name is absent")?;
-    let uid = created.metadata.uid.context("Job UID is absent")?;
-    wait(&jobs, &name, timeout).await?;
+    let container = manifest["spec"]["template"]["spec"]["containers"][0]["name"]
+        .as_str()
+        .context("Job has no container name")?;
+    let namespace = &target.namespace;
+    let (name, uid) = run(target, namespace, manifest, timeout, || {
+        format!("start Job in {namespace}")
+    })
+    .await?;
     let pods = Api::<Pod>::namespaced(target.client.client(), &target.namespace);
     let params = ListParams::default().labels(&format!("batch.kubernetes.io/controller-uid={uid}"));
     let result = tokio::time::timeout(REQUEST_TIMEOUT, pods.list(&params)).await??;
@@ -319,7 +335,7 @@ pub async fn run_with_termination_message(
         })
         .filter_map(|pod| pod.status.and_then(|status| status.container_statuses))
         .flatten()
-        .filter(|status| status.name == container.name)
+        .filter(|status| status.name == container)
         .filter_map(|status| status.state.and_then(|state| state.terminated))
         .filter(|state| state.exit_code == 0)
         .find_map(|state| state.message.filter(|message| !message.is_empty()))

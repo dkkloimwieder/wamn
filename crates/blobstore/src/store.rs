@@ -8,6 +8,7 @@ pub use wamn_storage::store::ObjectErrorType;
 use wamn_storage::store::{ObjectError, ObjectPath, Objects};
 
 use crate::confinement::{self, KeyRefusal};
+use crate::files::{is_file_key, permit_raw_key};
 use crate::intake::IntakeError;
 
 /// Why a store operation failed.
@@ -210,6 +211,13 @@ impl BoundContainer {
             confinement::resolve_key(&self.prefix, author_key).map_err(StoreError::Confinement)?;
         Ok(ObjectPath::new(&resolved))
     }
+
+    fn raw_mutation_path(&self, author_key: &str) -> Result<ObjectPath, StoreError> {
+        // A reserved segment in either part takes priority over key validation.
+        permit_raw_key(&self.prefix, "raw mutation")?;
+        permit_raw_key(author_key, "raw mutation")?;
+        self.path(author_key)
+    }
 }
 
 impl BoundContainer {
@@ -240,8 +248,7 @@ impl BoundContainer {
     pub async fn put(&self, author_key: &str, body: Vec<u8>) -> Result<(), StoreError> {
         self.permit_connection("put").await?;
         self.permit_write("put")?;
-        super::files::permit_raw_mutation(author_key)?;
-        let path = self.path(author_key)?;
+        let path = self.raw_mutation_path(author_key)?;
         self.store.put(&path, body).await.map_err(backend)
     }
 
@@ -254,6 +261,7 @@ impl BoundContainer {
     ) -> Result<Vec<u8>, StoreError> {
         self.permit_connection("get").await?;
         let path = self.path(author_key)?;
+        permit_raw_key(path.as_ref(), "get")?;
         let meta = self.store.head(&path).await.map_err(|error| match error {
             error if error.is_not_found() => StoreError::NoSuchObject,
             error => backend(error),
@@ -273,10 +281,12 @@ impl BoundContainer {
     ///
     /// # Errors
     ///
-    /// Confinement or backend failure. Absence is `Ok(false)`, not an error.
+    /// Returns an error if the key is refused or the store fails.
+    /// Returns `Ok(false)` if the object is absent.
     pub async fn has(&self, author_key: &str) -> Result<bool, StoreError> {
         self.permit_connection("has").await?;
         let path = self.path(author_key)?;
+        permit_raw_key(path.as_ref(), "has")?;
         match self.store.head(&path).await {
             Ok(_) => Ok(true),
             Err(error) if error.is_not_found() => Ok(false),
@@ -294,8 +304,7 @@ impl BoundContainer {
     pub async fn delete(&self, author_key: &str) -> Result<(), StoreError> {
         self.permit_connection("delete").await?;
         self.permit_write("delete")?;
-        super::files::permit_raw_mutation(author_key)?;
-        let path = self.path(author_key)?;
+        let path = self.raw_mutation_path(author_key)?;
         match self.store.delete(&path).await {
             Ok(()) => Ok(()),
             Err(error) if error.is_not_found() => Ok(()),
@@ -307,11 +316,12 @@ impl BoundContainer {
     ///
     /// # Errors
     ///
-    /// [`StoreError::NoSuchObject`] when absent; confinement or backend
-    /// failure otherwise.
+    /// Returns [`StoreError::NoSuchObject`] if the object is absent.
+    /// Returns an error if the key is refused or the store fails.
     pub async fn head(&self, author_key: &str) -> Result<ObjectHead, StoreError> {
         self.permit_connection("head").await?;
         let path = self.path(author_key)?;
+        permit_raw_key(path.as_ref(), "head")?;
         match self.store.head(&path).await {
             Ok(meta) => Ok(ObjectHead {
                 size: meta.size,
@@ -326,11 +336,9 @@ impl BoundContainer {
         }
     }
 
-    /// Remove every object under the bound prefix.
+    /// Remove every author object under the bound prefix.
     ///
-    /// This empties the component's own prefix, never the container: a
-    /// component that cannot name the container must not be able to empty it
-    /// for everyone else sharing it.
+    /// Native file objects stay in the store.
     ///
     /// # Errors
     ///
@@ -338,20 +346,15 @@ impl BoundContainer {
     pub async fn clear(&self) -> Result<(), StoreError> {
         self.permit_connection("clear").await?;
         self.permit_write("clear")?;
-        let keys = self.list().await?;
-        // Refuse before deleting anything when file-managed objects share this prefix.
-        for key in &keys {
-            super::files::permit_raw_mutation(key)?;
-        }
-        for key in keys {
+        for key in self.list().await? {
             self.delete(&key).await?;
         }
         Ok(())
     }
 
-    /// Every object under the bound prefix, as author-visible keys.
+    /// List author object keys relative to the bound prefix.
     ///
-    /// The listing returns keys relative to the prefix to hide it from the component.
+    /// Native file objects are omitted.
     ///
     /// # Errors
     ///
@@ -363,25 +366,21 @@ impl BoundContainer {
 
         let trimmed = self.prefix.trim_end_matches('/');
         let scope = (!trimmed.is_empty()).then(|| ObjectPath::new(trimmed));
-        let entries: Vec<_> = self
+        let strip = scope
+            .as_ref()
+            .map_or_default(|path| format!("{}/", path.as_ref()));
+        let mut keys: Vec<String> = self
             .store
             .list(scope.as_ref())
+            .try_filter_map(|meta| {
+                let full = meta.location.as_ref();
+                let key = (!is_file_key(full))
+                    .then(|| full.strip_prefix(&strip).unwrap_or(full).to_owned());
+                std::future::ready(Ok(key))
+            })
             .try_collect()
             .await
             .map_err(backend)?;
-
-        let strip = if trimmed.is_empty() {
-            String::new()
-        } else {
-            format!("{trimmed}/")
-        };
-        let mut keys: Vec<String> = entries
-            .into_iter()
-            .map(|meta| {
-                let full = meta.location.as_ref();
-                full.strip_prefix(&strip).unwrap_or(full).to_owned()
-            })
-            .collect();
         keys.sort_unstable();
         Ok(keys)
     }
@@ -687,12 +686,10 @@ mod tests {
         ));
     }
 
-    /// Clearing empties the component's own PREFIX, never the container. A
-    /// component that cannot name the container must not be able to empty it
-    /// for everyone sharing it.
+    /// Clearing removes only author objects under the bound prefix.
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
-    async fn clear_empties_only_the_bound_prefix() {
+    async fn clear_leaves_author_objects_in_another_prefix() {
         let connection = ActiveConnection::start().await.expect("active connection");
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let mine = connection.bind(Arc::clone(&store), "wamn-labels", "org-a");

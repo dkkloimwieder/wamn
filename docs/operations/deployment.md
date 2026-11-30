@@ -350,7 +350,7 @@ To refresh the evidence during a source deploy, pass `--refresh-describe` with `
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
 Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry auth file you created for `wamn org create`.
-`WAMN_OCI_CA_PATHS` supplies optional registry certificates as colon-separated PEM file paths.
+The CLI and host read `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
 `wamn publish` uses the existing build output and starts no Job.
@@ -375,8 +375,8 @@ If you provision the environment with `--prod`, web serves that app on `<org>.<d
 Otherwise, web uses `<env>.<org>.<domain>`.
 The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` value supplies the domain.
 An application connection alias names a connection from the shared `connections` map.
-Set `revocation_seconds` to an integer from 0 to 3600 for the environment.
-Deploy takes this applied value from the registry and sets the project fact cache lifetime on each application workload. Zero disables the cache. Each call reads role activity from the database.
+Set `revocation_seconds` to an integer from 0 to 60 for the environment.
+Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
 The optional `readiness_budget_seconds` field caps the replica set annotation check after Helm returns. The check uses the time left in the Helm phase.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::{HeldOperationGrants, ProjectPat, held_grants};
 use anyhow::Context as _;
 use moka::sync::Cache;
-use wamn_app::app_config::AppConfig;
+use wamn_app::app_config::{AppConfig, MAX_GRANT_CACHE_SECONDS};
 use wamn_authority::auth_cache::PrincipalGrants;
 use wamn_connection::connection_credentials::{ConnectionCredentials, CredentialReader};
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionCache, ConnectionFacts};
@@ -49,13 +49,16 @@ struct Expiry;
 /// Bound the host memory occupied by positive admission facts.
 const MAX_AUTHORIZATION_ENTRIES: u64 = 1024;
 
+/// Cache connection answers for one minute even when grant caching is off.
+const CONNECTION_CACHE_LIFETIME: Duration = Duration::from_secs(60);
+
 impl moka::Expiry<Key, Answer> for Expiry {
     fn expire_after_create(&self, key: &Key, _value: &Answer, _now: Instant) -> Option<Duration> {
         Some(key.lifetime)
     }
 }
 
-/// One local cache; the project lifetime applies equally to every admitted fact.
+/// One local cache for grant and connection facts with separate lifetimes.
 pub struct Authorization {
     postgres: Arc<WamnPostgres>,
     envelope: Option<Arc<wamn_envelope::encryption::Envelope>>,
@@ -120,8 +123,12 @@ impl Authorization {
     }
 
     fn key(&self, project: &ProjectId, key: &ProjectEnvKey, fact: Fact) -> anyhow::Result<Key> {
+        let grant_lifetime = self.lifetime(project, key)?;
         Ok(Key {
-            lifetime: self.lifetime(project, key)?,
+            lifetime: match fact {
+                Fact::Connection(_) => CONNECTION_CACHE_LIFETIME,
+                _ => grant_lifetime,
+            },
             project_env: key.clone(),
             fact,
         })
@@ -129,6 +136,10 @@ impl Authorization {
 
     /// Register the cache lifetime for the application workload.
     pub fn configure_app(&self, app: &AppConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            app.grant_cache_seconds <= MAX_GRANT_CACHE_SECONDS,
+            "grant-cache-seconds must be between 0 and {MAX_GRANT_CACHE_SECONDS}"
+        );
         let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
         self.lifetimes
             .write()

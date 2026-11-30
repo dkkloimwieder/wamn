@@ -124,7 +124,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
         project: target.project.clone(),
         env: target.env.clone(),
         app: "probe".parse()?,
-        grant_cache_seconds: 3600,
+        grant_cache_seconds: 60,
         components: vec![AppComponent {
             name: "probe".into(),
             package: "probe".parse()?,

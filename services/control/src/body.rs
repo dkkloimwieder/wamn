@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{Request, Response, StatusCode, body::Incoming};
+use wamn_http::native_routes::CONTROL_BODY_READ_TIMEOUT;
 
 pub type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -14,20 +15,25 @@ pub fn incoming(request: Request<Incoming>) -> Request<HttpBody> {
 pub enum ReadError {
     Invalid,
     TooLarge,
+    Timeout,
 }
 
 pub async fn read_limited(mut body: HttpBody, maximum: u64) -> Result<Vec<u8>, ReadError> {
-    let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| ReadError::Invalid)?;
-        if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) as u64 > maximum {
-                return Err(ReadError::TooLarge);
+    tokio::time::timeout(CONTROL_BODY_READ_TIMEOUT, async {
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| ReadError::Invalid)?;
+            if let Ok(data) = frame.into_data() {
+                if bytes.len().saturating_add(data.len()) as u64 > maximum {
+                    return Err(ReadError::TooLarge);
+                }
+                bytes.extend_from_slice(&data);
             }
-            bytes.extend_from_slice(&data);
         }
-    }
-    Ok(bytes)
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| ReadError::Timeout)?
 }
 
 fn full(bytes: Bytes) -> HttpBody {

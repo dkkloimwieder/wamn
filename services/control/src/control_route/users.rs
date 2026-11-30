@@ -113,11 +113,10 @@ impl ControlRoutes<'_> {
                 .map(|membership| (membership.project, membership.env))
                 .collect(),
         };
-        // The lock stays held through the application rows, so no other
-        // write of this host runs between the system rows and them.
         let mut writer = self.writer.lock().await?;
         self.write_user_membership(&mut writer, attachment, caller, &user.principal_id, &grants)
             .await?;
+        drop(writer);
         let mut project_envs: std::collections::BTreeSet<(
             wamn_registry::ProjectId,
             wamn_registry::EnvName,
@@ -131,15 +130,8 @@ impl ControlRoutes<'_> {
             project_envs.extend(self.project_envs(caller, project).await?);
         }
         let project_envs: Vec<_> = project_envs.into_iter().collect();
-        self.write_apps(
-            &mut writer,
-            attachment,
-            caller,
-            &user.principal_id,
-            &project_envs,
-        )
-        .await?;
-        drop(writer);
+        self.write_apps(attachment, caller, &user.principal_id, &project_envs)
+            .await?;
         if !user.enrolled {
             identity.invite(&user.principal_id).await?;
         }
@@ -188,6 +180,13 @@ pub(crate) async fn first_owner(
         return Ok(StatusCode::BAD_REQUEST);
     }
 
+    let identity = &handlers.identity;
+    let user = match create_identity(identity, email, display_name).await {
+        Ok(user) => user,
+        Err(Refusal::Declared(_)) => return Ok(StatusCode::BAD_REQUEST),
+        Err(Refusal::Failed(error)) => return Err(error),
+        Err(Refusal::Delivery(_)) => unreachable!("identity creation does not route requests"),
+    };
     let org = &handlers.org;
     let mut writer = handlers.writer.lock().await?;
     let mut tx =
@@ -208,13 +207,6 @@ pub(crate) async fn first_owner(
         return Ok(StatusCode::CONFLICT);
     }
 
-    let identity = &handlers.identity;
-    let user = match create_identity(identity, email, display_name).await {
-        Ok(user) => user,
-        Err(Refusal::Declared(_)) => return Ok(StatusCode::BAD_REQUEST),
-        Err(Refusal::Failed(error)) => return Err(error),
-        Err(Refusal::Delivery(_)) => unreachable!("identity creation does not route requests"),
-    };
     if !has_owner {
         let grants = MemberGrants {
             org_admin: true,

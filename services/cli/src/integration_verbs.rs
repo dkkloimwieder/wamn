@@ -25,9 +25,9 @@ enum IntegrationCommand {
 }
 
 /// Build and push the integration, then print its manifest digest.
-pub async fn run(args: IntegrationArgs) -> anyhow::Result<()> {
+pub async fn run(args: IntegrationArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     let IntegrationCommand::Build { code, repository } = args.command;
-    let registry = artifact_registry(integration_artifact_base)?;
+    let registry = artifact_registry(registry_auth_file, integration_artifact_base)?;
     let digest = wamn_build::integration::build(&repository, &code, &registry).await?;
     println!("{digest}");
     Ok(())

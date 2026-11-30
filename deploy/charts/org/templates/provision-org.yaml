@@ -14,6 +14,7 @@ metadata:
   namespace: {{ $org | quote }}
 type: Opaque
 {{- if .Values.control.image }}
+{{- $control := required "Set controlName." .Values.controlName }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -47,7 +48,7 @@ metadata:
   namespace: {{ $org | quote }}
 spec:
   podSelector:
-    matchLabels: {app.kubernetes.io/name: c-{{ $org }}}
+    matchLabels: {app.kubernetes.io/name: {{ $control }}}
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -67,6 +68,6 @@ spec:
   egress:
     - to:
         - podSelector:
-            matchLabels: {app.kubernetes.io/name: c-{{ $org }}}
+            matchLabels: {app.kubernetes.io/name: {{ $control }}}
       ports: [{port: 8080, protocol: TCP}]
 {{- end }}

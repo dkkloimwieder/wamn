@@ -20,6 +20,7 @@ Set `DATABASE_URL` or pass `--database-url` for that invocation.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 Set `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
 If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+The host accepts the same variable in its own environment.
 The platform and local publication inputs must use the same stamped artifacts.
 
 ## Build and deploy

@@ -16,13 +16,14 @@ use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION}
 use hyper::service::service_fn;
 use hyper::{Method, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 #[cfg(test)]
 use tokio::sync::RwLock;
+use tokio::sync::Semaphore;
 use tower_service::Service;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
@@ -30,6 +31,9 @@ use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{name::valid_resource_segment, platform_domain::PlatformDomain};
 
 const LISTEN_PORT: u16 = 8080;
+const MAX_CONNECTIONS: usize = 256;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
@@ -601,6 +605,7 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     let identity_password_url: Arc<str> = config.identity_password_url.into();
     let trusted_proxy_hops = config.trusted_proxy_hops;
     let mut tasks = tokio::task::JoinSet::new();
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let routes = releases.watch();
     tokio::pin!(routes);
     loop {
@@ -608,11 +613,23 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
             () = &mut routes => unreachable!("Route watches run until shutdown"),
             signal = tokio::signal::ctrl_c() => { signal?; break; }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+            (accepted, permit) = async {
+                let permit = Arc::clone(&permits).acquire_owned().await
+                    .expect("the connection limit stays open while the server runs");
+                (listener.accept().await, permit)
+            } => {
+                let (stream, peer) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not accept web connection");
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                };
                 let identity_password_url = Arc::clone(&identity_password_url);
                 let (web, releases, proxy) = (Arc::clone(&web), Arc::clone(&releases), Arc::clone(&proxy));
                 tasks.spawn(async move {
+                    let _permit = permit;
                     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                         let identity_password_url = Arc::clone(&identity_password_url);
                         let (web, releases, proxy) = (Arc::clone(&web), Arc::clone(&releases), Arc::clone(&proxy));
@@ -628,7 +645,10 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
                             Ok::<_, Infallible>(response)
                         }
                     });
-                    if let Err(error) = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await {
+                    if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .serve_connection(TokioIo::new(stream), service).await {
                         tracing::debug!(%error, "web connection closed");
                     }
                 });

@@ -1,9 +1,9 @@
-use wamn_env::registry::deployment;
+use wamn_env::registry::deployment::{self, Registration};
 use wamn_platform_install::{
     provision_org::create_env_worker_login, provision_system::install_control_store,
 };
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
-use wamn_registry::{Triple, deployment::Registration};
+use wamn_registry::Triple;
 use wamn_test_infrastructure::database::System;
 
 async fn provision_fixture_env(
@@ -258,7 +258,7 @@ async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()>
         None,
     )
     .await?;
-    let stored = (321, 432, 75);
+    let stored = (321, 432, 30);
     sqlx::query(
         "UPDATE registry.env
          SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5

@@ -16,6 +16,7 @@ mod dns;
 mod jwt;
 pub mod native_routes;
 mod network_policy;
+pub use network_policy::permits_cloud_address;
 pub mod transport;
 pub mod wasm_authority;
 

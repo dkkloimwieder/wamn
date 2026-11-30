@@ -13,6 +13,8 @@ use kube::{
 };
 use serde_json::json;
 use tokio::sync::OnceCell;
+use wamn_registry::name::CREDENTIAL_SECRET_PREFIX;
+
 /// A credential Secret name and its environment labels.
 #[derive(Debug)]
 pub struct CredentialSecret<'a> {
@@ -43,7 +45,7 @@ impl CredentialSecrets {
     }
 
     fn secrets(&self, reference: &str) -> Result<&Api<Secret>, Error> {
-        if !reference.starts_with("wamn-credential-")
+        if !reference.starts_with(CREDENTIAL_SECRET_PREFIX)
             || !reference
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -164,9 +166,7 @@ impl KubernetesCredentials {
                     tracing::warn!("{reason}");
                     anyhow::bail!(reason);
                 }
-                Ok::<_, anyhow::Error>(CredentialSecrets {
-                    secrets: KubernetesApi::host_credential_secrets()?,
-                })
+                Ok::<_, anyhow::Error>(CredentialSecrets::new(KubernetesApi::in_cluster()?))
             })
             .await?;
         Ok(store.get(reference, version).await?)
