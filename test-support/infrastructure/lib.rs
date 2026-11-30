@@ -9,6 +9,5 @@ pub mod fixture_digest;
 pub mod helm;
 pub mod identity;
 pub mod operations;
-pub mod process_input;
 pub mod publish;
 pub mod record_history;

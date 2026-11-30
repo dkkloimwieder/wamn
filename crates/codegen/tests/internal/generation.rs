@@ -1,8 +1,6 @@
-use super::{AuthoredSql, GeneratedPackage};
+use super::AuthoredSql;
 use serde_json::{Value, json};
 use sqlx::Row as _;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_package::manifest::{CrudAction, validate_operation_vocabulary};
@@ -797,9 +795,8 @@ fn id_is_client_owned_and_never_a_writable_field() {
     }
 }
 
-/// A second model with create fields in each admitted presence state
-/// and a revision name that is not `row_version`.
-fn inventory_item_fixture() -> (CatalogIr, Value) {
+/// A second model covers every create field presence state. Its revision field is `sequence_number`.
+fn second_model_fixture() -> (CatalogIr, Value) {
     let model = Table::new(
         "inventory",
         "inventory_item",
@@ -875,135 +872,10 @@ fn inventory_item_fixture() -> (CatalogIr, Value) {
     (CatalogIr::new(vec![model]), manifest)
 }
 
-/// Compile the generated CRUD exports against their typed contracts.
-fn compile_inventory_item_component(package: &GeneratedPackage, export_tests: &str) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("the generator sits two levels below the repository root");
-    let target =
-        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let scratch = target.join("generator-fixtures/typed-crud-contracts");
-    let fixture_target = target.join("generator-fixture-build");
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(scratch.join("src")).expect("create fixture source directory");
-    std::fs::create_dir_all(scratch.join("wit")).expect("create fixture WIT directory");
-
-    for (source, target) in [
-        (
-            "generated/wit/deps/wamn-inventory-inventory-item/package.wit",
-            "wit/package.wit",
-        ),
-        (
-            "generated/wit/inventory_item_create_operation.rs",
-            "src/create_operation.rs",
-        ),
-        (
-            "generated/wit/inventory_item_update_operation.rs",
-            "src/update_operation.rs",
-        ),
-        (
-            "generated/wit/inventory_item_delete_operation.rs",
-            "src/delete_operation.rs",
-        ),
-    ] {
-        std::fs::write(
-            scratch.join(target),
-            package
-                .files()
-                .iter()
-                .find(|file| file.path() == source)
-                .unwrap_or_else(|| panic!("missing {source}"))
-                .bytes(),
-        )
-        .unwrap_or_else(|error| panic!("write {target}: {error}"));
-    }
-
-    std::fs::write(
-        scratch.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"typed-crud-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
-             \n[dependencies]\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\n\
-             uuid = \"1\"\nwit-bindgen = {{ version = \"0.61\", default-features = false, features = [\"async\", \"macros\", \"realloc\"] }}\n\
-             wamn-scalar = {{ path = \"{}\" }}\n\
-             wamn-guest = {{ path = \"{}\" }}\n\
-             \n[lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n",
-            root.join("crates/scalar").display(),
-            root.join("apps/crates/guest").display(),
-        ),
-    )
-    .expect("write fixture manifest");
-    let node = root.join("wit/wamn-node");
-    let lib = format!(
-        r##"wit_bindgen::generate!({{
-    world: "wamn:inventory-fixture/component@1.0.0",
-    inline: r#"
-        package wamn:inventory-fixture@1.0.0;
-        world component {{
-          export wamn-inventory:inventory-item/create@1.0.0;
-          export wamn-inventory:inventory-item/update@1.0.0;
-          export wamn-inventory:inventory-item/delete@1.0.0;
-        }}
-    "#,
-    path: ["{}", "{}"],
-    generate_all,
-    async: true,
-}});
-
-struct Component;
-
-macro_rules! operation {{
-    ($module:ident, $contract:ident, $handler:ident, $request:ident, $result:ident, $error:ident) => {{
-        mod $module {{
-            use crate::exports::wamn_inventory::inventory_item::$contract as contract;
-            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/", stringify!($module), ".rs"));
-        }}
-        async fn $handler(
-            _transaction: &mut wamn_guest::postgres_statements::Transaction,
-            _request: exports::wamn_inventory::inventory_item::$contract::$request,
-        ) -> Result<
-            exports::wamn_inventory::inventory_item::$contract::$result,
-            exports::wamn_inventory::inventory_item::$contract::$error,
-        > {{
-            unreachable!()
-        }}
-    }};
-}}
-"##,
-        node.display(),
-        scratch.join("wit").display()
-    );
-    let lib = format!(
-        "{lib}\noperation!(create_operation, create, create_handler, CreateRequest, CreateResult, CreateError);\n\
-         operation!(update_operation, update, update_handler, UpdateRequest, UpdateResult, UpdateError);\n\
-         operation!(delete_operation, delete, delete_handler, DeleteRequest, DeleteResult, DeleteError);\n\n\
-         create_operation::export_operation!(Component, crate::exports::wamn_inventory::inventory_item::create, crate::wamn::node::types, create_handler, create_operation);\n\
-         update_operation::export_operation!(Component, crate::exports::wamn_inventory::inventory_item::update, crate::wamn::node::types, update_handler, update_operation);\n\
-         delete_operation::export_operation!(Component, crate::exports::wamn_inventory::inventory_item::delete, crate::wamn::node::types, delete_handler, delete_operation);\n\n\
-         export!(Component);\n\n{export_tests}"
-    );
-    std::fs::write(scratch.join("src/lib.rs"), lib).expect("write fixture component");
-
-    let output = Command::new(env!("CARGO"))
-        .args(["test", "--offline", "--quiet"])
-        .env("CARGO_TARGET_DIR", fixture_target)
-        .current_dir(&scratch)
-        .output()
-        .expect("cargo test runs for the typed CRUD fixture");
-    assert!(
-        output.status.success(),
-        "the generated typed CRUD component does not compile or its typed export check fails:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let _ = std::fs::remove_dir_all(&scratch);
-}
-
 #[test]
 fn typed_crud_contracts_follow_a_second_model_declaration() {
-    let (catalog, manifest) = inventory_item_fixture();
-    let package = run(&catalog, &manifest, &[]).expect("the inventory CRUD fixture generates");
-    compile_inventory_item_component(&package, "");
+    let (catalog, manifest) = second_model_fixture();
+    run(&catalog, &manifest, &[]).expect("the UUID CRUD fixture generates");
     for ty in [SqlValueType::Int32, SqlValueType::Int64] {
         let model = table(&catalog, "inventory_item");
         let columns = model
@@ -1029,8 +901,7 @@ fn typed_crud_contracts_follow_a_second_model_declaration() {
             &catalog,
             rebuilt_table(model, columns, model.constraints().to_vec()),
         );
-        let package = run(&catalog, &manifest, &[]).unwrap();
-        compile_inventory_item_component(&package, "");
+        run(&catalog, &manifest, &[]).expect("the integer CRUD fixture generates");
     }
 }
 

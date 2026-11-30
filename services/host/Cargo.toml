@@ -48,15 +48,13 @@ clap = { workspace = true, features = ["derive", "env"] }
 # Delivery metrics and request tracing share the process observability provider.
 # `trace` reads the sampler's decision from the active context (src/observability.rs).
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
 tracing = { workspace = true }
 # `tracing` does not re-export the `Current` that a wrapping subscriber returns.
 tracing-core = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
-tempfile.workspace = true
-wamn-test-infrastructure = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["trace", "testing"] }
 tracing-opentelemetry = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

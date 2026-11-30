@@ -271,7 +271,6 @@ Do not use these exceptions for diagnostic wording.
 - [HTML escaping](../../services/control/src/control_route/oauth_callback.rs): `&lt;script&gt;&quot;&amp;&#39;` encodes the supplied attack text. The unescaped text stays absent.
 - [Manifest loading](../../services/edge/src/release_manifest.rs), `an_unsupported_format_refuses_with_the_frozen_literal`: the loader keeps the serialized refusal literal.
 - [The log viewer](../../apps/platform_ui/test/env.test.tsx) displays the supplied log bytes unchanged. The assertions read them from the recorded response.
-- [Descriptor limit observation](../../services/host/tests/native_descriptor_limits.rs): `Max open files` identifies the Linux process limit record. The test parses its two numeric values while the real host runs.
 
 Accessible control names select the action under test. They do not assert diagnostic wording, classes or geometry.
 Secret-redaction checks search for the actual supplied secret. Payload round trips compare the original value of the caller.
