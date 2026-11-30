@@ -1,4 +1,4 @@
-{{- with .Values.databaseConfig }}
+{{- with and (not .Values.deleteData) .Values.databaseConfig }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

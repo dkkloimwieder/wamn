@@ -1,4 +1,4 @@
-{{- if not .Values.recovery }}
+{{- if and (not .Values.deleteData) (not .Values.recovery) }}
 {{- with .Values.database }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Database
