@@ -165,7 +165,10 @@ impl WamnPostgres {
                 .is_some_and(|previous| previous != &next.credentials);
             provider.insert(project.clone(), next);
             if changed {
-                let mut pools = self.pools.write().expect("pools lock poisoned");
+                let mut pools = self
+                    .pools
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let keys: Vec<_> = pools
                     .keys()
                     .filter(|key| key.project == *project)

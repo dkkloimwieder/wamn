@@ -92,7 +92,7 @@ impl ConnectionHttp {
             let apps = self
                 .apps
                 .read()
-                .expect("HTTP application bindings poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let app = self
                 .component
                 .as_ref()
@@ -305,7 +305,7 @@ impl HostPlugin for ConnectionHttp {
         {
             self.apps
                 .write()
-                .expect("HTTP application bindings poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     component_id.to_owned(),
                     AppBinding {
@@ -319,7 +319,7 @@ impl HostPlugin for ConnectionHttp {
     async fn on_workload_unbind(&self, workload: &str, _: WitInterfaces<'_>) -> anyhow::Result<()> {
         self.apps
             .write()
-            .expect("HTTP application bindings poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, binding| binding.workload != workload);
         Ok(())
     }

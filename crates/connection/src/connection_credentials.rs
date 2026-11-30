@@ -133,7 +133,10 @@ impl CredentialReader {
             return Ok(value);
         }
         let read = {
-            let mut pending = self.pending.lock().expect("credential read lock poisoned");
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(value) = self.values.get(&key) {
                 if rejected.is_none_or(|old| !Arc::ptr_eq(old, &value)) {
                     return Ok(value);
@@ -189,7 +192,7 @@ impl Drop for PendingRead<'_> {
             .reader
             .pending
             .lock()
-            .expect("credential read lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !pending
             .get(&self.key)
             .is_some_and(|read| Arc::ptr_eq(read, &self.read))

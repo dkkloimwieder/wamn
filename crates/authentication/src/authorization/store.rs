@@ -108,7 +108,7 @@ impl Authorization {
         let lifetimes = self
             .lifetimes
             .read()
-            .expect("authorization lifetimes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (configured_project, lifetime) = lifetimes
             .get(key)
             .context("application cache lifetime is not configured")?;
@@ -140,7 +140,7 @@ impl Authorization {
         let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
         self.lifetimes
             .write()
-            .expect("authorization lifetimes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 key,
                 (
@@ -267,7 +267,10 @@ impl Authorization {
     /// Register the application configuration for a workload.
     pub fn bind_app(&self, workload: &str, app: &Arc<AppConfig>) -> anyhow::Result<()> {
         self.configure_app(app)?;
-        let mut apps = self.apps.write().expect("application facts lock poisoned");
+        let mut apps = self
+            .apps
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         apps.retain(|_, app| app.strong_count() != 0);
         apps.insert(workload.to_owned(), Arc::downgrade(app));
         Ok(())
@@ -282,7 +285,7 @@ impl Authorization {
         let app = self
             .apps
             .read()
-            .expect("application facts lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(workload)
             .and_then(Weak::upgrade)
             .context("integration workload is not configured")?;
@@ -304,7 +307,7 @@ impl Authorization {
         let app = self
             .apps
             .read()
-            .expect("application facts lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter_map(Weak::upgrade)
             .find(|app| {
@@ -340,7 +343,7 @@ impl ConnectionCache for Authorization {
         let (name, _) = self
             .lifetimes
             .read()
-            .expect("authorization lifetimes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(project)?
             .clone();
         let key = self.key(&name, project, Fact::Connection(*id)).ok()?;
@@ -353,7 +356,7 @@ impl ConnectionCache for Authorization {
         let configured = self
             .lifetimes
             .read()
-            .expect("authorization lifetimes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(project)
             .cloned();
         if let Some((name, _)) = configured
@@ -366,7 +369,7 @@ impl ConnectionCache for Authorization {
         let configured = self
             .lifetimes
             .read()
-            .expect("authorization lifetimes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(project)
             .cloned();
         if let Some((name, _)) = configured
