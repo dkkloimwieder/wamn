@@ -16,8 +16,8 @@
     "@wfe/form": "workspace:*",
     "@wfe/generator": "workspace:*",
     "@wfe/shell": "workspace:*",
-    "@solidjs/web": "2.0.0-rc.18",
-    "solid-js": "2.0.0-rc.18",
+    "@solidjs/web": "catalog:",
+    "solid-js": "catalog:",
     "@wamn/web-runtime": "workspace:*"
   },
   "devDependencies": {

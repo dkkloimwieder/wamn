@@ -5,7 +5,6 @@ use std::sync::{Arc, RwLock};
 
 use wamn_authentication::authorization::Authorization;
 use wamn_blobstore::client::ObjectStorage;
-use wamn_connection::connection_facts::ConnectionCache;
 use wamn_postgres::{SqlError, WamnPostgres};
 
 use crate::{PgError, blobstore::result_signing::WorkloadFiles};
@@ -16,7 +15,7 @@ pub struct OperationHost {
     pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
     pub(super) file_storage: Arc<ObjectStorage>,
     pub(super) authorization: Arc<Authorization>,
-    pub(super) connection_cache: Option<Arc<dyn ConnectionCache>>,
+    pub(super) connection_cache: Option<Arc<Authorization>>,
     pub(super) ingress_memory_bytes: usize,
     pub(super) operation_metrics: super::operation::OperationMetrics,
     pub(super) operation_workloads:
@@ -38,7 +37,7 @@ impl OperationHost {
     pub fn new(
         store: Arc<WamnPostgres>,
         authorization: Arc<Authorization>,
-        connection_cache: Option<Arc<dyn ConnectionCache>>,
+        connection_cache: Option<Arc<Authorization>>,
         ingress_memory_bytes: u64,
         file_storage: Arc<ObjectStorage>,
     ) -> Self {

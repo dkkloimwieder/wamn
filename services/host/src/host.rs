@@ -677,12 +677,12 @@ async fn plugins(
     let postgres = Arc::new(OperationHost::new(
         Arc::clone(&pools),
         Arc::clone(&authorization),
-        Some(Arc::clone(&authorization) as _),
+        Some(Arc::clone(&authorization)),
         host_memory.default_heap_memory,
         Arc::clone(&storage),
     ));
     let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
-        Arc::clone(&authorization) as _,
+        Arc::clone(&authorization),
     ));
     let connection_http = Arc::new(wamn_plugin::bound_http::ConnectionHttp::new(
         Arc::clone(&postgres.scopes),

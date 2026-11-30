@@ -9,13 +9,13 @@ The guest workspace is `apps/Cargo.toml`.
 It includes application components, platform components under `apps/guests/`, and guest libraries under `apps/crates/`.
 [Components](../architecture/components.md) defines artifact and interface boundaries.
 
-Before a lane or test run, prepare the checkout once from its repository root.
+Prepare each checkout once from its repository root before you build or test.
 Set `CARGO_TARGET_DIR` first so that Cargo builds `xtask` in the checkout's cache directory.
 
 ```bash
 checkout_key=$(printf '%s' "$(realpath .)" | sha256sum | cut -c1-16)
 export CARGO_TARGET_DIR="$HOME/.cache/wamn-target/$checkout_key"
-eval "$(cargo xtask lane-start "$PWD")"
+eval "$(cargo xtask checkout-env "$PWD")"
 ```
 
 The command initializes submodules and prints two exports.
@@ -392,7 +392,7 @@ The native images `host`, `control`, and `identity` use one `build-native` stage
 One `cargo build` compiles the native packages with their shared features.
 The `edge-web` image has its own stage, `build-edge-web`. It shares the target cache of `build-native`.
 The key uses the first 16 hexadecimal characters of the SHA-256 hash of the canonical absolute checkout path, with no trailing newline.
-`cargo xtask lane-start` sets `CARGO_TARGET_DIR=$HOME/.cache/wamn-target/<key>` and exports the key as `WAMN_CHECKOUT_KEY`.
+Evaluate the output from `cargo xtask checkout-env` to set `CARGO_TARGET_DIR` and `WAMN_CHECKOUT_KEY`.
 Pass that key as Docker's `WAMN_CHECKOUT_KEY` build argument.
 A new checkout starts with a cold host build.
 

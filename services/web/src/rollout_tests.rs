@@ -115,7 +115,7 @@ async fn host_replacement_routes_the_next_post_to_the_serving_host() {
             let mut connector = Connector::new(native_connector().unwrap());
             connector.test_address = Some(service);
             let proxy = Proxy {
-                client: http_transport::client(connector, |_| {}),
+                client: Client::builder(TokioExecutor::new()).build(connector),
             };
             let (stream, _) = listener.accept().await.unwrap();
             let service = service_fn(|request| async {
@@ -124,7 +124,7 @@ async fn host_replacement_routes_the_next_post_to_the_serving_host() {
             hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service).await.unwrap();
         });
-        let client: Client<HttpConnector, Full<Bytes>> = http_transport::http_client();
+        let client: Client<HttpConnector, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
         let redirect = hyper::Request::builder()
             .uri(format!("http://{edge}{}?tab=activity", mount.trim_end_matches('/')))
             .header(HOST, host).body(Full::new(Bytes::new())).unwrap();

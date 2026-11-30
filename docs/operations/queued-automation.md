@@ -39,7 +39,7 @@ The same invocation, key and input return the first run ID. Reusing the key with
 For a Request graph, the result records the Response.
 The host reads the executing role's grants before each node.
 
-## Cutover the NetSuite pull
+## Move the NetSuite pull to a workflow
 
 Deploy the `netsuite` application with `wamn_integration` and the consumer package.
 Create the `netsuite-pull` role on the application host. Grant it the consumer's record operation.

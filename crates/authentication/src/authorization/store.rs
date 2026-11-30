@@ -255,10 +255,9 @@ impl Authorization {
         }
         Ok(principal)
     }
-}
 
-impl ConnectionCache for Authorization {
-    fn bind_app(&self, workload: &str, app: &Arc<AppConfig>) -> anyhow::Result<()> {
+    /// Register the application configuration for a workload.
+    pub fn bind_app(&self, workload: &str, app: &Arc<AppConfig>) -> anyhow::Result<()> {
         self.configure_app(app)?;
         let mut apps = self.apps.write().expect("application facts lock poisoned");
         apps.retain(|_, app| app.strong_count() != 0);
@@ -266,6 +265,69 @@ impl ConnectionCache for Authorization {
         Ok(())
     }
 
+    pub fn integration(
+        self: Arc<Self>,
+        workload: &str,
+        id: &uuid::Uuid,
+    ) -> anyhow::Result<Arc<ConnectionFacts>> {
+        let id = id.to_string();
+        let app = self
+            .apps
+            .read()
+            .expect("application facts lock poisoned")
+            .get(workload)
+            .and_then(Weak::upgrade)
+            .context("integration workload is not configured")?;
+        app.components
+            .iter()
+            .flat_map(|component| &component.connections)
+            .find(|binding| {
+                binding.connection_id == id
+                    && binding.runtime_type == wamn_connection_type::RuntimeType::Wasm
+            })
+            .context("integration connection undeclared")?;
+        self.facts(app)
+    }
+
+    pub(crate) fn project_facts(
+        self: Arc<Self>,
+        project: &ProjectEnvKey,
+    ) -> anyhow::Result<Arc<ConnectionFacts>> {
+        let app = self
+            .apps
+            .read()
+            .expect("application facts lock poisoned")
+            .values()
+            .filter_map(Weak::upgrade)
+            .find(|app| {
+                &wamn_registry::name::project_env_key(&app.org, &app.project, &app.env) == project
+            })
+            .context("project is not configured")?;
+        self.facts(app)
+    }
+
+    /// Create a connection reader for the application.
+    pub fn facts(self: Arc<Self>, app: Arc<AppConfig>) -> anyhow::Result<Arc<ConnectionFacts>> {
+        self.configure_app(&app)?;
+        let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
+        Ok(Arc::new(
+            ConnectionFacts::new(
+                Arc::new(ConnectionCredentials::for_org(
+                    &app.org,
+                    self.credentials.as_ref().map(Arc::clone),
+                )),
+                &self.postgres,
+                &key,
+                &app.project,
+                &app.env,
+            )
+            .with_oauth_encryption(self.envelope.as_ref().map(Arc::clone))
+            .with_cache(self, app),
+        ))
+    }
+}
+
+impl ConnectionCache for Authorization {
     fn get(&self, project: &ProjectEnvKey, id: &uuid::Uuid) -> Option<Arc<ConnectionAnswer>> {
         let (name, _) = self
             .lifetimes
@@ -304,62 +366,5 @@ impl ConnectionCache for Authorization {
         {
             self.answers.invalidate(&key);
         }
-    }
-    fn integration(
-        self: Arc<Self>,
-        workload: &str,
-        id: &uuid::Uuid,
-    ) -> anyhow::Result<Arc<ConnectionFacts>> {
-        let id = id.to_string();
-        let app = self
-            .apps
-            .read()
-            .expect("application facts lock poisoned")
-            .get(workload)
-            .and_then(Weak::upgrade)
-            .context("integration workload is not configured")?;
-        app.components
-            .iter()
-            .flat_map(|component| &component.connections)
-            .find(|binding| {
-                binding.connection_id == id
-                    && binding.runtime_type == wamn_connection_type::RuntimeType::Wasm
-            })
-            .context("integration connection undeclared")?;
-        self.facts(app)
-    }
-    fn project_facts(
-        self: Arc<Self>,
-        project: &ProjectEnvKey,
-    ) -> anyhow::Result<Arc<ConnectionFacts>> {
-        let app = self
-            .apps
-            .read()
-            .expect("application facts lock poisoned")
-            .values()
-            .filter_map(Weak::upgrade)
-            .find(|app| {
-                &wamn_registry::name::project_env_key(&app.org, &app.project, &app.env) == project
-            })
-            .context("project is not configured")?;
-        self.facts(app)
-    }
-    fn facts(self: Arc<Self>, app: Arc<AppConfig>) -> anyhow::Result<Arc<ConnectionFacts>> {
-        self.configure_app(&app)?;
-        let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
-        Ok(Arc::new(
-            ConnectionFacts::new(
-                Arc::new(ConnectionCredentials::for_org(
-                    &app.org,
-                    self.credentials.as_ref().map(Arc::clone),
-                )),
-                &self.postgres,
-                &key,
-                &app.project,
-                &app.env,
-            )
-            .with_oauth_encryption(self.envelope.as_ref().map(Arc::clone))
-            .with_cache(self, app),
-        ))
     }
 }

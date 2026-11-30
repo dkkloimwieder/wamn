@@ -11,10 +11,10 @@ use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::Api;
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use serde_json::{Value, json};
-use tokio::time::Instant;
 use wamn_http_client::{HttpClient, HttpResponse};
 
-use super::{Env, Org, PLATFORM, PortForward, identity_pods, identity_port, run};
+use super::request::until;
+use super::{Env, HttpsClient, Org, PLATFORM, PortForward, identity_pods, identity_port, run};
 
 /// The fixture application that every host journey deploys.
 pub const FIXTURE: &str = "platform-fixture";
@@ -23,26 +23,6 @@ pub const FIXTURE_PACKAGE: &str = "platform_fixture";
 /// The source package of [`FIXTURE`].
 pub fn fixture() -> PathBuf {
     super::request::fixture(FIXTURE_PACKAGE)
-}
-
-/// Run `check` once a second until it gives a value, and fail at `deadline`.
-pub async fn until<T, F, Fut>(deadline: Duration, what: &str, mut check: F) -> anyhow::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = anyhow::Result<Option<T>>>,
-{
-    let end = Instant::now() + deadline;
-    loop {
-        if let Some(value) = check().await? {
-            return Ok(value);
-        }
-        ensure!(
-            Instant::now() < end,
-            "{what} did not happen within {} seconds",
-            deadline.as_secs()
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
 }
 
 /// Change the environment file with `edit`, and run `wamn env apply` on it.
@@ -84,16 +64,18 @@ pub fn condition<'a>(object: &'a DynamicObject, type_: &str) -> Option<&'a str> 
         .as_str()
 }
 
-/// Whether a pod has the condition `Ready=True`.
+/// Whether a pod is Ready and has no deletion timestamp.
 pub fn ready(pod: &Pod) -> bool {
-    pod.status
-        .as_ref()
-        .and_then(|status| status.conditions.as_ref())
-        .is_some_and(|conditions| {
-            conditions
-                .iter()
-                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
-        })
+    pod.metadata.deletion_timestamp.is_none()
+        && pod
+            .status
+            .as_ref()
+            .and_then(|status| status.conditions.as_ref())
+            .is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+            })
 }
 
 /// The pods of the environment's host Deployment that are not being deleted.
@@ -303,26 +285,16 @@ pub async fn member(
     Ok((principal, token))
 }
 
-/// Post `body` to the identity route `path` with `bearer`, and return the status and body.
-pub async fn identity_post(
+pub(super) async fn identity_client(
     client: &kube::Client,
-    path: &str,
-    bearer: &str,
-    body: &impl serde::Serialize,
-) -> anyhow::Result<(hyper::StatusCode, String)> {
+    port_name: &str,
+) -> anyhow::Result<(HttpsClient, String, PortForward)> {
     let (service, pods) = identity_pods(client).await?;
     let pod = pods
         .iter()
         .find(|pod| ready(pod))
         .context("no identity pod is ready")?;
-    let port = identity_port(
-        pod,
-        if path.starts_with("/password/") {
-            "password"
-        } else {
-            "https"
-        },
-    )?;
+    let port = identity_port(pod, port_name)?;
     let pod_name = pod.metadata.name.as_deref().context("identity pod name")?;
     let ca = Api::<ConfigMap>::namespaced(client.clone(), "hosts")
         .get("identity-ca")
@@ -337,14 +309,30 @@ pub async fn identity_post(
         "{}.{PLATFORM}.svc.cluster.local",
         service.metadata.name.context("identity Service name")?
     );
+    let identity = super::https_client(ca.as_bytes(), forward.address)?;
+    let base = format!("https://{host}:{}", forward.address.port());
+    Ok((identity, base, forward))
+}
+
+/// Post `body` to the identity route `path` with `bearer`, and return the status and body.
+pub async fn identity_post(
+    client: &kube::Client,
+    path: &str,
+    bearer: &str,
+    body: &impl serde::Serialize,
+) -> anyhow::Result<(hyper::StatusCode, String)> {
+    let port = if path.starts_with("/password/") {
+        "password"
+    } else {
+        "https"
+    };
+    let (identity, base, _forward) = identity_client(client, port).await?;
     let request = super::json_request(
-        hyper::Request::post(format!("https://{host}:{}{path}", forward.address.port()))
+        hyper::Request::post(format!("{base}{path}"))
             .header(hyper::header::AUTHORIZATION, format!("Bearer {bearer}")),
         body,
     )?;
-    let response = super::https_client(ca.as_bytes(), forward.address)?
-        .send(request)
-        .await?;
+    let response = identity.send(request).await?;
     let status = response.status;
     let body = response.body().await?;
     Ok((status, String::from_utf8_lossy(&body).into_owned()))

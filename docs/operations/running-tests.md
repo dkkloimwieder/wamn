@@ -116,7 +116,7 @@ The NATS reference comes from `deploy/charts/platform/values.yaml`.
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
 
-`render_platform()` renders the platform chart with its default values through `helm template`, so `helm` is a required input.
+The tests call `render_platform_with` with the chart defaults. This function runs `helm template`.
 `start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.
 The operator Secret holds `operator_include`, the file that identity bootstrap returns.
 Each Certificate Secret holds a new self-signed certificate.
