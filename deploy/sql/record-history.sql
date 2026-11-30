@@ -253,8 +253,8 @@ $row_image$;
 REVOKE ALL ON FUNCTION wamn_history.row_image(record) FROM PUBLIC;
 
 -- The JSONB image of one timestamptz value, in the spelling of
--- wamn_history.row_image. A history read that names its columns builds the
--- current row image with this function and needs no whole-row reference.
+-- wamn_history.row_image. Generated log functions use it for update images
+-- and keys. History reads use it when they name their columns directly.
 CREATE OR REPLACE FUNCTION wamn_history.timestamptz_image(value timestamptz)
 RETURNS jsonb
 LANGUAGE sql

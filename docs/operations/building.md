@@ -224,7 +224,7 @@ An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a
 ## wamn build
 
 `wamn build` compiles each authored `wamn.k` once and uses committed evidence in `.wamn/describe/`.
-The evidence contains SQLx statement descriptions, catalog facts, and ordered history columns.
+The evidence contains SQLx statement descriptions and catalog facts.
 An ordinary build needs no database. It refuses missing or stale evidence.
 
 If SQL, the verification schema, or the evidence format changes, refresh the evidence with PostgreSQL 18.
