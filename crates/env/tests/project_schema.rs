@@ -192,9 +192,10 @@ BEGIN
       'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter', 'write_log',
       'tx_identity', 'login_principal', 'connection_event'
     ) AND NOT EXISTS (
-      SELECT FROM pg_constraint
-      WHERE conrelid = 'platform.connection_event'::regclass AND contype = 'f'
-        AND confrelid = relation AND confrelid <> 'platform.connection'::regclass
+      SELECT FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+      WHERE c.conrelid = 'platform.connection_event'::regclass AND c.contype = 'f'
+        AND c.confrelid = relation AND a.attname IN ('event_type', 'outcome')
     ));
     ASSERT logs_rows = EXISTS (
       SELECT FROM pg_trigger

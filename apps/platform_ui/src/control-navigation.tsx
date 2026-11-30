@@ -50,9 +50,7 @@ export function ControlNavigation(props: {
   const projectNames = () => [
     ...new Set([...projects().map((entry) => entry.project), ...(project() ? [project()!] : [])]),
   ];
-  const envNames = () => [
-    ...new Set([...envs().map((entry) => entry.name), ...(env() ? [env()!] : [])]),
-  ];
+  const envNames = () => [...new Set([...envs().map((entry) => entry.name), ...(env() ? [env()!] : [])])];
   const expanded = (open: boolean) => open && !props.navigation.compact();
   const projectsActive = () => path() === href(projectPages.list) || path() === href(projectPages.create);
   const withinRoute = (href: string) => path() === href || path().startsWith(`${href}/`);
