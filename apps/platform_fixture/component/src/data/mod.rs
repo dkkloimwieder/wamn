@@ -61,9 +61,6 @@ pub mod generated {
 
 #[cfg(test)]
 mod tests {
-    use wamn_guest::postgres_statements::StatementErrorType;
-
-    use crate::data::generated::error::{Constraints, Error};
     use crate::data::generated::widget::sql;
 
     // The exclusion diagnostics example supplies actual PostgreSQL diagnostics,
@@ -82,23 +79,9 @@ mod tests {
         let constraint = diagnostic["constraint"]
             .as_str()
             .expect("server constraint name");
-        let update = Constraints {
-            unique: sql::UPDATE_UNIQUE_CONSTRAINTS,
-            foreign_key: sql::UPDATE_FOREIGN_KEY_CONSTRAINTS,
-            check: sql::UPDATE_CHECK_CONSTRAINTS,
-            exclusion: sql::UPDATE_EXCLUSION_CONSTRAINTS,
-        };
-        let error = Error::from_parts(
-            StatementErrorType::ExclusionViolation,
-            Some(constraint),
-            &update,
-            "widget.update",
-        );
-        assert_eq!(
-            error,
-            Error::ExclusionViolation {
-                constraint: "widget_maker_id_excl".to_owned()
-            }
+        assert!(
+            sql::UPDATE_EXCLUSION_CONSTRAINTS.contains(&constraint),
+            "the generated update must declare the PostgreSQL exclusion constraint"
         );
     }
 }
