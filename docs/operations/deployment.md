@@ -442,6 +442,7 @@ The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the 
 
 Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment. The registry keeps the inactive deployment and removes its project env memberships.
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.
+It deletes encrypted connection credential values from the retained database.
 The next `wamn env apply` creates a new database generation with a new Cluster.
 Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove resources kept by an earlier deactivation. The command lists each one it deletes.
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
@@ -684,9 +685,9 @@ A replay, an expired state, or a generation change returns an error page.
 After expiry or a generation change, start authorization again.
 A secret-only `set-credential` retains the refresh token and forces refresh with the new secret.
 
-Control saves each new credential version in the shared project Secret before it commits the reference in Postgres.
-If control stops between these steps, the Secret can contain an unused version. A retry writes a fresh version.
-Control removes versions older than one hour when they have no matching row in the active project database.
+Control encrypts each new credential before it starts the write transaction.
+The transaction saves the credential record, the encrypted value, and the new generation together.
+Control removes a retired value after its replacement generation is five minutes old.
 Connection responses and CLI output include credential creation metadata.
 The baseline schema owns fresh installations.
 
@@ -697,9 +698,9 @@ Each verb reads its JSON request from `--file`.
 The request names the project and environment.
 The first connection write reads the credential value from `--credential-file`, except for authentication type `none`.
 `connection set-credential` reads later values from that flag too.
-`wamn connection deactivate --file /private/target.json` refuses new calls, removes the connection's OAuth records, and erases its credential keys from the shared project Secret.
+Run `wamn connection deactivate --file /private/target.json` to refuse new calls.
+The transaction removes the connection's OAuth records and encrypted credential values.
 The connection, its bindings, and its credential and generation history stay.
-If a Secret update fails, the connection stays inactive. Repeat deactivation to finish removing its credential keys.
 `wamn connection activate --file /private/target.json --credential-file /private/new-credential.json` creates a generation with a fresh credential.
 Omit `--credential-file` for authentication type `none`.
 
@@ -1072,34 +1073,23 @@ On kind, edge egress allows org and env host groups, org control, identity, DNS,
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
 The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 
-## Kubernetes credentials
+## Connection credentials
 
-The project chart creates an empty `wamn-credential-<org>--<env>--<project>` Secret with one key per credential UUID.
-Control reads and patches that Secret by name in the recorded environment namespace.
-A credential write updates one key and the labels that control owns.
-Use Helm server-side apply for the project chart so the Secret keeps its credential keys on upgrade.
-Helm deletes the Secret when it uninstalls the project release.
-The database stores the Secret name and entry name as a `k8s` reference.
-File-backed credential storage and `WAMN_CREDENTIAL_DIR` are removed.
-Deployed hosts use their in-cluster ServiceAccount to read the Secret by name.
-Each host process shares one reader, which caches successful reads by project coordinate and credential UUID.
-Concurrent misses share one API request. An HTTP API response of 401 or 403 refreshes the credential before one retry.
-Local development hosts have no connection credential store.
-A credential read returns `no credential store in local mode` and logs that reason.
-Local startup still provisions the disposable databases and starts identity, control and web services.
-Those processes use explicit operator connection URLs with verified TLS.
-They do not supply a local connection credential store.
-Identity login uses the org audience `urn:wamn:org:<org>`.
-The identity Deployment mounts the system login and CA certificate.
+The project database stores encrypted connection values in `platform.credential_value`.
+Control and the host use the same encryption provider as OAuth tokens.
+The provider uses a local key or Cloud KMS to protect each value's data key.
+If the environment has no available key, control returns `credential_key_unavailable`.
+The project platform login can read, insert, and delete values. Guest SQL cannot access the table.
 
-The environment chart renders a settings ConfigMap for each host group using the endpoints from the org control settings.
-Hosts and control derive the JWKS URL and org audience, and read the public platform identity CA from the org's `identity-ca` ConfigMap. Control sends identity a projected service account token for the `wamn-identity` audience.
-
+The host uses cached credentials for active connections.
+On a cache miss, concurrent calls share a read and decryption of the encrypted value.
+After an integration returns HTTP 401 or 403, the host refreshes the credential before one retry.
 The HTTP interface keeps its `credential-unavailable` result.
 
-Control passes the credential Secret name and environment coordinates to its `KubernetesStore`. [Control credential store](../../services/control/src/connections/credentials.rs)
-The store uses `wamn-kubernetes-client` to read and update the Secret.
-Separate credential keys can change independently. The project chart must create the Secret before control writes credentials.
+The environment chart renders a settings ConfigMap for each host group using the endpoints from the org control settings.
+Hosts and control derive the JWKS URL and org audience from those settings.
+They read the public identity CA from the org's `identity-ca` ConfigMap.
+Control sends identity a projected service account token for the `wamn-identity` audience.
 
 NATS runs in operator mode and authenticates clients with user JWTs.
 Identity signs the `PLATFORM` account and one account for each environment. [NATS accounts](../architecture/platform-services.md#events)
@@ -1110,6 +1100,7 @@ Identity prunes system transaction identities in its one-minute maintenance loop
 It calls `platform.prune_tx_identity()` with a five-second statement timeout and logs any error.
 
 Each org's control service removes expired project transaction identities every minute in a separate task.
+The same transaction removes retired connection credential values.
 Maintenance runs do not overlap. For each project database, connection and cleanup share a five-second limit.
 The same task then has five seconds to copy current authority from the system database.
 After that, it gives [record history and write log pruning](../architecture/data-access.md#retention-task) five seconds on the same project connection.

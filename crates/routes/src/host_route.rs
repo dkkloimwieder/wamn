@@ -273,6 +273,11 @@ const FILE_REFUSALS: &[RefusalSource] = &[
     PermissionDenied,
 ];
 
+const CREDENTIAL_KEY_UNAVAILABLE: RefusalSource = TransactionInvariant(
+    "credential_key_unavailable",
+    Some("The environment has no available key for connection credentials."),
+);
+
 const INTEGRATION_REFUSALS: &[RefusalSource] = &[
     TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
     TransactionInvariant("deployment_in_progress", None),
@@ -400,6 +405,7 @@ host_routes! {
         Control, "connection.write", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant(
                 "exclusive_connection_requires_local_target",
@@ -440,7 +446,19 @@ host_routes! {
         INTEGRATION_REFUSALS;
     ConnectionSetCredential(CONNECTION_SET_CREDENTIAL, ConnectionSetCredentialRequest, ConnectionSummary):
         Control, "connection.set_credential", Command, "POST", ProjectAdmin,
-        INTEGRATION_REFUSALS;
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
+            TransactionInvariant("deployment_in_progress", None),
+            TransactionInvariant("immutable_field", None),
+            TransactionInvariant("invalid_input", None),
+            TransactionInvariant("ipv6_authority_not_supported", None),
+            TransactionInvariant("not_found", None),
+            PermissionDenied,
+            TransactionInvariant("referenced", None),
+            TransactionInvariant("resource_in_use", None),
+            TransactionInvariant("unsupported_auth_type", None),
+        ];
     ConnectionDeactivate(CONNECTION_DEACTIVATE, ConnectionAuthorizeRequest, ConnectionStatusResult):
         Control, "connection.deactivate", Command, "POST", ProjectAdmin,
         &[
@@ -454,6 +472,7 @@ host_routes! {
         Control, "connection.activate", Command, "POST", ProjectAdmin,
         &[
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant("immutable_field", None),
             TransactionInvariant("invalid_input", None),

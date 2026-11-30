@@ -1,59 +1,25 @@
 //! Connection administration against the installed project schema.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
 use crate::connections::{
     administration::{Outcome, configure, prepare_write, read_system_facts, request_target},
-    credentials::{StoreVersion, WriteCredentials},
     project::{Administration, SystemFacts},
 };
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 use wamn_connection::administration::ConnectionError;
+use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
+use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::PlatformComponent;
-use wamn_kubernetes_client::kubernetes::CredentialSecret;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::OrgId;
 use wamn_routes::HostOperation;
 use wamn_test_infrastructure::database;
 
-#[derive(Debug, Default)]
-struct Secrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
-
-#[async_trait::async_trait]
-impl WriteCredentials for Secrets {
-    async fn put(
-        &self,
-        target: CredentialSecret<'_>,
-        id: Uuid,
-        value: &[u8],
-    ) -> anyhow::Result<StoreVersion> {
-        let version = id.to_string();
-        self.0
-            .lock()
-            .unwrap()
-            .insert((target.name.clone(), version.clone()), value.to_vec());
-        Ok(StoreVersion {
-            reference: target.name,
-            version,
-        })
-    }
-
-    async fn destroy(&self, reference: &str, version: &str) -> anyhow::Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .remove(&(reference.to_owned(), version.to_owned()));
-        Ok(())
-    }
-}
-
 async fn command(
     project: &mut PgConnection,
     system: &mut PgConnection,
-    secrets: &Secrets,
+    envelope: &Envelope,
     operation: HostOperation,
     payload: Value,
 ) -> anyhow::Result<()> {
@@ -98,24 +64,22 @@ async fn command(
     )
     .await;
     transaction.rollback().await?;
-    let staged = write?.stage(secrets, &org, &target.project, env).await?;
+    let mut write = write?;
+    let encrypted = write.encrypt_credential(envelope).await?;
     let mut transaction = provisioning_transaction(project).await?;
     let mut database = Administration::new(&mut transaction);
-    staged.publish(&mut database, env, &mut facts).await?;
+    write
+        .publish(&mut database, env, &mut facts, encrypted.as_ref())
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
 
-async fn credentials(
-    project: &mut PgConnection,
-    id: Uuid,
-) -> sqlx::Result<Vec<(Uuid, String, String)>> {
-    sqlx::query_as(
-        "SELECT id,ref,version FROM platform.credential WHERE connection_id=$1 ORDER BY id",
-    )
-    .bind(id)
-    .fetch_all(project)
-    .await
+async fn credentials(project: &mut PgConnection, id: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM platform.credential WHERE connection_id=$1 ORDER BY id")
+        .bind(id)
+        .fetch_all(project)
+        .await
 }
 
 async fn generations(
@@ -144,9 +108,11 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
 {
     let project = database::project().await?;
     let system = database::system().await?;
+    let platform = project.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut platform = wamn_postgres::connect(platform.as_str()).await?;
     let mut project = project.admin().await?;
     let mut system = system.admin().await?;
-    let secrets = Secrets::default();
+    let envelope = wamn_key::from_secret(&[7; 32])?;
     let mut tx = provisioning_transaction(&mut project).await?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id)
@@ -175,13 +141,20 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         command(
             &mut project,
             &mut system,
-            &secrets,
+            &envelope,
             HostOperation::ConnectionSetCredential,
             candidate,
         )
         .await?;
     }
     let saved_credentials = credentials(&mut project, id).await?;
+    for credential in &saved_credentials {
+        assert!(
+            read_encrypted_credential(&mut platform, *credential)
+                .await?
+                .is_some()
+        );
+    }
     let saved_generations = generations(&mut project, id).await?;
     let active_generation = saved_generations.last().unwrap().0;
     let mut tx = provisioning_transaction(&mut project).await?;
@@ -205,13 +178,20 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     command(
         &mut project,
         &mut system,
-        &secrets,
+        &envelope,
         HostOperation::ConnectionDeactivate,
         request(),
     )
     .await?;
     assert!(!is_active(&mut project, id).await?);
     assert_eq!(credentials(&mut project, id).await?, saved_credentials);
+    for credential in &saved_credentials {
+        assert!(
+            read_encrypted_credential(&mut platform, *credential)
+                .await?
+                .is_none()
+        );
+    }
     assert_eq!(generations(&mut project, id).await?, saved_generations);
     let oauth_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM platform.oauth_token WHERE connection_id=$1)
@@ -225,7 +205,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     let refused = command(
         &mut project,
         &mut system,
-        &secrets,
+        &envelope,
         HostOperation::ConnectionActivate,
         request(),
     )
@@ -243,7 +223,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     command(
         &mut project,
         &mut system,
-        &secrets,
+        &envelope,
         HostOperation::ConnectionActivate,
         candidate,
     )
@@ -252,21 +232,13 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     let (generation, credential) = generations(&mut project, id).await?.pop().unwrap();
     let credential = credential.unwrap();
     assert_eq!(generation, active_generation + 1);
-    assert!(!saved_credentials.iter().any(|(id, _, _)| *id == credential));
-    let (_, reference, version) = credentials(&mut project, id)
+    assert!(!saved_credentials.contains(&credential));
+    let encrypted = read_encrypted_credential(&mut platform, credential)
         .await?
-        .into_iter()
-        .find(|(id, _, _)| *id == credential)
-        .unwrap();
-    assert_eq!(
-        secrets
-            .0
-            .lock()
-            .unwrap()
-            .get(&(reference, version))
-            .unwrap(),
-        replacement.as_bytes()
-    );
+        .expect("the host login can read the saved credential");
+    let value = decrypt_credential(&envelope, credential, &encrypted).await?;
+    let matches = value.expose() == replacement;
+    assert!(matches, "decrypted credential differs from the saved value");
     let mut tx = provisioning_transaction(&mut project).await?;
     let mut administration = Administration::new(&mut tx);
     let Outcome::Events { events, .. } = configure(
@@ -333,7 +305,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     command(
         &mut project,
         &mut system,
-        &secrets,
+        &envelope,
         HostOperation::ConnectionDeactivate,
         plain(),
     )
@@ -341,7 +313,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     command(
         &mut project,
         &mut system,
-        &secrets,
+        &envelope,
         HostOperation::ConnectionActivate,
         plain(),
     )
@@ -391,7 +363,7 @@ async fn deactivated_store_refuses_new_files() -> anyhow::Result<()> {
     command(
         &mut project,
         &mut system,
-        &Secrets::default(),
+        &wamn_key::from_secret(&[7; 32])?,
         HostOperation::ConnectionDeactivate,
         json!({"project":"billing","env":"dev","name":"files"}),
     )

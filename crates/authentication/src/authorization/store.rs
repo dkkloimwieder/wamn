@@ -92,17 +92,14 @@ impl Authorization {
         }
     }
 
-    /// Share one credential store and cache across application workloads.
-    pub fn with_credential_store(mut self, store: CredentialReader) -> Self {
-        self.credentials = Some(Arc::new(store));
-        self
-    }
-
-    /// Supply the envelope used for OAuth credentials.
+    /// Share the envelope for credentials and OAuth tokens across application workloads.
     pub fn with_oauth_encryption(
         mut self,
         envelope: Option<Arc<wamn_envelope::encryption::Envelope>>,
     ) -> Self {
+        self.credentials = envelope
+            .as_ref()
+            .map(|envelope| Arc::new(CredentialReader::new(Arc::clone(envelope))));
         self.envelope = envelope;
         self
     }

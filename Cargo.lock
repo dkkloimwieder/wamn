@@ -6479,7 +6479,6 @@ dependencies = [
  "wamn-digest",
  "wamn-envelope",
  "wamn-identity-protocol",
- "wamn-kubernetes-client",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
@@ -6502,7 +6501,6 @@ name = "wamn-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "bytes",
  "clap",
@@ -6516,7 +6514,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sqlx",
- "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -6816,7 +6813,6 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-key",
- "wamn-kubernetes-client",
  "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",
@@ -7105,16 +7101,12 @@ dependencies = [
  "bytes",
  "http-body-util",
  "hyper",
- "hyper-util",
  "k8s-openapi",
  "kube",
  "serde",
  "serde_json",
  "tokio",
  "tower",
- "tracing",
- "uuid",
- "wamn-registry",
 ]
 
 [[package]]

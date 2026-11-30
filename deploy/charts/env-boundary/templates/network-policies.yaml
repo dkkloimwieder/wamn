@@ -56,13 +56,16 @@ spec:
             matchLabels: {cnpg.io/poolerName: {{ . | quote }}}
       ports: [{port: {{ $.Values.databasePort | int }}, protocol: TCP}]
     {{- end }}
-{{- range $policy := list
+{{- $policies := list
   (dict "name" "allow-worker-to-api-server" "selector" $worker "destinations" .Values.networkPolicy.apiServer)
-  (dict "name" "allow-host-to-api-server" "selector" $host "destinations" .Values.networkPolicy.apiServer)
   (dict "name" "allow-cdc-to-api-server" "selector" $cdc "destinations" .Values.networkPolicy.apiServer)
   (dict "name" "allow-postgres-to-api-server" "selector" $postgres "destinations" .Values.networkPolicy.apiServer)
   (dict "name" "allow-worker-to-registry" "selector" $worker "destinations" .Values.networkPolicy.registry)
   (dict "name" "allow-host-to-registry" "selector" $host "destinations" .Values.networkPolicy.registry) }}
+{{- with .Values.networkPolicy.gcpEncryption }}
+{{- $policies = append $policies (dict "name" "allow-host-to-gcp-encryption" "selector" $host "destinations" .) }}
+{{- end }}
+{{- range $policy := $policies }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

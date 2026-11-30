@@ -706,9 +706,10 @@ It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.
 
 One credential reader serves the whole host process.
-It keeps a bounded cache of successful reads by project coordinate and credential UUID.
-On a miss, it reads the project Secret by name through the Kubernetes API.
-Concurrent misses for the same credential share one request.
+The reader caches decrypted values by project coordinate and credential UUID.
+If the cache misses or an integration rejects the value, the reader loads the encrypted row through the project platform login.
+The reader returns the connection to the pool before it decrypts the value with the OAuth envelope provider.
+Concurrent loads for the same credential share one read and decryption.
 Credential rotation writes a new UUID, which the host sees when it reloads the current connection fact.
 An HTTP API response of 401 or 403 tells the host to reload that fact and refresh the credential before one retry.
 
@@ -843,13 +844,13 @@ The generation transaction deletes tokens for either client credentials type whe
 For authorization code, a change to `parameters.auth` deletes the token.
 A secret change alone sets its expiry to negative infinity and preserves its encrypted token bytes.
 Every new generation deletes pending authorizations for that connection.
-`connection.deactivate` sets the connection inactive and clears its rows from both OAuth tables.
-After the database commit, it erases the connection's credential keys from the project Secret.
-Credential and generation records stay in Postgres.
+`connection.deactivate` sets the connection inactive and deletes its OAuth rows and credential values in one transaction.
+Postgres keeps the credential metadata and generation records.
+Control removes rotated credential values when their replacement generation is at least five minutes old.
 `connection.activate` creates a new generation and requires a fresh credential unless the authentication type is `none`.
 OAuth authorization-code connections must authorize again after activation.
 
-`wamn env deactivate-project` tears down the project deployment and deletes its connection credential Secret.
+`wamn env deactivate-project` tears down the project deployment and deletes its connection credential values.
 The registry keeps the inactive project env and removes its memberships and app connection bindings.
 `wamn env apply` marks omitted apps inactive and reactivates them when they return to the env file.
 

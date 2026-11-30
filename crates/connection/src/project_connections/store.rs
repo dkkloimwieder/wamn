@@ -1,4 +1,4 @@
-//! PostgreSQL reads of connection facts, generations, and credential references.
+//! PostgreSQL reads of connection facts and generations.
 
 use serde_json::Value;
 use sqlx::Row as _;
@@ -15,13 +15,6 @@ pub struct ConnectionGeneration {
     pub auth_type: String,
     pub external_system: Option<String>,
     pub parameters: Value,
-}
-
-/// A reference to credential material in the configured secret store.
-#[derive(Debug)]
-pub struct CredentialReference {
-    pub reference: String,
-    pub version: String,
 }
 
 struct ConnectionGenerationRow {
@@ -79,19 +72,6 @@ impl<'a> ConnectionStore<'a> {
             external_system: row.external_system,
             parameters: row.parameters,
         }))
-    }
-
-    pub(super) async fn credential(
-        &mut self,
-        id: &Uuid,
-    ) -> Result<Option<CredentialReference>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, (String, String)>(
-            "SELECT ref,version FROM platform.credential WHERE id=$1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *self.connection)
-        .await?
-        .map(|(reference, version)| CredentialReference { reference, version }))
     }
 
     pub(super) async fn env(&mut self) -> Result<BTreeMap<String, Uuid>, sqlx::Error> {

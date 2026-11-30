@@ -9,6 +9,7 @@ GRANT SELECT, INSERT, DELETE ON platform.user_role, platform.permission TO wamn_
 GRANT SELECT, INSERT, UPDATE ON platform.connection TO wamn_platform;
 GRANT SELECT, INSERT ON platform.credential, platform.connection_generation,
     platform.connection_event TO wamn_platform;
+GRANT SELECT, INSERT, DELETE ON platform.credential_value TO wamn_platform;
 GRANT SELECT ON platform.connection_event_type, platform.connection_event_outcome TO wamn_platform;
 -- The connection administrator locks the external system row before using it.
 GRANT SELECT, INSERT, UPDATE, DELETE ON platform.external_system,

@@ -706,7 +706,7 @@ pub(crate) async fn drop_capture(
     Ok(())
 }
 
-pub(crate) async fn disable_connection_principals(project: &LifecycleLock) -> anyhow::Result<()> {
+pub(crate) async fn revoke_project_connections(project: &LifecycleLock) -> anyhow::Result<()> {
     let mut project = project.client().await;
     let mut transaction = project.begin().await?;
     wamn_postgres::bind_platform_principal(
@@ -714,6 +714,17 @@ pub(crate) async fn disable_connection_principals(project: &LifecycleLock) -> an
         wamn_principal::PlatformComponent::Provisioning,
     )
     .await?;
+    sqlx::query(
+        "WITH locked_connections AS MATERIALIZED (
+             SELECT id FROM platform.connection ORDER BY id FOR NO KEY UPDATE
+         )
+         DELETE FROM platform.credential_value v
+         USING platform.credential k, locked_connections c
+         WHERE v.credential_id=k.id AND k.connection_id=c.id",
+    )
+    .execute(&mut *transaction)
+    .await
+    .context("remove the retained database's connection credential values")?;
     wamn_identity::identity::app::disable_connection_services(&mut transaction)
         .await
         .context("disable the retained database's connection principals")?;
@@ -734,10 +745,17 @@ pub(crate) async fn connect_for_delete(
     }
 }
 
+pub(crate) fn database_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .is_some_and(|error| error.code().as_deref() == Some("3D000"))
+}
+
 pub(crate) fn database_unreachable(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<sqlx::Error>() {
         Some(sqlx::Error::Io(_)) => true,
-        Some(sqlx::Error::Database(error)) => error.code().as_deref() == Some("3D000"),
+        Some(sqlx::Error::Database(_)) => database_missing(error),
         _ => error.is::<tokio::time::error::Elapsed>(),
     }
 }

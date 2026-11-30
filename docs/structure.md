@@ -30,7 +30,7 @@ The authentication crate owns token checks, authorization reads, route authentic
 The control service owns connection health checks and paging for its routes.
 The control service owns credential writes and cleanup.
 The control and host services share native JSON route handling in `wamn-http`.
-`wamn-kubernetes-client` owns the Kubernetes API client and credential Secret store. The host and `wamn-connection` use this crate for Kubernetes access.
+`wamn-kubernetes-client` owns the Kubernetes API client.
 `wamn-kubernetes` owns Helm, Jobs, and org and environment resources. `wamn-postgres` uses mounted credentials and does not depend on `wamn-kubernetes`.
 `wamn-kubernetes` does not depend on `wamn-registry` or `wamn-catalog`. `wamn-oci` uses `oci-client` without depending on `wamn-kubernetes`.
 `wamn-role` owns PostgreSQL role names. `wamn-event` owns shared event types. `wamn-connection-type` owns portable connection definitions and runtime type identifiers.
@@ -67,7 +67,7 @@ Use a direct call in other cases. Before you remove a trait, name the location o
 - `platform."user"` uses a UUID `id` for its primary key, foreign keys, and audit stamps. The issuer and subject pair is unique. Seed the platform and workflow service principals with the schema.
 - The host reads grants once per call from the project database. Inactive roles grant nothing and keep their assignments and permissions. Store inherited administration in the project database. Only inherited grants give users the reserved `admin` role, which user lists indicate with `admin_covered`.
 - Keep roles and access lists in runtime data. Derive the permissions from the schema and operations. Applications ship with only the reserved `admin` role.
-- Guest SQL logins have no access to `platform.credential`, `platform.oauth_token`, or `platform.oauth_authorization`. Use refusal tests and derive grant checks from the role model.
+- Guest SQL logins have no access to the credential metadata, encrypted credential values, or OAuth tables. Use refusal tests and derive grant checks from the role model.
 - Identity prunes transaction identities in the system database every 60 seconds. Org control prunes them in the project databases.
 - Control copies current system authority to all project databases in its org on a regular interval. One failed target cannot stop the other copies. Keep authored grants while access lasts. When access ends, disable the retained user row and remove its role assignments. A write reports any incomplete projection. If both services are available, the next copy applies the revoke and the next grant read sees it.
 - Reconcile authority from current system state. Do not add a queue, retry record, or status route for these copies.
@@ -112,13 +112,12 @@ Store compute limits in `registry.env_quota`. Apply CPU and memory request quota
 
 Use the environment account and Role for environment apply and `project_env.deactivate` Jobs. Use the project operation account and Role for deploy, rollback, stop, schema diff, schema apply, schema reset, and capture-gap Jobs.
 The owner ruling on B1-02 and D1-08 lets the operation Job upgrade the project chart and its environment host. The Job is trusted for the whole environment.
-Grant no `pods/exec` to the environment worker. Give it no Ingress rights. Limit `bind` and `escalate` for host upgrades to the host Role. The project operation Role names the resources that Helm changes.
+Grant no `pods/exec` to the environment worker. Give it no Ingress rights. The project operation Role names the resources that Helm changes.
 Use one Helm storage namespace, `wamn-helm-<org>--<env>`, for each environment. Only Helm release records belong there. Project operation accounts can list those records and write their releases. This access spans projects in that environment.
 Scope Secret access by `resourceNames` where possible. WAMN charts grant no Secret watch. Charts name each object's target namespace. Helm uses server-side apply.
 
 The platform chart owns an application admission policy and binding for project operation accounts. It applies to creates and updates in labeled environment namespaces. The policy sets `failurePolicy` to `Fail`. The binding uses `Deny` to reject violations.
 The application policy disallows `secretFrom` and `configFrom` in workload deployments. A workload can refer only to its `<release>-http` Service. The Service must be ClusterIP without a selector or external address. The egress rules apply to the NetworkPolicy that the application chart creates. RBAC governs deletes. Use no parameters or project identity data in the policy.
-The host credential policy always denies changes that grant the host Role access beyond named project credential Secrets. It allows the Role to bind only to the host ServiceAccount.
 When reviewing a chart upgrade, make sure that the admission refusal test still passes. Run the refusal as the project account through a server-side dry run on kind.
 
 ## Routing, identity, and NATS
@@ -164,7 +163,7 @@ Helm creates the initial platform and org release namespaces. The infrastructure
 The platform chart supplies identity's envelope encryption settings.
 
 Every Kubernetes object comes from a chart. Rust creates only Jobs and their input ConfigMaps.
-Rulings remain open for registry pull, OAuth key, database login, NATS operator, NATS user, and connection credential Secret changes, plus retained project resource deletion.
+Rulings remain open for registry pull, OAuth key, database login, NATS operator, and NATS user changes, plus retained project resource deletion.
 
 Use the CLI, control service, and one operation per deployment verb. Control authorizes the deployer for the project. The worker checks the target and package. The worker consumes its input from a Job-owned ConfigMap mount. Do not run a nested Job. Bound the CLI poll.
 Each chart owns its persistent resources and uses one upgrade per operation. Org creation uses a second upgrade after the SQL Job publishes the login. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.
@@ -195,7 +194,7 @@ Keep operation transactions in the host. `invoke-write` reuses the authenticated
 
 Connections belong to one project environment. Store connections and their service principals in the project database. Store integration types and authentication types in the system database. The connection row names its principal. Enforce unique `(target_id, resource_key)` within the project database.
 Connection type, authentication type, and authority are fixed. Changing the authority requires a new connection. Refuse exclusive connections in cloud environments. Refuse IPv6 literal authorities for Wasm connections.
-Resolve a call from its workload binding, connection row and generation, and credential. Read the named Secret on a credential cache miss. Reuse no credential past revocation. Hold no database guard across an external call. A 401 or 403 invalidates cached HTTP connection facts and causes one fresh read.
+Resolve a call from its workload binding, connection row and generation, and credential. Read the encrypted project row on a cache miss or after a credential rejection. Hold no database guard across an external call. A 401 or 403 invalidates cached HTTP connection facts and causes one fresh read.
 Keep connection facts and credential payloads in separate caches. The bound integration entry checks the connection status before using its generation and credential. OAuth refresh and callback take the connection lock first when they need both connection and token state. Commit a lease before calling the provider, with no database connection checked out during the call.
 Check the exact connection authority at the HTTP boundary. Build the client for each send and pin the selected peer address. Use the invocation deadline and bounded headers and body. Use the stock wash-runtime address policy to refuse private and special cloud addresses. Keep no local address range or allowed-hosts list. Do not add a semaphore for in-flight requests.
 Allow declared public egress ports and bound HTTP connection ports to public IPv4. Refuse bindings to another target, duplicate names for different connections, and names that collide with a component. Admit a package component only with its declared connection packages and the node and PostgreSQL capabilities.

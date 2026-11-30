@@ -125,11 +125,16 @@ CREATE TRIGGER connection_event_immutable
 CREATE TABLE platform.credential (
     id            uuid PRIMARY KEY DEFAULT uuidv7(),
     connection_id uuid NOT NULL REFERENCES platform.connection (id) ON DELETE RESTRICT,
-    ref           text NOT NULL,
-    version       text NOT NULL,
     created_at    timestamptz NOT NULL,
     created_by    uuid NOT NULL,
     UNIQUE (id, connection_id)
+);
+CREATE TABLE platform.credential_value (
+    credential_id uuid PRIMARY KEY REFERENCES platform.credential (id) ON DELETE RESTRICT,
+    ciphertext    bytea NOT NULL,
+    nonce         bytea NOT NULL,
+    wrapped_key   bytea NOT NULL,
+    key_id        text NOT NULL
 );
 CREATE TABLE platform.oauth_token (                    -- host-only; every OAuth type, shared across pods
     connection_id  uuid PRIMARY KEY REFERENCES platform.connection (id) ON DELETE RESTRICT,
@@ -238,7 +243,8 @@ CREATE TRIGGER external_system_name_immutable BEFORE UPDATE OF name ON platform.
 
 GRANT USAGE ON SCHEMA platform TO wamn_app;
 GRANT SELECT ON platform.external_system, platform.connection, platform.connection_generation TO wamn_app;
-REVOKE ALL ON platform.credential, platform.oauth_token, platform.oauth_authorization FROM wamn_app;
+REVOKE ALL ON platform.credential, platform.credential_value,
+    platform.oauth_token, platform.oauth_authorization FROM wamn_app;
 REVOKE ALL ON platform.connection_event, platform.connection_event_type,
     platform.connection_event_outcome FROM wamn_app;
 

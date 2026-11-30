@@ -1,9 +1,7 @@
 //! Authorization code exchange and encrypted, single-use PKCE state.
 
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
-use anyhow::Context as _;
-use serde_json::Value;
 use sqlx::{Connection as _, PgConnection, postgres::PgConnectOptions};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use url::Url;
@@ -11,17 +9,14 @@ use wamn_app::MAX_HOST_CALL_DURATION;
 use zeroize::Zeroizing;
 
 use super::oauth_authorization_store as store;
-use crate::connections::{
-    credentials::KubernetesStore,
-    project::{ConnectionRow, record_refusal},
-};
+use crate::connections::project::{ConnectionRow, record_refusal};
+use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
 use wamn_connection::project_connections::{
     ConnectionEvent, EventOutcome, EventType, OAUTH_LEASE_POLL_INTERVAL, OAuthLease,
     lock_active_generation, oauth_token_context,
 };
 use wamn_envelope::encryption::{Encrypted, Envelope};
 use wamn_http::{oauth, transport::HttpTransport};
-use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, ProjectId};
 
 /// A refusal with a safe public reason. Sources never enter a callback page.
@@ -113,18 +108,13 @@ struct CallbackToken {
 #[derive(Debug)]
 pub struct Authorization {
     redirect_uri: String,
-    envelope: Option<Envelope>,
+    envelope: Option<Arc<Envelope>>,
     transport: HttpTransport,
-    kubernetes: KubernetesApi,
 }
 
 impl Authorization {
     /// Configure one public HTTP origin, without accepting request headers as authority.
-    pub fn new(
-        origin: &str,
-        envelope: Option<Envelope>,
-        kubernetes: KubernetesApi,
-    ) -> anyhow::Result<Self> {
+    pub fn new(origin: &str, envelope: Option<Arc<Envelope>>) -> anyhow::Result<Self> {
         let url = Url::parse(origin)?;
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -140,7 +130,6 @@ impl Authorization {
             redirect_uri: format!("{}/oauth/callback", url.origin().ascii_serialization()),
             envelope,
             transport: HttpTransport::new()?,
-            kubernetes,
         })
     }
 
@@ -149,7 +138,7 @@ impl Authorization {
         &self.redirect_uri
     }
 
-    pub(super) fn shared_envelope(&self) -> Option<&Envelope> {
+    pub(super) fn shared_envelope(&self) -> Option<&Arc<Envelope>> {
         self.envelope.as_ref()
     }
 
@@ -187,7 +176,6 @@ impl Authorization {
         login: &PgConnectOptions,
         mut database: PgConnection,
         envelope: &Envelope,
-        namespace: &str,
         query: &str,
     ) -> Result<(), Error> {
         let query = callback_parameters(query)?;
@@ -225,7 +213,7 @@ impl Authorization {
             }
         };
         let prepared = wait_for_callback_lease(login, database, state).await;
-        let (context, authorization, lease) = match prepared {
+        let (database, context, authorization, lease) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 record_callback_failure(login, &event, None, &error).await;
@@ -235,7 +223,7 @@ impl Authorization {
         let result = async {
             let token = timeout_at(
                 lease.work_deadline(),
-                self.exchange(envelope, namespace, &code, &context, &authorization, state),
+                self.exchange(envelope, database, &code, &context, &authorization, state),
             )
             .await
             .map_err(|error| failed("authorization exchange timed out", error))??;
@@ -251,26 +239,36 @@ impl Authorization {
     async fn exchange(
         &self,
         envelope: &Envelope,
-        namespace: &str,
+        mut database: PgConnection,
         code: &str,
-        context: &Value,
+        context: &store::CallbackConnection,
         authorization: &store::LockedAuthorization,
         state: &str,
     ) -> Result<CallbackToken, Error> {
+        let id = context.credential_id.ok_or_else(|| {
+            failed(
+                "client credential unavailable",
+                anyhow::anyhow!("connection has no credential ID"),
+            )
+        })?;
+        let encrypted = read_encrypted_credential(&mut database, id)
+            .await
+            .map_err(|error| failed("client credential unavailable", error))?
+            .ok_or_else(|| failed("client credential unavailable", sqlx::Error::RowNotFound))?;
+        drop(database);
         let verifier = envelope
             .decrypt(&authorization.verifier, &store::verifier_context(state))
             .await
             .map_err(|error| failed("authorization state decryption failed", error))?;
         let verifier = std::str::from_utf8(verifier.expose())
             .map_err(|error| failed("invalid PKCE verifier", error))?;
-        let store = KubernetesStore::in_namespace(&self.kubernetes, namespace);
-        let material = credential(&store, context)
+        let material = decrypt_credential(envelope, id, &encrypted)
             .await
             .map_err(|error| failed("client credential unavailable", error))?;
         let token = oauth::exchange_code(
             &self.transport,
-            &context["parameters"],
-            &material,
+            &context.parameters,
+            material.expose(),
             &self.redirect_uri,
             code.to_string(),
             verifier.to_owned(),
@@ -305,14 +303,22 @@ async fn wait_for_callback_lease(
     login: &PgConnectOptions,
     mut database: PgConnection,
     state: &str,
-) -> Result<(Value, store::LockedAuthorization, OAuthLease), Error> {
+) -> Result<
+    (
+        PgConnection,
+        store::CallbackConnection,
+        store::LockedAuthorization,
+        OAuthLease,
+    ),
+    Error,
+> {
     timeout(MAX_HOST_CALL_DURATION, async {
         loop {
             let snapshot = claim_callback(&mut database, state).await?;
-            drop(database);
-            if let Some(snapshot) = snapshot {
-                return Ok(snapshot);
+            if let Some((context, authorization, lease)) = snapshot {
+                return Ok((database, context, authorization, lease));
             }
+            drop(database);
             sleep(OAUTH_LEASE_POLL_INTERVAL).await;
             database = callback_connection(login).await?;
         }
@@ -324,7 +330,14 @@ async fn wait_for_callback_lease(
 async fn claim_callback(
     database: &mut PgConnection,
     state: &str,
-) -> Result<Option<(Value, store::LockedAuthorization, OAuthLease)>, Error> {
+) -> Result<
+    Option<(
+        store::CallbackConnection,
+        store::LockedAuthorization,
+        OAuthLease,
+    )>,
+    Error,
+> {
     let mut tx = database
         .begin()
         .await
@@ -341,10 +354,10 @@ async fn claim_callback(
     if !authorization.unexpired {
         return Err(refused("expired state"));
     }
-    if context["active_generation"].as_i64() != Some(authorization.generation) {
+    if context.active_generation != authorization.generation {
         return Err(refused("connection generation changed"));
     }
-    if context["auth_type"] != "oauth2_authorization_code" {
+    if context.auth_type != "oauth2_authorization_code" {
         return Err(refused("connection authentication type changed"));
     }
     let lease = OAuthLease::claim(&mut tx, authorization.connection)
@@ -438,21 +451,6 @@ async fn record_callback_failure(
     {
         tracing::warn!("OAuth callback failure could not be recorded");
     }
-}
-
-async fn credential(store: &KubernetesStore, context: &Value) -> anyhow::Result<Zeroizing<String>> {
-    let reference = &context["credential"];
-    let text = |field: &str| {
-        reference[field]
-            .as_str()
-            .context("credential reference missing")
-    };
-    let reference = text("ref")?;
-    let version = text("version")?;
-    let bytes = store.read(reference, version).await?;
-    String::from_utf8(bytes)
-        .context("credential is not UTF-8")
-        .map(Zeroizing::new)
 }
 
 /// Select only the project and environment named by an opaque authorization state.

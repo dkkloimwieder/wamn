@@ -3,15 +3,16 @@
 use super::{ControlRoutes, Refusal};
 use crate::connections::{
     administration::{self, ConnectionDetails, Outcome},
-    credentials::{KubernetesStore, destroy_credentials},
     project::{
         Administration, ConnectionRow, configure_integration_type, copy_source, record_refusal,
     },
 };
 use serde_json::{Value, json};
 use sqlx::Connection as _;
+use std::sync::Arc;
 use wamn_connection::administration::ConnectionError;
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
+use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, ProjectId};
 use wamn_routes::host_wire::DeclaredRefusal;
@@ -26,6 +27,10 @@ pub(super) fn connection_refusal(error: ConnectionError) -> Refusal {
     let field = json!(error.field);
     Refusal::from(match error.code {
         "connection_inactive" => DeclaredRefusal::ConnectionInactive { field },
+        "credential_key_unavailable" => {
+            tracing::warn!(%error, "connection credential encryption failed");
+            DeclaredRefusal::CredentialKeyUnavailable { field }
+        }
         "immutable_field" => DeclaredRefusal::ImmutableField { field },
         "invalid_input" => DeclaredRefusal::InvalidInput { field },
         "not_found" => DeclaredRefusal::NotFound { field },
@@ -112,16 +117,20 @@ impl ControlRoutes<'_> {
         } else {
             None
         };
-        let namespace = self.logins.namespace(env).await?;
-        let credentials_store =
-            KubernetesStore::in_namespace(&self.execution.handlers.kubernetes, &namespace);
         let login = self.login(&target.project, env).await?;
         let mut client = wamn_postgres::connect(login).await?;
         let mut event = None;
         let result = async {
             let facts = administration::read_system_facts(
-                self.control, &mut client, *caller, self.org, env, operation, target.write.lookup(target.name.as_deref()),
-            ).await;
+                self.control,
+                &mut client,
+                *caller,
+                self.org,
+                env,
+                operation,
+                target.write.lookup(target.name.as_deref()),
+            )
+            .await;
             let mut project = client.begin().await.map_err(anyhow::Error::from)?;
             bind_actor(&mut project, attachment, caller).await?;
             let event_type = match operation {
@@ -141,7 +150,8 @@ impl ControlRoutes<'_> {
                 )
                 .bind(target.name.as_deref())
                 .fetch_optional(&mut *project)
-                .await.map_err(anyhow::Error::from)?;
+                .await
+                .map_err(anyhow::Error::from)?;
                 event = row.map(|(connection, generation)| ConnectionEvent {
                     connection,
                     generation,
@@ -158,7 +168,8 @@ impl ControlRoutes<'_> {
                     | HostOperation::ConnectionSetCredential
                     | HostOperation::ConnectionActivate
             ) {
-                let write = administration::prepare_write(
+                let has_credential = target.write.credential.is_some();
+                let mut write = administration::prepare_write(
                     &mut database,
                     operation,
                     target.name.expect("connection writes name a connection"),
@@ -166,39 +177,38 @@ impl ControlRoutes<'_> {
                     &mut facts,
                     source,
                 )
-                .await.map_err(connection_refusal)?;
+                .await
+                .map_err(connection_refusal)?;
                 project.rollback().await.map_err(anyhow::Error::from)?;
 
-                // Publish only after the immutable Secret version exists.
-                let staged = write
-                    .stage(&credentials_store, self.org, &target.project, env)
-                    .await.map_err(connection_refusal)?;
+                let encrypted = if has_credential {
+                    write
+                        .encrypt_credential(self.credential_envelope(env).await?.as_ref())
+                        .await
+                        .map_err(connection_refusal)?
+                } else {
+                    None
+                };
                 let mut project = client.begin().await.map_err(anyhow::Error::from)?;
-                let result = async {
-                    bind_actor(&mut project, attachment, caller).await?;
-                    let mut database = Administration::new(&mut project);
-                    staged.publish(&mut database, env, &mut facts).await.map_err(connection_refusal)
-                }
-                .await;
-                match result {
-                    Ok(outcome) => {
-                        // A lost commit acknowledgement leaves the version available to SQL.
-                        event = None;
-                        project.commit().await.map_err(anyhow::Error::from)?;
-                        outcome
-                    }
-                    Err(error) => {
-                        let rollback = project.rollback().await;
-                        if let Err(error) = staged.discard(&credentials_store).await {
-                            tracing::warn!(%error, "could not discard staged connection credential");
-                        }
-                        rollback.map_err(anyhow::Error::from)?;
-                        return Err(error);
-                    }
-                }
+                bind_actor(&mut project, attachment, caller).await?;
+                let mut database = Administration::new(&mut project);
+                let outcome = write
+                    .publish(&mut database, env, &mut facts, encrypted.as_ref())
+                    .await
+                    .map_err(connection_refusal)?;
+                event = None;
+                project.commit().await.map_err(anyhow::Error::from)?;
+                outcome
             } else {
-                let outcome =
-                    administration::configure(&mut database, &facts, operation, target.name.as_deref(), target.before.as_deref()).await.map_err(connection_refusal)?;
+                let outcome = administration::configure(
+                    &mut database,
+                    &facts,
+                    operation,
+                    target.name.as_deref(),
+                    target.before.as_deref(),
+                )
+                .await
+                .map_err(connection_refusal)?;
                 if matches!(outcome, Outcome::Authorize(_)) {
                     project.rollback().await.map_err(anyhow::Error::from)?;
                 } else {
@@ -209,15 +219,21 @@ impl ControlRoutes<'_> {
             };
 
             let value = match outcome {
-                Outcome::Events { events, next_before } => routes::CONNECTION_EVENTS.answer(ConnectionEventsResult {
-                    events: events.into_iter().map(|row| WireEvent {
-                        id: row.id,
-                        generation: row.generation,
-                        principal_id: row.principal_id,
-                        occurred_at: row.occurred_at,
-                        event_type: row.event_type,
-                        outcome: row.outcome,
-                    }).collect(),
+                Outcome::Events {
+                    events,
+                    next_before,
+                } => routes::CONNECTION_EVENTS.answer(ConnectionEventsResult {
+                    events: events
+                        .into_iter()
+                        .map(|row| WireEvent {
+                            id: row.id,
+                            generation: row.generation,
+                            principal_id: row.principal_id,
+                            occurred_at: row.occurred_at,
+                            event_type: row.event_type,
+                            outcome: row.outcome,
+                        })
+                        .collect(),
                     next_before,
                 }),
                 Outcome::Connection(details) => {
@@ -234,10 +250,21 @@ impl ControlRoutes<'_> {
                         })
                     } else {
                         match operation {
-                            HostOperation::ConnectionWrite => routes::CONNECTION_WRITE.answer(connection),
-                            HostOperation::ConnectionCopy => routes::CONNECTION_COPY.answer(connection),
-                            HostOperation::ConnectionSetCredential => routes::CONNECTION_SET_CREDENTIAL.answer(connection),
-                            _ => return Err(Refusal::Failed(anyhow::anyhow!("unexpected connection result for {}", operation.name()))),
+                            HostOperation::ConnectionWrite => {
+                                routes::CONNECTION_WRITE.answer(connection)
+                            }
+                            HostOperation::ConnectionCopy => {
+                                routes::CONNECTION_COPY.answer(connection)
+                            }
+                            HostOperation::ConnectionSetCredential => {
+                                routes::CONNECTION_SET_CREDENTIAL.answer(connection)
+                            }
+                            _ => {
+                                return Err(Refusal::Failed(anyhow::anyhow!(
+                                    "unexpected connection result for {}",
+                                    operation.name()
+                                )));
+                            }
                         }
                     }
                 }
@@ -253,6 +280,7 @@ impl ControlRoutes<'_> {
                     let envelope = if let Some(envelope) = oauth.shared_envelope() {
                         envelope
                     } else {
+                        let namespace = self.logins.namespace(env).await?;
                         local = self.logins.oauth_key(&namespace).await?;
                         &local
                     };
@@ -268,41 +296,51 @@ impl ControlRoutes<'_> {
                         .map_err(|error| Refusal::Failed(error.into()))?;
                     event = None;
                     project.commit().await.map_err(anyhow::Error::from)?;
-                    routes::CONNECTION_AUTHORIZE.answer(ConnectionAuthorizeResult { authorization_url })
+                    routes::CONNECTION_AUTHORIZE
+                        .answer(ConnectionAuthorizeResult { authorization_url })
                 }
                 Outcome::Test(_) => unreachable!("connection.test routes to candidate health"),
-                Outcome::Deactivated { id, name, principal_id, credentials } => {
-                    // A retry can read the same credential references.
-                    destroy_credentials(&credentials_store, &credentials).await.map_err(connection_refusal)?;
-                    routes::CONNECTION_DEACTIVATE.answer(ConnectionStatusResult {
-                        id: id.to_string(),
-                        name,
-                        env: env.to_string(),
-                        principal_id: principal_id.to_string(),
-                    })
-                }
+                Outcome::Deactivated {
+                    id,
+                    name,
+                    principal_id,
+                } => routes::CONNECTION_DEACTIVATE.answer(ConnectionStatusResult {
+                    id: id.to_string(),
+                    name,
+                    env: env.to_string(),
+                    principal_id: principal_id.to_string(),
+                }),
                 Outcome::Other(value) => match operation {
                     HostOperation::ConnectionActivate => {
-                        let result: ConnectionStatusResult = serde_json::from_value(value).map_err(anyhow::Error::from)?;
+                        let result: ConnectionStatusResult =
+                            serde_json::from_value(value).map_err(anyhow::Error::from)?;
                         routes::CONNECTION_ACTIVATE.answer(result)
                     }
                     HostOperation::ExternalSystemList => {
-                        let result: ExternalSystemListResult = serde_json::from_value(value).map_err(anyhow::Error::from)?;
+                        let result: ExternalSystemListResult =
+                            serde_json::from_value(value).map_err(anyhow::Error::from)?;
                         routes::EXTERNAL_SYSTEM_LIST.answer(result)
                     }
                     HostOperation::ExternalSystemWrite | HostOperation::ExternalSystemDelete => {
-                        let result: ExternalSystemDeleteResult = serde_json::from_value(value).map_err(anyhow::Error::from)?;
+                        let result: ExternalSystemDeleteResult =
+                            serde_json::from_value(value).map_err(anyhow::Error::from)?;
                         if operation == HostOperation::ExternalSystemWrite {
                             routes::EXTERNAL_SYSTEM_WRITE.answer(result)
                         } else {
                             routes::EXTERNAL_SYSTEM_DELETE.answer(result)
                         }
                     }
-                    _ => return Err(Refusal::Failed(anyhow::anyhow!("unexpected connection result for {}", operation.name()))),
+                    _ => {
+                        return Err(Refusal::Failed(anyhow::anyhow!(
+                            "unexpected connection result for {}",
+                            operation.name()
+                        )));
+                    }
                 },
             };
             Ok(value.map_err(anyhow::Error::from)?)
-        }.await;
+        }
+        .await;
         if let (Some(event), Err(error)) = (event, &result) {
             let outcome = match error {
                 Refusal::Declared(_) => EventOutcome::Refused,
@@ -311,6 +349,30 @@ impl ControlRoutes<'_> {
             record_refusal(&event, &mut client, outcome).await;
         }
         result
+    }
+
+    pub(super) async fn credential_envelope(
+        &self,
+        env: &EnvName,
+    ) -> Result<Arc<Envelope>, Refusal> {
+        let unavailable = || {
+            Refusal::from(DeclaredRefusal::CredentialKeyUnavailable {
+                field: json!("env"),
+            })
+        };
+        let oauth = self.oauth.ok_or_else(unavailable)?;
+        if let Some(envelope) = oauth.shared_envelope() {
+            return Ok(Arc::clone(envelope));
+        }
+        let namespace = self.logins.namespace(env).await?;
+        self.logins
+            .oauth_key(&namespace)
+            .await
+            .map(Arc::new)
+            .map_err(|error| {
+                tracing::warn!(%error, %env, "environment credential key unavailable");
+                unavailable()
+            })
     }
 
     fn oauth(&self) -> Result<&super::oauth_authorization::Authorization, Refusal> {

@@ -184,7 +184,6 @@ pub fn chart_inputs(
         "storageNamespace": helm::org_release_namespace(&namespace),
         "platformNamespace": PLATFORM,
         "hostGroup": name::env_host_name(org, env),
-        "hostRole": name::env_service_account(org, env),
         "workerAccount": ENV_ACCOUNT,
         "controlAccount": name::control_service_account(org),
         "oauthSecret": OAUTH_SECRET,

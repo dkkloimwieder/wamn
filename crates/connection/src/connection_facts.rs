@@ -204,7 +204,7 @@ impl ConnectionFacts {
         rejected: Option<&Arc<Secret>>,
     ) -> anyhow::Result<Arc<Secret>> {
         self.reader
-            .credential_secret(
+            .credential_value(
                 &self.project_env_key,
                 &self.project,
                 &self.env,

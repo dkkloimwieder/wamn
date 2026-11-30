@@ -322,7 +322,7 @@ async fn refresh(
     .await;
     if result.is_err() {
         let record = async {
-            let mut guard = database.oauth_connection().await?;
+            let mut guard = database.platform_connection().await?;
             lease
                 .record_failure(guard.connection(), &event, EventOutcome::Failed)
                 .await?;

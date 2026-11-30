@@ -1,203 +1,91 @@
-//! Request path contracts through product deployment: credential isolation between
-//! environments, and session identity on the host's pooled connections.
+//! Cross-environment parameter copy and session identity on pooled connections.
 
 mod common;
 
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE, fixture};
-use common::request::{self, OtherEnv, wamn};
+use common::host::{FIXTURE, control, control_reply, fixture};
+use common::request::{self, OtherEnv};
 use common::{App, Org, Routes};
-use k8s_openapi::api::authorization::v1::{
-    ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
-};
 use k8s_openapi::api::core::v1::Secret;
 use kube::Api;
-use kube::api::PostParams;
 use serde_json::{Value, json};
 use wamn_http_client::HttpClient;
 use wamn_kubernetes::helm::org_release_namespace;
-use wamn_registry::{Triple, name};
+use wamn_registry::Triple;
 
 const CONNECTION: &str = "upstream";
 
+fn connection_target(triple: &Triple, name: &str) -> Value {
+    json!({"project": triple.project, "env": triple.env, "name": name})
+}
+
+fn connection_parameters(header: &str) -> Value {
+    json!({
+        "primary-authority": "https://api.example.invalid",
+        "tls-verification": "verify-authority",
+        "auth": {"in": "header", "name": header},
+    })
+}
+
+async fn write_connection(org: &Org, target: Value, parameters: Value) -> anyhow::Result<()> {
+    let mut input = target;
+    input["integration_type"] = json!("http");
+    input["auth_type"] = json!("api_key");
+    input["parameters"] = parameters;
+    input["credential"] = json!({"key": uuid::Uuid::new_v4()}).to_string().into();
+    control(org, "connection.write", input).await?;
+    Ok(())
+}
+
 common::journey! {
-    /// The control command removes the selected connection's Secret entries.
-    async fn deactivation_removes_only_the_connections_secret_versions() -> anyhow::Result<()> {
-        use common::host::{control, control_reply};
-
+    /// Copy parameters through control across project environments and keep the destination credential.
+    async fn connection_copy_keeps_the_destination_credential() -> anyhow::Result<()> {
         let org = Org::create().await?;
-        let project = OtherEnv::apply(&org, "credentials", FIXTURE).await?;
-        let target = |name: &str| json!({
-            "project":project.triple.project,"env":project.triple.env,"name":name
-        });
-        let parameters = json!({
-            "primary-authority":"api.example.invalid",
-            "tls-verification":"verify-authority",
-            "auth":{"in":"header","name":"X-Test-Key"}
-        });
-        for name in ["retiring", "unrelated"] {
-            let mut input = target(name);
-            input["integration_type"] = json!("http");
-            input["auth_type"] = json!("api_key");
-            input["parameters"] = parameters.clone();
-            input["credential"] = json!({"key":name}).to_string().into();
-            control(&org, "connection.write", input).await?;
-        }
-        let mut rotation = target("retiring");
-        rotation["credential"] = json!({"key":"second"}).to_string().into();
-        control(&org, "connection.set_credential", rotation).await?;
-        let mut observed = common::admit_observer(&org.cluster, &project.triple).await?;
-        let versions: Vec<(String, String)> = sqlx::query_as(
-            "SELECT c.name, k.version FROM platform.credential k
-             JOIN platform.connection c ON c.id=k.connection_id",
-        )
-        .fetch_all(&mut observed.connection)
-        .await?;
-        let namespace = name::env_key(&project.triple.org, &project.triple.env);
-        let secrets = Api::<Secret>::namespaced(org.cluster.client.clone(), &namespace);
-        let secret_name = name::credential_secret_name(
-            &org.name, &project.triple.project, &project.triple.env,
-        );
-        let before = secrets.get(&secret_name).await?.data.context("credential entries")?;
-        for (_, version) in &versions {
-            assert!(before.contains_key(version));
-        }
+        let a = OtherEnv::apply(&org, "alpha", FIXTURE).await?;
+        let b = OtherEnv::apply(&org, "beta", FIXTURE).await?;
+        let alpha_target = connection_target(&a.triple, CONNECTION);
+        let beta_target = connection_target(&b.triple, CONNECTION);
+        write_connection(&org, alpha_target.clone(), connection_parameters("X-Alpha-Key")).await?;
+        write_connection(&org, beta_target.clone(), connection_parameters("X-Beta-Key")).await?;
+        let alpha = control(&org, "connection.get", alpha_target).await?;
+        let beta = control(&org, "connection.get", beta_target.clone()).await?;
+        let mut copy = beta_target.clone();
+        copy["source_env"] = json!(a.triple.env);
+        control(&org, "connection.copy", copy).await?;
+        let copied = control(&org, "connection.get", beta_target).await?;
 
-        control(&org, "connection.deactivate", target("retiring")).await?;
-        let after = secrets.get(&secret_name).await?.data.unwrap_or_default();
-        for (name, version) in &versions {
-            if name == "retiring" {
-                assert!(!after.contains_key(version));
-            } else {
-                assert_eq!(after.get(version), before.get(version));
-            }
-        }
+        assert!(copied["parameters"].is_object());
+        assert_eq!(copied["parameters"], alpha["parameters"]);
+        assert!(copied["credential_created_at"].is_string());
+        assert_ne!(copied["credential_created_at"], alpha["credential_created_at"]);
+        assert_eq!(copied["credential_created_at"], beta["credential_created_at"]);
 
-        let mut candidate = target("retiring");
-        candidate["parameters"] = parameters;
-        candidate["credential"] = json!({"key":"candidate"}).to_string().into();
-        let answer = control_reply(&org, "connection.test", candidate).await?;
-        assert_eq!(answer["error"]["code"], "connection_inactive");
+        drop((b, a));
         Ok(())
     }
 }
 
 common::journey! {
-    /// The `connection.copy` route copies A's parameters to B and keeps B's active Secret version.
-    /// B's host ServiceAccount can read its own credential Secret. The API denies it access to A's Secret.
-    async fn another_envs_credential_is_refused() -> anyhow::Result<()> {
+    async fn deactivation_refuses_only_the_selected_connection() -> anyhow::Result<()> {
         let org = Org::create().await?;
-        let a = OtherEnv::apply(&org, "alpha", FIXTURE).await?;
-        let b = OtherEnv::apply(&org, "beta", FIXTURE).await?;
-        let scratch = tempfile::tempdir()?;
-        let file = |name: String, contents: String| -> anyhow::Result<String> {
-            let path = scratch.path().join(name);
-            std::fs::write(&path, contents)?;
-            Ok(path.to_str().context("scratch path")?.to_owned())
-        };
-        let target =
-            |triple: &Triple| json!({"project": triple.project, "env": triple.env, "name": CONNECTION});
+        let project = OtherEnv::apply(&org, "credentials", FIXTURE).await?;
+        let selected = connection_target(&project.triple, "retiring");
+        let unrelated = connection_target(&project.triple, "unrelated");
+        let parameters = connection_parameters("X-Test-Key");
+        write_connection(&org, selected.clone(), parameters.clone()).await?;
+        write_connection(&org, unrelated.clone(), parameters.clone()).await?;
+        control(&org, "connection.deactivate", selected.clone()).await?;
 
-        let mut beta_credential = String::new();
-        for (env, header) in [(&a, "X-Alpha-Key"), (&b, "X-Beta-Key")] {
-            let mut request = target(&env.triple);
-            request["integration_type"] = json!("http");
-            request["auth_type"] = json!("api_key");
-            request["parameters"] = json!({
-                "primary-authority": "api.example.com",
-                "tls-verification": "verify-authority",
-                "auth": {"in": "header", "name": header},
-            });
-            let env = env.triple.env.as_str();
-            let credential =
-                json!({"key": format!("{env}-{}", uuid::Uuid::new_v4().simple())}).to_string();
-            if env == "beta" {
-                beta_credential.push_str(&credential);
-            }
-            let request = file(format!("{env}-write.json"), request.to_string())?;
-            let credential = file(format!("{env}-credential.json"), credential)?;
-            wamn(
-                &org,
-                &[
-                    "connection",
-                    "write",
-                    "--file",
-                    &request,
-                    "--credential-file",
-                    &credential,
-                ],
-            )
-            .await?;
-        }
-        let get = async |triple: &Triple| -> anyhow::Result<Value> {
-            let request = file(
-                format!("{}-get.json", triple.env),
-                target(triple).to_string(),
-            )?;
-            Ok(serde_json::from_str(
-                &wamn(&org, &["connection", "get", "--file", &request]).await?,
-            )?)
-        };
-        let alpha = get(&a.triple).await?;
+        let mut candidate = selected;
+        candidate["parameters"] = parameters;
+        let answer = control_reply(&org, "connection.test", candidate).await?;
+        assert_eq!(answer["error"]["code"], "connection_inactive");
 
-        let mut copy = target(&b.triple);
-        copy["source_env"] = json!(a.triple.env);
-        common::host::control(&org, "connection.copy", copy).await?;
-        let copied = get(&b.triple).await?;
-        ensure!(
-            copied["parameters"] == alpha["parameters"],
-            "a copy takes alpha's parameters: {copied}"
-        );
-
-        let client = &org.cluster.client;
-        let mut observed = common::admit_observer(&org.cluster, &b.triple).await?;
-        let (reference, version): (String, String) = sqlx::query_as(
-            "SELECT k.ref,k.version FROM platform.connection c
-             JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation)
-             JOIN platform.credential k ON k.id=g.credential_id WHERE c.name=$1",
-        )
-        .bind(CONNECTION)
-        .fetch_one(&mut observed.connection)
-        .await?;
-        let namespace = name::env_key(&b.triple.org, &b.triple.env);
-        let secrets = Api::<Secret>::namespaced(client.clone(), &namespace);
-        let mut entries = secrets.get(&reference).await?.data.context("credential entries")?;
-        let credential = entries.remove(&version).context("active credential version")?;
-        ensure!(
-            credential.0 == beta_credential.as_bytes(),
-            "copy must retain beta's credential"
-        );
-        let account = name::env_service_account(&org.name, &b.triple.env);
-        for (owner, allowed) in [(&a.triple, false), (&b.triple, true)] {
-            let secret = name::credential_secret_name(&org.name, &owner.project, &owner.env);
-            let review = Api::<SubjectAccessReview>::all(client.clone())
-                .create(
-                    &PostParams::default(),
-                    &SubjectAccessReview {
-                        spec: SubjectAccessReviewSpec {
-                            user: Some(format!("system:serviceaccount:{namespace}:{account}")),
-                            resource_attributes: Some(ResourceAttributes {
-                                namespace: Some(name::env_key(&owner.org, &owner.env)),
-                                verb: Some("get".to_owned()),
-                                resource: Some("secrets".to_owned()),
-                                name: Some(secret.clone()),
-                                ..ResourceAttributes::default()
-                            }),
-                            ..SubjectAccessReviewSpec::default()
-                        },
-                        ..SubjectAccessReview::default()
-                    },
-                )
-                .await?;
-            let answer = review.status.context("the review has no status")?.allowed;
-            ensure!(
-                answer == allowed,
-                "{account} get secret {secret}: allowed {answer}, expected {allowed}"
-            );
-        }
-        drop((b, a));
+        let answer = control(&org, "connection.get", unrelated).await?;
+        assert_eq!(answer["status"], "active");
+        assert!(answer["credential_created_at"].is_string());
         Ok(())
     }
 }

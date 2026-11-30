@@ -129,7 +129,6 @@ Each project login Secret adds the login role to that identity and fits in 44 ch
 The PostgreSQL publication and replication slot include the generation.
 Event subjects use `evt.<org>.<env>.<project>.<entity>.<operation>`.
 The database name adds the prefix `wamn-db-` and the stored instance suffix.
-Credential Secrets use the same coordinate order.
 
 Project deployment resources use `e-<slug>-<hash>`.
 The hash covers `org/env/project`, so sibling projects keep separate resources.

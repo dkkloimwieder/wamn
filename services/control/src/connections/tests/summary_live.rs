@@ -21,8 +21,8 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
              (id, name, integration_type, auth_type, target_id, active_generation, service_principal_id)
          VALUES ('00000000-0000-0000-0000-000000000001', 'plain', 'http', 'none', uuidv7(), 1, uuidv7()),
                 ('00000000-0000-0000-0000-000000000002', 'authenticated', 'http', 'api_key', uuidv7(), 1, uuidv7());
-         INSERT INTO platform.credential (id, connection_id, ref, version)
-         VALUES ('00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000002', 'fixture-only', '1');
+         INSERT INTO platform.credential (id, connection_id)
+         VALUES ('00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000002');
          INSERT INTO platform.connection_generation (connection_id, generation, parameters, credential_id)
          VALUES ('00000000-0000-0000-0000-000000000001', 1, '{}', NULL),
                 ('00000000-0000-0000-0000-000000000002', 1, '{}', '00000000-0000-0000-0000-000000000003');

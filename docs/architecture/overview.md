@@ -40,7 +40,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/oci` | `wamn-oci`: registry transport, artifact reads, and registry credentials |
 | `crates/env` | `wamn-env` owns environment lifecycle, application chart values, package apply, retention, and CDC reader lifecycle and recovery |
 | `crates/platform-install` | `wamn-platform-install`: chart installation and system and org database bootstrap |
-| `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client and credential Secret storage |
+| `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client |
 | `crates/kubernetes` | `wamn-kubernetes`: deployment resources, Helm releases, and Job execution |
 | `crates/broker` | `wamn-broker`: NATS connections and event streams |
 | `crates/event` | `wamn-event`: event records, source identity, and CDC reader configuration |
@@ -141,7 +141,7 @@ Each apply Job holds the environment advisory lock on a dedicated system databas
 It writes and commits the environment timing settings through the transaction pooler after the host upgrade succeeds.
 Workers apply package migrations through SQLx while logged in as the restricted migration role.
 Trusted catalog writes use a separate connection.
-The project chart creates each credential store Secret. Control writes individual credential keys through the Kubernetes API, so credential values stay outside Helm values.
+Control stores encrypted credential values in the project database. Each value belongs to one immutable credential record.
 [Native control](control.md) defines the request boundary.
 [Deployment](../operations/deployment.md) defines lifecycle ordering, rollback, reset, and deletion.
 
