@@ -2,18 +2,9 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-
-fn repository_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("provision lives two levels below the repository")
-        .to_path_buf()
-}
 
 fn find<'a>(documents: &'a [Value], type_: &str, name: &str) -> &'a Value {
     documents
@@ -25,8 +16,7 @@ fn find<'a>(documents: &'a [Value], type_: &str, name: &str) -> &'a Value {
 #[test]
 #[ignore = "requires: bin:helm, bin:docker"]
 fn the_collector_configuration_passes_the_pinned_image_validate() {
-    let manifest =
-        wamn_test_infrastructure::collector::deployed_collector(&repository_root()).unwrap();
+    let manifest = wamn_test_infrastructure::collector::deployed_collector().unwrap();
     let pod = &find(&manifest, "Deployment", "otel-collector")["spec"]["template"]["spec"];
     let container = &pod["containers"][0];
     let image = container["image"]

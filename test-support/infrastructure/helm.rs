@@ -13,7 +13,7 @@ use serde_json::Value;
 /// # Errors
 ///
 /// Returns an error if the input is invalid, Helm fails, or the output is invalid YAML.
-pub fn template(entry: &Value) -> anyhow::Result<Vec<Value>> {
+pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>> {
     let chart = entry
         .get("render_chart")
         .unwrap_or(&entry["chart"])
@@ -37,8 +37,12 @@ pub fn template(entry: &Value) -> anyhow::Result<Vec<Value>> {
     );
     let name = entry["name"].as_str().context("chart release name")?;
     let namespace = entry["namespace"].as_str().context("chart namespace")?;
-    let mut child = Command::new("helm")
-        .args(["template", name, chart, "--namespace", namespace, "-f", "-"])
+    let mut command = Command::new("helm");
+    command.args(["template", name, chart, "--namespace", namespace, "-f", "-"]);
+    for template in show_only {
+        command.args(["--show-only", template]);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

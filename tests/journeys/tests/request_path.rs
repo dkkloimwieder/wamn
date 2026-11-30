@@ -3,10 +3,12 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anyhow::{Context as _, ensure};
 use common::host::{FIXTURE, fixture};
 use common::request::{self, OtherEnv, wamn};
-use common::{App, Org};
+use common::{App, Org, Routes};
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
 };
@@ -14,6 +16,7 @@ use k8s_openapi::api::core::v1::Secret;
 use kube::Api;
 use kube::api::PostParams;
 use serde_json::{Value, json};
+use wamn_http_client::HttpClient;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::{Triple, name};
 
@@ -220,7 +223,15 @@ common::journey! {
 
         // `widget.code` is unique and takes two values, so the concurrent writes create
         // counters, which keep a history, and numbered labels, which carry actor stamps.
-        let (second, other) = request::caller(&app, "second").await?;
+        let (second, bearer) = request::caller(&env.org, &env.triple, &env.file, "second", "second").await?;
+        let other = Routes {
+            endpoint: app.routes.endpoint.clone(),
+            host: app.routes.host.clone(),
+            bearer,
+            client: HttpClient::builder()
+                .timeout(Duration::from_secs(60))
+                .build()?,
+        };
         let callers = [
             (app.caller().to_string(), &app.routes),
             (second.to_string(), &other),

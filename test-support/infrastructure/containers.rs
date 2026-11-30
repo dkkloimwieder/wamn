@@ -18,12 +18,12 @@ use testcontainers::{
 };
 use url::Url;
 
+pub(super) const PLATFORM_CHART: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/platform");
 const PLATFORM_VALUES: &str = include_str!("../../deploy/charts/platform/values.yaml");
 const POSTGRES_IMAGE: &str = include_str!("../../deploy/charts/infrastructure/postgres-image");
 const POSTGRES_PORT: u16 = 5432;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
-/// The name and namespace of the platform release.
-const PLATFORM_RELEASE: (&str, &str) = ("wamn-platform", "platform");
 /// The Secret and key to which identity-service writes the bootstrap operator include.
 const OPERATOR_SECRET: (&str, &str) = ("wamn-nats-operator", "operator.conf");
 
@@ -206,22 +206,22 @@ impl Postgres {
     }
 }
 
-/// Render the platform chart and its subcharts with the default values.
-///
-/// Rendering runs `helm`, which is a required input.
-pub fn render_platform() -> Result<Vec<Value>> {
-    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/platform");
+/// Render the platform release with values and optional template paths.
+pub fn render_platform_with(values: &Value, show_only: &[&str]) -> Result<Vec<Value>> {
+    let chart = Path::new(PLATFORM_CHART);
     let metadata: Value = serde_yaml::from_slice(
         &std::fs::read(chart.join("Chart.yaml")).context("read the platform chart metadata")?,
     )?;
-    let (name, namespace) = PLATFORM_RELEASE;
-    crate::helm::template(&json!({
-        "chart": chart,
-        "version": metadata["version"],
-        "name": name,
-        "namespace": namespace,
-        "values": {},
-    }))
+    crate::helm::template(
+        &json!({
+            "chart": chart,
+            "version": metadata["version"],
+            "name": "wamn",
+            "namespace": "platform",
+            "values": values,
+        }),
+        show_only,
+    )
 }
 
 /// A private NATS server with the rendered platform configuration, removed on drop.

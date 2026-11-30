@@ -7,21 +7,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::{Body, Incoming};
+use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode, header};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::{
-    Builder, Client,
-    connect::{Connect, HttpConnector},
-};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::time::{Instant, timeout_at};
 use url::Url;
-
-fn builder() -> Builder {
-    Client::builder(TokioExecutor::new())
-}
 
 /// The URL schemes a TLS connector accepts.
 #[derive(Clone, Copy, Debug)]
@@ -62,27 +55,6 @@ pub fn tls_connector<R>(
         Protocols::Http1 => builder.wrap_connector(http),
         Protocols::Http1AndHttp2 => builder.enable_http2().wrap_connector(http),
     }
-}
-
-/// Construct a pooled client without changing its request or response body type.
-pub fn client<C, B>(connector: C, configure: impl FnOnce(&mut Builder)) -> Client<C, B>
-where
-    C: Connect + Clone,
-    B: Body + Send + 'static,
-    B::Data: Send,
-{
-    let mut builder = builder();
-    configure(&mut builder);
-    builder.build(connector)
-}
-
-/// Construct a plaintext client with Hyper's TCP keepalive and pool defaults.
-pub fn http_client<B>() -> Client<HttpConnector, B>
-where
-    B: Body + Send + 'static,
-    B::Data: Send,
-{
-    builder().build_http()
 }
 
 type Transport = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -214,18 +186,18 @@ impl HttpClientBuilder {
             Schemes::HttpAndHttps,
             Protocols::Http1AndHttp2,
         );
-        let transport = client(connector, |builder| {
-            builder
-                .timer(TokioTimer::new())
-                .pool_timer(TokioTimer::new())
-                .retry_canceled_requests(false);
-            if let Some(timeout) = self.idle_timeout {
-                builder.pool_idle_timeout(timeout);
-            }
-            if let Some(count) = self.idle_per_host {
-                builder.pool_max_idle_per_host(count);
-            }
-        });
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .pool_timer(TokioTimer::new())
+            .retry_canceled_requests(false);
+        if let Some(timeout) = self.idle_timeout {
+            builder.pool_idle_timeout(timeout);
+        }
+        if let Some(count) = self.idle_per_host {
+            builder.pool_max_idle_per_host(count);
+        }
+        let transport = builder.build(connector);
         Ok(HttpClient(Arc::new(ClientState {
             transport,
             timeout: self.timeout,
