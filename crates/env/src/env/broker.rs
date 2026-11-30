@@ -36,8 +36,7 @@ pub(super) async fn configure(
         ensure_user(
             platform,
             &identity,
-            org,
-            env,
+            (org, env),
             &name::env_nats_secret(org, env, purpose_name),
             user,
         )
@@ -51,38 +50,16 @@ pub(super) async fn configure_project(
     triple: &Triple,
 ) -> anyhow::Result<String> {
     let identity = identity_client(&platform.identity_issuer)?;
-    let secret = name::project_nats_secret(triple, "cdc");
-    let request = |public_key| SignUser {
-        org: triple.org.clone(),
-        env: triple.env.clone(),
-        purpose: UserPurpose::Cdc {
+    ensure_user(
+        platform,
+        &identity,
+        (&triple.org, &triple.env),
+        &name::project_nats_secret(triple, "cdc"),
+        UserPurpose::Cdc {
             project: triple.project.clone(),
         },
-        public_key,
-    };
-    if let Some(creds) = read_user(platform, &secret).await? {
-        let inbox = credentials_inbox(&creds)?;
-        let (_, public_key) = inbox
-            .rsplit_once('.')
-            .context("CDC credentials have no NATS user key")?;
-        let existing = request(public_key.to_owned());
-        match identity.sign_user(&existing).await {
-            Ok(_) => return Ok(existing.public_key),
-            Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
-                // A project may be active again while its previous key stays revoked.
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let key = nkeys::KeyPair::new_user();
-    let request = request(key.public_key());
-    let signed = identity.sign_user(&request).await?;
-    let creds = credentials(&key, &signed)?;
-    platform
-        .cluster
-        .write_credentials(&secret, CREDENTIALS_KEY, creds.as_bytes())
-        .await?;
-    Ok(request.public_key)
+    )
+    .await
 }
 
 pub(super) async fn delete_project_user(
@@ -138,28 +115,39 @@ async fn set_limit(
 async fn ensure_user(
     platform: &Platform,
     identity: &NatsClient,
-    org: &OrgId,
-    env: &EnvName,
+    (org, env): (&OrgId, &EnvName),
     secret_name: &str,
     purpose: UserPurpose,
-) -> anyhow::Result<()> {
-    if read_user(platform, secret_name).await?.is_some() {
-        return Ok(());
+) -> anyhow::Result<String> {
+    let mut request = SignUser {
+        org: org.clone(),
+        env: env.clone(),
+        purpose,
+        public_key: String::new(),
+    };
+    if let Some(creds) = read_user(platform, secret_name).await? {
+        let inbox = credentials_inbox(&creds)?;
+        let (_, public_key) = inbox
+            .rsplit_once('.')
+            .context("credentials have no NATS user key")?;
+        request.public_key.push_str(public_key);
+        match identity.sign_user(&request).await {
+            Ok(_) => return Ok(request.public_key),
+            Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
+                // The previous key stays revoked after reactivation.
+            }
+            Err(error) => return Err(error),
+        }
     }
     let key = nkeys::KeyPair::new_user();
-    let signed = identity
-        .sign_user(&SignUser {
-            org: org.clone(),
-            env: env.clone(),
-            purpose,
-            public_key: key.public_key(),
-        })
-        .await?;
+    request.public_key = key.public_key();
+    let signed = identity.sign_user(&request).await?;
     let creds = credentials(&key, &signed)?;
     platform
         .cluster
         .write_credentials(secret_name, CREDENTIALS_KEY, creds.as_bytes())
-        .await
+        .await?;
+    Ok(request.public_key)
 }
 
 fn credentials(

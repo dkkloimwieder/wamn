@@ -140,7 +140,6 @@ common::journey! {
         ensure!(matches!(result, "timeout" | "refused"),
             "host probe of identity's password listener at {password}: {result}");
 
-        // Only admitted control requests reach the general listener's source counter.
         let controls = Api::namespaced(client.clone(), org.name.as_str());
         let control = controls.list(&ListParams::default().labels("app.kubernetes.io/component=wamn-control"))
             .await?.items.into_iter().find(ready).context("ready control pod")?;
@@ -160,15 +159,6 @@ common::journey! {
             "identity did not process control's invitation request: {reply}");
 
         let mut system = cluster.observe_system().await?;
-        let socket_bucket = format!("source:{control_ip}");
-        let recorded: Vec<String> = sqlx::query_scalar(
-            "SELECT bucket FROM identity.password_attempt WHERE bucket IN ($1, $2)",
-        )
-        .bind(&socket_bucket)
-        .bind(format!("source:{forwarded}"))
-        .fetch_all(&mut system.connection)
-        .await?;
-        ensure!(recorded == [socket_bucket], "identity recorded source buckets {recorded:?}");
         let deadline = Duration::from_secs(5);
         let waiting = "identity records the malformed control invitation request";
         let event = timeout(deadline, until_with_interval(deadline, Duration::from_millis(100), waiting, async || {

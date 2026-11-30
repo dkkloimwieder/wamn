@@ -1041,7 +1041,7 @@ Control membership routes project committed authority into affected application 
 
 The identity Deployment in `platform` reads its database connection from the mounted settings file at startup.
 The chart rolls the Deployment when the settings file changes.
-The readiness probe checks that the database answers and that the issuer has an active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 
 ## Platform database initialization
 

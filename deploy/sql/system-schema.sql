@@ -573,7 +573,8 @@ CREATE TRIGGER wamn_record_history_stamp
 --
 -- The active flag controls admission (docs/plan/platform-ui.md §5.4). Identity
 -- offers no audience of an inactive environment, and its host serves none of
--- its routes. CDC, data and grants stay as they are.
+-- its routes. Identity revokes the recorded NATS user keys for the environment
+-- and its projects. An issued StreamAdmin credential expires at its Job deadline.
 -- ---------------------------------------------------------------------------
 -- An environment owns the readiness budget, drain bound, project fact cache lifetime, and lifecycle of its project deployments.
 CREATE TABLE registry.env (
@@ -916,17 +917,19 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- Project user subjects are public NKeys. The issuer never receives a user seed.
+-- User subjects are public NKeys. The issuer never receives a user seed.
 CREATE TABLE identity.nats_user (
     issuer text NOT NULL,
     org text NOT NULL,
     env text NOT NULL,
-    project text NOT NULL,
+    project text,
     public_key text NOT NULL,
-    instance_suffix text NOT NULL,
+    instance_suffix text,
     issued_at bigint NOT NULL,
     revoked_at bigint,
     PRIMARY KEY (issuer, org, env, public_key),
+    CHECK ((project IS NULL) = (instance_suffix IS NULL)),
+    FOREIGN KEY (org, env) REFERENCES registry.env (org, env) ON DELETE RESTRICT,
     FOREIGN KEY (org, env, project) REFERENCES registry.project_env (org, env, project) ON DELETE RESTRICT
 );
 DO $nats_user_grants$ BEGIN
@@ -1084,7 +1087,7 @@ END;
 $$;
 REVOKE ALL ON FUNCTION identity.lock_password_principal(uuid) FROM PUBLIC;
 
--- Fixed-window password admission shared by every identity replica.
+-- Fixed-window request admission shared by every identity replica.
 CREATE TABLE identity.password_attempt (
     bucket text PRIMARY KEY CHECK (octet_length(bucket) <= 160),
     started_at timestamptz NOT NULL,
