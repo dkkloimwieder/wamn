@@ -169,7 +169,6 @@ The owner supplies these external cloud inputs.
 
 14. The edge Service `hosts/wamn-edge` creates the network endpoint group (NEG), which lists the load balancer's backend endpoints.
     Its annotation names the group `wamn-edge`.
-    OpenTofu reads that group in the cluster's `zone` from `deploy/gcp/project.k`.
     DNS for every route host must point to the global address that OpenTofu creates.
     The owner supplies a firewall rule for TCP port 8080 from `35.191.0.0/16` and `130.211.0.0/22` to the cluster nodes.
     Platform deployment creates the Service before OpenTofu plans the load balancer.
@@ -205,9 +204,9 @@ The teardown keeps these resources for later cloud integration. The owner makes 
   The repositories were set up with immutable tags. Replacing a package tag requires a registry that permits tag updates.
 - The buckets `wamn-dev-web`, `wamn-dev-backups` and `wamn-dev-labels`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
-- The Cloud DNS zone `wamn-dev` and its records. `project.k` declares the zone. OpenTofu does not own the records.
+- The Cloud DNS zone `wamn-dev` and its records. OpenTofu does not own the records.
 - The direct worker grants on `wamn`, `gs://wamn-dev-labels` and `gs://wamn-dev-web` (section 1, items 4 and 15).
-- The firewall rule that permits ingress traffic to the Rust web front on TCP port 8080. The project document declares the load balancer objects.
+- The firewall rule that permits ingress traffic to the Rust web front on TCP port 8080.
 
 Run every command as the project owner, with `--project wamn-dev`. The default project of the gcloud configuration can be another project, so a command without `--project` acts on the wrong one.
 
@@ -241,7 +240,7 @@ gcloud beta quotas preferences list --project wamn-dev --format="value(quotaId,q
 
 To change a cap, run `gcloud beta quotas preferences update` with the same preference id.
 
-Make the network and the node service account. `deploy/gcp/project.k` names both.
+Make the network and the node service account.
 GKE uses `wamn-nodes` to [pull container images](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), including Job images.
 OpenTofu enables the GKE metadata server on each node pool for workload requests inside containers.
 
@@ -330,7 +329,13 @@ gcloud projects add-iam-policy-binding wamn-dev --member=serviceAccount:$SA \
   --role=roles/billing.projectManager --condition=None
 ```
 
-The guard reads and writes `guard/state.json` in the state bucket, so give `$SA` the role `roles/storage.objectUser` on `gs://wamn-dev-tofu-state`, with the condition `guard-state` that admits only objects under `guard/`. `project.k` declares this binding. The state bucket stays out of OpenTofu, because it holds the state of OpenTofu. Deploy the function. The Pub/Sub trigger calls it as the same service account, which needs the invoker role on the function. The grant takes about a minute to apply, and until then the log shows `403` answers:
+The guard reads and writes `guard/state.json` in `gs://wamn-dev-tofu-state`.
+Grant `$SA` the `roles/storage.objectUser` role on that bucket.
+Use the `guard-state` condition to limit access to objects under `guard/`.
+The state bucket stays out of OpenTofu because it holds the OpenTofu state.
+Deploy the function.
+The Pub/Sub trigger calls it as the same service account, which needs the invoker role on the function.
+The grant takes about a minute to apply. Until then, the log shows `403` responses.
 
 ```bash
 gcloud functions deploy wamn-guard --gen2 --project wamn-dev --region us-central1 \
