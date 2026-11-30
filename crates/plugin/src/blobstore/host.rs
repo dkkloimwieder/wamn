@@ -1,6 +1,6 @@
 //! The sixteen contract method bodies.
 //!
-//! Every one delegates to [`BoundContainer`], so the bucket and prefix walls
+//! Every one delegates to [`BoundContainer`], so the bucket and prefix restrictions
 //! are applied on one path. Nothing here talks to an object store directly and
 //! nothing here constructs a WIT error except through [`wit_error::to_wit`].
 //!
@@ -272,9 +272,7 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         }
     }
 
-    /// Clearing removes every object under the BOUND PREFIX, never the
-    /// container: a component that cannot name the container must not be able
-    /// to empty it for everyone sharing it.
+    /// Clearing removes only author objects under the bound prefix.
     async fn clear(
         accessor: &Accessor<T, Self>,
         handle: Resource<Container>,
