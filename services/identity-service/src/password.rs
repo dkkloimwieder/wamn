@@ -624,10 +624,7 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let client = HttpClient::builder(Duration::from_secs(5)).build().unwrap();
         let endpoint = format!("http://{address}/invitations");
         for _ in 0..20 {
             let reply = client
@@ -799,8 +796,7 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
+        let client = HttpClient::builder(Duration::from_secs(10))
             .build()
             .unwrap();
         let reply = client

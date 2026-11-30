@@ -120,8 +120,7 @@ common::journey! {
         let general = SocketAddr::new(identity_ip, identity_port(&identity, "https")?);
 
         let web_host = format!("{}.{}", org.name, cluster.outputs.base_domain);
-        let reply = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
+        let reply = HttpClient::builder(Duration::from_secs(10))
             .build()?
             .post(format!("http://{}/password/recover", cluster.outputs.web_address))
             .header("host", &web_host)

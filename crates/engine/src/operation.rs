@@ -130,7 +130,7 @@ impl WamnOperation {
     fn binding(&self, route: &str) -> anyhow::Result<Arc<Binding>> {
         self.bindings
             .read()
-            .expect("operation bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(route)
             .map(Arc::clone)
             .context("operation binding missing")
@@ -215,7 +215,7 @@ impl HostPlugin for WamnOperation {
             };
             self.bindings
                 .write()
-                .expect("operation bindings lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     component.id().to_owned(),
                     Arc::new(Binding {
@@ -237,7 +237,7 @@ impl HostPlugin for WamnOperation {
         let binding = self
             .bindings
             .read()
-            .expect("operation bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(component_id)
             .map(Arc::clone);
         let Some(binding) = binding else {
@@ -285,7 +285,7 @@ impl HostPlugin for WamnOperation {
     ) -> anyhow::Result<()> {
         self.bindings
             .write()
-            .expect("operation bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, binding| binding.workload != workload_id);
         self.host.on_workload_unbind(workload_id, interfaces).await
     }

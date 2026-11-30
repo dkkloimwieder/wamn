@@ -212,6 +212,7 @@ impl Workflow {
                 tracing::warn!(%error, "read enabled data-change consumers");
                 Refusal::Unavailable
             })?;
+        workload.conditions.retain_enabled(&workflows);
         let stream = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
         Ok(workflows
             .into_iter()
@@ -253,7 +254,14 @@ impl Workflow {
             let row = stored::data_change(connection, app, &message.workflow_id, &envelope).await?;
             let Some(row) = row else { return Ok(None) };
             let condition = row.condition()?;
-            if !matching::matches(&envelope, condition, &workload.project_key)
+            if !workload
+                .conditions
+                .matches(
+                    &envelope,
+                    &workload.project_key,
+                    &message.workflow_id,
+                    condition,
+                )
                 .map_err(event_error)?
             {
                 return Ok(None);
@@ -460,7 +468,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             if let Some(entry) = workload
                 .authorities
                 .lock()
-                .expect("workflow authority lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(&handle)
             {
                 entry.expires = Instant::now() + LEASE_TTL;

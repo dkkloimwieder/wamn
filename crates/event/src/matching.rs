@@ -1,9 +1,13 @@
 //! Build event condition inputs and read the row project.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
 use crate::{Envelope, UnavailableColumn};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use wamn_package::RowOperation as Op;
+use wamn_package::canonical_name::CanonicalName;
 
 /// Project deployment identity carried by one CDC image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,21 +20,13 @@ enum RowProject {
     Unscopable,
 }
 
-/// Build the condition context from one envelope:
-/// `{"op": "<insert|update|delete>", "old": {…}|null, "new": {…}|null}`.
-///
-/// The column maps pass through VERBATIM (pgoutput **text** representation —
-/// values are JSON strings or `null`), so exact-decimal / >2^53 numbers arrive
-/// as strings. Unavailable columns are absent from the maps. In a condition,
-/// both an absent value and a SQL NULL evaluate to `null`.
-fn event_context(envelope: &Envelope) -> Value {
-    // The members stand in sorted order, so the context serializes the same
-    // with or without serde_json/preserve_order (wamn-g1jd).
-    json!({
-        "new": envelope.new,
-        "old": envelope.old,
-        "op": envelope.op.as_str(),
-    })
+/// Borrow row images for the condition. Column values remain strings or null.
+/// A missing column and a SQL NULL both evaluate to null.
+#[derive(Serialize)]
+struct EventContext<'a> {
+    new: Option<&'a Map<String, Value>>,
+    old: Option<&'a Map<String, Value>>,
+    op: &'static str,
 }
 
 /// The row-level project carried by an event image. [`RowProject::Absent`] means
@@ -149,40 +145,108 @@ pub fn validate_condition(condition: &str) -> Result<(), MatchError> {
     compile(condition).map(drop)
 }
 
-fn compile(condition: &str) -> Result<jmespath::Expression<'_>, MatchError> {
+fn compile(condition: &str) -> Result<jmespath::Expression<'static>, MatchError> {
     jmespath::compile(condition)
         .map_err(|error| MatchError::condition("compile data-change condition", error))
 }
 
-/// Check the CDC project, lineage depth and optional JMESPath condition.
-pub fn matches(
-    envelope: &Envelope,
-    condition: Option<&str>,
-    project: &wamn_registry::ProjectEnvKey,
-) -> Result<bool, MatchError> {
-    if envelope
-        .causation
-        .as_ref()
-        .is_some_and(|parent| parent.depth >= 16)
-    {
-        return Err(MatchError::contract("event lineage is too deep"));
+struct CompiledCondition {
+    version: i32,
+    expression: Arc<jmespath::Expression<'static>>,
+}
+
+/// Reuse parsed conditions for a workload. Admission still reads the current enabled row.
+#[derive(Default)]
+pub struct Conditions(Mutex<HashMap<Box<str>, CompiledCondition>>);
+
+impl std::fmt::Debug for Conditions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Conditions").finish_non_exhaustive()
     }
-    match row_project(envelope) {
-        RowProject::Project(other) if other != *project => return Ok(false),
-        RowProject::Unscopable => {
-            return Err(MatchError::contract("invalid event project"));
+}
+
+impl Conditions {
+    /// Drop parsed conditions for workflows absent from the enabled consumer list.
+    pub fn retain_enabled(&self, workflows: &[CanonicalName]) {
+        let enabled: HashSet<_> = workflows.iter().map(CanonicalName::as_str).collect();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|workflow, _| enabled.contains(workflow.as_ref()));
+    }
+
+    /// Check the project, lineage depth and condition from the current delivery row.
+    pub fn matches(
+        &self,
+        envelope: &Envelope,
+        project: &wamn_registry::ProjectEnvKey,
+        workflow: &str,
+        condition: Option<(i32, &str)>,
+    ) -> Result<bool, MatchError> {
+        if envelope
+            .causation
+            .as_ref()
+            .is_some_and(|parent| parent.depth >= 16)
+        {
+            return Err(MatchError::contract("event lineage is too deep"));
         }
-        _ => {}
+        match row_project(envelope) {
+            RowProject::Project(other) if other != *project => return Ok(false),
+            RowProject::Unscopable => {
+                return Err(MatchError::contract("invalid event project"));
+            }
+            _ => {}
+        }
+        let Some((version, source)) = condition else {
+            return Ok(true);
+        };
+        let condition = self.expression(workflow, version, source)?;
+        if envelope.old.is_none() && super::oldref::references_old(condition.as_ast()) {
+            return Err(MatchError::contract("old image is missing"));
+        }
+        condition
+            .search(EventContext {
+                new: envelope.new.as_ref(),
+                old: envelope.old.as_ref(),
+                op: envelope.op.as_str(),
+            })
+            .map(|value| value.is_truthy())
+            .map_err(|error| MatchError::condition("evaluate data-change condition", error))
     }
-    let Some(condition) = condition else {
-        return Ok(true);
-    };
-    let condition = compile(condition)?;
-    if envelope.old.is_none() && super::oldref::references_old(condition.as_ast()) {
-        return Err(MatchError::contract("old image is missing"));
+
+    fn expression(
+        &self,
+        workflow: &str,
+        version: i32,
+        source: &str,
+    ) -> Result<Arc<jmespath::Expression<'static>>, MatchError> {
+        let matches = |compiled: &&CompiledCondition| {
+            compiled.version == version && compiled.expression.as_str() == source
+        };
+        if let Some(compiled) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workflow)
+            .filter(matches)
+        {
+            return Ok(Arc::clone(&compiled.expression));
+        }
+        let expression = Arc::new(compile(source)?);
+        let mut expressions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(compiled) = expressions.get(workflow).filter(matches) {
+            return Ok(Arc::clone(&compiled.expression));
+        }
+        expressions.insert(
+            workflow.into(),
+            CompiledCondition {
+                version,
+                expression: Arc::clone(&expression),
+            },
+        );
+        Ok(expression)
     }
-    condition
-        .search(event_context(envelope))
-        .map(|value| value.is_truthy())
-        .map_err(|error| MatchError::condition("evaluate data-change condition", error))
 }

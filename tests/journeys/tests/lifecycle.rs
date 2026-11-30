@@ -179,8 +179,7 @@ common::journey! {
             App::prepare(&v1, FIXTURE),
         )
         .await?;
-        app.routes.client = HttpClient::builder()
-            .timeout(CALL_DEADLINE)
+        app.routes.client = HttpClient::builder(CALL_DEADLINE)
             .build()?;
         let env = &app.env;
         let routes = &app.routes;

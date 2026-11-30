@@ -1,5 +1,6 @@
 //! Pinned HTTP transport, authentication, and candidate checks.
 
+use bytes::Bytes;
 use hyper::header::{AUTHORIZATION, HeaderMap};
 use wamn_authority::CanonicalHttpTarget;
 use wamn_authority::connection::ConnectionError;
@@ -237,7 +238,7 @@ async fn execute(
     let method = hyper::Method::from_bytes(request.method.as_bytes())
         .map_err(|_| ConnectionError::Incompatible)?;
     let headers = outbound_headers(request, credentials)?;
-    let body = request.body.as_deref().unwrap_or_default();
+    let body = request.body.clone().unwrap_or_default();
     let mut outbound = hyper::Request::builder()
         .method(method)
         .uri(decision.logical_url.as_ref())
@@ -268,7 +269,7 @@ async fn execute(
             value: value.as_bytes().to_vec(),
         })
         .collect();
-    let body = response.into_body().to_vec();
+    let body = Vec::from(response.into_body());
     Ok(Response {
         external_system: None,
         status,
@@ -322,7 +323,10 @@ async fn resolve(
         target,
         transport.host_policy(),
         &|address| network_policy::allows(transport.addresses(), address),
-        &TokioDnsResolver,
+        &TokioDnsResolver {
+            deadline: transport.deadline(),
+            invocation: transport.invocation(),
+        },
     )
     .await
 }
@@ -494,7 +498,7 @@ pub async fn health(
         let mut outbound = hyper::Request::builder()
             .method("HEAD")
             .uri(decision.logical_url.as_ref())
-            .body(&[] as &[u8])
+            .body(Bytes::new())
             .ok()?;
         *outbound.headers_mut() = headers;
         let response = transport.send_once(&decision, outbound).await.ok()?;

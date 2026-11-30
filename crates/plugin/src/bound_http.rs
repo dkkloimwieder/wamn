@@ -147,7 +147,7 @@ impl ConnectionHttp {
                     value: header.value,
                 })
                 .collect(),
-            body: request.body,
+            body: request.body.map(bytes::Bytes::from),
             idempotency_key: request.idempotency_key,
         };
         let principal = || {

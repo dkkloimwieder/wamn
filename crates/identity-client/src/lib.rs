@@ -27,9 +27,8 @@ impl IdentityHttp {
     fn new(server_ca: &Path, token_path: &Path) -> anyhow::Result<Self> {
         let pem = std::fs::read(server_ca)
             .map_err(|_| anyhow::anyhow!("identity server trust roots read failed"))?;
-        let http = HttpClient::builder()
+        let http = HttpClient::builder(REQUEST_TIMEOUT)
             .https_only(true)
-            .timeout(REQUEST_TIMEOUT)
             .roots(&pem)
             .map_err(|_| anyhow::anyhow!("identity server trust roots are invalid"))?
             .build()

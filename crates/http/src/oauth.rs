@@ -104,9 +104,9 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Transport<'_> {
     fn call(&'c self, request: oauth2::HttpRequest) -> Self::Future {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
-            let request = hyper::Request::from_parts(parts, body.as_slice());
+            let request = hyper::Request::from_parts(parts, bytes::Bytes::from(body));
             let response = self.http.send_once(&self.decision, request).await?;
-            Ok(response.map(|bytes| bytes.to_vec()))
+            Ok(response.map(Vec::from))
         })
     }
 }

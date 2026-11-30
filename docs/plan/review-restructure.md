@@ -335,7 +335,7 @@ Build workflows after the cloud and production work and the inventory app. Do no
 
 ### W9. Data change conditions and input
 
-- A condition that reads an [unavailable column](../architecture/platform-services.md#events) counts as passed, and the run is admitted. Today an absent column reads as null and the condition turns false without notice (`crates/event/src/matching.rs::event_context`).
+- A condition that reads an [unavailable column](../architecture/platform-services.md#events) counts as passed, and the run is admitted. Today an absent column reads as null and the condition turns false without notice (`crates/event/src/matching.rs::EventContext`).
 - Workflow input gains the unavailable column list and the change's source identity: `identity`, `txid`, `commit_ts` and `entity`. `identity` is unique per change. `txid` alone is not.
 - This forces a host image rebuild.
 

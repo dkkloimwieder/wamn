@@ -67,7 +67,7 @@ pub struct HttpClient(Arc<ClientState>);
 #[derive(Debug)]
 struct ClientState {
     transport: Transport,
-    timeout: Option<Duration>,
+    timeout: Duration,
     https_only: bool,
 }
 
@@ -78,10 +78,9 @@ impl Clone for HttpClient {
 }
 
 /// Configuration for callers that need their own trust or connection policy.
-#[derive(Default)]
 pub struct HttpClientBuilder {
     tls: Option<rustls::ClientConfig>,
-    timeout: Option<Duration>,
+    timeout: Duration,
     https_only: bool,
     idle_per_host: Option<usize>,
     idle_timeout: Option<Duration>,
@@ -145,12 +144,6 @@ fn certificates(pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
 }
 
 impl HttpClientBuilder {
-    /// Bound the complete request, including response body reads.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
     /// Refuse plaintext endpoints when enabled.
     pub fn https_only(mut self, https_only: bool) -> Self {
         self.https_only = https_only;
@@ -211,16 +204,23 @@ impl HttpClient {
         HttpClientBuilder {
             idle_per_host: Some(2),
             idle_timeout: Some(Duration::from_secs(30)),
-            ..Self::builder()
+            ..Self::builder(Duration::from_secs(30))
         }
     }
 
     /// Configure a client for an endpoint's trust and connection policy.
-    pub fn builder() -> HttpClientBuilder {
-        HttpClientBuilder::default()
+    /// The timeout covers both dispatch and response body reads.
+    pub fn builder(timeout: Duration) -> HttpClientBuilder {
+        HttpClientBuilder {
+            tls: None,
+            timeout,
+            https_only: false,
+            idle_per_host: None,
+            idle_timeout: None,
+        }
     }
 
-    /// Reuse the process client for platform endpoints and metadata requests.
+    /// Reuse the process client with a 30-second timeout for prepared requests.
     pub fn shared() -> anyhow::Result<Self> {
         static CLIENT: OnceLock<HttpClient> = OnceLock::new();
         if let Some(client) = CLIENT.get() {
@@ -236,7 +236,7 @@ impl HttpClient {
         timeout: Duration,
         body_limit: usize,
     ) -> anyhow::Result<Response<Bytes>> {
-        let deadline = Some(Instant::now() + timeout);
+        let deadline = Instant::now() + timeout;
         let response = self.send_head(request, deadline).await?;
         let (parts, body) = response.into_parts();
         let bytes = HttpResponse {
@@ -283,7 +283,7 @@ impl HttpClient {
     async fn send_head(
         &self,
         request: Request<Bytes>,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<Response<Incoming>, HttpError> {
         if self.0.https_only && request.uri().scheme_str() != Some("https") {
             return Err(HttpError::input());
@@ -367,11 +367,7 @@ impl HttpRequest {
             .headers_mut()
             .entry(header::ACCEPT)
             .or_insert(header::HeaderValue::from_static("*/*"));
-        let deadline = self
-            .client
-            .0
-            .timeout
-            .map(|timeout| Instant::now() + timeout);
+        let deadline = Instant::now() + self.client.0.timeout;
         let (parts, body) = self.client.send_head(request, deadline).await?.into_parts();
         Ok(HttpResponse {
             parts,
@@ -386,7 +382,7 @@ impl HttpRequest {
 pub struct HttpResponse {
     parts: hyper::http::response::Parts,
     body: Incoming,
-    deadline: Option<Instant>,
+    deadline: Instant,
 }
 
 impl HttpResponse {
@@ -484,14 +480,8 @@ impl StdError for HttpError {
     }
 }
 
-async fn within<T>(
-    deadline: Option<Instant>,
-    future: impl Future<Output = T>,
-) -> Result<T, HttpError> {
-    match deadline {
-        Some(deadline) => timeout_at(deadline, future)
-            .await
-            .map_err(|source| HttpError::new(ErrorType::Timeout, source)),
-        None => Ok(future.await),
-    }
+async fn within<T>(deadline: Instant, future: impl Future<Output = T>) -> Result<T, HttpError> {
+    timeout_at(deadline, future)
+        .await
+        .map_err(|source| HttpError::new(ErrorType::Timeout, source))
 }
