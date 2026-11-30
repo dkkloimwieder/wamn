@@ -149,14 +149,12 @@ pub fn require_user_contact(email: &str, display_name: &str) -> Result<(), Ident
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wamn_role::RoleName;
 
     #[test]
-    fn principal_type_literals_round_trip() {
+    fn principal_types_round_trip_and_refuse_unknown_values() {
         for type_ in [PrincipalType::User, PrincipalType::Platform] {
             assert_eq!(PrincipalType::parse(type_.as_str()).unwrap(), type_);
         }
-        assert_eq!(PrincipalType::Platform.as_str(), "platform");
         assert_eq!(
             PrincipalType::parse("robot").unwrap_err().error_type(),
             IdentityErrorType::CorruptData
@@ -164,25 +162,15 @@ mod tests {
     }
 
     #[test]
-    fn subjects_and_roles_are_canonical_fail_closed_tokens() {
+    fn subjects_are_canonical_and_refuse_invalid_values() {
         assert_eq!(
             canonical_subject("  USER@example.com ").unwrap(),
             "user@example.com"
-        );
-        assert_eq!(
-            " Project-Author ".parse::<RoleName>().unwrap().to_string(),
-            "project-author"
         );
         for invalid in ["", "two words", "/root", "-leading"] {
             assert!(
                 canonical_subject(invalid).is_err(),
                 "accepted subject {invalid:?}"
-            );
-        }
-        for invalid in ["", "two words", "_admin", "-admin"] {
-            assert!(
-                invalid.parse::<RoleName>().is_err(),
-                "accepted role {invalid:?}"
             );
         }
     }

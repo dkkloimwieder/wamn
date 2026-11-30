@@ -52,5 +52,8 @@ docker_credential = "=1.4.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "process", "io-util", "signal", "net"] }
 rustix = { workspace = true, features = ["process"] }
 
+[dev-dependencies]
+wamn-test-infrastructure.workspace = true
+
 [lints]
 workspace = true

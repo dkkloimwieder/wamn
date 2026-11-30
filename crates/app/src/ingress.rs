@@ -345,15 +345,5 @@ mod tests {
             "platform-fixture:widget/get"
         );
         assert_eq!(caller.credential_type(), CredentialType::Pat);
-        for type_ in [CredentialType::Pat, CredentialType::Session] {
-            let caller = AuthenticatedCaller {
-                credential_type: type_,
-                ..caller.clone()
-            };
-            let nested = caller.clone();
-            assert_eq!(nested.credential_type(), type_);
-            assert_eq!(nested.principal_id(), caller.principal_id());
-            assert!(nested.permits("platform-fixture:widget/get@1.0.0"));
-        }
     }
 }

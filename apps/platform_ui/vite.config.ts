@@ -1,7 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import solid from "@solidjs/vite-plugin";
 import type { Plugin } from "vite";
-import { configDefaults, defineConfig, type ViteUserConfig as UserConfig } from "vitest/config";
+import { defineConfig, type ViteUserConfig as UserConfig } from "vitest/config";
 
 /** Require the bundle to use the resolved Solid version. */
 function solidVersion(): Plugin {
@@ -19,33 +20,32 @@ function solidVersion(): Plugin {
   };
 }
 
+function parseChunks(): Plugin {
+  return {
+    name: "parse-chunks",
+    writeBundle(_options, bundle) {
+      const chunks = Object.values(bundle).filter((item) => item.type === "chunk");
+      if (chunks.length === 0) this.error("The build emitted no script");
+      for (const chunk of chunks) {
+        try {
+          execFileSync(process.execPath, ["--input-type=module", "--check"], { input: chunk.code });
+        } catch (error) {
+          throw new Error(`${chunk.fileName} does not parse`, { cause: error });
+        }
+      }
+    },
+  };
+}
+
 function solidApplication(): Required<Pick<UserConfig, "plugins" | "resolve" | "test">> {
   return {
-    plugins: [solid({ performanceTracks: false }), solidVersion()],
+    plugins: [solid({ performanceTracks: false }), solidVersion(), parseChunks()],
     resolve: {
       conditions: ["browser", "development|production"],
       dedupe: ["solid-js", "@solidjs/web", "@solidjs/signals"],
     },
-    test: { environment: "jsdom", server: { deps: { inline: true } } },
+    test: { environment: "jsdom", server: { deps: { inline: true } }, testTimeout: 15_000 },
   };
 }
 
-const application = solidApplication();
-const bundle = "test/bundle.test.ts";
-
-// The bundle test runs a Vite build in its worker. It runs after the UI tests,
-// so the build never takes the CPU that their findBy waits need.
-export default defineConfig({
-  ...application,
-  test: {
-    ...application.test,
-    testTimeout: 15_000,
-    projects: [
-      {
-        extends: true,
-        test: { name: "ui", exclude: [...configDefaults.exclude, bundle], sequence: { groupOrder: 0 } },
-      },
-      { extends: true, test: { name: "bundle", include: [bundle], sequence: { groupOrder: 1 } } },
-    ],
-  },
-});
+export default defineConfig(solidApplication());

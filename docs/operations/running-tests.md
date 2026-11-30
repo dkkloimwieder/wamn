@@ -179,23 +179,6 @@ cargo test -p <package> --test <target> <test> -- --ignored --exact
 For a test in a library target, use `--lib` in place of `--test <target>`.
 An exact filter that matches no test still passes. Make sure that the result names one executed test.
 
-### Generated exclusion test
-
-The platform fixture test `data::tests::generated_update_exclusion_from_postgres` needs `env:WAMN_EXCLUSION_DIAGNOSTICS`.
-Run it through its example:
-
-```bash
-cargo build --locked --offline -p xtask
-cargo run --locked --offline -p wamn-test-infrastructure --example exclusion_diagnostics
-```
-
-The example copies the tracked application sources into a temporary directory.
-It adds an exclusion constraint on `widget` to the copied migration.
-The package build uses PostgreSQL to generate fixture code from that migration.
-The example applies the same migration to a separate database and captures the diagnostics of a refused update.
-Then it runs the ignored test with the diagnostics, through `cargo xtask require-test-result`.
-The checkout does not change.
-
 ## Test helpers
 
 Shared test helpers live in `wamn-test-infrastructure`, at `test-support/infrastructure/`.
@@ -373,6 +356,30 @@ The RC runner and the separate identity and session cluster journey are removed.
 No test replaces their combinations of command histories, delivery, materialization and host restart.
 The workflow journey covers a Data change workflow.
 Native application, identity, and session tests run at their own tiers.
+
+## Deployed queue recovery on wamn-dev
+
+Use the deployed wamn-dev environment for this manual case.
+Run a published workflow with a final Cloud Storage write and no SQL steps.
+Wait until the run shows `running`.
+Before the host writes the object, send SIGKILL to the `wamn-host` process from a node debug pod.
+Keep the pod in place so that Kubernetes can restart its container.
+
+Run this query once a second with a read-only login to observe the run and its queue row.
+
+```sql
+SELECT r.status, r.fail_type, r.updated_at,
+       q.lease_generation, q.attempts, q.lease_owner, q.lease_expires_at
+  FROM wamn_run.run AS r
+  LEFT JOIN wamn_run.run_queue AS q USING (run_id)
+ WHERE r.run_id = '<run id>';
+```
+
+The container restarts in the same pod. The run waits for its 30-second lease to expire.
+The restarted host leases the run with the next lease generation.
+Make sure that the run status is `completed` and that it has no failure type.
+Make sure that the queue row is gone and that the bucket holds one object for that run.
+The stopped attempt writes no object. Recovery needs no operator action.
 
 ## Capture a run
 
