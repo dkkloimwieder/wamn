@@ -1,33 +1,12 @@
-//! Draining a guest's `stream<u8>` into an [`Intake`], bounded and honest.
+//! Read a guest byte stream into a size-limited [`Intake`].
 //!
-//! Upstream has the same mechanism and draws the opposite conclusion. Its
-//! `stream_collect` documents the hazard precisely — "a stream the guest
-//! abandons part-way is indistinguishable from one it ended deliberately:
-//! both yield whatever bytes arrived" — and then drains with [`usize::MAX`]
-//! and writes whatever it got. Under §2c's caller-supplied deterministic key
-//! and overwrite-safe put, that is how a partial body silently replaces a
-//! complete one.
+//! The host writes the body after the drain returns, subject to the bucket
+//! and prefix restriction. The drain returns an error if the body exceeds the
+//! limit or if the collector drops its result channel without reporting.
+//! Cancellation of the host call before the drain returns prevents the write.
 //!
-//! # What is and is not distinguishable
-//!
-//! Being exact about this matters, because the guarantee is narrower than
-//! "we detect truncation" and asserting the wider one would be false:
-//!
-//! * **Over the ceiling** — distinguishable. The excess is refused without
-//!   buffering and reported as an error, not as a short body.
-//! * **Collector abandoned** — distinguishable. The consumer went away without
-//!   reporting; surfaced rather than read as an empty body.
-//! * **Guest torn down mid-write** — distinguishable, structurally. The commit
-//!   happens *after* this drain returns inside the host call, so a guest that
-//!   traps or is cancelled never reaches it and nothing is written.
-//! * **A guest that deliberately ends its stream early** — NOT distinguishable,
-//!   and not truncation. The contract carries no length, so a guest writing
-//!   fewer bytes than it intended is indistinguishable from one writing
-//!   exactly what it meant to. No host-side wall can close that without a
-//!   length the ratified contract does not have; it is the guest's own bug.
-//!
-//! The first three are the ones that would otherwise destroy a good object
-//! under a deterministic key. Those are closed here.
+//! The stream carries no expected length. If the guest ends it early, the host
+//! accepts the bytes that arrived within the limit.
 
 use wash_runtime::wasmtime::component::{
     Accessor, HasData, Source, StreamConsumer, StreamReader, StreamResult,

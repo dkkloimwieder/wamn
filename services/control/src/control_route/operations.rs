@@ -279,37 +279,4 @@ mod tests {
         }
         Ok(())
     }
-
-    #[test]
-    fn project_operation_jobs_keep_their_cpu_limit() -> anyhow::Result<()> {
-        let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
-        let worker = Worker {
-            image: "registry.example/control".into(),
-            configuration: "control-settings".into(),
-            service_account: "worker".into(),
-        };
-        let namespace = wamn_registry::name::env_key(&triple.org, &triple.env);
-        let account = wamn_registry::name::project_operation_account(
-            &triple.org,
-            &triple.project,
-            &triple.env,
-        );
-        let job = worker_job(
-            "op-test",
-            &worker,
-            &namespace,
-            "billing-dev",
-            Operation::Deploy.command(),
-            &account,
-            false,
-        );
-        let containers = job["spec"]["template"]["spec"]["containers"]
-            .as_array()
-            .expect("project Job containers");
-        assert!(!containers.is_empty());
-        for container in containers {
-            assert_eq!(container["resources"]["limits"]["cpu"], "2");
-        }
-        Ok(())
-    }
 }

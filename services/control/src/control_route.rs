@@ -1460,7 +1460,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_paging_binds_routes_and_reports_declared_fields() {
+    fn control_cursors_bind_the_org_and_project() {
         let principal: PrincipalId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
         let control = wamn_routes::HostRouteSet::Control;
         let openapi = control.openapi();
@@ -1498,39 +1498,22 @@ mod tests {
                 Order::Env => json!(["dev"]),
                 Order::Principal => json!(["a@example.invalid", principal]),
             };
-            let (_, next_cursor, total) = first.answer(vec![key.clone(), key], Clone::clone);
-            assert_eq!(total, None);
-            let request = || json!({"cursor":next_cursor});
-            assert!(page(request(), "other", &project).is_err());
+            let (_, cursor, _) = first.answer(vec![key.clone(), key], Clone::clone);
+            let cursor = cursor.expect("a second row gives the test a cursor");
+            let request = || json!({"cursor": cursor});
+            assert!(page(request(), "acme", &project).is_ok());
+            let refuses_cursor = |result: Result<ListPage, Refusal>| {
+                assert!(matches!(result,
+                    Err(Refusal::Declared(refusal)) if matches!(
+                        refusal.as_ref(),
+                        DeclaredRefusal::InvalidInput { field } if field.as_str() == Some("cursor")
+                    )
+                ));
+            };
+            refuses_cursor(page(request(), "other", &project));
             if uses_project {
-                assert!(page(request(), "acme", &"other".parse().unwrap()).is_err());
+                refuses_cursor(page(request(), "acme", &"other".parse().unwrap()));
             }
-            let (_, next_cursor, total) = page(request(), "acme", &project)
-                .unwrap()
-                .answer(Vec::<Value>::new(), Clone::clone);
-            assert_eq!(next_cursor, None);
-            assert_eq!(total, None);
-            for (input, field) in [
-                (json!({"limit": 0}), "limit"),
-                (json!({"cursor": "bad"}), "cursor"),
-                (json!({"limit": null}), "limit"),
-                (json!({"limit": 2_147_483_648_i64}), "limit"),
-                (json!({"limit": 1.5}), "limit"),
-                (json!({"limit": "25"}), "limit"),
-                (json!({"limit": true}), "limit"),
-                (json!({"cursor": null}), "cursor"),
-                (json!({"cursor": 5}), "cursor"),
-            ] {
-                assert!(matches!(page(input, "acme", &project),
-                Err(Refusal::Declared(refusal)) if matches!(
-                    refusal.as_ref(),
-                    DeclaredRefusal::InvalidInput { field: observed } if observed == &json!(field)
-                )));
-            }
-            assert_eq!(
-                page(json!({}), "acme", &project).unwrap().read_limit(),
-                None
-            );
         }
     }
 

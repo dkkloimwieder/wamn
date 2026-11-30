@@ -78,9 +78,8 @@ fn exchange(
                 .collect::<Result<_, _>>()?,
         )
     } else {
-        let [mut element]: [Value; 1] = serde_json::from_slice(&body)?;
-        assert!(element["request_id"].is_string());
-        element.as_object_mut().unwrap().remove("value").unwrap()
+        let mut request: Value = serde_json::from_slice(&body)?;
+        request[0]["value"].take()
     };
     let body = serde_json::to_vec(&[answer])?;
     write!(

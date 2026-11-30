@@ -1,7 +1,7 @@
 /**
- * The request and result types shared by browser transports and client bindings.
+ * Request and result types for `apps/platform_ui/src/host-client.ts` and the browser transport.
  *
- * The OpenAPI documents define the wire field names used by generated clients.
+ * The platform UI reads the route contracts from OpenAPI documents.
  */
 
 import type { Transport } from "./transport.js";
@@ -74,7 +74,7 @@ export interface OperationBinding {
   readonly route: OperationRoute;
 }
 
-/** Calls one operation through its binding, as its generated function does. */
+/** Call one host operation with the route and contract from its binding. */
 export async function callOperation<T>(
   transport: Transport,
   binding: OperationBinding,

@@ -1,8 +1,6 @@
 package wamn:ingress@0.1.0;
 
-/// Authoritative HTTP definition lookup and selected-policy authentication.
-///
-/// The provider projects routes from the process's loaded serving manifest.
+/// Look up HTTP routes and authenticate requests under the selected route policy.
 interface routing {
   record header {
     name: string,

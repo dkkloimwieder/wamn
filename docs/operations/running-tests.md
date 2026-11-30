@@ -179,23 +179,6 @@ cargo test -p <package> --test <target> <test> -- --ignored --exact
 For a test in a library target, use `--lib` in place of `--test <target>`.
 An exact filter that matches no test still passes. Make sure that the result names one executed test.
 
-### Generated exclusion test
-
-The platform fixture test `data::tests::generated_update_exclusion_from_postgres` needs `env:WAMN_EXCLUSION_DIAGNOSTICS`.
-Run it through its example:
-
-```bash
-cargo build --locked --offline -p xtask
-cargo run --locked --offline -p wamn-test-infrastructure --example exclusion_diagnostics
-```
-
-The example copies the tracked application sources into a temporary directory.
-It adds an exclusion constraint on `widget` to the copied migration.
-The package build uses PostgreSQL to generate fixture code from that migration.
-The example applies the same migration to a separate database and captures the diagnostics of a refused update.
-Then it runs the ignored test with the diagnostics, through `cargo xtask require-test-result`.
-The checkout does not change.
-
 ## Test helpers
 
 Shared test helpers live in `wamn-test-infrastructure`, at `test-support/infrastructure/`.
@@ -283,7 +266,6 @@ The fixture contains the `edge_device` and `ingress` guests and the documents th
 ### Local saved-edit acceptance
 
 No automated test runs the saved-edit case.
-The `wamn dev` tests in `services/cli/tests/dev_command.rs` check only that the command refuses a missing or unreadable environment document.
 [Development loop](development-loop.md) gives the commands that build, publish and deploy one saved edit.
 
 ## Development on kind
@@ -340,7 +322,7 @@ Cargo runs the test targets one after another, so the command above runs it alon
 Do not run it beside another journey run.
 
 Before each group of journey targets, recreate `wamn-local` with the same bundle.
-The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next. [T16](../plan/review-restructure.md#t16-before-any-real-customer)
+The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next.
 
 ```bash
 kind delete cluster --name wamn-local
@@ -367,10 +349,6 @@ If a command runs zero cases, the smoke run is incomplete.
 [Deployment](deployment.md#local-platform) gives the `wamn platform deploy` and `wamn env apply` procedure for a local cluster.
 `cargo xtask kind-cluster-create` creates or reuses the `wamn-local` cluster and its registry on port 5001.
 
-### Removed application cluster coverage
-
-The RC runner and the separate identity and session cluster journey are removed.
-No test replaces their combinations of command histories, delivery, materialization and host restart.
 The workflow journey covers a Data change workflow.
 Native application, identity, and session tests run at their own tiers.
 
@@ -437,13 +415,11 @@ Keep credentials in private files and out of shared output.
 
 ### Acceptance runs
 
-Owner ruling 2026-11-05: the non-cluster selection of an acceptance run always runs to completion.
-It does not stop at the first failure. Every step runs.
+Run every non-cluster step in an acceptance run even if one fails.
 Report every failure together in one report, with its log lines.
 Do all the diagnosis that the failures need in the same pass, without further approval.
 This diagnosis includes single-case reruns that keep their artifacts, and builds of the same case at the base commit.
-The result is one run, one complete list of findings and one ruling session.
-A cluster stage still stops at its first failure.
+Stop a cluster stage at its first failure.
 
 ## Application generation and SQLx
 

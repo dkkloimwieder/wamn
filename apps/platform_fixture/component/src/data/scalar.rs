@@ -10,12 +10,11 @@ pub(crate) fn uuid(field: &str, value: &str) -> Result<Uuid, Error> {
     wamn_guest::data_access::scalar::uuid(value).map_err(|_| Error::invalid(field))
 }
 
-/// A positive numeric, re-spelled as PostgreSQL's own text for the same datum.
+/// Parse a positive numeric into PostgreSQL decimal text.
 ///
-/// The re-spelling moves digits and keeps the scale: `01.0` becomes `1.0`,
-/// `1.` becomes `1`, and `.1` becomes `0.1`. An exponent is refused, as the
-/// Receiving and WMS data access refuse it, because PostgreSQL derives the
-/// scale of an exponent rather than reading it.
+/// The result keeps the input scale and normalizes the decimal spelling.
+/// For example, `01.0` becomes `1.0`, `1.` becomes `1`, and `.1` becomes `0.1`.
+/// Reject exponents because PostgreSQL derives their scale.
 pub(crate) fn positive_numeric(field: &str, value: &str) -> Result<Numeric, Error> {
     let positive = value
         .bytes()

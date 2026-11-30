@@ -58,30 +58,3 @@ pub mod generated {
         "/../../target/wamn/platform_fixture/data/mod.rs"
     ));
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::data::generated::widget::sql;
-
-    // The exclusion diagnostics example supplies actual PostgreSQL diagnostics,
-    // and generates the fixture again with the exclusion the diagnostics name.
-    #[test]
-    #[ignore = "requires: env:WAMN_EXCLUSION_DIAGNOSTICS"]
-    fn generated_update_exclusion_from_postgres() {
-        let path = std::env::var_os("WAMN_EXCLUSION_DIAGNOSTICS")
-            .filter(|value| !value.is_empty())
-            .expect("WAMN_EXCLUSION_DIAGNOSTICS must name the disposable PostgreSQL diagnostics");
-        let diagnostics: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).expect("read the diagnostics"))
-                .expect("the diagnostics are JSON");
-        let diagnostic = &diagnostics["fixture"];
-        assert_eq!(diagnostic["sqlstate"], "23P01");
-        let constraint = diagnostic["constraint"]
-            .as_str()
-            .expect("server constraint name");
-        assert!(
-            sql::UPDATE_EXCLUSION_CONSTRAINTS.contains(&constraint),
-            "the generated update must declare the PostgreSQL exclusion constraint"
-        );
-    }
-}

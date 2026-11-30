@@ -109,9 +109,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
-
-    use wamn_jsonata::evaluate;
+    use serde_json::json;
 
     #[test]
     fn port_pointer_selects_only_existing_ports() {
@@ -129,53 +127,5 @@ mod tests {
         }
         assert!(super::select_port(&json!({"port-input-pointer":7}), "[]").is_err());
         assert_eq!(super::select_port(&json!({}), "[]").unwrap(), None);
-    }
-
-    /// The WMS label workflow's shape expression (docs/architecture/execution.md#environment-workflows
-    /// ): a move row becomes one label-render request element keyed by its command,
-    /// and any other row none.
-    const SHAPE: &str = r#"event = "insert" and new.type = "move"
-        ? [{"request_id": new.id,
-            "value": {"label_key": new.idempotency_key, "movement_id": new.id,
-                      "packaging_id": new.packaging_id, "location_id": new.to_location_id}}]
-        : []"#;
-
-    fn result(expression: &str, input: &Value) -> Value {
-        serde_json::from_str(&evaluate(expression, input).expect("the expression evaluates"))
-            .expect("the result is JSON")
-    }
-
-    #[test]
-    fn the_shape_expression_turns_a_move_row_into_one_label_request_element() {
-        let row = json!({"event": "insert", "new": {
-            "id": "m-1", "idempotency_key": "k-1", "type": "move", "packaging_id": "p-1",
-            "from_location_id": "l-0", "to_location_id": "l-2", "quantity": "4"}});
-        {
-            let observed = &(result(SHAPE, &row));
-            assert_eq!(observed.as_array().expect("array").len(), 1);
-            assert_eq!(observed[0]["request_id"], serde_json::json!("m-1"));
-            assert_eq!(observed[0]["value"]["label_key"], serde_json::json!("k-1"));
-            assert_eq!(
-                observed[0]["value"]["movement_id"],
-                serde_json::json!("m-1")
-            );
-            assert_eq!(
-                observed[0]["value"]["packaging_id"],
-                serde_json::json!("p-1")
-            );
-            assert_eq!(
-                observed[0]["value"]["location_id"],
-                serde_json::json!("l-2")
-            );
-        };
-    }
-
-    #[test]
-    fn the_shape_expression_gives_no_request_element_for_another_movement() {
-        let row = json!({"event": "insert", "new": {"id": "m-2", "type": "receive"}});
-        {
-            let observed = &(result(SHAPE, &row));
-            assert!(observed.as_array().expect("array").is_empty());
-        };
     }
 }

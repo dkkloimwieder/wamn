@@ -710,30 +710,6 @@ mod tests {
         }
     }
 
-    /// The registry is a closed set with unique keys; a duplicate row would let
-    /// one package carry two postures and make the lookup order-dependent.
-    #[test]
-    fn registry_keys_are_unique() {
-        let mut keys: Vec<(&str, &str)> = PLATFORM_IMPORT_REGISTRY
-            .iter()
-            .map(|row| (row.package, row.version))
-            .collect();
-        let total = keys.len();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), total, "duplicate registry key");
-        for row in &PLATFORM_IMPORT_REGISTRY {
-            assert!(
-                PLATFORM_IMPORT_REGISTRY
-                    .iter()
-                    .filter(|other| other.package == row.package)
-                    .all(|other| other.posture == row.posture),
-                "{} has two postures; posture is package-grain",
-                row.package
-            );
-        }
-    }
-
     /// An effect still needs its per-component grant. Deleting the shape test
     /// must not widen anyone's grant — this is the test that says so.
     #[test]

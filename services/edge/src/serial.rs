@@ -5,8 +5,7 @@
 //! drops an empty frame, a frame that is not UTF-8, and a frame longer than
 //! `max_frame`, and counts each dropped frame, because drops show a
 //! misconfigured device. It logs the first drop only. The device operation
-//! sees only the frame text. A device that the host must drive (write, poll, handshake) needs a
-//! host plugin with a WIT import instead (docs/history/edge.md 4.2).
+//! receives the frame as text.
 
 use std::fs::File;
 use std::io::Read;

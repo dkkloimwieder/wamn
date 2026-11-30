@@ -51,10 +51,9 @@ pub(super) fn record_query_ms(
     );
 }
 
-/// [9.1] A `wamn.postgres` span over one guest DB call, enriched host-side with
-/// the executing component's authenticated project. The name and the `db.*` fields are
-/// this surface's own, while the `wamn.*` identity block is [`effect_span`]'s, shared with
-/// every other effect surface.
+/// Create a `wamn.postgres` span for a guest call in the authenticated project.
+///
+/// The span records PostgreSQL fields and the shared [`effect_span`] identity fields.
 ///
 /// The invocation scope supplies causation and graph for workflow node calls.
 /// SQL uses the transaction identity.

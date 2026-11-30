@@ -3,7 +3,7 @@
 packages:
   - web/runtime
   - apps/platform_ui
-  # The web/wfe Git submodule pins the UI library to a commit.
+  # These wfe packages come from the pinned web/wfe Git submodule.
   - web/wfe/packages/components
   - web/wfe/packages/form
   - web/wfe/packages/generator

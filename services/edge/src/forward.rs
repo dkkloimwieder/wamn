@@ -1,5 +1,5 @@
-//! The forward: each stored sample goes to a platform route over HTTPS, with
-//! the device PAT (spec 4.8).
+//! The forwarder sends each stored sample to a platform route over HTTPS.
+//! It authenticates with the device PAT.
 //!
 //! Every attempt reads its samples from the store, so a retry never comes from
 //! memory, and a restart continues where the store says. The forward sends

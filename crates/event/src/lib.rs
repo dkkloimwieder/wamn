@@ -8,10 +8,8 @@ use serde::{Deserialize, Serialize};
 
 pub use wamn_package::RowOperation as Op;
 
-/// The v3 §4 causation stamp `{run, root, depth}` — stitched onto a
-/// transaction's envelopes by the reader when the `wamn:postgres` plugin
-/// emitted one (wamn-l5i9.12). Workflow bounds depth at 16.
-///
+/// The workflow run, root, and depth that caused a transaction.
+/// The reader copies the stamp from the `wamn:postgres` plugin into each event envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Causation {
@@ -205,8 +203,8 @@ mod tests {
             "op": "insert",
             "new": {"project_id": "t1--dev--project", "status": "ready"},
             "package_id": "cat",
-            "entity": "receipts",
-            "table": "receipts",
+            "entity": "orders",
+            "table": "orders",
             "identity": {"system_id": 1, "timeline": 1, "commit_lsn": 42, "row_ordinal": 0},
             "txid": 7,
             "commit_ts": "2026-08-15T12:00:00Z"

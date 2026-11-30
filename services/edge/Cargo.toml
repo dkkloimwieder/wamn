@@ -38,8 +38,7 @@ toml = { workspace = true }
 # The sample key and the capture time of each frame.
 uuid = { workspace = true, features = ["v4"] }
 chrono = { workspace = true, features = ["clock"] }
-# The forward: HTTPS with rustls over aws-lc-rs, which wash-runtime links
-# already, so the forward adds no crate (spec 4.8).
+# The sample forwarder uses HTTPS with rustls and aws-lc-rs.
 bytes = { workspace = true }
 http-body-util = { workspace = true }
 # The status socket serves HTTP/1 over a Unix socket.

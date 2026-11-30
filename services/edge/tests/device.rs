@@ -1,5 +1,4 @@
-//! The device loop reads frames from a pseudo-terminal, the virtual serial
-//! port of spec 4.10, and stores one sample for each frame.
+//! The device loop reads frames from a pseudo-terminal and stores one sample per accepted frame.
 //!
 //! `support::bundle` copies the committed bundle fixture.
 

@@ -1,20 +1,4 @@
 //! The local application host, device loop, and edge commands.
-//!
-//! This crate refuses to depend on:
-//!
-//! - Upper layers: the cloud service crates.
-//! - Postgres: `tokio-postgres`, `deadpool-postgres`, `postgres-types`, and
-//!   `wamn-identity`, which links `tokio-postgres`.
-//! - Network services: `async-nats`, `redis`.
-//! - OCI: `oci-client`, `oci-wasm`.
-//! - OTLP gRPC: `opentelemetry-otlp`, `tonic`.
-//!
-//! wash-runtime links `async-nats`, `redis`, `tonic`, `opentelemetry-otlp`,
-//! `hyper-util`, and `hyper-rustls` with every feature off. The owner accepted
-//! that list for the edge as for the engine (finding `wamn-qt1t`, spec section
-//! 4.1), so the dependency test ignores what is reached only through
-//! wash-runtime and pins that list. If its size costs the Pi too much, the
-//! answer is a wash-runtime fork with those features off.
 
 mod app;
 mod artifact_source;

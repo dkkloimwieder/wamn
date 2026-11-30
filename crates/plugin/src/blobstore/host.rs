@@ -1,39 +1,15 @@
-//! The sixteen contract method bodies.
+//! Host methods for the blobstore guest interface.
 //!
-//! Every one delegates to [`BoundContainer`], so the bucket and prefix restrictions
-//! are applied on one path. Nothing here talks to an object store directly and
-//! nothing here constructs a WIT error except through [`wit_error::to_wit`].
+//! [`BoundContainer`] applies the bucket and prefix restriction to object
+//! operations. Guests pass a declared store alias to `get-container` and
+//! `container-exists`. The alias can differ from the backing container name.
+//! If alias resolution fails, `get-container` returns `no-such-container` and
+//! `container-exists` returns `false`.
 //!
-//! # What a component can and cannot reach
-//!
-//! The binding fixes one container. A component therefore sees exactly one,
-//! and the store-level verbs are shaped by that rather than by the contract's
-//! generality:
-//!
-//! * `create-container` and `delete-container` are refused — the environment
-//!   owns the container, and a guest that could create or destroy one would
-//!   own its own authority.
-//! * `get-container` and `container-exists` answer only for the bound name.
-//!   A different name reports `no-such-container` / `false` rather than
-//!   `access-denied`, because "that exists but is not yours" is itself a leak:
-//!   it tells a guest what else lives in the store.
-//! # Three verbs never succeed, in TWO categories
-//!
-//! The distinction is recorded because the remedies differ (owner ruling):
-//!
-//! * **Refused by policy** — `copy-object`, `move-object`. Their `object-id`
-//!   arguments are bare strings carrying no backend or binding discriminator,
-//!   so confinement cannot hold across them. A policy change brings them back,
-//!   as binding-scoped variants, never these signatures.
-//! * **Unsatisfiable by backend** — `info`. The object-store surface carries
-//!   no container creation time, and `container-metadata` requires one.
-//!   Fabricating a `0` would be a timestamp a guest could act on, which is the
-//!   fabricated-evidence rule at data grain. This one returns if `object_store`
-//!   adds this operation; no policy decision is involved.
-//!
-//! `create-container` and `delete-container` are neither: they are refused
-//! because the environment owns the container, which is the ordinary operation
-//! of the ownership split rather than a deviation from the contract.
+//! The environment owns the container, so the host refuses container creation
+//! and deletion. The host refuses `copy-object` and `move-object` because their
+//! object IDs lack a binding. The host refuses `info` because the storage
+//! backend supplies no creation time.
 
 use std::sync::Arc;
 
@@ -375,15 +351,16 @@ where
     })
 }
 
-/// Which of the five outcomes one store effect reached.
+/// Classify the observed outcome of one store effect.
 ///
-/// The host records confinement and intake errors and unsupported operations
-/// as refusals before dispatch. A missing object counts as a store response. A body
-/// that stopped arriving after the object was found is response-lost, the same
-/// shape the HTTP surface names at its own body read.
+/// Confinement errors, intake errors, and refused operations passed to this
+/// function count as refusals before dispatch.
+/// A missing object counts as a store response.
+/// If the store stops sending the body after it finds the object, the host
+/// records a lost response.
 ///
-/// A generic backend failure leaves the effect outcome uncertain, even when
-/// the guest-facing error names a transport timeout (wamn-b2m6.3).
+/// The host records a backend transport timeout as an uncertain effect.
+/// The guest receives a timeout error.
 fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
     let Some(error) = error else {
         return EffectOutcome::Responded;

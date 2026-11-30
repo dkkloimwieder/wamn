@@ -1,7 +1,6 @@
 //! Run statuses and failure types stored in PostgreSQL.
 //!
-//! `as_sql` and `from_sql` map each variant to its text value in
-//! `deploy/sql/run-state.sql`.
+//! `deploy/sql/run-state.sql` defines the stored values.
 
 /// A run starts in `Running` at admission. The run store marks it
 /// `InfrastructureFailure` if it spends its retry budget without reporting back.
@@ -14,7 +13,7 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
-    pub const ALL: [RunStatus; 4] = [
+    const ALL: [RunStatus; 4] = [
         RunStatus::Running,
         RunStatus::Completed,
         RunStatus::Failed,
@@ -50,15 +49,6 @@ pub enum FailType {
 }
 
 impl FailType {
-    pub const ALL: [FailType; 6] = [
-        FailType::Terminal,
-        FailType::RetryExhausted,
-        FailType::InvalidInput,
-        FailType::RunawayBudget,
-        FailType::UnresolvableName,
-        FailType::ForeignRevision,
-    ];
-
     pub fn as_sql(self) -> &'static str {
         match self {
             FailType::Terminal => "terminal",
@@ -68,9 +58,5 @@ impl FailType {
             FailType::UnresolvableName => "unresolvable-name",
             FailType::ForeignRevision => "foreign-revision",
         }
-    }
-
-    pub fn from_sql(s: &str) -> Option<FailType> {
-        FailType::ALL.into_iter().find(|v| v.as_sql() == s)
     }
 }

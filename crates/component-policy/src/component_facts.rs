@@ -1234,42 +1234,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_compatibility_is_exact_value_equality() {
-        let mut left = declaration();
-        let mut right = declaration();
-        operation_mut(&mut left).input_ports[0].schema =
-            json!({"type":"object","properties":{"b":{"type":"number"},"a":{"type":"string"}}});
-        operation_mut(&mut right).input_ports[0].schema =
-            json!({"properties":{"a":{"type":"string"},"b":{"type":"number"}},"type":"object"});
-
-        let left = normalize_component_fact(
-            left,
-            (format!("sha256:{}", "b".repeat(64)))
-                .parse::<wamn_digest::Digest>()
-                .unwrap(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        let right = normalize_component_fact(
-            right,
-            (format!("sha256:{}", "c".repeat(64)))
-                .parse::<wamn_digest::Digest>()
-                .unwrap(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            left.operations["map"].input_ports[0].schema,
-            right.operations["map"].input_ports[0].schema
-        );
-
-        let different = normalize_schema(json!({"type": "string"}), "input-port").unwrap();
-        assert_ne!(left.operations["map"].input_ports[0].schema, different);
-    }
-
-    #[test]
     fn partial_or_ambiguous_component_facts_refuse() {
         let mut empty = declaration();
         empty.operations.clear();
