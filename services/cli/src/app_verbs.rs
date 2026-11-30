@@ -5,7 +5,11 @@ use clap::Args;
 use serde_json::json;
 use std::path::PathBuf;
 use wamn_build::source_build::SourceBuilder;
-use wamn_env::env::{self, document::EnvFile};
+use wamn_env::env::{
+    self,
+    document::{EnvDocument, EnvFile},
+};
+use wamn_registry::AppName;
 
 use crate::build_verbs::RefreshDescribeArgs;
 use crate::operation_verbs::ControlHost;
@@ -54,12 +58,10 @@ pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> an
         "--refresh-describe requires a source package"
     );
     let host = ControlHost::from_env(None)?;
-    let file = EnvFile::compile(&args.env)?;
-    let triple = file.triple(file.app_project(&args.app)?);
+    let document = EnvFile::compile(&args.env)?.into_app(&args.app)?;
     let digest = match args.package {
         Some(package) => {
-            let document =
-                env::analyse::select_app(&file.into_project(&triple.project)?, Some(&args.app))?;
+            let selected = env::analyse::select_app(&document, Some(&args.app))?;
             let describe = args.describe.mode(false)?;
             let (registry, component_base) =
                 crate::package_verbs::package_registry(registry_auth_file)?;
@@ -70,7 +72,7 @@ pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> an
                 &crate::package_verbs::package_publisher(),
                 &registry,
                 &component_base,
-                &document,
+                &selected,
                 &package,
             )
             .await?;
@@ -80,11 +82,20 @@ pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> an
             .release
             .context("select a source package or --release")?,
     };
+    deploy_release(&host, &document, &args.app, digest).await
+}
+
+pub(crate) async fn deploy_release(
+    host: &ControlHost,
+    document: &EnvDocument,
+    app: &AppName,
+    release: wamn_digest::Digest,
+) -> anyhow::Result<()> {
     host.project(
         "app.deploy",
-        &triple.project,
-        &triple.env,
-        json!({"release":digest,"app":args.app}),
+        &document.settings.project,
+        &document.settings.env,
+        json!({"release":release,"app":app}),
     )
     .await
 }

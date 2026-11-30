@@ -2,8 +2,8 @@
 //! run-state file (docs/plan/edge-diagnostics.md).
 //!
 //! The answer is one JSON object with the dropped frame and failed device call
-//! counts. It includes the forward's credential failures and whether it stopped
-//! at `credential_bound`. It also includes the pending sample count and the key,
+//! counts. It includes the forward's credential failures and whether the forward
+//! stopped. It also includes the pending sample count and the key,
 //! capture time, and reason of each unresolved sample refusal. It carries no
 //! sample body. The socket has no port and no key, so nothing off the device
 //! reaches it, and it tests no credential, as the host's probe listener

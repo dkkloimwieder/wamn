@@ -1,4 +1,7 @@
 //! Read edge role permissions from the local bundle's `grants.json`.
+//!
+//! The device principal gets its permissions from its configured role. The
+//! edge serves only anonymous HTTP routes and verifies no incoming tokens.
 
 use std::collections::{BTreeMap, BTreeSet};
 

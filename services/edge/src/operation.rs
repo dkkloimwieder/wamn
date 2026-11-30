@@ -210,11 +210,7 @@ impl EdgeOperation {
                 results.len() == 1 && results[0]["request_id"].as_str() == Some(key),
                 "device result does not match its request"
             );
-            let mut result = results.remove(0);
-            result
-                .as_object_mut()
-                .context("device result is not an object")?
-                .remove("request_id");
+            let result = results.remove(0);
             if result.get("error").is_some() {
                 anyhow::bail!("device operation refused the sample");
             }
@@ -222,11 +218,7 @@ impl EdgeOperation {
                 anyhow::bail!("device operation returned no sample");
             };
             self.store
-                .complete(
-                    id,
-                    &serde_json::to_string(&result)?,
-                    Some((captured_at, body)),
-                )
+                .complete(id, key, Some((captured_at, body)))
                 .await
         }
         .await;
@@ -477,11 +469,7 @@ impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
         {
             return Ok(Err(Refusal::NotBegun));
         }
-        Ok(plugin
-            .store
-            .revision()
-            .await
-            .map_err(|error| storage_refusal(&error)))
+        Ok(Ok(plugin.store.revision().await))
     }
 }
 fn caller_from_store<T: 'static + Send>(
