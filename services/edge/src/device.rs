@@ -9,7 +9,7 @@
 //! `value` as the sample, in the transaction that completes its claim.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 use chrono::{SecondsFormat, Utc};
@@ -29,12 +29,13 @@ use crate::serial;
 pub struct DeviceLoop {
     task: JoinHandle<()>,
     dropped: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
 }
 
 impl DeviceLoop {
-    /// The dropped frame counter for the status socket.
-    pub(crate) fn dropped_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.dropped)
+    /// The dropped frame and failed call counters for the status socket.
+    pub(crate) fn status_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (Arc::clone(&self.dropped), Arc::clone(&self.failed))
     }
 
     /// Wait for the loop to end. A call in flight finishes first.
@@ -101,17 +102,20 @@ pub fn start(
     }
     let port = serial::open(&config.serial).context("open the device")?;
     let attachment = config.attachment.clone();
+    let failed = Arc::new(AtomicU64::new(0));
     let task = tokio::spawn(run(
         attachment,
         caller,
         delivery,
         samples,
         port.frames,
+        Arc::clone(&failed),
         stopped,
     ));
     Ok(DeviceLoop {
         task,
         dropped: port.dropped,
+        failed,
     })
 }
 
@@ -121,6 +125,7 @@ async fn run(
     delivery: Arc<EdgeOperation>,
     samples: SampleStore,
     mut frames: mpsc::Receiver<String>,
+    failed: Arc<AtomicU64>,
     mut stopped: watch::Receiver<bool>,
 ) {
     loop {
@@ -146,7 +151,10 @@ async fn run(
                 samples.notify_stored();
                 tracing::debug!(%sample_key, "the device call stored its sample");
             }
-            Err(error) => tracing::warn!(%sample_key, %error, "device call failed"),
+            Err(error) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%sample_key, %error, "device call failed");
+            }
         }
     }
 }

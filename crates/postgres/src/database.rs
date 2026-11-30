@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Root of the database credential mounts in deployed processes.
+/// Root of the database credential staging volume in operation Jobs.
 pub const DATABASE_DIR: &str = "/etc/wamn/db";
 
 /// A named credential source in the database’s namespace.
@@ -23,6 +23,8 @@ pub struct ConnectionConfig {
     pub port: u16,
     pub database: String,
     pub username: wamn_role::LoginName,
+    /// Mount path that contains the login directory.
+    pub credential_root: PathBuf,
     pub credentials: SecretRef,
     pub server_ca: SecretRef,
 }
@@ -63,6 +65,7 @@ pub fn configuration(
         port,
         database,
         username,
+        credential_root: DATABASE_DIR.into(),
         server_ca: credentials.clone(),
         credentials,
     }

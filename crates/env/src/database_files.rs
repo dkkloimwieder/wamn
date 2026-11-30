@@ -1,6 +1,7 @@
 //! Stage database credentials and public roots from the worker namespace.
 
 use anyhow::Context as _;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt as _;
 use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, credential_directory};
@@ -60,14 +61,16 @@ impl DatabaseFiles {
     }
 
     async fn write_files(&self, config: &ConnectionConfig, source: CaSource) -> anyhow::Result<()> {
-        use std::path::Path;
-
         anyhow::ensure!(
             config.credentials.namespace == self.0.namespace
                 && config.server_ca.namespace == self.0.namespace,
             "database credential sources and worker must share a namespace"
         );
         let root = Path::new(DATABASE_DIR);
+        anyhow::ensure!(
+            config.credential_root.as_path() == root,
+            "worker database credentials require the memory-backed mount at {DATABASE_DIR}"
+        );
         let directory = credential_directory(root, &config.credentials.name)?;
         credential_directory(root, &config.server_ca.name)?;
         let ca = async {

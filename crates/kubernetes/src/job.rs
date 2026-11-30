@@ -27,6 +27,9 @@ use crate::Target;
 // Bound execution even if the caller exits. Kubernetes never retries these Jobs.
 const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
 
+/// Seconds that Kubernetes retains completed operation and provisioning Jobs.
+pub const JOB_TTL: i32 = 3600;
+
 /// Leave time for the worker to report its result before the Job stops.
 pub(crate) const JOB_RESULT_TIME: Duration = Duration::from_secs(5);
 

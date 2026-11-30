@@ -1,5 +1,4 @@
-//! `wamn-edge [--config <path>]`: serve one release bundle until the process
-//! is interrupted.
+//! `wamn-edge [--config <path>]` serves one release bundle until SIGINT or SIGTERM.
 //!
 //! `wamn-edge [--config <path>] samples ...` lists and resolves refused samples,
 //! while the edge is stopped. `wamn-edge [--config <path>] status` prints the
@@ -8,6 +7,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
+use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use wamn_edge::{
@@ -49,9 +49,14 @@ async fn main() -> anyhow::Result<()> {
     let config = EdgeConfig::load(&path)?;
     match args.split_first() {
         None => {
+            let mut terminate = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
             let host = serve(config).await?;
-            tokio::signal::ctrl_c().await?;
-            host.stop().await
+            let interrupted = tokio::select! {
+                result = tokio::signal::ctrl_c() => result.context("listen for SIGINT"),
+                _ = terminate.recv() => Ok(()),
+            };
+            let stopped = host.stop().await;
+            interrupted.and(stopped)
         }
         Some((command, [])) if command == "status" => {
             print!("{}", format_status(&read_status(&config.store.db).await?)?);

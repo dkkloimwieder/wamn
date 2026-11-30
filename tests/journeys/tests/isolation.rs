@@ -13,7 +13,7 @@ use common::{
     App, Cluster, Org, PLATFORM, PROBE, active_project_cluster, exec, identity_pods, identity_port,
     probe_image, probe_template, run_job,
 };
-use k8s_openapi::api::core::v1::{Pod, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::Api;
@@ -39,14 +39,44 @@ const IDENTITY_POST: &str = r#"
 set -o pipefail
 {
     printf 'POST %s HTTP/1.1\r\nHost: %s\r\nX-Forwarded-For: %s\r\n' "$3" "$2" "$4"
-    if (( $# == 5 )); then
-        printf 'Authorization: Bearer %s\r\n' "$(cat "$5")"
+    if (( $# == 6 )); then
+        printf 'Authorization: Bearer %s\r\n' "$(cat "$6")"
     fi
     printf 'Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}'
 } |
     timeout 10s openssl s_client -connect "$1" -servername "$2" -verify_hostname "$2" \
-        -CAfile /etc/identity-ca/ca.crt -verify_return_error -quiet -ignore_unexpected_eof
+        -CAfile "$5" -verify_return_error -quiet -ignore_unexpected_eof
 "#;
+
+async fn identity_ca(
+    client: &kube::Client,
+    pod: &Pod,
+    settings_volume: &str,
+) -> anyhow::Result<String> {
+    let namespace = pod.metadata.namespace.as_deref().context("pod namespace")?;
+    let name = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.volumes.as_deref())
+        .and_then(|volumes| volumes.iter().find(|volume| volume.name == settings_volume))
+        .and_then(|volume| volume.config_map.as_ref())
+        .context("settings ConfigMap mounted in the pod")?
+        .name
+        .as_str();
+    let map = Api::<ConfigMap>::namespaced(client.clone(), namespace)
+        .get(name)
+        .await?;
+    let settings = map
+        .data
+        .as_ref()
+        .and_then(|data| data.get("settings.json"))
+        .context("settings.json in the mounted ConfigMap")?;
+    let settings: serde_json::Value = serde_json::from_str(settings)?;
+    Ok(settings["identity_ca"]
+        .as_str()
+        .context("identity CA path in settings")?
+        .to_owned())
+}
 
 async fn ready_identity(client: &kube::Client) -> anyhow::Result<(Pod, String)> {
     let (service, pods) = identity_pods(client).await?;
@@ -115,6 +145,7 @@ common::journey! {
         let control = controls.list(&ListParams::default().labels("app.kubernetes.io/component=wamn-control"))
             .await?.items.into_iter().find(ready).context("ready control pod")?;
         let control_ip = pod_ip(&control)?;
+        let ca = identity_ca(client, &control, "configuration").await?;
         let control_name = control.metadata.name.context("control pod name")?;
         let forwarded = Ipv6Addr::from(
             0x2001_0db8_0000_0000_0000_0000_0000_0000u128 | (uuid::Uuid::new_v4().as_u128() >> 64),
@@ -122,6 +153,7 @@ common::journey! {
         let reply = exec(&controls, &control_name, &AttachParams::default(), [
             "bash", "-ec", IDENTITY_POST, "probe",
             &general.to_string(), &identity_host, "/invitations", &forwarded.to_string(),
+            &ca,
             "/var/run/secrets/wamn-identity/token",
         ]).await?;
         ensure!(reply.lines().next().and_then(|line| line.split_whitespace().nth(1)) == Some("400"),
@@ -164,13 +196,14 @@ common::journey! {
         }).await.context("apply an org environment for the identity probe")??;
         let client = &env.org.cluster.client;
         let host = ready_host_pod(&env, OBSERVE_DEADLINE).await?;
+        let ca = identity_ca(client, &host, "settings").await?;
         let host_name = host.metadata.name.context("host pod name")?;
         let hosts = Api::namespaced(client.clone(), &env.namespace());
         let (identity, identity_host) = ready_identity(client).await?;
         let general = SocketAddr::new(pod_ip(&identity)?, identity_port(&identity, "https")?);
         let reply = exec(&hosts, &host_name, &AttachParams::default(), [
             "bash", "-ec", IDENTITY_POST, "probe",
-            &general.to_string(), &identity_host, "/password/session", "192.0.2.42",
+            &general.to_string(), &identity_host, "/password/session", "192.0.2.42", &ca,
         ]).await?;
         ensure!(reply.lines().next().and_then(|line| line.split_whitespace().nth(1)) == Some("404"),
             "identity's general listener answered the host password sign-in: {reply}");

@@ -185,51 +185,57 @@ impl EdgeOperation {
                 anyhow::bail!("device claim refused: {claim:?}");
             }
         };
-        let context = node_types::NodeContext {
-            graph_id: String::new(),
-            graph_version: 0,
-            node_id: String::new(),
-            delivery_id: uuid::Uuid::new_v4().to_string(),
-            input_port: None,
-            occurrence: 0,
-            traceparent: None,
-            tracestate: None,
-            deadline_ms: Some(wamn_app::MAX_HOST_CALL_MS),
-            config: "null".into(),
-        };
-        let outcome = self.invoke(authorized, context, input).await?;
-        let emission = match outcome {
-            Ok(emission) => emission,
-            Err(error) => {
-                self.store.release(id).await?;
-                anyhow::bail!("device operation refused: {error:?}");
+        let result = async {
+            let context = node_types::NodeContext {
+                graph_id: String::new(),
+                graph_version: 0,
+                node_id: String::new(),
+                delivery_id: uuid::Uuid::new_v4().to_string(),
+                input_port: None,
+                occurrence: 0,
+                traceparent: None,
+                tracestate: None,
+                deadline_ms: Some(wamn_app::MAX_HOST_CALL_MS),
+                config: "null".into(),
+            };
+            let outcome = self.invoke(authorized, context, input).await?;
+            let emission = match outcome {
+                Ok(emission) => emission,
+                Err(error) => {
+                    anyhow::bail!("device operation refused: {error:?}");
+                }
+            };
+            let mut results: Vec<serde_json::Value> = serde_json::from_str(&emission.payload)?;
+            anyhow::ensure!(
+                results.len() == 1 && results[0]["request_id"].as_str() == Some(key),
+                "device result does not match its request"
+            );
+            let mut result = results.remove(0);
+            result
+                .as_object_mut()
+                .context("device result is not an object")?
+                .remove("request_id");
+            if result.get("error").is_some() {
+                anyhow::bail!("device operation refused the sample");
             }
-        };
-        let mut results: Vec<serde_json::Value> = serde_json::from_str(&emission.payload)?;
-        anyhow::ensure!(
-            results.len() == 1 && results[0]["request_id"].as_str() == Some(key),
-            "device result does not match its request"
-        );
-        let mut result = results.remove(0);
-        result
-            .as_object_mut()
-            .context("device result is not an object")?
-            .remove("request_id");
-        if result.get("error").is_some() {
-            self.store.release(id).await?;
-            anyhow::bail!("device operation refused the sample");
+            let Some(body) = result.get("value") else {
+                anyhow::bail!("device operation returned no sample");
+            };
+            self.store
+                .complete(
+                    id,
+                    &serde_json::to_string(&result)?,
+                    Some((captured_at, body)),
+                )
+                .await
         }
-        let Some(body) = result.get("value") else {
-            self.store.release(id).await?;
-            anyhow::bail!("device operation returned no sample");
-        };
-        self.store
-            .complete(
-                id,
-                &serde_json::to_string(&result)?,
-                Some((captured_at, body)),
-            )
-            .await
+        .await;
+        if result.is_err()
+            && let Err(error) = self.store.release(id).await
+        {
+            tracing::warn!(%key, claim_id = id, %error, "could not release the device claim");
+        }
+        result
     }
 }
 
