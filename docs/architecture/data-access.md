@@ -1171,7 +1171,7 @@ It reads the platform domain from `registry.meta.platform_domain`, and it refuse
 It creates the `platform.number_sequence` row of each sequence that the packages declare, as [Numbering](#numbering) describes.
 It writes or reactivates a user row for each eligible user with project environment membership or inherited administration.
 When the user loses access to that project environment, projection disables the retained row and removes its role assignments.
-`project_authority` uses `identity.is_project_admin` to set or remove the user's `admin` assignment in `platform.user_role`.
+`write_project_authority` uses the system admin grant to set or remove the user's `admin` assignment in `platform.user_role`.
 The identity owner creates that user in `identity.principal`.
 One email address names one principal for the whole platform.
 A user who works in two organizations holds one principal and two memberships.
