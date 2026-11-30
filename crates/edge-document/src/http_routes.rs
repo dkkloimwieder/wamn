@@ -1,15 +1,15 @@
 //! Project the edge release's attachments into ingress routes.
 
-use crate::ServingManifest;
+use crate::AdmittedServingManifest;
 use wamn_package::SignedFileReadError;
 use wamn_routes::http_route_data::{RouteDefinition, route_definition};
 
 /// Prepare the route table from an edge bundle manifest.
 pub fn route_data(
-    manifest: &ServingManifest,
-    release_digest: &wamn_digest::Digest,
+    release: &AdmittedServingManifest,
     operation_deadline_ms: u64,
 ) -> Result<Vec<RouteDefinition>, SignedFileReadError> {
+    let manifest = release.manifest();
     let mut routes = Vec::new();
     for (id, attachment) in &manifest.attachments {
         let Some(operation) = manifest.route(
@@ -28,6 +28,7 @@ pub fn route_data(
             id,
             &attachment.definition,
             &attachment.auth_policy,
+            &release.auth_policies[id],
             &operation.operation,
             operation.type_,
             operation
@@ -37,7 +38,7 @@ pub fn route_data(
             operation.revision.as_deref(),
             operation.idempotency.as_deref(),
             signs_files,
-            release_digest,
+            release.digest(),
             operation_deadline_ms,
         ));
     }

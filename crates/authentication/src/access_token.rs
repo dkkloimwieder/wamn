@@ -578,7 +578,7 @@ mod tests {
                 .authenticate(AuthenticationRequest {
                     target: &target,
                     attachment_id: &attachment,
-                    policy: AttachmentAuthPolicy::Session,
+                    policy: &AttachmentAuthPolicy::Session,
                     headers: &[RequestHeader {
                         name: "authorization".to_owned(),
                         value: format!("Bearer {jwt}"),
