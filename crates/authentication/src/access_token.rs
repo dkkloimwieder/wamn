@@ -11,7 +11,9 @@ use moka::sync::Cache;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use wamn_http_client::{EmptyTrustBundle, HttpClient, TrustConfigurationError};
+use wamn_identity_protocol::issuer::{IDENTITY_CA_PATH, JWKS_PATH};
 use wamn_identity_protocol::records::AccessTokenClaims;
+use wamn_registry::{OrgId, name::org_audience};
 
 const CLOCK_TOLERANCE: u64 = 30;
 const FETCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -282,6 +284,20 @@ fn https_url(value: &str) -> Option<url::Url> {
             && url.password().is_none()
             && url.fragment().is_none()
     })
+}
+
+/// Use the identity issuer's public keys and the org's token audience.
+pub fn org_access_token_verifier(
+    issuer: &str,
+    org: &OrgId,
+) -> Result<AccessTokenVerifier, AccessTokenError> {
+    access_token_verifier(
+        issuer,
+        &format!("{}{JWKS_PATH}", issuer.trim_end_matches('/')),
+        &org_audience(org),
+        &["EdDSA".into()],
+        Path::new(IDENTITY_CA_PATH),
+    )
 }
 
 /// Bind access token verification to a configured HTTPS endpoint and CA bundle.

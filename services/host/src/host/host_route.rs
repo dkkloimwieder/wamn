@@ -9,7 +9,7 @@ use wamn_routes::HostRouteSet;
 use serde_json::{Value, json};
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{self, DeliveryError, DeliveryOutcome, Refusal};
+use wamn_app::native_routes::Refusal;
 use wamn_authentication::authorization::Authorization;
 use wamn_plugin::OperationHost;
 use wamn_plugin::blobstore::file_route::{FileRefusal, FileRoutes};
@@ -18,27 +18,24 @@ use super::app_route::AppRoutes;
 use super::workflow::{self, Workflow};
 
 pub(super) struct HostRouteDelivery {
-    pub(super) files: FileRoutes,
+    pub(super) files: Arc<FileRoutes>,
     postgres: Arc<OperationHost>,
     authorization: Arc<Authorization>,
-    config: Arc<AppConfig>,
     project_env_key: wamn_registry::ProjectEnvKey,
 }
 
 impl HostRouteDelivery {
     pub(super) fn new(
-        files: FileRoutes,
+        files: Arc<FileRoutes>,
         postgres: Arc<OperationHost>,
         authorization: Arc<Authorization>,
-        config: Arc<AppConfig>,
     ) -> Self {
-        let project_env_key =
-            wamn_registry::project_env_key(&config.org, &config.project, &config.env);
+        let app = files.app_config();
+        let project_env_key = wamn_registry::project_env_key(&app.org, &app.project, &app.env);
         Self {
             files,
             postgres,
             authorization,
-            config,
             project_env_key,
         }
     }
@@ -50,26 +47,27 @@ impl HostRouteDelivery {
         attachment: &HostAttachment,
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal<Value>> {
+        let app = self.files.app_config();
         match attachment.route.handler {
             HostHandler::PermissionMine => {
                 let held = self
                     .authorization
                     .user_operation_permissions(
-                        &self.config.project,
+                        &app.project,
                         &self.project_env_key,
                         caller.principal_id(),
                     )
                     .await?;
                 let enabled = workflow
                     .database
-                    .executor_read(&self.config.project, async |connection| {
-                        Ok(workflow::lifecycle::permissions(connection, &self.config).await?)
+                    .executor_read(&app.project, async |connection| {
+                        Ok(workflow::lifecycle::permissions(connection, app).await?)
                     })
                     .await?;
                 let permissions = if held.admin {
-                    let mut served = served_references(&self.config);
+                    let mut served = served_references(app);
                     served.extend(enabled);
                     served
                 } else {
@@ -88,12 +86,12 @@ impl HostRouteDelivery {
             | HostHandler::WorkflowList
             | HostHandler::WorkflowRun => {
                 workflow
-                    .administer(workload, attachment, &caller, payload)
+                    .administer(workload, attachment, &caller, &payload)
                     .await
             }
             handler if handler.is_file_json() => self
                 .files
-                .handle(attachment, &caller, payload)
+                .handle(attachment, &caller, &payload)
                 .await
                 .map_err(|error| match error.refusal {
                     Some(refusal) => Refusal::declared(
@@ -110,11 +108,11 @@ impl HostRouteDelivery {
                 AppRoutes {
                     postgres: &self.postgres,
                     pools: &workflow.database,
-                    project: &self.config.project,
-                    config: &self.config,
+                    project: &app.project,
+                    config: app,
                     project_env_key: &self.project_env_key,
                 }
-                .handle(attachment, caller, request_id, payload)
+                .handle(attachment, caller, request_id, &payload)
                 .await
             }
         }
@@ -135,31 +133,6 @@ fn served_references(config: &AppConfig) -> BTreeSet<String> {
         .attachments()
         .map(|(_, attachment)| attachment.reference.clone());
     registered.chain(host).collect()
-}
-
-impl HostRouteDelivery {
-    async fn deliver(
-        &self,
-        workflow: &Workflow,
-        workload: &str,
-        attachment: &HostAttachment,
-        payload: Value,
-        caller: AuthenticatedCaller,
-    ) -> Result<DeliveryOutcome, DeliveryError> {
-        let (request_id, input) = native_routes::request_element(payload, attachment)?;
-        let request_id_text = request_id.as_ref().and_then(Value::as_str);
-        let result = self
-            .handle(
-                workflow,
-                workload,
-                attachment,
-                caller,
-                request_id_text,
-                &input.to_string(),
-            )
-            .await;
-        native_routes::delivery_outcome(attachment, request_id, result)
-    }
 }
 
 impl HostRouteDelivery {
@@ -187,8 +160,8 @@ impl HostRouteDelivery {
                     )
                     .await
             },
-            async |attachment, payload, caller| {
-                self.deliver(workflow, workload, attachment, payload, caller)
+            async |attachment, caller, request_id, payload| {
+                self.handle(workflow, workload, attachment, caller, request_id, payload)
                     .await
             },
         )

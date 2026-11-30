@@ -222,13 +222,9 @@ mod tests {
             Arc::clone(&authorization),
             None,
             wamn_engine::engine::MEMORY_CAP_BYTES as u64,
-        ));
-        let files = Arc::new(Files::new(
-            &postgres,
-            Arc::clone(&pools),
             Arc::new(wamn_blobstore::client::ObjectStorage::default()),
-            authorization,
         ));
+        let files = Arc::new(Files::new(Arc::clone(&postgres), authorization));
         let routing = Arc::new(IngressRouting::new(Arc::clone(&postgres.scopes)));
         let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
             Arc::clone(&postgres) as Arc<dyn wash_runtime::plugin::HostPlugin>,

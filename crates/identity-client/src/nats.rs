@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use anyhow::Context as _;
 use hyper::StatusCode;
 use serde::{
     Deserialize, Serialize,
@@ -11,6 +12,7 @@ use serde::{
     },
 };
 use url::Url;
+use wamn_identity_protocol::issuer::IDENTITY_CA_PATH;
 use wamn_identity_protocol::nats::{
     Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
     SignUser, SignedUser, UserRefusal,
@@ -55,15 +57,24 @@ impl NatsClient {
     }
 }
 
-/// Sign a public key using the host's projected service account token.
-pub async fn sign_host_user(
-    endpoint: &str,
-    ca: &Path,
-    request: &SignHostUser,
-) -> anyhow::Result<SignedUser> {
-    let http = IdentityHttp::new(ca, Path::new(TOKEN_PATH))?;
-    let url = service_endpoint(endpoint, SIGN_HOST_USER_PATH.trim_start_matches('/'))?;
-    post(&http, &url, request).await
+/// Create host NATS credentials using the projected service account token.
+pub async fn host_user_credentials(endpoint: &str) -> anyhow::Result<(SignedUser, nkeys::KeyPair)> {
+    let key = nkeys::KeyPair::new_user();
+    let request = SignHostUser {
+        public_key: key.public_key(),
+    };
+    let signed = async {
+        let http = IdentityHttp::new(Path::new(IDENTITY_CA_PATH), Path::new(TOKEN_PATH))?;
+        let url = service_endpoint(endpoint, SIGN_HOST_USER_PATH.trim_start_matches('/'))?;
+        post::<SignedUser>(&http, &url, &request).await
+    }
+    .await
+    .context("request scheduler NATS credentials")?;
+    anyhow::ensure!(
+        signed.inbox_prefix == wamn_registry::name::nats_user_inbox(&request.public_key),
+        "identity returned an unexpected NATS inbox"
+    );
+    Ok((signed, key))
 }
 
 async fn post<T: DeserializeOwned>(

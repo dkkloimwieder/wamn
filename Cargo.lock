@@ -6782,14 +6782,12 @@ dependencies = [
  "anyhow",
  "async-nats",
  "async-trait",
- "bytes",
  "chrono",
  "clap",
  "http-body-util",
  "humantime",
  "hyper",
  "mimalloc",
- "nkeys",
  "opentelemetry",
  "opentelemetry_sdk",
  "serde",
@@ -6936,6 +6934,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hyper",
+ "nkeys",
  "rcgen",
  "rustls",
  "serde",
@@ -6945,6 +6944,7 @@ dependencies = [
  "url",
  "wamn-http-client",
  "wamn-identity-protocol",
+ "wamn-registry",
 ]
 
 [[package]]
@@ -7219,6 +7219,7 @@ dependencies = [
  "wamn-digest",
  "wamn-engine",
  "wamn-event",
+ "wamn-http",
  "wamn-identity-protocol",
  "wamn-number-pattern",
  "wamn-package",

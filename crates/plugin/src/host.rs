@@ -1,25 +1,26 @@
 //! Compose the operation plugin with the host's stores.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use wamn_app::result_signing::ResultSigner;
 use wamn_authentication::authorization::Authorization;
+use wamn_blobstore::client::ObjectStorage;
 use wamn_connection::connection_facts::ConnectionCache;
 use wamn_postgres::{SqlError, WamnPostgres};
 
-use crate::PgError;
+use crate::{PgError, blobstore::result_signing::WorkloadFiles};
 
 /// Host plugin for guest and native operations over PostgreSQL.
 pub struct OperationHost {
     pub(super) store: Arc<WamnPostgres>,
-    pub(super) result_signer: std::sync::OnceLock<std::sync::Weak<dyn ResultSigner>>,
+    pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
+    pub(super) file_storage: Arc<ObjectStorage>,
     pub(super) authorization: Arc<Authorization>,
     pub(super) connection_cache: Option<Arc<dyn ConnectionCache>>,
     pub(super) ingress_memory_bytes: usize,
     pub(super) operation_metrics: super::operation::OperationMetrics,
     pub(super) operation_workloads:
-        std::sync::RwLock<HashMap<String, Arc<super::operation::OperationWorkload>>>,
+        RwLock<HashMap<String, Arc<super::operation::OperationWorkload>>>,
     /// The single invocation and workload authority registry.
     pub scopes: Arc<wamn_engine::invocation_scope::InvocationScopes>,
 }
@@ -39,28 +40,24 @@ impl OperationHost {
         authorization: Arc<Authorization>,
         connection_cache: Option<Arc<dyn ConnectionCache>>,
         ingress_memory_bytes: u64,
+        file_storage: Arc<ObjectStorage>,
     ) -> Self {
         Self {
             store,
             authorization,
             connection_cache,
             ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
-            result_signer: std::sync::OnceLock::new(),
+            file_storage,
+            file_workloads: RwLock::default(),
             operation_metrics: super::operation::OperationMetrics::default(),
-            operation_workloads: std::sync::RwLock::default(),
+            operation_workloads: RwLock::default(),
             scopes: Arc::default(),
         }
     }
 
-    /// Install native result signing before any workloads bind.
-    pub fn set_result_signer(&self, signer: &Arc<dyn ResultSigner>) {
-        self.result_signer
-            .set(Arc::downgrade(signer))
-            .expect("result signer is installed once");
-    }
-
-    /// Release every scope owned by a stopped workload.
+    /// Release the file routes and scopes of a stopped workload.
     pub(super) fn clear_component_identity(&self, workload_id: &str) {
+        self.unregister_file_routes(workload_id);
         self.scopes.revoke_workload(workload_id);
         self.operation_workloads
             .write()

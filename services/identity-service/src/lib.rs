@@ -36,7 +36,7 @@ use wamn_identity::identity::session_keys::{
     active_session_key_exists, initialize_session_key, session_jwks,
 };
 use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
-use wamn_identity_protocol::issuer::identity_issuer_login;
+use wamn_identity_protocol::issuer::{JWKS_PATH, identity_issuer_login};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::name::SYSTEM_DATABASE;
 
@@ -338,7 +338,7 @@ impl IdentityService {
                     Ok(Ok(true)) => response(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
                     _ => unavailable(),
                 },
-                "/.well-known/jwks.json" => {
+                JWKS_PATH => {
                     match tokio::time::timeout(IO_TIMEOUT, async {
                         let mut database = self.inner.database().await.map_err(|_| ())?;
                         session_jwks(&mut database.client, &self.inner.issuer)

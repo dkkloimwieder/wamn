@@ -31,7 +31,7 @@ wasmtime-wasi-http.workspace = true
 wamn-blobstore.workspace = true
 http.workspace = true
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["time", "fs", "net", "io-util", "rt", "macros", "sync"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
@@ -40,6 +40,7 @@ wamn-connection = { workspace = true }
 wamn-connection-type.workspace = true
 wamn-digest = { workspace = true }
 wamn-engine = { workspace = true }
+wamn-http.workspace = true
 wamn-event = { workspace = true }
 wamn-identity-protocol.workspace = true
 wamn-registry = { workspace = true }

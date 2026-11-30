@@ -19,7 +19,6 @@ wamn-key.workspace = true
 wamn-blobstore.workspace = true
 wamn-connection.workspace = true
 wamn-kubernetes-client.workspace = true
-bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 wasmtime-wasi-http.workspace = true
@@ -39,12 +38,11 @@ wash-runtime = { workspace = true, features = ["washlet", "wasi-config", "wasi-l
 anyhow = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_yaml = { workspace = true }
 humantime = { workspace = true }
 async-nats = { workspace = true }
-nkeys.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 # Delivery metrics and request tracing share the process observability provider.
 # `trace` reads the sampler's decision from the active context (src/observability.rs).

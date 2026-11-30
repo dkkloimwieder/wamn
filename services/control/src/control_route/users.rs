@@ -21,7 +21,7 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: &Value,
     ) -> Result<Value, Refusal> {
         let request: UserCreateRequest = parse(payload)?;
         let user = create_identity(self.identity, &request.email, &request.display_name).await?;
@@ -41,7 +41,7 @@ impl ControlRoutes<'_> {
         .map_err(anyhow::Error::from)?)
     }
 
-    pub(super) async fn disable_user(&self, payload: &str) -> Result<Value, Refusal> {
+    pub(super) async fn disable_user(&self, payload: &Value) -> Result<Value, Refusal> {
         let principal = principal(payload)?;
         let field = json!("principal_id");
         let error = match self.identity.disable(&principal).await? {
@@ -97,7 +97,7 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: &Value,
     ) -> Result<Value, Refusal> {
         let request: UserInviteRequest = parse(payload)?;
         let identity = self.identity;

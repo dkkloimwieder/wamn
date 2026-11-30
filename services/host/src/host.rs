@@ -34,9 +34,9 @@ use wamn_authentication::route_authentication::PlatformRouteAuthenticator;
 use wamn_engine::engine::{
     DEFAULT_CORE_INSTANCES, MEMORY_CAP_BYTES, build_engine_with_host_memory,
 };
+use wamn_engine::expected_router::{ExpectedHostRouter, expected_host_router};
 use wamn_engine::ingress::IngressRouting;
-use wamn_identity_client::nats::sign_host_user;
-use wamn_identity_protocol::nats::SignHostUser;
+use wamn_identity_client::nats::host_user_credentials;
 use wamn_plugin::OperationHost;
 use wamn_postgres::WamnPostgres;
 
@@ -173,7 +173,6 @@ pub struct HostArgs {
     pub socket_egress: EgressMode,
 }
 
-const IDENTITY_CA: &str = "/etc/identity-ca/ca.crt";
 const OAUTH_KEY: &str = "/etc/wamn/oauth/key";
 
 #[derive(serde::Deserialize)]
@@ -337,17 +336,7 @@ async fn connect_scheduler_nats(
     name: &str,
     issuer: &str,
 ) -> anyhow::Result<async_nats::Client> {
-    let key = nkeys::KeyPair::new_user();
-    let request = SignHostUser {
-        public_key: key.public_key(),
-    };
-    let signed = sign_host_user(issuer, Path::new(IDENTITY_CA), &request)
-        .await
-        .context("request scheduler NATS credentials")?;
-    anyhow::ensure!(
-        signed.inbox_prefix == wamn_registry::name::nats_user_inbox(&request.public_key),
-        "identity returned an unexpected NATS inbox"
-    );
+    let (signed, key) = host_user_credentials(issuer).await?;
     let mut opts = async_nats::ConnectOptions::new()
         .name(name)
         .jwt(signed.jwt, move |nonce| {
@@ -439,7 +428,7 @@ fn host_reports_only_the_mapped_pod_namespace() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run(args: HostArgs) -> anyhow::Result<()> {
+pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     let startup_started = Instant::now();
     let descriptor_soft_limit = wash_runtime::host::quota::raise_descriptor_limit();
     tracing::info!(
@@ -449,7 +438,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
             wash_runtime::host::quota::default_max_http_ingress_connections(),
         "native descriptor limits initialized"
     );
-    let settings: Settings = serde_json::from_slice(
+    let mut settings: Settings = serde_json::from_slice(
         &tokio::fs::read(&args.settings)
             .await
             .with_context(|| format!("read host settings {}", args.settings.display()))?,
@@ -459,7 +448,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         args.scheduler_nats_url == args.data_nats_url,
         "scheduler and data NATS URLs must match"
     );
-    let environment = host_environment(args.environment.as_deref(), &settings.namespace)?;
+    host_environment(args.environment.as_deref(), &settings.namespace)?;
     tracing::info!(org = %settings.org, env = %settings.env, "loaded host settings");
     let issuer = settings
         .identity_issuer
@@ -497,137 +486,20 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         args.guest_memory_mode,
         args.socket_egress,
     )?;
-    let source = tokio::fs::read_to_string(&args.user_config)
-        .await
-        .with_context(|| {
-            format!(
-                "read the host configuration file {}",
-                args.user_config.display()
-            )
-        })?;
-    let pools = Arc::new(WamnPostgres::from_host_config(
-        settings.projects,
-        wamn_app::MAX_HOST_CALL_MS,
-    )?);
-    let envelope = settings
-        .oauth_encryption
-        .as_ref()
-        .map(|config| match config {
-            wamn_envelope::encryption::Configuration::Local => {
-                wamn_key::from_file(Path::new(OAUTH_KEY))
-            }
-            wamn_envelope::encryption::Configuration::Gcp { project, region } => {
-                wamn_key::from_kms(project, region)
-            }
-        })
-        .transpose()?
-        .map(Arc::new);
-    let authorization = Arc::new(
-        Authorization::new(Arc::clone(&pools))
-            .with_credential_store(
-                wamn_connection::connection_credentials::CredentialReader::new(
-                    wamn_kubernetes_client::kubernetes::KubernetesCredentials::for_host(),
-                ),
-            )
-            .with_oauth_encryption(envelope),
-    );
-    let postgres = Arc::new(OperationHost::new(
-        Arc::clone(&pools),
-        Arc::clone(&authorization),
-        Some(Arc::clone(&authorization) as _),
-        host_memory.default_heap_memory,
-    ));
-    let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
-        Arc::clone(&authorization) as _,
-    ));
-    let connection_http = Arc::new(wamn_plugin::bound_http::ConnectionHttp::new(
-        Arc::clone(&postgres.scopes),
-        Arc::new(wamn_http::transport::HttpTransport::new()?),
-        &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
-    ));
-    let storage = Arc::new(wamn_blobstore::client::ObjectStorage::default());
-    let blobstore = Arc::new(wamn_plugin::blobstore::WamnBlobstore::new(
-        Arc::clone(&postgres.scopes),
-        Arc::clone(&storage),
-    ));
-    let files = Arc::new(files::Files::new(
-        &postgres,
-        Arc::clone(&pools),
-        storage,
-        Arc::clone(&authorization),
-    ));
-    postgres.set_result_signer(
-        &(Arc::clone(&files) as Arc<dyn wamn_app::result_signing::ResultSigner>),
-    );
-    let logging = Arc::new(plugin::wasi_logging::TracingLogger::default());
-    let verifier = settings
-        .identity_issuer
-        .as_deref()
-        .map(|issuer| {
-            wamn_authentication::access_token::access_token_verifier(
-                issuer,
-                &format!("{}/.well-known/jwks.json", issuer.trim_end_matches('/')),
-                &wamn_registry::name::org_audience(&settings.org),
-                &["EdDSA".into()],
-                Path::new(IDENTITY_CA),
-            )
-        })
-        .transpose()?;
-    let authentication = Arc::new(
-        PlatformRouteAuthenticator::new(Arc::clone(&authorization), verifier)
-            .with_connection_cache(authorization),
-    );
+    let Plugins {
+        handlers,
+        native_event_bindings,
+        files,
+        routing,
+        workflow,
+    } = plugins(&mut settings, &mut args, &host_memory).await?;
     let host_config = HostConfig {
         allow_oci_insecure: settings.insecure_registry,
         oci_pull_timeout: Some(Duration::from_secs(30)),
         oci_cache_dir: args.oci_cache_dir.clone(),
         oci_ca_paths: args.oci_ca_paths.clone(),
     };
-    let ingress_routing = IngressRouting::new(Arc::clone(&postgres.scopes))
-        .with_authenticator(authentication as Arc<_>);
-    let ingress_routing = Arc::new(ingress_routing);
-    let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
-        Arc::clone(&postgres) as Arc<dyn plugin::HostPlugin>,
-        Arc::clone(&postgres.scopes),
-    ));
-    let native_event_bindings = plugin_bindings(&args, &source)?;
-    let workflow = Arc::new(workflow::Workflow::new(
-        Arc::clone(&postgres),
-        pools,
-        Arc::clone(&operations),
-        args.data_nats_url,
-    ));
-    let mut plugins: Vec<Arc<dyn plugin::HostPlugin>> = vec![
-        Arc::new(
-            plugin::wasi_config::DynamicConfig::builder()
-                .copy_environment(true)
-                .build(),
-        ),
-        logging,
-        blobstore,
-        integration,
-        connection_http,
-        Arc::new(plugin::wasi_otel::WasiOtel::default()),
-        operations,
-        Arc::<workflow::Workflow>::clone(&workflow),
-        postgres,
-        // wamn-0h0g.15.96: READER 3 of the loaded release. Route projection stays wholly
-        // in-memory; a PAT-protected route additionally carries the targeted
-        // identity reader and preloads exact grants from the existing
-        // callable-HTTP project pool during authentication.
-        Arc::<IngressRouting>::clone(&ingress_routing),
-    ];
-
-    plugins.push(Arc::new(
-        plugin::wasmcloud_nats::WasmcloudNats::new()
-            .with_ignore_discovered_servers(true)
-            .with_memory_budget(host_memory.max_guest_memory)
-            .with_lattice_prefixes(vec![
-                format!("{}.", wash_runtime::washlet::HOST_API_PREFIX),
-                format!("{}.", wash_runtime::washlet::OPERATOR_API_PREFIX),
-            ]),
-    ));
-    for plugin in plugins {
+    for plugin in handlers {
         host_builder = host_builder.with_plugin(plugin)?;
     }
     host_builder = host_builder.with_plugin_bindings(native_event_bindings);
@@ -636,7 +508,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         .with_config(host_config)
         .with_meters(Meters::new(MeterKind::Duration))
         .with_label("hostgroup", args.host_group.clone())
-        .with_environment(environment);
+        .with_environment(&settings.namespace);
     if let Some(host_name) = &args.host_name {
         builder = builder.with_hostname(host_name);
     }
@@ -646,30 +518,10 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
     let liveness = Liveness::new(silence_budget);
     let probe_state = ProbeState::default().with_liveness(Arc::clone(&liveness));
     let (stop_http, stopping) = tokio::sync::watch::channel(false);
-    let (ingress_connections, ingress_handler) = {
-        // The route host lives only on the http workload's `config.host`
-        // (R2), so the host expects no host before a workload binds one.
-        let router = wamn_engine::expected_router::expected_host_router(None, stopping.clone());
-        let mut ingress = Ingress::builder(router, args.http_addr);
-        if let Some(max) = args.max_http_ingress_connections {
-            ingress = ingress.max_connections(max);
-        }
-        if let (Some(cert), Some(key)) = (&args.tls_cert_path, &args.tls_key_path) {
-            ingress = ingress.tls(wash_runtime::host::http::TlsConfig::new(cert, key));
-        }
-        let server = Arc::new(ingress.build().await?);
-        let http_handler: Arc<dyn wash_runtime::host::http::HostHandler> =
-            Arc::new(platform_http::PlatformHttp::new(
-                Arc::clone(&server) as Arc<dyn wash_runtime::host::http::HostHandler>,
-                Arc::clone(&files),
-                Arc::clone(&ingress_routing),
-                workflow,
-            ));
-        let connections = server.connection_limit();
-        probe_state.register(Arc::new(connections.clone()));
-        builder = builder.with_http_handler(http_handler);
-        (connections, server)
-    };
+    let (ingress_server, http_handler) = ingress(&args, stopping, files, routing, workflow).await?;
+    let ingress_connections = ingress_server.connection_limit();
+    probe_state.register(Arc::new(ingress_connections.clone()));
+    builder = builder.with_http_handler(http_handler);
     let probe_listener = match args.probe_addr {
         Some(address) => Some(probes::bind(address).await?),
         None => None,
@@ -739,10 +591,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         };
         let draining_connections = &ingress_connections;
         let stop_ingress = async move {
-            ingress_handler
-                .stop()
-                .await
-                .context("stop HTTP admission")?;
+            ingress_server.stop().await.context("stop HTTP admission")?;
             // Keep control reachable while operator stops drain workloads.
             // Component replies report Stopping until HTTP drains (R20).
             // Past the operator wait bound, the host drain goes on.
@@ -775,6 +624,167 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
     })
     .await;
     result.and(probe_result)
+}
+
+struct Plugins {
+    handlers: Vec<Arc<dyn plugin::HostPlugin>>,
+    native_event_bindings: plugin::PluginBindings,
+    files: Arc<files::Files>,
+    routing: Arc<IngressRouting>,
+    workflow: Arc<workflow::Workflow>,
+}
+
+async fn plugins(
+    settings: &mut Settings,
+    args: &mut HostArgs,
+    host_memory: &HostMemoryBudgets,
+) -> anyhow::Result<Plugins> {
+    let source = tokio::fs::read_to_string(&args.user_config)
+        .await
+        .with_context(|| {
+            format!(
+                "read the host configuration file {}",
+                args.user_config.display()
+            )
+        })?;
+    let pools = Arc::new(WamnPostgres::from_host_config(
+        std::mem::take(&mut settings.projects),
+        wamn_app::MAX_HOST_CALL_MS,
+    )?);
+    let envelope = settings
+        .oauth_encryption
+        .as_ref()
+        .map(|config| match config {
+            wamn_envelope::encryption::Configuration::Local => {
+                wamn_key::from_file(Path::new(OAUTH_KEY))
+            }
+            wamn_envelope::encryption::Configuration::Gcp { project, region } => {
+                wamn_key::from_kms(project, region)
+            }
+        })
+        .transpose()?
+        .map(Arc::new);
+    let authorization = Arc::new(
+        Authorization::new(Arc::clone(&pools))
+            .with_credential_store(
+                wamn_connection::connection_credentials::CredentialReader::new(
+                    wamn_kubernetes_client::kubernetes::KubernetesCredentials::for_host(),
+                ),
+            )
+            .with_oauth_encryption(envelope),
+    );
+    let storage = Arc::new(wamn_blobstore::client::ObjectStorage::default());
+    let postgres = Arc::new(OperationHost::new(
+        Arc::clone(&pools),
+        Arc::clone(&authorization),
+        Some(Arc::clone(&authorization) as _),
+        host_memory.default_heap_memory,
+        Arc::clone(&storage),
+    ));
+    let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
+        Arc::clone(&authorization) as _,
+    ));
+    let connection_http = Arc::new(wamn_plugin::bound_http::ConnectionHttp::new(
+        Arc::clone(&postgres.scopes),
+        Arc::new(wamn_http::transport::HttpTransport::new()?),
+        &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
+    ));
+    let blobstore = Arc::new(wamn_plugin::blobstore::WamnBlobstore::new(
+        Arc::clone(&postgres.scopes),
+        storage,
+    ));
+    let files = Arc::new(files::Files::new(
+        Arc::clone(&postgres),
+        Arc::clone(&authorization),
+    ));
+    let logging = Arc::new(plugin::wasi_logging::TracingLogger::default());
+    let verifier = settings
+        .identity_issuer
+        .as_deref()
+        .map(|issuer| {
+            wamn_authentication::access_token::org_access_token_verifier(issuer, &settings.org)
+        })
+        .transpose()?;
+    let authentication = Arc::new(
+        PlatformRouteAuthenticator::new(Arc::clone(&authorization), verifier)
+            .with_connection_cache(authorization),
+    );
+    let ingress_routing = IngressRouting::new(Arc::clone(&postgres.scopes))
+        .with_authenticator(authentication as Arc<_>);
+    let ingress_routing = Arc::new(ingress_routing);
+    let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
+        Arc::clone(&postgres) as Arc<dyn plugin::HostPlugin>,
+        Arc::clone(&postgres.scopes),
+    ));
+    let native_event_bindings = plugin_bindings(args, &source)?;
+    let workflow = Arc::new(workflow::Workflow::new(
+        Arc::clone(&postgres),
+        pools,
+        Arc::clone(&operations),
+        std::mem::take(&mut args.data_nats_url),
+    ));
+    let handlers: Vec<Arc<dyn plugin::HostPlugin>> = vec![
+        Arc::new(
+            plugin::wasi_config::DynamicConfig::builder()
+                .copy_environment(true)
+                .build(),
+        ),
+        logging,
+        blobstore,
+        integration,
+        connection_http,
+        Arc::new(plugin::wasi_otel::WasiOtel::default()),
+        operations,
+        Arc::clone(&workflow) as Arc<dyn plugin::HostPlugin>,
+        postgres,
+        // Keep routes in memory. PAT authentication reads grants from the project pool.
+        Arc::clone(&ingress_routing) as Arc<dyn plugin::HostPlugin>,
+        Arc::new(
+            plugin::wasmcloud_nats::WasmcloudNats::new()
+                .with_ignore_discovered_servers(true)
+                .with_memory_budget(host_memory.max_guest_memory)
+                .with_lattice_prefixes(vec![
+                    format!("{}.", wash_runtime::washlet::HOST_API_PREFIX),
+                    format!("{}.", wash_runtime::washlet::OPERATOR_API_PREFIX),
+                ]),
+        ),
+    ];
+    Ok(Plugins {
+        handlers,
+        native_event_bindings,
+        files,
+        routing: ingress_routing,
+        workflow,
+    })
+}
+
+async fn ingress(
+    args: &HostArgs,
+    stopping: tokio::sync::watch::Receiver<bool>,
+    files: Arc<files::Files>,
+    routing: Arc<IngressRouting>,
+    workflow: Arc<workflow::Workflow>,
+) -> anyhow::Result<(
+    Arc<Ingress<ExpectedHostRouter>>,
+    Arc<platform_http::PlatformHttp>,
+)> {
+    // Only the HTTP workload supplies its host name.
+    let router = expected_host_router(None, stopping);
+    let mut ingress = Ingress::builder(router, args.http_addr);
+    if let Some(max) = args.max_http_ingress_connections {
+        ingress = ingress.max_connections(max);
+    }
+    if let (Some(cert), Some(key)) = (&args.tls_cert_path, &args.tls_key_path) {
+        ingress = ingress.tls(wash_runtime::host::http::TlsConfig::new(cert, key));
+    }
+    let server = Arc::new(ingress.build().await?);
+    let handler = Arc::new(platform_http::PlatformHttp::new(
+        Arc::clone(&server) as Arc<dyn wash_runtime::host::http::HostHandler>,
+        files,
+        routing,
+        workflow,
+    ));
+    Ok((server, handler))
 }
 
 /// The time the auxiliary teardown after [`stop_combined_after`] may take:

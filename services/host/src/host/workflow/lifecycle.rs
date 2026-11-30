@@ -52,7 +52,7 @@ impl Workflow {
         workload: &str,
         attachment: &HostAttachment,
         caller: &AuthenticatedCaller,
-        payload: &str,
+        payload: &Value,
     ) -> Result<Value, Refusal<Value>> {
         let state = self
             .workload(workload)

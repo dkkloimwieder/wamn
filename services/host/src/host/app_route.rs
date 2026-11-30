@@ -123,7 +123,7 @@ impl AppRoutes<'_> {
         attachment: &HostAttachment,
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
-        payload: &str,
+        payload: &Value,
     ) -> Result<Value, Refusal<Value>> {
         if attachment.route.handler == HostHandler::NumberCounterSet {
             let request: CounterSetRequest = parse(payload)?;
@@ -140,7 +140,7 @@ impl AppRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         principal: &PrincipalId,
-        payload: &str,
+        payload: &Value,
         project_env_key: &wamn_registry::ProjectEnvKey,
     ) -> Result<Value, Refusal<Value>> {
         match attachment.route.handler {

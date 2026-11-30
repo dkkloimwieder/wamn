@@ -7,11 +7,13 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+nkeys.workspace = true
 wamn-http-client.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 url = { workspace = true }
 wamn-identity-protocol = { workspace = true }
+wamn-registry.workspace = true
 hyper = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 

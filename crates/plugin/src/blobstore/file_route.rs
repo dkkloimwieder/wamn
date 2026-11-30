@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 use futures_util::TryStreamExt as _;
-use http_body_util::{BodyExt as _, Full, StreamBody};
+use http_body_util::{BodyExt as _, StreamBody};
 use hyper::body::{Body as _, Frame};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,12 +27,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, RoutePolicy};
-use wamn_app::native_routes::{FILE_UNAVAILABLE, refusal_body};
+use wamn_app::native_routes::FILE_UNAVAILABLE;
 use wamn_blobstore::client::ObjectStorage;
 use wamn_blobstore::files::{
     FileStorageError, FileStorageErrorType, MAX_URL_LIFETIME, StoredFiles,
 };
 use wamn_engine::ingress::IngressRouting;
+use wamn_http::native_routes::{error_response, json_response};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::WamnPostgres;
@@ -212,7 +213,7 @@ impl fmt::Debug for FileRoutes {
 
 /// A session advisory lock holds no database transaction during object I/O.
 impl FileRoutes {
-    pub fn new(
+    pub(crate) fn new(
         context: Arc<wamn_connection::invocation::ReleaseContext>,
         database: Arc<WamnPostgres>,
         storage: Arc<ObjectStorage>,
@@ -222,6 +223,11 @@ impl FileRoutes {
             database,
             storage,
         }
+    }
+
+    /// The application configuration for these file routes.
+    pub fn app_config(&self) -> &AppConfig {
+        &self.context.release
     }
 
     /// Resolve an application's binding or an existing file's active generation.
@@ -519,7 +525,7 @@ impl FileRoutes {
     }
 
     /// Sign a file under the operation authority retained by SQL after commit or replay.
-    pub async fn signed_url(
+    pub(super) async fn signed_url(
         &self,
         principal: &PrincipalId,
         id: Uuid,
@@ -542,7 +548,7 @@ impl FileRoutes {
         &self,
         attachment: &HostAttachment,
         caller: &AuthenticatedCaller,
-        payload: &str,
+        payload: &Value,
     ) -> Result<Value, FileError> {
         match attachment.route.handler {
             HostHandler::FileGet => {
@@ -570,7 +576,7 @@ impl FileRoutes {
         let result = self.http_request(routing, request, route).await;
         std::ops::ControlFlow::Break(match result {
             Ok(response) => response,
-            Err(error) => error_response(&error),
+            Err(error) => file_error_response(&error),
         })
     }
 
@@ -586,7 +592,7 @@ impl FileRoutes {
         let action = match (&route, request.method().as_str()) {
             (NativeRoute::Upload { .. }, "POST") => "put",
             (NativeRoute::Get { .. }, "GET") => "get",
-            _ => return Ok(response(405, &refusal_body("method_not_allowed"))),
+            _ => return Ok(error_response(405, "method_not_allowed")),
         };
         let id = format!("wamn-control-file-{action}-http")
             .parse()
@@ -620,7 +626,7 @@ impl FileRoutes {
             Ok(Some(caller)) => caller,
             result => {
                 let error = result.err().unwrap_or_else(ingress::unauthorized);
-                return Ok(response(error.status, &refusal_body(&error.code)));
+                return Ok(error_response(error.status, &error.code));
             }
         };
         principal(&caller, action)?;
@@ -662,7 +668,7 @@ impl FileRoutes {
                         },
                     )
                     .await?;
-                Ok(response(201, &json!({"file_id":id})))
+                Ok(json_response(201, &json!({"file_id":id})))
             }
         }?;
         Ok(response)
@@ -723,8 +729,8 @@ fn require_binding(connection: &FileConnection, write: bool) -> Result<(), FileE
     }
     Ok(())
 }
-fn decode<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, FileError> {
-    serde_json::from_str(payload).map_err(|_| refused(FileRefusal::InvalidInput, "input"))
+fn decode<T: serde::de::DeserializeOwned>(payload: &Value) -> Result<T, FileError> {
+    T::deserialize(payload).map_err(|_| refused(FileRefusal::InvalidInput, "input"))
 }
 fn require_exposure(exposure: Exposure) -> Result<(), FileError> {
     if exposure == Exposure::Private {
@@ -773,27 +779,15 @@ fn native_route(path: &str) -> Option<NativeRoute> {
         _ => None,
     }
 }
-fn response(status: u16, value: &Value) -> hyper::Response<WasiBody> {
-    hyper::Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .header("cache-control", "no-store")
-        .body(
-            Full::new(Bytes::from(value.to_string()))
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
-        .expect("fixed file response headers are valid")
-}
-fn error_response(error: &FileError) -> hyper::Response<WasiBody> {
+fn file_error_response(error: &FileError) -> hyper::Response<WasiBody> {
     if let Some(refusal) = error.refusal {
-        response(
+        json_response(
             refusal.status(),
             &json!({"error":{"code":refusal.code(),"detail":{"field":error.field}}}),
         )
     } else {
         tracing::warn!(%error,"native file route failed");
-        response(503, &refusal_body(FILE_UNAVAILABLE))
+        error_response(503, FILE_UNAVAILABLE)
     }
 }
 
@@ -868,16 +862,14 @@ pub(crate) mod tests {
     #[test]
     fn file_inputs_refuse_missing_security_fields_and_unknown_members() {
         let id = Uuid::new_v4();
-        assert!(decode::<FileRequest>(&json!({"app":"orders","file_id":id}).to_string()).is_ok());
+        assert!(decode::<FileRequest>(&json!({"app":"orders","file_id":id})).is_ok());
         for payload in [
             json!({"file_id":id}),
             json!({"app":"orders"}),
             json!({"app":"orders","file_id":id,"signed":true}),
         ] {
             assert_eq!(
-                decode::<FileRequest>(&payload.to_string())
-                    .unwrap_err()
-                    .refusal,
+                decode::<FileRequest>(&payload).unwrap_err().refusal,
                 Some(FileRefusal::InvalidInput)
             );
         }
@@ -886,11 +878,9 @@ pub(crate) mod tests {
             json!({"app":"orders","file_id":id,"binding":"documents","exposure":"unknown"}),
             json!({"app":"orders","file_id":id,"binding":"documents","exposure":"public","url":"https://attacker.test"}),
         ] {
-            assert!(decode::<ExposeRequest>(&payload.to_string()).is_err());
+            assert!(decode::<ExposeRequest>(&payload).is_err());
         }
-        assert!(
-            decode::<DeleteRequest>(&json!({"app":"orders","file_id":id}).to_string()).is_err()
-        );
+        assert!(decode::<DeleteRequest>(&json!({"app":"orders","file_id":id})).is_err());
     }
     #[test]
     fn every_file_operation_requires_a_grant() {

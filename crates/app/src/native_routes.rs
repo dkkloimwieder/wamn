@@ -63,20 +63,36 @@ impl Refusal<Value> {
 }
 
 /// Parse the JSON input of an admitted native route.
-pub fn parse<T: serde::de::DeserializeOwned, D>(payload: &str) -> Result<T, Refusal<D>> {
-    serde_json::from_str(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+pub fn parse<T: serde::de::DeserializeOwned, D>(payload: &Value) -> Result<T, Refusal<D>> {
+    T::deserialize(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
 }
 
-/// Decode the single request element against the attachment's envelope rules.
-pub fn request_element(
-    payload: Value,
+/// Decode, handle and report one admitted native route request.
+pub async fn serve<D: TryInto<Value>>(
     attachment: &HostAttachment,
-) -> Result<(Option<Value>, Value), DeliveryError> {
-    host_wire::request_element(payload, attachment).ok_or(DeliveryError::InvalidPayload)
+    payload: Value,
+    caller: AuthenticatedCaller,
+    handle: impl AsyncFnOnce(
+        &HostAttachment,
+        AuthenticatedCaller,
+        Option<&str>,
+        Value,
+    ) -> Result<Value, Refusal<D>>,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let (request_id, input) =
+        host_wire::request_element(payload, attachment).ok_or(DeliveryError::InvalidPayload)?;
+    let result = handle(
+        attachment,
+        caller,
+        request_id.as_ref().and_then(Value::as_str),
+        input,
+    )
+    .await;
+    delivery_outcome(attachment, request_id, result)
 }
 
 /// Report the outcome of an admitted native route.
-pub fn delivery_outcome(
+fn delivery_outcome(
     attachment: &HostAttachment,
     request_id: Option<Value>,
     result: Result<Value, Refusal<impl TryInto<Value>>>,

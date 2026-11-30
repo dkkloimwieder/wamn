@@ -1,6 +1,7 @@
 //! Server-authorized application Jobs and bounded Kubernetes observations.
 
 use anyhow::Context as _;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 pub(crate) use wamn_env::env::worker::{Operation, Request};
 use wamn_identity_protocol::PrincipalId;
@@ -22,10 +23,10 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: &Value,
         command: Option<&crate::platform_event::Command>,
     ) -> Result<Value, Refusal> {
-        let request: Request = serde_json::from_str(payload).map_err(|_| invalid("value"))?;
+        let request = Request::deserialize(payload).map_err(|_| invalid("value"))?;
         wamn_registry::name::validate_project_env(self.org, &request.project, &request.env)
             .map_err(anyhow::Error::from)?;
         let coordinate = wamn_registry::name::project_env_resource_name(

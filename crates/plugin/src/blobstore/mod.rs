@@ -24,6 +24,7 @@ mod bindings;
 mod drain;
 pub mod file_route;
 mod host;
+pub(crate) mod result_signing;
 mod wit_error;
 
 /// The WAMN blobstore host service.

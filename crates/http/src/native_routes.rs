@@ -1,19 +1,19 @@
 //! HTTP request handling for the native host route sets.
 
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited, combinators::UnsyncBoxBody};
 use hyper::{Request, Response};
 use serde_json::{Value, json};
 use wamn_app::ingress::{self, AuthRejection, AuthenticatedCaller, Header};
 use wamn_app::native_routes::{
-    DeliveryError, DeliveryOutcome, PERMISSION_DENIED, http_result, refusal_body,
+    self, DeliveryError, PERMISSION_DENIED, Refusal, http_result, refusal_body,
     resolve_authorized_host_route,
 };
 use wamn_package::canonical_name::CanonicalName;
 use wamn_routes::{HOST_ROUTE_BODY_LIMIT, HostAttachment, HostRouteSet, read_query};
 
 /// Admit and deliver one native JSON route request.
-pub async fn respond<E>(
+pub async fn respond<E, D: TryInto<Value>>(
     routes: HostRouteSet,
     request: Request<UnsyncBoxBody<Bytes, E>>,
     authenticate: impl AsyncFnOnce(
@@ -22,20 +22,24 @@ pub async fn respond<E>(
         &[Header],
         &[u8],
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection>,
-    deliver: impl AsyncFnOnce(
+    handle: impl AsyncFnOnce(
         &HostAttachment,
-        Value,
         AuthenticatedCaller,
-    ) -> Result<DeliveryOutcome, DeliveryError>,
-) -> Response<UnsyncBoxBody<Bytes, E>> {
-    let (parts, mut body) = request.into_parts();
+        Option<&str>,
+        Value,
+    ) -> Result<Value, Refusal<D>>,
+) -> Response<UnsyncBoxBody<Bytes, E>>
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = request.into_parts();
     let Some((id, attachment)) = routes.attachments().find(|(_, attachment)| {
         attachment.definition["route"]["path"].as_str() == Some(parts.uri.path())
     }) else {
-        return json_response(404, &refusal_body("route-not-found"));
+        return error_response(404, "route-not-found");
     };
     if attachment.definition["route"]["method"].as_str() != Some(parts.method.as_str()) {
-        return json_response(405, &refusal_body("method-not-allowed"));
+        return error_response(405, "method-not-allowed");
     }
     let headers: Vec<_> = parts
         .headers
@@ -47,48 +51,53 @@ pub async fn respond<E>(
             })
         })
         .collect();
-    let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else {
-            return json_response(400, &refusal_body("invalid-body"));
-        };
-        if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) > HOST_ROUTE_BODY_LIMIT {
-                return json_response(413, &refusal_body("body-too-large"));
-            }
-            bytes.extend_from_slice(&data);
+    let read = Limited::new(body, HOST_ROUTE_BODY_LIMIT).collect();
+    let body = if routes == HostRouteSet::App {
+        let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(body) => body,
+            Err(_) => return error_response(504, "deadline-elapsed"),
         }
-    }
+    } else {
+        read.await
+    };
+    let bytes = match body {
+        Ok(body) => body.to_bytes(),
+        Err(error) if error.is::<LengthLimitError>() => {
+            return error_response(413, "body-too-large");
+        }
+        Err(_) => return error_response(400, "invalid-body"),
+    };
     let caller = match authenticate(id, attachment, &headers, &bytes).await {
         Ok(caller) => caller,
-        Err(error) => return json_response(error.status, &refusal_body(&error.code)),
+        Err(error) => return error_response(error.status, &error.code),
     };
     let authorized = resolve_authorized_host_route(routes, id, caller.as_ref());
     // File routes refuse missing callers before they decode the request.
     if attachment.route.handler.is_file_json() {
         if caller.is_none() {
             let error = ingress::unauthorized();
-            return json_response(error.status, &refusal_body(&error.code));
+            return error_response(error.status, &error.code);
         }
         if !matches!(authorized, Some(Ok(_))) {
-            return json_response(403, &refusal_body(PERMISSION_DENIED));
+            return error_response(403, PERMISSION_DENIED);
         }
     }
     let payload = if attachment.route.type_.is_read() {
         match read_query::decode_read_query(parts.uri.query().unwrap_or_default()) {
             Ok(input) => json!([input]),
-            Err(_) => return json_response(400, &refusal_body("invalid-query")),
+            Err(_) => return error_response(400, "invalid-query"),
         }
     } else {
         match serde_json::from_slice(&bytes) {
             Ok(input) => input,
-            Err(_) => return json_response(400, &refusal_body("malformed-json")),
+            Err(_) => return error_response(400, "malformed-json"),
         }
     };
     let outcome = match authorized {
         Some(Ok(attachment)) => {
             let caller = caller.expect("a resolved host route has its caller");
-            deliver(attachment, payload, caller).await
+            native_routes::serve(attachment, payload, caller, handle).await
         }
         Some(Err(error)) => Err(error),
         None => Err(DeliveryError::SourceNotFound),
@@ -99,12 +108,22 @@ pub async fn respond<E>(
 
 /// Send a JSON response that clients and intermediaries must not cache.
 pub fn json_response<E>(status: u16, value: &Value) -> Response<UnsyncBoxBody<Bytes, E>> {
+    response(status, value.to_string())
+}
+
+/// Send the native JSON error envelope.
+pub fn error_response<E>(status: u16, code: &str) -> Response<UnsyncBoxBody<Bytes, E>> {
+    json_response(status, &refusal_body(code))
+}
+
+/// Send an already serialized JSON response that clients must not cache.
+pub fn response<E>(status: u16, json: impl Into<Bytes>) -> Response<UnsyncBoxBody<Bytes, E>> {
     Response::builder()
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .header(hyper::header::CACHE_CONTROL, "no-store")
         .body(
-            Full::new(Bytes::from(value.to_string()))
+            Full::new(json.into())
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         )

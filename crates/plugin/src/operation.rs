@@ -334,23 +334,9 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let Some(signing) = current.signed_result.as_ref() else {
             return Ok(Ok(payload));
         };
-        let Some(signer) = current
+        Ok(current
             .postgres
-            .result_signer
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        else {
-            return Ok(Err(
-                wamn_engine::operation::node_types::NodeError::Terminal(
-                    wamn_engine::operation::node_types::ErrorDetail {
-                        code: Some("result_signing_unavailable".into()),
-                        message: "result signing is not configured".into(),
-                    },
-                ),
-            ));
-        };
-        Ok(signer
-            .sign(ResultSigning {
+            .sign_result(ResultSigning {
                 workload: &signing.workload.workload,
                 operation: &current.operation,
                 caller: current.authority.caller.as_ref(),
@@ -965,14 +951,9 @@ where
             code: Some("result_signing_failed".into()),
             message: "file result signing failed".into(),
         };
-        let signer = open
+        let payload = open
             .postgres
-            .result_signer
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(signing_failed)?;
-        let payload = signer
-            .sign(ResultSigning {
+            .sign_result(ResultSigning {
                 workload: signing.workload,
                 operation: &open.operation,
                 caller: open.authority.caller.as_ref(),
@@ -1238,13 +1219,8 @@ impl OperationHost {
             && let Some(reads) = &operation.signed_result
             && !reads.fields.is_empty()
         {
-            let signer = self
-                .result_signer
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .context("workflow result signing is unavailable")?;
-            let result = signer
-                .sign(ResultSigning {
+            let result = self
+                .sign_result(ResultSigning {
                     workload: &facts.workload,
                     operation: node.operation,
                     caller: authority.caller.as_ref(),

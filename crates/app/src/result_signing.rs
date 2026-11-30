@@ -1,4 +1,4 @@
-//! Result signing is supplied by the host, after SQL commit or replay.
+//! The host signs results after SQL commit or replay.
 
 use std::time::Instant;
 
@@ -32,9 +32,3 @@ impl std::fmt::Display for ResultSigningError {
 }
 
 impl std::error::Error for ResultSigningError {}
-
-/// The host owns file storage without introducing a SQL to blobstore dependency.
-#[async_trait::async_trait]
-pub trait ResultSigner: Send + Sync + std::fmt::Debug {
-    async fn sign(&self, request: ResultSigning<'_>) -> Result<String, ResultSigningError>;
-}

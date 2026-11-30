@@ -21,7 +21,7 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal> {
         match tokio::time::timeout(
             Duration::from_secs(10),
@@ -51,14 +51,14 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal> {
         let invalid = |field| {
             Refusal::from(DeclaredRefusal::InvalidInput {
                 field: json!(field),
             })
         };
-        let mut request: Value = serde_json::from_str(payload).map_err(|_| invalid("value"))?;
+        let mut request = payload;
         administration::validate_request("connection.test", &request)
             .map_err(connection_refusal)?;
         let credential = request
@@ -71,7 +71,7 @@ impl ControlRoutes<'_> {
             .unwrap()
             .parse()
             .map_err(|_| invalid("project"))?;
-        let target: ProjectTarget = parse(payload)?;
+        let target: ProjectTarget = parse(&request)?;
         let env = target
             .env
             .as_ref()

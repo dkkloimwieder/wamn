@@ -15,6 +15,7 @@ async fn workflow_caller_retains_typed_connection_unavailable() -> anyhow::Resul
         Arc::new(authorization),
         None,
         wamn_engine::engine::MEMORY_CAP_BYTES as u64,
+        Arc::new(wamn_blobstore::client::ObjectStorage::default()),
     );
     let error = postgres
         .workflow_node_caller(

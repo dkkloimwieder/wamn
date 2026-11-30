@@ -16,7 +16,7 @@ use wamn_routes::host_wire::{AppChoice, ControlMineResult, ControlMineResultProj
 
 use serde_json::{Value, json};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{self, DeliveryError, DeliveryOutcome, Refusal, parse};
+use wamn_app::native_routes::{Refusal, parse};
 use wamn_identity_client::users::UserClient;
 
 use crate::control_route::{ControlRoutes, control_page, identity_refusal, oauth_authorization};
@@ -103,7 +103,7 @@ impl HostRouteDelivery {
                 Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
             }
             HostHandler::AppDefault => {
-                let choice: Option<AppChoice> = parse(&payload.to_string())?;
+                let choice: Option<AppChoice> = parse(&payload)?;
                 let updated = landing::set_default(
                     writer,
                     org,
@@ -127,7 +127,7 @@ impl HostRouteDelivery {
                 let org_admin = is_org_admin(&mut transaction, principal, org)
                     .await
                     .map_err(identity_refusal)?;
-                let page = control_page(&payload.to_string(), attachment, principal, org, None)?;
+                let page = control_page(&payload, attachment, principal, org, None)?;
                 let projects = control_projects_page(
                     &mut transaction,
                     principal,
@@ -190,19 +190,6 @@ impl HostRouteDelivery {
 }
 
 impl HostRouteDelivery {
-    async fn deliver(
-        &self,
-        attachment: &HostAttachment,
-        payload: Value,
-        caller: AuthenticatedCaller,
-    ) -> Result<DeliveryOutcome, DeliveryError> {
-        let (request_id, input) = native_routes::request_element(payload, attachment)?;
-        let result = self.handle(attachment, &caller, input).await;
-        native_routes::delivery_outcome(attachment, request_id, result)
-    }
-}
-
-impl HostRouteDelivery {
     /// Serve a platform endpoint through native ingress.
     pub(crate) async fn http(
         &self,
@@ -224,7 +211,7 @@ impl HostRouteDelivery {
                     .await
                     .map(Some)
             },
-            async |attachment, payload, caller| self.deliver(attachment, payload, caller).await,
+            async |attachment, caller, _, payload| self.handle(attachment, &caller, payload).await,
         )
         .await
     }

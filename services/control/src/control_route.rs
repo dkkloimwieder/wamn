@@ -239,7 +239,7 @@ impl ControlRoutes<'_> {
                 )
                 .await
         } else {
-            self.handle_command(attachment, caller, &payload.to_string(), command.as_ref())
+            self.handle_command(attachment, caller, payload, command.as_ref())
                 .await
         };
         if let (Some(command), Err(error)) = (&command, &result) {
@@ -265,7 +265,7 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: Value,
         command: Option<&crate::platform_event::Command>,
     ) -> Result<Value, Refusal> {
         let admitted = match attachment.route.authority {
@@ -276,7 +276,7 @@ impl ControlRoutes<'_> {
                 .await?
             }
             HostRouteAuthority::ProjectAdmin => {
-                let project = parse::<ProjectTarget, _>(payload)?.project;
+                let project = parse::<ProjectTarget, _>(&payload)?.project;
                 self.read(caller, async |connection| {
                     self.admits(connection, caller, Some(&project)).await
                 })
@@ -314,7 +314,7 @@ impl ControlRoutes<'_> {
         }
         match attachment.route.handler {
             HostHandler::OperationJob => {
-                self.operation_job(attachment, caller, payload, command)
+                self.operation_job(attachment, caller, &payload, command)
                     .await
             }
             HostHandler::IntegrationAdministration => {
@@ -322,7 +322,7 @@ impl ControlRoutes<'_> {
                     .await
             }
             HostHandler::UserList => {
-                let page = control_page(payload, attachment, caller, self.org, None)?;
+                let page = control_page(&payload, attachment, caller, self.org, None)?;
                 let users = self
                     .read(caller, async |connection| {
                         org_users_page(
@@ -356,7 +356,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::ProjectList => {
-                let page = control_page(payload, attachment, caller, self.org, None)?;
+                let page = control_page(&payload, attachment, caller, self.org, None)?;
                 let projects = self
                     .read(caller, async |connection| {
                         org_projects_page(connection, self.org, page.after(0), page.read_limit())
@@ -375,11 +375,11 @@ impl ControlRoutes<'_> {
                 })
                 .map_err(anyhow::Error::from)?)
             }
-            HostHandler::UserCreate => self.create_user(attachment, caller, payload).await,
-            HostHandler::UserInvite => self.invite(attachment, caller, payload).await,
-            HostHandler::UserDisable => self.disable_user(payload).await,
+            HostHandler::UserCreate => self.create_user(attachment, caller, &payload).await,
+            HostHandler::UserInvite => self.invite(attachment, caller, &payload).await,
+            HostHandler::UserDisable => self.disable_user(&payload).await,
             HostHandler::UserActivate => {
-                let principal = principal(payload)?;
+                let principal = principal(&payload)?;
                 self.authority_write(
                     attachment,
                     caller,
@@ -398,7 +398,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::UserDeactivate => {
-                let principal = principal(payload)?;
+                let principal = principal(&payload)?;
                 self.authority_write(
                     attachment,
                     caller,
@@ -417,7 +417,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::OrgAdminGrant => {
-                let principal = principal(payload)?;
+                let principal = principal(&payload)?;
                 self.authority_write(
                     attachment,
                     caller,
@@ -434,7 +434,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::OrgAdminRevoke => {
-                let principal = principal(payload)?;
+                let principal = principal(&payload)?;
                 self.authority_write(
                     attachment,
                     caller,
@@ -451,9 +451,9 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::EnvList => {
-                let request: ProjectTarget = parse(payload)?;
+                let request: ProjectTarget = parse(&payload)?;
                 let page = control_page(
-                    payload,
+                    &payload,
                     attachment,
                     caller,
                     self.org,
@@ -484,7 +484,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::EnvStatus => {
-                let request: EnvRequest = parse(payload)?;
+                let request: EnvRequest = parse(&payload)?;
                 if !self
                     .read(caller, async |connection| {
                         project_envs(connection, self.org, &request.project)
@@ -539,9 +539,9 @@ impl ControlRoutes<'_> {
                 Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
             }
             HostHandler::MemberList => {
-                let request: MemberListTarget = parse(payload)?;
+                let request: MemberListTarget = parse(&payload)?;
                 let page = control_page(
-                    payload,
+                    &payload,
                     attachment,
                     caller,
                     self.org,
@@ -592,7 +592,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::MemberGrant => {
-                let request: MemberGrantRequest = parse(payload)?;
+                let request: MemberGrantRequest = parse(&payload)?;
                 let principal = parse_principal(&request.principal_id)?;
                 self.authority_write(
                     attachment,
@@ -621,7 +621,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::MemberRevoke => {
-                let request: MemberGrantRequest = parse(payload)?;
+                let request: MemberGrantRequest = parse(&payload)?;
                 let principal = parse_principal(&request.principal_id)?;
                 self.authority_write(
                     attachment,
@@ -650,7 +650,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::ProjectAdminGrant => {
-                let request: ProjectAdminGrantRequest = parse(payload)?;
+                let request: ProjectAdminGrantRequest = parse(&payload)?;
                 let principal = parse_principal(&request.principal_id)?;
                 self.authority_write(
                     attachment,
@@ -672,7 +672,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::ProjectAdminRevoke => {
-                let request: ProjectAdminGrantRequest = parse(payload)?;
+                let request: ProjectAdminGrantRequest = parse(&payload)?;
                 let principal = parse_principal(&request.principal_id)?;
                 self.authority_write(
                     attachment,
@@ -694,7 +694,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::EnvActivate | HostHandler::EnvDeactivate => {
-                let request: EnvRequest = parse(payload)?;
+                let request: EnvRequest = parse(&payload)?;
                 let status = if attachment.route.handler == HostHandler::EnvActivate {
                     EnvStatus::Active
                 } else {
@@ -716,7 +716,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::ProjectActivate | HostHandler::ProjectDeactivate => {
-                let request: ProjectRequest = parse(payload)?;
+                let request: ProjectRequest = parse(&payload)?;
                 let status = if attachment.route.handler == HostHandler::ProjectActivate {
                     EnvStatus::Active
                 } else {
@@ -731,7 +731,7 @@ impl ControlRoutes<'_> {
                 .map_err(anyhow::Error::from)?)
             }
             HostHandler::ProjectCreate => {
-                let request: ProjectCreateRequest = parse(payload)?;
+                let request: ProjectCreateRequest = parse(&payload)?;
                 let project = request.project.parse().map_err(|_| {
                     Refusal::from(DeclaredRefusal::InvalidInput {
                         field: json!("project"),
@@ -1198,13 +1198,12 @@ fn page_order(handler: HostHandler) -> Order {
 
 /// Bind a list cursor to this operation and the current authorization target.
 pub(crate) fn control_page(
-    payload: &str,
+    input: &Value,
     attachment: &HostAttachment,
     caller: &PrincipalId,
     org: &wamn_registry::OrgId,
     project: Option<&wamn_registry::ProjectId>,
 ) -> Result<ListPage, Refusal> {
-    let input: Value = parse(payload)?;
     let Some(fields) = input.as_object() else {
         return Err(Refusal::Delivery(DeliveryError::InvalidPayload));
     };
@@ -1232,7 +1231,7 @@ pub(crate) fn control_page(
         target["env"] = env;
     }
     ListPage::new(
-        &input,
+        input,
         attachment.operation.as_str(),
         target,
         page_order(attachment.route.handler),
@@ -1241,7 +1240,7 @@ pub(crate) fn control_page(
 }
 
 /// The principal a write route names.
-fn principal(payload: &str) -> Result<PrincipalId, Refusal> {
+fn principal(payload: &Value) -> Result<PrincipalId, Refusal> {
     let request: OrgAdminGrantRequest = parse(payload)?;
     parse_principal(&request.principal_id)
 }
@@ -1306,7 +1305,7 @@ mod tests {
         for (attachment, uses_project) in paged {
             let project = uses_project.then_some(&project);
             let page = control_page(
-                "{\"limit\":1}",
+                &json!({"limit": 1}),
                 attachment,
                 &principal,
                 &"acme".parse().unwrap(),
@@ -1320,7 +1319,7 @@ mod tests {
             };
             let (_, next_cursor, total) = page.answer(vec![key.clone(), key], Clone::clone);
             assert_eq!(total, None);
-            let request = json!({"cursor":next_cursor}).to_string();
+            let request = json!({"cursor":next_cursor});
             assert!(
                 control_page(
                     &request,
@@ -1355,11 +1354,11 @@ mod tests {
             assert_eq!(next_cursor, None);
             assert_eq!(total, None);
             for (input, field) in [
-                ("{\"limit\":0}", "limit"),
-                ("{\"cursor\":\"bad\"}", "cursor"),
+                (json!({"limit": 0}), "limit"),
+                (json!({"cursor": "bad"}), "cursor"),
             ] {
                 assert!(
-                    matches!(control_page(input, attachment, &principal, &"acme".parse().unwrap(), project),
+                    matches!(control_page(&input, attachment, &principal, &"acme".parse().unwrap(), project),
                     Err(Refusal::Declared(refusal)) if matches!(
                         refusal.as_ref(),
                         DeclaredRefusal::InvalidInput { field: observed } if observed == &json!(field)
@@ -1368,7 +1367,7 @@ mod tests {
             }
             assert_eq!(
                 control_page(
-                    "{}",
+                    &json!({}),
                     attachment,
                     &principal,
                     &"acme".parse().unwrap(),
@@ -1392,7 +1391,7 @@ mod tests {
                 .1
         };
         let members = attachment(HostHandler::MemberList);
-        let page = |payload: &str| {
+        let page = |payload: &Value| {
             control_page(
                 payload,
                 members,
@@ -1402,25 +1401,25 @@ mod tests {
             )
         };
         let key = json!(["a@example.invalid", principal.to_string().as_str()]);
-        let (_, cursor, _) = page("{\"limit\":1,\"env\":\"dev\"}")
+        let (_, cursor, _) = page(&json!({"limit": 1, "env": "dev"}))
             .unwrap()
             .answer(vec![key.clone(), key], Clone::clone);
-        assert!(page(&json!({"cursor": cursor, "env": "dev"}).to_string()).is_ok());
+        assert!(page(&json!({"cursor": cursor, "env": "dev"})).is_ok());
         for request in [
             json!({"cursor": cursor, "env": "prod"}),
             json!({"cursor": cursor}),
         ] {
             assert!(matches!(
-                page(&request.to_string()),
+                page(&request),
                 Err(Refusal::Declared(refusal)) if matches!(
                         refusal.as_ref(),
                         DeclaredRefusal::InvalidInput { field: observed } if observed == &json!("cursor")
                     )
             ));
         }
-        for input in ["{\"env\":null}", "{\"env\":1}"] {
+        for input in [json!({"env": null}), json!({"env": 1})] {
             assert!(matches!(
-                page(input),
+                page(&input),
                 Err(Refusal::Declared(refusal)) if matches!(
                         refusal.as_ref(),
                         DeclaredRefusal::InvalidInput { field: observed } if observed == &json!("env")
@@ -1429,7 +1428,7 @@ mod tests {
         }
         assert!(matches!(
             control_page(
-                "{\"env\":\"dev\"}",
+                &json!({"env": "dev"}),
                 attachment(HostHandler::EnvList),
                 &principal,
                 &"acme".parse().unwrap(),

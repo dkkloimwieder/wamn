@@ -31,6 +31,7 @@ use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
 use wamn_identity_client::{TOKEN_PATH, users::UserClient};
+use wamn_identity_protocol::issuer::IDENTITY_CA_PATH;
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
 use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, SecretRef, credential_directory};
@@ -39,7 +40,6 @@ use writer::Writer;
 const HTTP_PORT: u16 = 8080;
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const REGISTRY_AUTH_FILE: &str = "/credentials/registry/config.json";
-const IDENTITY_CA: &str = "/etc/identity-ca/ca.crt";
 /// Path to the mounted control configuration.
 pub const SETTINGS_FILE: &str = "/etc/wamn/control/settings.json";
 
@@ -243,15 +243,9 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         pool.clone(),
         config.org.clone(),
     ));
-    let verifier = wamn_authentication::access_token::access_token_verifier(
+    let verifier = wamn_authentication::access_token::org_access_token_verifier(
         &config.identity_issuer,
-        &format!(
-            "{}/.well-known/jwks.json",
-            config.identity_issuer.trim_end_matches('/')
-        ),
-        &wamn_registry::name::org_audience(&config.org),
-        &["EdDSA".into()],
-        Path::new(IDENTITY_CA),
+        &config.org,
     )?;
     let oauth = config
         .oauth_encryption
@@ -273,7 +267,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         writer: Writer::new(database, writer),
         identity: UserClient::new(
             &config.identity_issuer,
-            Path::new(IDENTITY_CA),
+            Path::new(IDENTITY_CA_PATH),
             Path::new(TOKEN_PATH),
         )?,
         issuer: config.identity_issuer.clone(),

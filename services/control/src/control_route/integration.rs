@@ -50,7 +50,7 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal> {
         if attachment.route.operation == "connection.test" {
             return self.connection_test(attachment, caller, payload).await;
@@ -65,15 +65,11 @@ impl ControlRoutes<'_> {
         writer: &mut sqlx::PgConnection,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal> {
-        let target: ProjectTarget = parse(payload)?;
+        let target: ProjectTarget = parse(&payload)?;
         let operation = attachment.route.operation;
-        let request: Value = serde_json::from_str(payload).map_err(|_| {
-            Refusal::from(DeclaredRefusal::InvalidInput {
-                field: json!("value"),
-            })
-        })?;
+        let request = payload;
         administration::validate_request(operation, &request).map_err(connection_refusal)?;
         let mut authorized = self
             .begin_in(writer, attachment, caller, Some(&target.project))

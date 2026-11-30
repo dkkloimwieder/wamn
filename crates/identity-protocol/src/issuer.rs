@@ -1,8 +1,14 @@
-//! The identity issuer's system database login.
+//! Identity issuer paths and the system database login.
 
 use std::{error::Error, fmt};
 
 use wamn_role::{IDENTITY_ISSUER_LOGIN, LoginName};
+
+/// The endpoint that serves the issuer's public keys.
+pub const JWKS_PATH: &str = "/.well-known/jwks.json";
+
+/// The issuer's CA bundle mounted in platform services.
+pub const IDENTITY_CA_PATH: &str = "/etc/identity-ca/ca.crt";
 
 /// The issuer fails the HTTPS issuer rules.
 #[derive(Debug)]
