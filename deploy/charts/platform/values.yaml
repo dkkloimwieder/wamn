@@ -279,6 +279,8 @@ systemSql:
     limits: {memory: 2Gi}
 appChart: ""
 postgres:
+  # Set endpoint, bucket, and secret to configure the project backup destination.
+  backup: null
   pooler:
     maxClientConnections: 4096
     resources:

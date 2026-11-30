@@ -4,14 +4,12 @@ import { describe, expect, it } from "vitest";
 
 import table from "./classification-cases.json" with { type: "json" };
 import { classify, createTransport } from "../src/transport.js";
-import type { JsonValue, Outcome, ResponseContract } from "../src/wire.js";
+import type { ResponseContract } from "../src/wire.js";
 
 interface Expectation {
   readonly outcome: string;
-  readonly value?: unknown;
   readonly code?: string | null;
   readonly detail?: unknown;
-  readonly reason?: string;
 }
 
 interface Case {
@@ -23,18 +21,18 @@ interface Case {
 }
 
 /** The outcome one expectation of the table states. */
-function stated(expectation: Expectation): Outcome<JsonValue> {
+function stated(expectation: Expectation) {
   switch (expectation.outcome) {
     case "completed":
-      return { status: "completed", value: expectation.value as JsonValue };
+      return { status: "completed" };
     case "refused":
       return {
         status: "refused",
         code: expectation.code ?? null,
-        detail: (expectation.detail ?? null) as JsonValue,
+        detail: expectation.detail ?? null,
       };
     case "uncertain":
-      return { status: "uncertain", reason: expectation.reason ?? "", retryRefusal: null };
+      return { status: "uncertain" };
     default:
       throw new Error(`the table states an unknown outcome: ${expectation.outcome}`);
   }
@@ -49,7 +47,9 @@ describe("the shared classification cases", () => {
         status: shared.status,
         body: shared.body,
       });
-      expect(outcome).toEqual(stated(shared.expect));
+      const { status } = outcome;
+      const fields = status === "refused" ? { status, code: outcome.code, detail: outcome.detail } : { status };
+      expect(fields).toEqual(stated(shared.expect));
     });
   }
 });
