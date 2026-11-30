@@ -155,7 +155,7 @@ Before moving to Kubernetes 1.37, move to Helm 4.3, cert-manager 1.22, and Cloud
 Namespace creation belongs to the platform operator. Environment provisioning can complete a partial run on retry. Use one environment YAML file with its projects, applications, and bindings. The file owns desired setup and records each connection pin once. The registry owns the applied configuration, including timing settings and project facts.
 Keep cluster-wide namespace creation rights out of the in-cluster services and workers. Environment apply requires a provisioned environment.
 Provisioning checks namespace and database name limits. The first SQL Job records the environment and returns its quota and worker login name.
-The environment boundary chart uses those values for namespaces, access, quotas, network policies, and worker configuration.
+The environment boundary chart uses those values for namespaces, access, quotas, network policies, and worker configuration. It prepares the shared NATS user Secrets before environment apply.
 The org Helm storage namespace holds the boundary release. The boundary chart creates the separate environment storage namespace for env and project releases. Both environment namespaces and the default-deny NetworkPolicy survive boundary removal.
 Helm serializes installation and upgrades of the boundary release.
 Cloud provisioning owns the repository read grants and the environment backup bucket. [Backups and files](plan/review-restructure.md#t7-backups-and-files) and [Registry and deploy credentials](plan/review-restructure.md#t8-registry-and-deploy-credentials) specify the cloud grants.
@@ -163,8 +163,15 @@ Helm creates the initial platform and org release namespaces. The infrastructure
 The platform chart supplies identity's envelope encryption settings.
 
 Every Kubernetes object comes from a chart. Rust creates only Jobs and their input ConfigMaps.
+Charts own every Secret object. Only the process that creates a credential writes its data.
+Keep secret data out of Helm values and templates because Helm stores rendered manifests in its release history.
 On kind, the operator supplies the registry pull Secret and the OAuth key Secret.
-Rulings remain open for database login, NATS operator, and NATS user changes, plus retained project resource deletion.
+
+- Identity writes the `wamn-nats-operator` and `wamn-nats-runtime-operator` Secrets.
+- The org SQL Job writes `wamn-control-db`. The environment SQL Job writes `wamn-apply-db`.
+- The environment worker writes the NATS user Secrets.
+
+The environment boundary chart owns all NATS user Secrets. The worker can only get and patch them by name.
 
 Use the CLI, control service, and one operation per deployment verb. Control authorizes the deployer for the project. The worker checks the target and package. The worker consumes its input from a Job-owned ConfigMap mount. Do not run a nested Job. Bound the CLI poll.
 Each chart owns its persistent resources and uses one upgrade per operation. Org creation uses a second upgrade after the SQL Job publishes the login. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.

@@ -47,6 +47,13 @@ pub enum UserPurpose {
     HostData,
 }
 
+/// Shared environment users and the purpose names in their Kubernetes Secret names.
+pub const ENV_USERS: [(&str, UserPurpose); 3] = [
+    ("data", UserPurpose::HostData),
+    ("workflow", UserPurpose::Workflow),
+    ("workflow-native", UserPurpose::WorkflowNative),
+];
+
 /// Sign a NATS user for the authenticated workload scope. The caller retains the seed.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
