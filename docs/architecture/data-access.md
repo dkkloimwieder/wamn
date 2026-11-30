@@ -386,66 +386,45 @@ The write log provides idempotency protection, which prevents repeated work for 
 Record history carries the actor and provides the audit.
 
 The host also provides `wamn:operation/operation@0.1.0` for the separate route component.
-The route component calls this interface before it invokes an application operation.
-The host binds its workload to a component in the loaded release before serving calls.
 Only the route component imports `wamn:operation`.
-The control-only entry links this interface without operation authority.
-Its begin calls return `unknown-operation`, and its commit, rollback, and WAL calls return `not-begun`.
+The host binds its workload to a component in the loaded release before serving calls.
 Package members that import `wamn:postgres/statements` need only the PostgreSQL WIT package path.
 The `wamn:postgres@0.4.0` package has no dependency on `wamn:ingress`.
 
-`begin-operation` takes the opaque caller handle from `authenticate`, the sealed operation id, an idempotency key, and request hash bytes.
-The caller is optional only for an operation that registers no grant in the loaded release.
+`invoke-write` takes the caller handle from `authenticate`, the attachment ID, the sealed operation ID, the invocation context and the request batch.
+The caller is optional for an operation that registers no grant.
 An absent caller on a granted operation returns `grant-denied`.
-The host's `begin` function checks the release facts and any caller handle. It creates a delivery UUID before `AuthorizedInvocation::enter` checks the grant.
-The host returns that UUID as `begun::new(string)` only for a new operation.
-The application reads the id and never supplies it.
-The host binds the identity before it inserts the write-log claim in a new transaction for that operation.
-The host stores the hash bytes unchanged and returns stored result text unchanged as `begun::finished` on replay.
-Ingress adds the current `request_id` and signs answers that contain a `value`.
-Ingress returns the answer without invoking the operation again.
-The host leaves no operation open, so ingress can start another operation immediately.
+The host reads the idempotency field from the operation policy and validates all request elements before it claims a key.
+All items share one deadline. If the deadline passes before an item starts, the host claims no key for that item.
+If an HTTP write response exceeds the ingress memory limit, the host stops the batch and returns `response-too-large`.
+Earlier commits remain available for replay.
+The host creates a delivery ID for each new operation and binds its identity.
+It calls the typed export and commits a matching result that contains a value and no error.
+It rolls back the claim after a matching result with an error or without a value.
+If PostgreSQL rolls back an HTTP commit, the host returns an error for that item and continues the batch.
+The host also continues after a write log completion error.
+A retry with a completed key returns the stored result with the current `request_id`.
+After the write phase, the host signs the answers of committed or replayed items.
+If signing fails, the host returns an error for the request.
+For transactional operations, member SQL handles borrow the same transaction.
+Dropping the store rolls back an unfinished transaction and clears its authority.
 
-The host projects each base route's operation id and idempotency key path through `wamn:ingress/routing@0.1.0`.
-The server hashes the parsed request element with sorted object keys.
-It leaves out `request_id` and the route's idempotency key field.
-It preserves scalar spelling and array order before hashing and invocation.
-The hash bytes retain the `sha256:` prefix of the canonical JSON digest.
-Host routes and graph attachments carry no base-operation rules.
-The route also carries the host operation deadline in milliseconds.
-All items share that budget, and an unreached item claims no key.
+A read calls `authorize` with the caller handle and sealed operation ID.
+The host makes sure of the caller and its grant.
+It opens a read transaction and claims no write-log key.
+`wal-position` reads `pg_current_wal_lsn()::text` from that transaction.
+`finish-read` commits the transaction and records its delivery outcome.
+A read writes no causation message, so it leaves the list tag valid.
+`invoke-write` on a read operation returns `reads-claim-nothing`.
 
-`commit(result)` stores the application's JSON text without parsing it, emits the causation message, and commits the transaction.
-The async `rollback()` call rolls back the open transaction, drops its claim, and stores no result.
-The key is unclaimed again, so a retry runs the operation.
-Rollback clears the open operation on success or refusal. Rollback without an open operation returns `not-begun`.
-Dropping the Store rolls back unfinished work and clears its authority.
-Only one operation can be open per Store.
-A begin while one is open returns `already-begun` and leaves that operation open.
-Commit clears the open operation on success or refusal. Any other refused begin leaves nothing open.
-The next begin on the same Store is allowed, with its own transaction and delivery id.
-Commit without a new open operation returns `not-begun`.
-Member SQL handles borrow the same transaction. Guests cannot create or finish a transaction through the SQL interface.
-
-The async `wal-position()` call returns `pg_current_wal_lsn()::text` on the open operation's connection.
-It leaves the operation open and returns `not-begun` when no operation is open.
-The call uses no separate connection or transaction.
-A read operation calls `authorize` in place of `begin-operation`.
-`authorize` takes the caller handle and the sealed operation id and makes sure of the caller and its grant.
-It opens a host read transaction and claims no write-log key.
-`finish-read` commits that transaction and records its delivery outcome.
-`begin-operation` on a read operation returns `reads-claim-nothing`.
-After `authorize`, `wal-position` reads the position on the open read transaction. The write calls `commit` and `rollback` return `not-begun`.
-A read writes no causation message, so it does not invalidate a list tag.
-
-The interface returns typed refusals for conflicts, unknown operations, denied grants, invalid callers and invalid lifecycle calls.
 PostgreSQL failures carry `postgres(pg-error)`.
-Unfinished claims return `in-progress` until the maximum call duration plus five seconds for clock skew, then `outcome-unknown`.
+Unfinished claims return an `in-progress` answer until the maximum call duration plus five seconds for clock skew.
+After that they return `outcome-unknown`.
 An unread commit answer also returns `outcome-unknown`.
-The interface has no operator resolution state.
 
 The request hash covers parsed JSON with sorted object keys.
 It leaves out `request_id` and the route's key field.
+The hash bytes include the `sha256:` prefix.
 The server preserves scalar spelling and array order before hashing and invocation.
 A repeat with a different spelling or line order is an idempotency conflict.
 The result is the answer body of the item, `{"value": ...}`, without its `request_id`.
@@ -497,14 +476,16 @@ The database is the project, so the log carries no `project_id` and no row polic
 
 A second caller waits at step 2 for the whole of the first caller's work. A lock or statement timeout there ends the second caller's transaction; its item outcome is the platform's timeout refusal, and the client retries.
 
-- `begin-operation` and `commit` exist only on the entry's import instance. No package member imports them: "read access but no transaction access" applied to the entry/member split. Publish refuses a member that imports them, and refuses an application that supplies its own `wasi:http/handler` export.
+- `invoke-write` exists only on the entry's import instance. Publish refuses a member that imports it. Publish also refuses an application that supplies its own `wasi:http/handler` export.
 - The transaction is keyed by Store, never by member instance. Base and overlay share one invocation, one connection, one commit, and the overlay still sequences base-exported steps before, between and after its own as component-model calls. A package with its own database (analytics) gets its own connection and transaction, as today. A cross-application call is host-mediated through the router with no shared transaction, as today.
 - Every member executes SQL through its borrowed host transaction.
-- Authorization stays at publish; the only runtime test is the entry's grant, once, at `begin-operation` or at `authenticate`.
+- At runtime, the host checks the caller's operation grant at admission.
 - The composed application's digest depends on its source bytes. The separate route component has its own digest pin.
-- The guest supplies no trust data. The host creates the delivery id at `begin-operation`. `authenticate` returns an opaque caller handle. The host checks the handle at `begin-operation`. The host stores the request hash and the result as the application's idempotency data without interpreting them.
+- `authenticate` returns an opaque caller handle. The host checks that handle and owns the delivery ID, request hash and result settlement.
 
-8. Resolved 2026-10-20: under A5 the component handles a batched request. The entry loops over the items and calls `begin-operation` and `commit` per item; the host sees single operations and never knows a batch exists. Per-item claims and transactions stay as today (an item failing does not roll back the others; a retry replays only unfinished keys). Whole-batch atomicity, if an operation wants it, is one begin with one key, declared by that operation's contract. Owner: batch semantics and error handling belong to the application, not the host; the response shapes (per-item errors in a 200, partial completion on a run failure) stay as the entry builds them today, and validate-all-before-run is kept.
+The host validates every request element before it runs a batch.
+Each element has its own claim and transaction. A failure in one element leaves earlier committed elements in place.
+A retry returns stored answers for committed elements and claims the remaining keys.
 
 The [write log](#the-write-log) section defines unfinished claim responses, late completion and retention.
 

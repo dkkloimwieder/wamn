@@ -3,7 +3,7 @@
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, path::PathBuf, time::Duration};
-use wamn_kubernetes::{Target, helm, job, org_resources};
+use wamn_kubernetes::{Target, env_resources, helm, job, org_resources};
 use wamn_kubernetes_client::client::{ready, resource, wait_named};
 use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR};
 use wamn_registry::{EnvName, OrgId, name};
@@ -11,7 +11,9 @@ use wamn_registry::{EnvName, OrgId, name};
 use crate::{
     env_install::EnvSqlStep,
     org::{OrgInputs, SYSTEM_DATABASE_CA, control_image, field},
-    provision_org::{CONTROL_AUDIENCE, INVITATION_ACCOUNT, OrgActivity, SQL_ACCOUNT},
+    provision_org::{
+        CONTROL_AUDIENCE, CONTROL_SECRET, INVITATION_ACCOUNT, OrgActivity, SQL_ACCOUNT,
+    },
 };
 
 pub(crate) const PLATFORM: &str = "platform";
@@ -100,6 +102,8 @@ impl OrgInstaller {
         image: &str,
         database: &ConnectionConfig,
     ) -> anyhow::Result<String> {
+        let secret = env_resources::login_secret(org.as_str(), CONTROL_SECRET);
+        env_resources::create_secret(&self.target, &secret).await?;
         job::run_exclusive(
             &self.target,
             &provision_job(org, image, database),

@@ -355,6 +355,25 @@ impl Drop for Env {
     }
 }
 
+/// Collect diagnostics and clean up a project alongside the main project.
+pub(super) struct AdditionalProject<'a> {
+    org: &'a Org,
+    pub(super) triple: Triple,
+}
+
+impl<'a> AdditionalProject<'a> {
+    pub(super) fn track(org: &'a Org, triple: Triple) -> Self {
+        failure::env(&triple);
+        Self { org, triple }
+    }
+}
+
+impl Drop for AdditionalProject<'_> {
+    fn drop(&mut self) {
+        failure::delete_env(self.org, &self.triple);
+    }
+}
+
 /// A deployed fixture application and routes that an admin API service calls.
 pub struct App {
     pub routes: Routes,

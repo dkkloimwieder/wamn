@@ -8,18 +8,6 @@ automountServiceAccountToken: false
 {{- if .Values.control.image }}
 {{- $database := .Values.control.configuration.database }}
 {{- $secret := required "Set the org database credentials name." $database.credentials.name }}
-{{- $login := required "Set the org database username." $database.username }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $secret }}
-  namespace: {{ $org | quote }}
-type: kubernetes.io/basic-auth
-data:
-  # Kubernetes requires a key. Helm owns the public username and the Job owns the password.
-  username: {{ $login | b64enc | quote }}
-
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

@@ -466,7 +466,7 @@ fn is_ready(pod: &Pod) -> bool {
 async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
     let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
     let primary = system_primary_pod(&pods).await?;
-    let forward = PortForward::start(pods, &primary, 5432).await?;
+    let forward = PortForward::start(pods.clone(), &primary, 5432).await?;
     let ca = secret_key(
         client,
         PLATFORM,
@@ -511,6 +511,34 @@ async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
     .execute(&mut admin)
     .await
     .context("create the observer role")?;
+    let grants = format!(
+        "GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
+         identity.project_access_grant(uuid,text,text,text),
+         registry.env_worker_login(text,text,text) TO {OBSERVER}"
+    );
+    let mut process = pods
+        .exec(
+            &primary,
+            [
+                "psql",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-d",
+                SYSTEM_DATABASE,
+                "-c",
+                &grants,
+            ],
+            &AttachParams::default().container("postgres"),
+        )
+        .await?;
+    let status = process
+        .take_status()
+        .context("observer grants exit status")?;
+    process.join().await?;
+    ensure!(
+        status.await.and_then(|status| status.status).as_deref() == Some("Success"),
+        "the system database refused the read-only observer grants"
+    );
     server()
         .username(OBSERVER)
         .password(&password)

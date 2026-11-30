@@ -33,6 +33,7 @@ use wamn_env::env::Platform;
 use wamn_identity_client::{TOKEN_PATH, users::UserClient};
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
+use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, SecretRef, credential_directory};
 use writer::Writer;
 
 const HTTP_PORT: u16 = 8080;
@@ -48,8 +49,8 @@ pub const SETTINGS_FILE: &str = "/etc/wamn/control/settings.json";
 pub struct Configuration {
     pub org: wamn_registry::OrgId,
     pub public_origin: String,
-    pub database: Option<wamn_postgres::database::ConnectionConfig>,
-    pub apply_database: Option<wamn_postgres::database::ConnectionConfig>,
+    database: Option<ControlDatabase>,
+    pub apply_database: Option<ConnectionConfig>,
     pub apply_transaction_host: Option<String>,
     pub identity_issuer: String,
     pub nats_url: String,
@@ -67,6 +68,16 @@ pub struct Configuration {
     pub oci_ca_paths: Vec<PathBuf>,
     pub workload_network: WorkloadNetwork,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlDatabase {
+    host: String,
+    port: u16,
+    database: String,
+    credentials: SecretRef,
+    server_ca: SecretRef,
 }
 
 impl Configuration {
@@ -161,37 +172,69 @@ fn write_kubeconfig(path: &Path, namespace: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_for_system_schema(database: &str) -> anyhow::Result<sqlx::PgConnection> {
+async fn wait_for_system_schema(
+    database: &str,
+    org: &wamn_registry::OrgId,
+) -> anyhow::Result<sqlx::PgConnection> {
     tokio::time::timeout(Duration::from_mins(5), async {
         loop {
             let ready = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut connection = wamn_postgres::connect(database).await?;
-                let domain = crate::control_sql::platform_domain(&mut connection).await?;
-                Ok::<_, anyhow::Error>(domain.map(|_| connection))
+                if crate::control_sql::platform_domain(&mut connection)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                let login_matches = sqlx::query_scalar::<_, bool>(
+                    "SELECT session_user::text = registry.control_login($1)",
+                )
+                .bind(org.as_str())
+                .fetch_one(&mut connection)
+                .await?;
+                Ok::<_, anyhow::Error>(Some((connection, login_matches)))
             })
             .await;
-            if let Ok(Ok(Some(connection))) = ready {
-                return connection;
+            if let Ok(Ok(Some((connection, login_matches)))) = ready {
+                ensure!(
+                    login_matches,
+                    "control database login does not match the org"
+                );
+                return Ok(connection);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("wait for system schema timed out"))
+    .context("wait for system schema timed out")?
 }
 
 /// Serve org routes on native HTTP and drain active requests on shutdown.
-pub async fn serve(config: Configuration) -> anyhow::Result<()> {
+pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
     let database = config
         .database
-        .as_ref()
+        .take()
         .context("control database configuration is absent")?;
     ensure!(
         database.credentials.namespace == config.org && database.server_ca.namespace == config.org,
         "control database credentials must belong to the org namespace"
     );
-    let database = database.to_json()?;
-    let writer = wait_for_system_schema(&database).await?;
+    let directory = credential_directory(Path::new(DATABASE_DIR), &database.credentials.name)?;
+    let username = tokio::fs::read_to_string(directory.join("username"))
+        .await
+        .context("read the control database username")?
+        .trim()
+        .parse()?;
+    let database = ConnectionConfig {
+        host: database.host,
+        port: database.port,
+        database: database.database,
+        username,
+        credentials: database.credentials,
+        server_ca: database.server_ca,
+    }
+    .to_json()?;
+    let writer = wait_for_system_schema(&database, &config.org).await?;
     // These four SQLx clients share the control transaction Pooler's backends.
     let pool = wamn_postgres::pool(&database, 3).await?;
     let operation_jobs = wamn_kubernetes_client::client::KubernetesApi::in_cluster()?;

@@ -7,7 +7,7 @@ use wamn_package::canonical_name::CanonicalName;
 
 use wamn_component_policy::{
     AdmittedComponentEffect, ComponentAdmission, ComponentAdmissionRequest, ComponentDescriptor,
-    normalize_component_fact,
+    is_app_operation_import, normalize_component_fact,
 };
 use wamn_engine::build_engine;
 use wamn_engine::operation::node_types;
@@ -336,7 +336,7 @@ fn check_imports(
             ComponentAdmissionErrorType::OperationDependencyMismatch,
             component_name,
             anyhow::anyhow!(
-                "declared operation dependencies differ from component imports: missing=[], extra={byte_dependency_imports:?}"
+                "declared operation dependencies differ from component imports: extra={byte_dependency_imports:?}"
             ),
         ));
     }
@@ -378,30 +378,6 @@ fn owned_operation_value(ty: &Type) -> bool {
         }
         _ => true,
     }
-}
-
-/// Whether an import is a cross-package APPLICATION call rather than a
-/// platform import -- the same question, keyed on the same platform
-/// import registry, as `wamn_component_policy`'s classifier of the same name.
-///
-/// This copy kept the namespace heuristic ("not `wasi` and not `wamn` ⇒ an
-/// application call") after the catalog's was moved onto the registry, so the
-/// first push of a blobstore guest through `push-component` refused
-/// `wasmcloud:blobstore/*` as undeclared operation dependencies
-/// (`wamn-362o.41`). Matching is on the registered PACKAGE at any version:
-/// this asks what TYPE of import it is, and refusing a version is admission's
-/// job elsewhere.
-///
-/// The `wasi` and `wamn` families are platform-type even when unregistered
-/// (`wasi:sockets`): those imports must reach the import policy, which fails
-/// closed by ABSENCE and names them -- the raw-socket screen's contract.
-/// Classifying them as application dependencies would refuse them one step
-/// earlier, as a dependency mismatch, and lose that name.
-fn is_app_operation_import(name: &str) -> bool {
-    let platform_family = wamn_component_policy::import_pkg(name)
-        .split_once(':')
-        .is_some_and(|(namespace, _)| matches!(namespace, "wasi" | "wamn"));
-    !(platform_family || wamn_component_policy::is_registered_package(name))
 }
 
 fn operation_signature_mismatch(
@@ -506,35 +482,6 @@ fn top_level_exports(component_bytes: &[u8]) -> anyhow::Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    /// `wamn-362o.41`: the classifier keys on the platform import registry, so a
-    /// registered platform import outside the `wasi`/`wamn` namespaces is
-    /// a platform import, and an unregistered package is an application call.
-    #[test]
-    fn registered_packages_are_platform_imports_whatever_their_namespace() {
-        for platform in [
-            "wasmcloud:blobstore/blobstore@0.1.0",
-            "wasmcloud:blobstore/container@0.1.0",
-            "wasmcloud:blobstore/types@0.1.0",
-            "wasi:clocks/wall-clock@0.2.0",
-            // unregistered but platform-family: the import policy's to refuse, by name
-            "wasi:sockets/tcp@0.2.3",
-        ] {
-            assert!(
-                !super::is_app_operation_import(platform),
-                "{platform} is a platform import"
-            );
-        }
-        for app in [
-            "example:orders/record@1.0.0",
-            "platform-fixture:widget/record-batch@1.0.0",
-        ] {
-            assert!(
-                super::is_app_operation_import(app),
-                "{app} is an application call"
-            );
-        }
-    }
-
     use serde_json::json;
     use wamn_package::{
         ComponentDeclaration, ComponentOperationDeclaration, ComponentParameterDeclaration,

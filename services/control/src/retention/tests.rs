@@ -21,7 +21,7 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let org = "fill".parse()?;
     let project = "fixture".parse()?;
     let prod = "prod".parse()?;
-    let control = create_org_control_login(&mut authority, &org, SYSTEM_DATABASE).await?;
+    let control = create_org_control_login(&mut authority, &org).await?;
     let control =
         postgres.database_url(SYSTEM_DATABASE, control.login.as_str(), &control.password)?;
     let control = wamn_postgres::pool(control.as_str(), 1).await?;

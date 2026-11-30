@@ -11,7 +11,6 @@ interface operation {
   type sealed-operation-id = string;
 
   variant refusal {
-    conflict,
     unknown-operation,
     grant-denied,
     invalid-caller,
@@ -19,49 +18,25 @@ interface operation {
     already-begun,
     postgres(pg-error),
     reads-claim-nothing,
-    in-progress,
     outcome-unknown,
+    result-signing-failed,
   }
 
-  variant begun {
-    /// The delivery ID from the host, which the application only reads.
-    new(string),
-    /// The stored result text. The entry returns it and runs no work.
-    finished(string),
-  }
-
-  /// Authorize a read and bind its statement authority without a connection.
+  /// Authorize a read and bind its statement authority.
   authorize: async func(caller: option<borrow<authenticated-caller>>, operation: sealed-operation-id) -> result<_, refusal>;
 
   /// Call the typed application export under the current invocation authority.
   invoke: async func(operation: sealed-operation-id, context: node-context, input: string) -> result<emission, node-error>;
 
-  /// Sign results after commit or replay, using the retained invocation authority.
+  /// Sign a read result using the retained invocation authority.
   sign-result: async func(payload: string) -> result<string, node-error>;
 
-  /// End an authorized read and record its delivery outcome without SQL.
+  /// End an authorized read and record its delivery outcome.
   finish-read: async func() -> result<_, refusal>;
 
-  /// Verify the host-issued caller and its grant, issue a delivery ID, and
-  /// claim the key. SQL claims share the work transaction. Calls without SQL
-  /// commit the claim before external effects. The host stores the request
-  /// hash unchanged. Reads refuse with reads-claim-nothing.
-  /// Only one operation can be open per Store.
-  /// A begin while one is open returns already-begun and leaves it open.
-  /// Commit or rollback (ok or refusal) ends execution authority.
-  /// The invocation retains signing authority until the next begin or Store drop.
-  /// Finished leaves no operation open. Another begin is then allowed,
-  /// with its own transaction and delivery id.
-  /// Dropping the Store rolls back its open operation.
-  begin-operation: async func(caller: option<borrow<authenticated-caller>>, operation: sealed-operation-id, idempotency-key: string, request-hash: list<u8>) -> result<begun, refusal>;
-
-  /// Store the application's result JSON as text without inspecting it, emit
-  /// the causation message, and commit. Without a new begin, this refuses.
-  commit: async func(%result: string) -> result<_, refusal>;
-
-  /// Roll back the open transaction and release its claim without a result.
-  /// The key is unclaimed again. No open operation returns not-begun.
-  rollback: async func() -> result<_, refusal>;
+  /// Run a write batch with a host-owned claim and settlement per element.
+  /// Successful answers are signed after settlement or replay.
+  invoke-write: async func(caller: option<borrow<authenticated-caller>>, attachment-id: string, operation: sealed-operation-id, context: node-context, input: string) -> result<result<string, node-error>, refusal>;
 
   /// Return pg_current_wal_lsn()::text on the open operation's connection.
   /// Without an open operation, this returns not-begun.

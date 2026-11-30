@@ -303,19 +303,23 @@ pub fn platform_import_row(import_name: &str) -> Option<&'static PlatformImportR
         .find(|row| row.package == package && admits_version(row.version, version))
 }
 
-/// Whether this import's package is registered, at any version.
-///
-/// Distinct from [`import_posture`], which matches package AND version. Some
-/// callers need to know what TYPE of thing an import is — a platform
-/// import versus a cross-package application call — and that type does not
-/// change with the version. A `wasi:clocks` import at an unregistered version
-/// is still a platform import; it is admission's job to refuse the
-/// version, not this classifier's job to reclassify it as an application call.
+/// Whether the platform import registry contains the package at any version.
 pub fn is_registered_package(import_name: &str) -> bool {
     let package = import_pkg(import_name);
     PLATFORM_IMPORT_REGISTRY
         .iter()
         .any(|row| row.package == package)
+}
+
+/// Whether an import names an operation from another application package.
+///
+/// The `wasi` and `wamn` namespaces and all registered packages are platform
+/// imports at any version. The project import policy decides which are allowed.
+pub fn is_app_operation_import(name: &str) -> bool {
+    let platform_family = import_pkg(name)
+        .split_once(':')
+        .is_some_and(|(namespace, _)| matches!(namespace, "wasi" | "wamn"));
+    !(platform_family || is_registered_package(name))
 }
 
 /// The declared posture of one full import name, or `None` if unregistered.
@@ -508,6 +512,29 @@ pub fn screen_imports(imports: &ComponentImports, label: &str) -> Result<(), Egr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_packages_are_platform_imports_whatever_their_namespace() {
+        for row in PLATFORM_IMPORT_REGISTRY {
+            let platform = format!("{}@{}", row.package, row.version);
+            assert!(
+                !is_app_operation_import(&platform),
+                "{platform} is a platform import"
+            );
+        }
+        for platform in ["wasi:clocks/wall-clock@0.2.0", "wasi:sockets/tcp@0.2.3"] {
+            assert!(
+                !is_app_operation_import(platform),
+                "{platform} is a platform import"
+            );
+        }
+        for app in [
+            "example:orders/record@1.0.0",
+            "platform-fixture:widget/record-batch@1.0.0",
+        ] {
+            assert!(is_app_operation_import(app), "{app} is an application call");
+        }
+    }
 
     #[test]
     fn integration_profile_grants_only_bound_sockets_and_ambient_imports() {

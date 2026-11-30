@@ -10,6 +10,7 @@ wasm_component_model_implements = ["wash-runtime/wasm_component_model_implements
 
 [dependencies]
 wamn-app.workspace = true
+wamn-digest.workspace = true
 wamn-package.workspace = true
 wamn-routes.workspace = true
 wamn-registry.workspace = true
@@ -20,7 +21,8 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 # Invocation tracing.
 opentelemetry = { workspace = true, features = ["trace"] }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["fs", "sync", "time"] }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }

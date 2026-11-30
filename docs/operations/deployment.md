@@ -118,7 +118,8 @@ Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate
 Deactivation refuses new commands and logins for the org. Its workloads keep running.
 Activation restores admission under the existing grants.
 On kind, the command copies the registry entry into the org's `wamn-registry-pull` Secret.
-The command installs the org chart with public platform settings. Its platform Job writes the control password to the org Secret before the invitation Job runs.
+The command installs the org chart and creates the control Secret.
+Its platform Job writes the control username and password before the invitation Job runs.
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
 
@@ -1020,12 +1021,13 @@ Before you replace a signing root, plan a coordinated rollout.
 Include trust bundle updates, leaf certificate reissuance, and restarts for clients that load trust at startup.
 
 Runtime pools, OAuth transactions, and resource leases use SQLx with verified TLS.
-Component configuration names the database host, port, database, login, login Secret, and CNPG CA Secret.
+Component configuration names the database host, port, database, login Secret, and server CA source.
+Control reads its system database username from the mounted Secret. Other clients get the username from their configuration.
 The login and CA Secrets live in the consumer’s namespace. Shared identity, the platform SQL Job, and the org provisioning Jobs mount them in `platform`. Hosts and CDC readers mount their database credentials in the environment namespace. Control mounts its system login in the org namespace and reads project logins through Kubernetes.
 Operation workers copy the selected Secret keys to a memory-backed volume as the database names become known.
 The database client reads `ca.crt` from `/etc/wamn/db/<login-secret>/` to verify the server.
 For a password login, the client reads `username` and `password` from that directory.
-It makes sure that the username matches the configured login.
+The client makes sure that the mounted username matches the username that it uses to connect.
 For project logins and platform logins on the system database, SQLx reads `tls.crt` and `tls.key` on each new connection. PostgreSQL matches the certificate's common name to the configured login.
 The namespaced system database issuer signs the platform certificates. The platform SQL Job and org provisioning Jobs mount the `postgres` certificate.
 Project clients use `ca.crt` from the CloudNativePG server CA Secret to verify the server.

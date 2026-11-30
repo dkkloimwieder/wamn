@@ -11,7 +11,8 @@ A hot HTTP request creates no run or queue row.
 The HTTP ingress path authenticates the caller before invoking application code.
 The host compares the route, operation, permissions, graph, and release facts before dispatch.
 The engine owns HTTP authentication and the generated `wamn:operation` binding.
-The separate HTTP component reads released route data through `wasi:config` and calls typed application exports through that binding.
+The separate HTTP component looks up one route by method and path through `wamn:ingress/routing`.
+It calls typed application exports through `wamn:operation`.
 The cloud implements the operation boundary over PostgreSQL. The edge implements it over its own SQLx SQLite store.
 `RouteAuthenticator` checks environment admission and reads the credential of a protected route.
 The cloud uses [`PlatformRouteAuthenticator`](../../crates/authentication/src/route_authentication.rs), and the edge refuses protected routes until its identity design is defined.
@@ -367,7 +368,8 @@ The [application chart](../../deploy/charts/app/templates/workloads.yaml) sets `
 An application is one composed component, and it loads as its own native workload.
 Publication records the separate route component in the release's entry record.
 The host starts that pinned component and loads application components separately.
-The route component receives release route data through `wasi:config`.
+The host reads the route table at bind.
+The route component requests the definition for each method and path.
 Each request calls the host's operation interface, which invokes typed `run` in the application's store.
 The release chart uses a fresh store for each route request.
 The host serves platform endpoints natively under the same ingress host.

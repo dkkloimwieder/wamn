@@ -1,4 +1,4 @@
-//! Kubernetes operations used by the operator to provision an env.
+//! Kubernetes operations used by the operator to provision orgs and envs.
 
 use anyhow::{Context as _, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -70,8 +70,18 @@ pub async fn publish_login(
         secrets.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
     )
     .await?
-    .with_context(|| format!("publish worker login to Secret {namespace}/{name}"))?;
+    .with_context(|| format!("publish database login to Secret {namespace}/{name}"))?;
     Ok(())
+}
+
+/// Prepare a basic-auth Secret for a database provisioning Job.
+pub fn login_secret(namespace: &str, name: &str) -> Value {
+    // A basic-auth Secret requires at least one login field.
+    json!({
+        "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/basic-auth",
+        "metadata": {"name": name, "namespace": namespace},
+        "data": {"username": STANDARD.encode("pending")},
+    })
 }
 
 /// Create a Secret once, preserving all data if it already exists.
