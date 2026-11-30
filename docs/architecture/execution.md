@@ -634,7 +634,7 @@ A caller that holds `admin` holds every operation of the serving release. Any ot
 Missing, revoked, expired, or mismatched authority returns 401.
 An unavailable project identity or grant read refuses admission with 503.
 Logout, reset, account disablement, and membership removal prevent further renewal. Issued access tokens expire within 900 seconds.
-A revoked PAT stops authenticating when its cached PAT identity expires. A disabled service loses its grants on the next call.
+A revoked PAT stops authenticating when its cached PAT identity expires. The host refuses a disabled service on the next call.
 Already admitted work retains its caller. Revocation does not cancel that work or undo its effects.
 
 Create an API identity with `wamn create-api-service`.
@@ -650,13 +650,13 @@ Control creates or reuses the service, grants its roles, and issues its PAT in o
 Host authentication keeps positive project facts in its local Moka cache.
 A key includes its project environment, so one project's results cannot authorize another.
 Deploy reads the applied `revocation_seconds` from the registry and writes it into the workload's `wamn.app` configuration.
-The value sets the project cache lifetime and ranges from 0 to 3600 seconds. Zero disables caching.
+The value sets the cache lifetime for environment status, subjects, and PATs. It ranges from 0 to 60 seconds. Zero disables caching for these facts.
 
 The host verifies every session token. A positive subject lookup maps the issuer and subject to the active user UUID.
 A PAT cache key also includes the hash of the whole token. The host checks token expiry on every admission.
 One read of `platform."user"`, `platform.user_role`, `platform.role`, and `platform.permission` supplies the UUID's current permissions on each call.
 Invocation binds and workflow callers use the guest login. Route authentication uses the host's platform login.
-Cached facts expire on the local project lifetime. Token validity remains bounded by the issuer's expiry and signing keys.
+Connection answers expire after 60 seconds. Token validity remains bounded by the issuer's expiry and signing keys.
 
 The org audience is `urn:wamn:org:{org}`.
 One password login gives one access token for the org, shared by its environments and control routes.
@@ -691,7 +691,8 @@ The shared browser runtime signs in directly to the deployment's org and renews 
 
 The host reads the connection fact from the project database on each call.
 The connection ID and project coordinate identify the fact, which includes status, generation, credential UUID, and service principal.
-Within the project cache lifetime, the host reuses cached generation data when it matches the live fact.
+The host caches connection answers for 60 seconds, even when `revocation_seconds` is zero.
+It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.
 
 One credential reader serves the whole host process.

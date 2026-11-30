@@ -375,8 +375,8 @@ If you provision the environment with `--prod`, web serves that app on `<org>.<d
 Otherwise, web uses `<env>.<org>.<domain>`.
 The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` value supplies the domain.
 An application connection alias names a connection from the shared `connections` map.
-Set `revocation_seconds` to an integer from 0 to 3600 for the environment.
-Deploy takes this applied value from the registry and sets the project fact cache lifetime on each application workload. Zero disables the cache. Each call reads role activity from the database.
+Set `revocation_seconds` to an integer from 0 to 60 for the environment.
+Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
 The optional `readiness_budget_seconds` field caps the replica set annotation check after Helm returns. The check uses the time left in the Helm phase.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.

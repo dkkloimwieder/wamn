@@ -30,7 +30,7 @@ pub struct EnvFile {
     #[serde(default = "default_drain_bound_seconds")]
     #[schemars(range(min = 1, max = "i32::MAX"))]
     pub drain_bound_seconds: i32,
-    #[schemars(range(max = 3600))]
+    #[schemars(range(max = "wamn_app::app_config::MAX_GRANT_CACHE_SECONDS"))]
     pub revocation_seconds: u32,
     pub database: Database,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

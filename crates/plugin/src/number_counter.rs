@@ -266,7 +266,7 @@ async fn set_in_transaction(
         return Err(error);
     }
     transaction
-        .commit()
+        .commit(postgres.scopes.execution(scope))
         .await
         .map_err(|error| with_source("commit the set", error.into()))?;
     Ok(set.value)

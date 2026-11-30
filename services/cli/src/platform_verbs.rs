@@ -1,7 +1,7 @@
 //! Thin platform command adapters.
 
 use std::future::pending;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 
 use anyhow::Context as _;
@@ -38,12 +38,15 @@ enum DeployChart {
     Platform,
 }
 
-pub async fn run_product(command: ProductPlatformCommand) -> anyhow::Result<()> {
+pub async fn run_product(
+    command: ProductPlatformCommand,
+    registry_auth_file: Option<&Path>,
+) -> anyhow::Result<()> {
     let ProductPlatformCommand::Deploy(args) = command;
-    interruptible(pin!(deploy(&args)), None).await
+    interruptible(pin!(deploy(&args, registry_auth_file)), None).await
 }
 
-async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
+async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let values = args
         .values
         .canonicalize()
@@ -51,9 +54,8 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     let infrastructure = !matches!(args.only, Some(DeployChart::Platform));
     let platform = !matches!(args.only, Some(DeployChart::Infrastructure));
     let registry_egress = platform.then(|| registry_egress(&values)).transpose()?;
-    let registry_auth_file = crate::package_verbs::registry_auth_file();
     let ca_paths = crate::package_verbs::registry_ca_paths();
-    let chart = bundle::select(&args.chart, registry_auth_file.as_deref(), &ca_paths, None).await?;
+    let chart = bundle::select(&args.chart, registry_auth_file, &ca_paths, None).await?;
     let app_chart = app_chart_reference(&args.chart, chart.directory())?;
     let target = Target::developer("platform").await?;
     wamn_platform_install::install::install(
