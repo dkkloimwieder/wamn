@@ -24,7 +24,7 @@ pub(crate) enum Lookup {
 
 /// Data for a new connection before its first generation is written.
 #[derive(Debug)]
-pub(crate) struct NewConnection {
+pub(crate) struct ConnectionInsert {
     pub(crate) id: Uuid,
     pub(crate) integration: String,
     pub(crate) auth: String,
@@ -316,7 +316,7 @@ impl<'a, 'session> Administration<'a, 'session> {
 
     pub(crate) async fn insert_connection(
         &mut self,
-        row: &NewConnection,
+        row: &ConnectionInsert,
         name: &str,
         principal: PrincipalId,
     ) -> Result<(), ConnectionError> {

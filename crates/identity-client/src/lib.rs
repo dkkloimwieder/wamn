@@ -14,6 +14,8 @@ use wamn_http_client::{HttpClient, HttpResponse};
 pub const TOKEN_AUDIENCE: &str = "wamn-identity";
 /// Mounted service account token for identity user management and NATS signing.
 pub const TOKEN_PATH: &str = "/var/run/secrets/wamn-identity/token";
+/// The identity CA file mounted in operation Jobs.
+pub const IDENTITY_CA: &str = "/etc/identity-ca/ca.crt";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct IdentityHttp {

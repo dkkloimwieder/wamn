@@ -1,8 +1,8 @@
 //! Install the local kind platform for journey tests and record their inputs.
 
 use crate::journey_support::{
-    OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE, secret_key,
-    system_primary_pod,
+    OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE, observer_role_sql,
+    secret_key, system_primary_pod,
 };
 use crate::kind::REGISTRY_ADDRESS;
 use crate::{kind, platform, process};
@@ -188,7 +188,6 @@ fn platform_values(
             "port": endpoint.port,
         }))?,
     );
-    values.insert("projectOperationAdmission".into(), "Deny".into());
     let mut defaults: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(charts.join("values.yaml"))?)?;
     defaults.apply_merge()?;
@@ -492,17 +491,10 @@ async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
     let mut bytes = [0_u8; 24];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let password = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
-    // The names are constants and the password is URL-safe base64.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DO $$ BEGIN
-           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{OBSERVER}') THEN
-             CREATE ROLE {OBSERVER};
-           END IF;
-         END $$;
-         ALTER ROLE {OBSERVER} LOGIN BYPASSRLS PASSWORD '{password}';
-         ALTER ROLE {OBSERVER} SET default_transaction_read_only = on;
-         GRANT pg_read_all_data, pg_read_all_stats TO {OBSERVER};
-         GRANT CONNECT ON DATABASE {SYSTEM_DATABASE} TO {OBSERVER};"
+    sqlx::raw_sql(sqlx::AssertSqlSafe(observer_role_sql(
+        OBSERVER,
+        &password,
+        SYSTEM_DATABASE,
     )))
     .execute(&mut admin)
     .await

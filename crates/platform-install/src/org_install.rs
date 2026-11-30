@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, path::PathBuf, time::Duration};
 use wamn_kubernetes::{Target, helm, job, org_resources};
 use wamn_kubernetes_client::client::{ready, resource, wait_named};
-use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR};
+use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
@@ -293,7 +293,7 @@ fn platform_sql_job(
     ]);
     spec["containers"][0]["volumeMounts"] = json!([
         {"name": "configuration", "mountPath": "/etc/wamn/system-sql", "readOnly": true},
-        {"name": "database", "mountPath": DATABASE_DIR, "readOnly": true},
+        {"name": "database", "mountPath": database.credential_root, "readOnly": true},
     ]);
     sql
 }
@@ -326,7 +326,7 @@ fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
     json!({
         "apiVersion": "batch/v1", "kind": "Job", "metadata": {"generateName": format!("{account}-")},
         "spec": {
-            "activeDeadlineSeconds": DEADLINE.as_secs(), "ttlSecondsAfterFinished": 3600,
+            "activeDeadlineSeconds": DEADLINE.as_secs(), "ttlSecondsAfterFinished": job::JOB_TTL,
             "backoffLimit": 0,
             "template": {
                 "metadata": {"labels": {"app.kubernetes.io/component": account}},

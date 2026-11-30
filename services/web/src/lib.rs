@@ -33,6 +33,8 @@ const LISTEN_PORT: u16 = 8080;
 const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
+// Leave time for routing and for the host's 30-second execution deadline.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
@@ -492,7 +494,11 @@ async fn proxy_upstream(
     };
     let upstream_host = upstream_host.parse()?;
     request.headers_mut().insert(HOST, upstream_host);
-    let mut response = proxy.client.request(request).await?;
+    let mut response =
+        match tokio::time::timeout(PROXY_TIMEOUT, proxy.client.request(request)).await {
+            Ok(response) => response?,
+            Err(_) => return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT))),
+        };
     remove_hop_headers(response.headers_mut());
     if password_request {
         return browser_session::respond(password_route, response).await;

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 hex.workspace = true
+postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "uuid"] }
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true

@@ -9,7 +9,8 @@ use wamn_env::env::{
 };
 use wamn_kubernetes::helm::UpgradeRolledBack;
 use wamn_kubernetes::job::{
-    ENV_OPERATION, OPERATION_ANNOTATION, RECOVER_OPERATION, TARGET_ANNOTATION, Worker, observe,
+    ENV_OPERATION, JOB_TTL, OPERATION_ANNOTATION, RECOVER_OPERATION, TARGET_ANNOTATION, Worker,
+    observe,
 };
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, ProjectId};
@@ -86,7 +87,7 @@ pub(crate) fn worker_job(
     job["metadata"]["namespace"] = namespace.into();
     job["metadata"]["annotations"] =
         json!({TARGET_ANNOTATION: coordinate, OPERATION_ANNOTATION: operation});
-    job["spec"]["ttlSecondsAfterFinished"] = 3600.into();
+    job["spec"]["ttlSecondsAfterFinished"] = JOB_TTL.into();
     job["spec"]["template"]["spec"]["serviceAccountName"] = account.into();
     job["spec"]["template"]["spec"]["automountServiceAccountToken"] = true.into();
     job["spec"]["template"]["spec"]["volumes"] = json!([
@@ -105,6 +106,7 @@ pub(crate) fn worker_job(
         wamn_kubernetes::worker_mounts::mount_broker_ca(&mut job);
         wamn_kubernetes::worker_mounts::mount_identity_worker_token(
             &mut job,
+            std::path::Path::new(wamn_identity_client::IDENTITY_CA),
             std::path::Path::new(wamn_identity_client::TOKEN_PATH),
             wamn_identity_client::TOKEN_AUDIENCE,
         );
@@ -170,10 +172,6 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
     files.materialize_system(database).await?;
     let result = async {
         let platform = config.platform(database, &api.namespace, files)?;
-        crate::write_kubeconfig(
-            std::path::Path::new(crate::WORKER_KUBECONFIG),
-            &api.namespace,
-        )?;
         worker::execute_task(
             platform,
             &config.org,

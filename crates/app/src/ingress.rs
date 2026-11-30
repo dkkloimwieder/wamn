@@ -3,8 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::Value;
-use wamn_package::{AttachmentAuthPolicy, parse_attachment_auth_policy};
+use wamn_package::AttachmentAuthPolicy;
 
 /// A header from the original route request.
 #[derive(Clone)]
@@ -45,10 +44,6 @@ const UNAUTHORIZED_STATUS: u16 = 401;
 const UNAUTHORIZED_CODE: &str = "unauthorized";
 const AUTHENTICATION_UNAVAILABLE_STATUS: u16 = 503;
 const AUTHENTICATION_UNAVAILABLE_CODE: &str = "authentication-unavailable";
-/// 501, because the request is well formed and it is the *host* that lacks the
-/// mechanism — the caller can do nothing to satisfy a policy nothing implements.
-const UNSUPPORTED_POLICY_STATUS: u16 = 501;
-const UNSUPPORTED_POLICY_CODE: &str = "auth-policy-unsupported";
 /// 503, because the environment exists and serves again once it is active
 /// (docs/architecture/execution.md#routing-and-availability).
 const ENV_INACTIVE_STATUS: u16 = 503;
@@ -176,7 +171,7 @@ impl AuthenticatedCaller {
 /// Authentication facts resolved by the host for one route.
 #[derive(Debug, Clone, Copy)]
 pub struct RoutePolicy<'a> {
-    pub policy: &'a Value,
+    pub policy: &'a AttachmentAuthPolicy,
 }
 
 /// The host's route definitions and policies from workload configuration or an edge bundle.
@@ -198,7 +193,7 @@ pub trait RouteProvider: Send + Sync + std::fmt::Debug {
 
 /// The host's mechanism for route admission and credential checks.
 ///
-/// [`authenticate_policy`] checks admission before it parses the route policy.
+/// [`authenticate_policy`] checks admission before it applies the route policy.
 /// It admits a `none` policy itself. For other policies, the authenticator reads the
 /// credential and returns an optional caller with its operation grants, or an HTTP refusal.
 #[async_trait::async_trait]
@@ -220,7 +215,7 @@ pub struct AuthenticationRequest<'a> {
     pub target: &'a wamn_registry::ProjectEnvKey,
     pub attachment_id: &'a wamn_package::canonical_name::CanonicalName,
     /// The attachment's parsed policy. It is never `none`.
-    pub policy: AttachmentAuthPolicy<'a>,
+    pub policy: &'a AttachmentAuthPolicy,
     pub headers: &'a [Header],
     /// Exact request bytes, before JSON decoding or route mapping.
     pub body: &'a [u8],
@@ -260,11 +255,8 @@ pub async fn authenticate_policy(
             });
         }
     }
-    let policy = parse_attachment_auth_policy(route.policy).ok_or_else(|| AuthRejection {
-        status: UNSUPPORTED_POLICY_STATUS,
-        code: UNSUPPORTED_POLICY_CODE.to_owned(),
-    })?;
-    if policy == AttachmentAuthPolicy::None {
+    let policy = route.policy;
+    if *policy == AttachmentAuthPolicy::None {
         return Ok(None);
     }
     let authenticator = authenticator.ok_or_else(|| {

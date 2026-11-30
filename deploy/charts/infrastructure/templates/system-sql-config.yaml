@@ -11,7 +11,7 @@ metadata:
   name: {{ $system.sqlName }}
   namespace: {{ $namespace }}
 data:
-  database.json: {{ dict "host" $system.host "port" $system.port "database" $system.name "username" "postgres" "credentials" (dict "namespace" $namespace "name" $admin) "server_ca" (dict "namespace" $namespace "name" $ca) | toJson | quote }}
+  database.json: {{ dict "host" $system.host "port" $system.port "database" $system.name "username" "postgres" "credential_root" $system.credentialRoot "credentials" (dict "namespace" $namespace "name" $admin) "server_ca" (dict "namespace" $namespace "name" $ca) | toJson | quote }}
   {{- if and (eq .Values.provider "kind") (hasKey .Values "envDefaultCpuMillicores") }}
   env-default-cpu-millicores: {{ .Values.envDefaultCpuMillicores | quote }}
   {{- end }}

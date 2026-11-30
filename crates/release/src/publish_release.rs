@@ -197,6 +197,7 @@ pub fn deployment_routes(
                 &id,
                 &attachment.definition,
                 &attachment.auth_policy,
+                &policy,
                 operation,
                 contract.type_,
                 contract

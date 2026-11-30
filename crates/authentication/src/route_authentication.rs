@@ -234,7 +234,7 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
                 None,
             )));
         }
-        if request.policy == AttachmentAuthPolicy::None {
+        if *request.policy == AttachmentAuthPolicy::None {
             return Ok(None);
         }
         let token = match route_credential(&request)? {

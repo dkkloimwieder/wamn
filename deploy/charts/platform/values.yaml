@@ -1,6 +1,3 @@
-# Project operation admission. Choose Deny before serving customers.
-projectOperationAdmission: Warn
-
 workloadNetwork:
   hostHttpPort: 9191
   excludedIpv4Ranges:

@@ -21,9 +21,9 @@ use wamn_app::native_routes::Refusal;
 
 use super::credentials::{StoreVersion, WriteCredentials};
 use super::project::{
-    Administration, ConnectionRow, ConnectionState, CopySource, EventRow, IntegrationFacts, Lookup,
-    NewConnection, SystemFacts, TestContext, TokenChange, connection_types, integration_metadata,
-    required_version, target, versions,
+    Administration, ConnectionInsert, ConnectionRow, ConnectionState, CopySource, EventRow,
+    IntegrationFacts, Lookup, SystemFacts, TestContext, TokenChange, connection_types,
+    integration_metadata, required_version, target, versions,
 };
 
 pub(crate) fn store_error(source: anyhow::Error) -> ConnectionError {
@@ -297,7 +297,7 @@ pub(crate) struct ConnectionWrite {
     expected: Option<ConnectionState>,
     id: Uuid,
     name: String,
-    new_connection: Option<NewConnection>,
+    insert: Option<ConnectionInsert>,
     activation_principal: Option<Uuid>,
     credential: Option<String>,
     credential_id: Option<Uuid>,
@@ -443,7 +443,7 @@ pub(crate) async fn prepare_write(
     };
     let credential =
         check_credential(credential, credential_id, auth, &metadata.credential_schema)?;
-    let new_connection = if let Some(target) = target {
+    let insert = if let Some(target) = target {
         let resource = resource_key(
             database,
             metadata.resource_key_template.as_deref(),
@@ -452,7 +452,7 @@ pub(crate) async fn prepare_write(
             parameters,
         )
         .await?;
-        Some(NewConnection {
+        Some(ConnectionInsert {
             id,
             integration: integration.to_owned(),
             auth: auth.to_owned(),
@@ -481,7 +481,7 @@ pub(crate) async fn prepare_write(
         expected: existing.map(|row| row.state),
         id,
         name,
-        new_connection,
+        insert,
         activation_principal,
         credential,
         credential_id,
@@ -661,7 +661,7 @@ impl StagedWrite {
         if current.map(|row| row.state) != write.expected {
             return Err(refuse("invalid_input", "connection"));
         }
-        if let Some(connection) = &write.new_connection {
+        if let Some(connection) = &write.insert {
             let domain = facts
                 .platform_domain
                 .take()

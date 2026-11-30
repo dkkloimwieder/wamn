@@ -116,10 +116,10 @@ Grant no `pods/exec` to the environment worker. Give it no Ingress rights. Limit
 Use one Helm storage namespace, `wamn-helm-<org>--<env>`, for each environment. Only Helm release records belong there. Project operation accounts can list those records and write their releases. This access spans projects in that environment.
 Scope Secret access by `resourceNames` where possible. WAMN charts grant no Secret watch. Charts name each object's target namespace. Helm uses server-side apply.
 
-The platform chart owns an application admission policy and binding for project operation accounts. It applies to creates and updates in labeled environment namespaces. The policy sets `failurePolicy` to `Fail`. The binding defaults to `Warn`. With `Warn`, the policy reports violations and lets the request proceed. Before serving customers, set `projectOperationAdmission` to `Deny` to reject violations.
+The platform chart owns an application admission policy and binding for project operation accounts. It applies to creates and updates in labeled environment namespaces. The policy sets `failurePolicy` to `Fail`. The binding uses `Deny` to reject violations.
 The application policy disallows `secretFrom` and `configFrom` in workload deployments. A workload can refer only to its `<release>-http` Service. The Service must be ClusterIP without a selector or external address. The egress rules apply to the NetworkPolicy that the application chart creates. RBAC governs deletes. Use no parameters or project identity data in the policy.
 The host credential policy always denies changes that grant the host Role access beyond named project credential Secrets. It allows the Role to bind only to the host ServiceAccount.
-When reviewing a chart upgrade, make sure that the admission refusal test still passes in `Deny` mode. Run the refusal as the project account through a server-side dry run on kind.
+When reviewing a chart upgrade, make sure that the admission refusal test still passes. Run the refusal as the project account through a server-side dry run on kind.
 
 ## Routing, identity, and NATS
 
@@ -209,7 +209,7 @@ Use graph format 0.3. Reserve the request workflow path prefix at publish. Enabl
 Use five-field cron in UTC. The workflow principal runs schedules and admitted Data change workflows under the configured role. Run now is an admin action. It admits a durable run and returns its ID. The admin selects the caller or the workflow role.
 Author, enable, disable, and list workflows through the application host. Check enable, deploy, and rollback under the environment lock. Refuse a release that removes a sibling or export used by an enabled graph. Environment apply and `project_env.deactivate` also hold the affected project locks.
 Keep run SQL in the host. Each node call carries the run identity and role. A run executes its stored graph against the live release. Keep the implementation and delivery contract in [Request execution](architecture/execution.md#workflows).
-Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge a delivery after run admission. Take back expired leases every 30 seconds. Default to three attempts for retryable and rate-limited errors.
+Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge admitted deliveries. End delivery on permanent refusals. Take back expired leases every 30 seconds. Default to three attempts for retryable and rate-limited errors.
 Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires.
 The [workflow design](plan/review-restructure.md#6-workflow-design) owns the proposed component and consumer changes.
 

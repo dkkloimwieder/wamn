@@ -33,7 +33,7 @@ pub static USAGE: LazyLock<String> = LazyLock::new(|| {
 /// # Errors
 ///
 /// Fails when the arguments do not match [`USAGE`], when the edge holds the
-/// file, or when the store refuses the command.
+/// file, when the store refuses the command, or when the store cannot close in time.
 pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
     let store = EdgeStore::open(db).await.with_context(|| {
         format!(
@@ -65,6 +65,5 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
         }
     }
     .await;
-    closed.wait().await;
-    result
+    closed.wait().await.and(result)
 }

@@ -1,5 +1,6 @@
 //! The edge's durable claims and samples in one SQLx SQLite file.
 
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,7 +47,7 @@ CREATE TABLE sample (
 struct Writer {
     pool: SqlitePool,
     // Keep process ownership even while SQLx replaces a failed connection.
-    _ownership: std::fs::File,
+    ownership: Arc<std::fs::File>,
     closed: tokio::sync::watch::Sender<()>,
 }
 
@@ -59,14 +60,16 @@ pub struct EdgeStore {
 /// Wait for all store owners and the SQLite connection to close.
 #[derive(Debug)]
 pub struct StoreClosed {
-    owners: tokio::sync::watch::Receiver<()>,
-    pool: SqlitePool,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl StoreClosed {
-    pub async fn wait(mut self) {
-        let _ = self.owners.changed().await;
-        self.pool.close().await;
+    /// Wait up to the host call deadline. The close continues after a timeout.
+    pub async fn wait(self) -> anyhow::Result<()> {
+        tokio::time::timeout(wamn_app::MAX_HOST_CALL_DURATION, self.task)
+            .await
+            .context("timed out waiting for edge storage to close")?
+            .context("edge storage close task failed")
     }
 }
 
@@ -84,16 +87,27 @@ impl EdgeStore {
     /// Open the file exclusively and initialize the schema for a new database.
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        let ownership = std::fs::File::options()
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let ownership = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)
+            .open(&lock_path)
             .context("open edge storage ownership")?;
         ownership
             .try_lock()
             .context("edge storage is already in use")?;
+        // Keep the platform's file creation mode.
+        drop(
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .context("create edge storage")?,
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)
@@ -110,7 +124,6 @@ impl EdgeStore {
             .connect_with(
                 SqliteConnectOptions::new()
                     .filename(path)
-                    .create_if_missing(true)
                     .journal_mode(SqliteJournalMode::Wal)
                     .synchronous(SqliteSynchronous::Full)
                     .locking_mode(SqliteLockingMode::Exclusive)
@@ -118,39 +131,56 @@ impl EdgeStore {
             )
             .await
             .context("open edge storage")?;
-        let mut transaction = pool.begin().await?;
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut *transaction)
-            .await?;
-        if version != SCHEMA_VERSION {
-            // SQLite gives both new databases and old unversioned databases version zero.
-            let empty = version == 0
-                && sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)")
+        let initialized = async {
+            let mut transaction = pool.begin().await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *transaction)
+                .await?;
+            if version != SCHEMA_VERSION {
+                // SQLite gives both new databases and old unversioned databases version zero.
+                let empty = version == 0
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+                    )
                     .fetch_one(&mut *transaction)
                     .await?;
-            anyhow::ensure!(empty, "unsupported edge storage schema version {version}");
-            sqlx::raw_sql(SCHEMA).execute(&mut *transaction).await?;
-            // The statement uses only the compiled schema version.
-            sqlx::query(AssertSqlSafe(format!(
-                "PRAGMA user_version = {SCHEMA_VERSION}"
-            )))
-            .execute(&mut *transaction)
-            .await?;
+                anyhow::ensure!(empty, "unsupported edge storage schema version {version}");
+                sqlx::raw_sql(SCHEMA).execute(&mut *transaction).await?;
+                // The statement uses only the compiled schema version.
+                sqlx::query(AssertSqlSafe(format!(
+                    "PRAGMA user_version = {SCHEMA_VERSION}"
+                )))
+                .execute(&mut *transaction)
+                .await?;
+            }
+            transaction.commit().await?;
+            anyhow::Ok(())
         }
-        transaction.commit().await?;
+        .await;
+        if let Err(error) = initialized {
+            pool.close().await;
+            return Err(error);
+        }
         Ok(Self {
             writer: Arc::new(Writer {
                 pool,
-                _ownership: ownership,
+                ownership: Arc::new(ownership),
                 closed: tokio::sync::watch::Sender::new(()),
             }),
         })
     }
 
+    /// Start closing the pool when the last store owner drops.
     pub fn closed(&self) -> StoreClosed {
+        let mut owners = self.writer.closed.subscribe();
+        let pool = self.writer.pool.clone();
+        let ownership = Arc::clone(&self.writer.ownership);
         StoreClosed {
-            owners: self.writer.closed.subscribe(),
-            pool: self.writer.pool.clone(),
+            task: tokio::spawn(async move {
+                let _ = owners.changed().await;
+                pool.close().await;
+                drop(ownership);
+            }),
         }
     }
 
@@ -362,7 +392,7 @@ mod tests {
                 .is_err()
         );
         drop(store);
-        closed.wait().await;
+        closed.wait().await.unwrap();
         let reopened = EdgeStore::open(&path).await.unwrap();
         let closed = reopened.closed();
         let Claim::Finished(result) = reopened
@@ -386,7 +416,7 @@ mod tests {
         assert_eq!(pending[0].body["reading"].as_f64(), Some(12.5));
         drop(samples);
         drop(reopened);
-        closed.wait().await;
+        closed.wait().await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

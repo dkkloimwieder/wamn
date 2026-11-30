@@ -7168,6 +7168,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "postgres-protocol",
  "ring",
  "serde",
  "serde_json",
@@ -8864,6 +8865,7 @@ dependencies = [
  "clap",
  "docker_credential",
  "futures-util",
+ "hyper",
  "k8s-openapi",
  "kube",
  "regex",
@@ -8881,6 +8883,7 @@ dependencies = [
  "wamn-component-policy",
  "wamn-digest",
  "wamn-env",
+ "wamn-http-client",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-oci",

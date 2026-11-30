@@ -891,7 +891,7 @@ INSERT INTO wamn_run.run
     (run_id, graph_id, graph_version, graph_hash, package_id, env,
      trigger_source, execution_principal_id, execution_role, invoked_by)
 VALUES ('run', 'fixture', 1, 'sha256:' || repeat('d', 64), 'package', 'dev',
-        'schedule', '{HISTORY_ACTOR}', 'admin', 'schedule');
+        'schedule', '{workflow}', 'admin', 'schedule');
 INSERT INTO wamn_run.run_queue (run_id) VALUES ('run');
 DO $$ BEGIN
     ASSERT EXISTS (SELECT FROM wamn_run.run_queue WHERE run_id = 'run'
@@ -907,6 +907,7 @@ COMMIT;
         include_str!("../../../deploy/sql/run-queue.sql"),
         wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),
         wamn_principal::PlatformComponent::Provisioning.principal_id(),
+        workflow = wamn_identity_protocol::workflow_user_id(),
     );
     run(database.as_str(), &script);
 }

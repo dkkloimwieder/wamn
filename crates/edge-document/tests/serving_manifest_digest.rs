@@ -134,7 +134,8 @@ fn admit(
         attachments: route_attachments(attachments),
         host_routes: BTreeSet::new(),
     };
-    ServingManifest::from_canonical_bytes(&document.canonical_bytes()).map(|(manifest, _)| manifest)
+    ServingManifest::from_canonical_bytes(&document.canonical_bytes())?;
+    Ok(document)
 }
 
 fn manifest() -> ServingManifest {
@@ -169,6 +170,7 @@ fn manifest() -> ServingManifest {
 #[test]
 fn authentication_modes_are_shared_and_bound_into_canonical_bytes() {
     let mut authenticated_digests = BTreeSet::new();
+    let attachment_id: CanonicalName = "widget-get-http".parse().unwrap();
     for (modes, expected, allows_pat, allows_session) in [
         (json!(["none"]), AttachmentAuthPolicy::None, false, false),
         (json!(["pat"]), AttachmentAuthPolicy::Pat, true, false),
@@ -187,36 +189,40 @@ fn authentication_modes_are_shared_and_bound_into_canonical_bytes() {
         (
             json!(["signature"]),
             AttachmentAuthPolicy::Signature {
-                header: "X-Signature",
-                credential: "webhook",
+                header: "X-Signature".into(),
+                credential: "webhook".into(),
             },
             false,
             false,
         ),
     ] {
         let mut policy = json!({"modes": modes});
-        if let AttachmentAuthPolicy::Signature { header, credential } = expected {
+        if let AttachmentAuthPolicy::Signature { header, credential } = &expected {
             policy["header"] = json!(header);
             policy["credential"] = json!(credential);
         }
-        let parsed = parse_attachment_auth_policy(&policy).expect("supported modes");
-        assert_eq!(parsed, expected);
-        assert_eq!(parsed.allows_pat(), allows_pat);
-        assert_eq!(parsed.allows_session(), allows_session);
-
         let mut candidate = manifest();
-        let attachment = candidate.attachments.get_mut("widget-get-http").unwrap();
+        let attachment = candidate.attachments.get_mut(&attachment_id).unwrap();
         attachment.auth_policy = policy.clone();
-        if parsed.has_no_caller() {
+        if expected.has_no_caller() {
             attachment.registered_operation = None;
         }
         let bytes = candidate.canonical_bytes();
-        let (admitted, digest) = ServingManifest::from_canonical_bytes(&bytes)
+        let admitted = ServingManifest::from_canonical_bytes(&bytes)
             .expect("canonical policy survives the release reader");
-        assert_eq!(admitted.attachments["widget-get-http"].auth_policy, policy);
-        assert_eq!(admitted.canonical_bytes(), bytes);
-        if parsed != AttachmentAuthPolicy::None {
-            assert!(authenticated_digests.insert(digest));
+        let parsed = admitted
+            .auth_policy(&attachment_id)
+            .expect("supported modes");
+        assert_eq!(parsed, &expected);
+        assert_eq!(parsed.allows_pat(), allows_pat);
+        assert_eq!(parsed.allows_session(), allows_session);
+        assert_eq!(
+            admitted.manifest().attachments[&attachment_id].auth_policy,
+            policy
+        );
+        assert_eq!(admitted.manifest().canonical_bytes(), bytes);
+        if *parsed != AttachmentAuthPolicy::None {
+            assert!(authenticated_digests.insert(*admitted.digest()));
         }
     }
 }

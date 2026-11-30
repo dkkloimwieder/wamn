@@ -34,15 +34,22 @@ pub fn mount_broker_ca(job: &mut Value) {
         .push(json!({"name":"nats-ca","mountPath":"/etc/wamn/nats-ca","readOnly":true}));
 }
 
-pub fn mount_identity_worker_token(job: &mut Value, token_file: &Path, audience: &str) {
+pub fn mount_identity_worker_token(
+    job: &mut Value,
+    ca_file: &Path,
+    token_file: &Path,
+    audience: &str,
+) {
     job["spec"]["template"]["spec"]["volumes"].as_array_mut().expect("volumes").extend([
-        json!({"name":"identity-ca","configMap":{"name":"identity-ca"}}),
+        json!({"name":"identity-ca","configMap":{"name":"identity-ca","items":[{
+            "key":"ca.crt","path":ca_file.file_name().and_then(std::ffi::OsStr::to_str).expect("CA file name")
+        }]}}),
         json!({"name":"identity-token","projected":{"sources":[{"serviceAccountToken":{
             "audience":audience,"path":token_file.file_name().and_then(std::ffi::OsStr::to_str).expect("token file name"),"expirationSeconds":3600
         }}]}}),
     ]);
     crate::job::container(job)["volumeMounts"].as_array_mut().expect("mounts").extend([
-        json!({"name":"identity-ca","mountPath":"/etc/identity-ca","readOnly":true}),
+        json!({"name":"identity-ca","mountPath":ca_file.parent().expect("CA directory"),"readOnly":true}),
         json!({"name":"identity-token","mountPath":token_file.parent().expect("token directory"),"readOnly":true}),
     ]);
 }

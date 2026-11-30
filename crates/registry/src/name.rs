@@ -429,6 +429,11 @@ pub fn control_resource(org: &crate::OrgId) -> String {
     format!("c-{org}")
 }
 
+/// Name the settings ConfigMap that an operation worker mounts.
+pub fn control_settings(org: &crate::OrgId) -> String {
+    resource_suffix(&control_resource(org), "settings")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

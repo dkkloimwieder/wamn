@@ -1,5 +1,6 @@
 package netsuite:component@0.1.0;
 world netsuite {
     include netsuite:generated/generated;
+    import wamn:connection/http@0.1.0;
     import wamn-integration:setting/write@0.1.2;
 }

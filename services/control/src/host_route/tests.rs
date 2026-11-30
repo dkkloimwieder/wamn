@@ -951,17 +951,17 @@ async fn oauth_refresh_records_attempts_and_serializes_hosts() -> anyhow::Result
     let (resume, blocked) = tokio::sync::oneshot::channel();
     let first_refresh = oauth_token::get(fixture.request(&first, 2), &first_key, |_| async {
         let token = provider.fetch();
-        // The provider can use the only connection in the host's platform pool during a refresh.
-        let (mut pool_slot, _) = tokio::time::timeout(
+        // The provider can use the only pool connection during a refresh.
+        let (mut pool_connection, _) = tokio::time::timeout(
             Duration::from_secs(1),
             first_db.checkout_platform(first.project(), AuthorityClass::Platform),
         )
         .await??;
         sqlx::query("SELECT id FROM platform.connection WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
             .bind(fixture.connection)
-            .fetch_one(&mut *pool_slot)
+            .fetch_one(&mut *pool_connection)
             .await?;
-        drop(pool_slot);
+        drop(pool_connection);
         entered.send(()).expect("second host is waiting to start");
         blocked.await?;
         Ok(token)

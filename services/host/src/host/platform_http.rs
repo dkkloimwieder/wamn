@@ -210,6 +210,7 @@ mod tests {
         let pools = Arc::new(
             wamn_postgres::WamnPostgres::from_host_config(
                 std::collections::BTreeMap::new(),
+                std::path::PathBuf::new(),
                 wamn_app::MAX_HOST_CALL_MS,
             )
             .expect("empty pools"),
