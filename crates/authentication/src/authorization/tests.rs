@@ -26,7 +26,7 @@ impl CredentialProvider for RecordingProvider {
     ) -> anyhow::Result<Option<ResolvedCredential>> {
         self.asked
             .lock()
-            .expect("recording provider lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(class);
         Ok(None)
     }
@@ -59,6 +59,6 @@ async fn user_operation_permissions_reuse_only_the_callable_http_authority() {
     let asked = provider
         .asked
         .lock()
-        .expect("recording provider lock poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(asked.as_slice(), [AuthorityClass::Platform]);
 }

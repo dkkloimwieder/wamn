@@ -126,7 +126,12 @@ impl WamnPostgres {
         let (login, _) = crate::identity(&cfg.database_url)
             .map_err(|error| failure(CheckoutErrorType::CredentialIdentity, Some(error)))?;
         let key = PoolKey::new(project, login);
-        if let Some(pool) = self.pools.read().expect("pools lock poisoned").get(&key) {
+        if let Some(pool) = self
+            .pools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
             return Ok(Arc::clone(pool));
         }
         let pp = match Self::build_pool(&cfg, class).await {
@@ -144,7 +149,10 @@ impl WamnPostgres {
                 return Err(failure(CheckoutErrorType::PoolBuild, Some(e)));
             }
         };
-        let mut w = self.pools.write().expect("pools lock poisoned");
+        let mut w = self
+            .pools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(Arc::clone(w.entry(key).or_insert(pp)))
     }
 
