@@ -1,5 +1,7 @@
 //! Host routes and ingress route data.
 
+use std::sync::LazyLock;
+use wamn_package::WORKFLOW_PACKAGE_ID;
 use wamn_registry::AppName;
 
 pub mod exposure;
@@ -32,5 +34,7 @@ pub fn workflow_http_prefix(app: &AppName) -> String {
 
 /// The grant reference that persists across versions and Request paths.
 pub fn workflow_permission(app: &AppName, id: &str) -> String {
-    format!("wamn-workflow:{app}/{id}")
+    static PACKAGE_WIT_NAME: LazyLock<String> =
+        LazyLock::new(|| WORKFLOW_PACKAGE_ID.replace('_', "-"));
+    format!("{}:{app}/{id}", PACKAGE_WIT_NAME.as_str())
 }

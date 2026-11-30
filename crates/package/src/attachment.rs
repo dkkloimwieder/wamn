@@ -6,12 +6,60 @@ use serde_json::Value;
 
 /// The attachment auth-policy mode that permits an unauthenticated caller.
 const NO_AUTHENTICATION_MODE: &str = "none";
+const SIGNATURE_AUTHENTICATION_MODE: &str = "signature";
 
 /// The attachment auth-policy mode that requires a platform access token.
 pub const PAT_AUTHENTICATION_MODE: &str = "pat";
 
 /// The attachment auth-policy mode that permits a verified session token.
 pub const SESSION_AUTHENTICATION_MODE: &str = "session";
+
+/// The authentication mode sets allowed on authored HTTP routes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RouteAuthModes {
+    Pat,
+    Session,
+    #[default]
+    PatAndSession,
+}
+
+impl RouteAuthModes {
+    fn as_slice(self) -> &'static [&'static str] {
+        match self {
+            Self::Pat => &[PAT_AUTHENTICATION_MODE],
+            Self::Session => &[SESSION_AUTHENTICATION_MODE],
+            Self::PatAndSession => &[PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE],
+        }
+    }
+
+    fn from_modes<'a>(mut modes: impl ExactSizeIterator<Item = Option<&'a str>>) -> Option<Self> {
+        match (modes.len(), modes.next().flatten(), modes.next().flatten()) {
+            (1, Some(PAT_AUTHENTICATION_MODE), _) => Some(Self::Pat),
+            (1, Some(SESSION_AUTHENTICATION_MODE), _) => Some(Self::Session),
+            (2, Some(PAT_AUTHENTICATION_MODE), Some(SESSION_AUTHENTICATION_MODE)) => {
+                Some(Self::PatAndSession)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for RouteAuthModes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteAuthModes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let modes = Vec::<String>::deserialize(deserializer)?;
+        Self::from_modes(modes.iter().map(|mode| Some(mode.as_str()))).ok_or_else(|| {
+            serde::de::Error::custom(format_args!(
+                "routes.auth_modes {modes:?} must be [\"pat\"], [\"session\"] or [\"pat\", \"session\"]"
+            ))
+        })
+    }
+}
 
 /// The admitted authentication modes for one release attachment.
 ///
@@ -30,6 +78,24 @@ pub enum AttachmentAuthPolicy {
 }
 
 impl AttachmentAuthPolicy {
+    /// Encode this policy in the release attachment's JSON format.
+    pub fn to_value(&self) -> Value {
+        let modes = match self {
+            Self::None => &[NO_AUTHENTICATION_MODE],
+            Self::Pat => RouteAuthModes::Pat.as_slice(),
+            Self::Session => RouteAuthModes::Session.as_slice(),
+            Self::PatAndSession => RouteAuthModes::PatAndSession.as_slice(),
+            Self::Signature { header, credential } => {
+                return serde_json::json!({
+                    "modes": [SIGNATURE_AUTHENTICATION_MODE],
+                    "header": header,
+                    "credential": credential,
+                });
+            }
+        };
+        serde_json::json!({ "modes": modes })
+    }
+
     /// Whether this policy admits a request without a caller principal.
     pub fn has_no_caller(&self) -> bool {
         matches!(self, Self::None | Self::Signature { .. })
@@ -46,6 +112,16 @@ impl AttachmentAuthPolicy {
     }
 }
 
+impl From<RouteAuthModes> for AttachmentAuthPolicy {
+    fn from(modes: RouteAuthModes) -> Self {
+        match modes {
+            RouteAuthModes::Pat => Self::Pat,
+            RouteAuthModes::Session => Self::Session,
+            RouteAuthModes::PatAndSession => Self::PatAndSession,
+        }
+    }
+}
+
 /// Parse the exact attachment authentication policy.
 ///
 /// The only shapes are `{"modes":["none"]}`, `{"modes":["pat"]}`,
@@ -55,7 +131,7 @@ impl AttachmentAuthPolicy {
 pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPolicy> {
     let object = policy.as_object()?;
     let modes = object.get("modes")?.as_array()?;
-    if matches!(modes.as_slice(), [mode] if mode.as_str() == Some("signature")) {
+    if matches!(modes.as_slice(), [mode] if mode.as_str() == Some(SIGNATURE_AUTHENTICATION_MODE)) {
         if object.len() != 3 {
             return None;
         }
@@ -71,21 +147,10 @@ pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPoli
     if object.len() != 1 {
         return None;
     }
-    match modes.as_slice() {
-        [mode] => match mode.as_str()? {
-            NO_AUTHENTICATION_MODE => Some(AttachmentAuthPolicy::None),
-            PAT_AUTHENTICATION_MODE => Some(AttachmentAuthPolicy::Pat),
-            SESSION_AUTHENTICATION_MODE => Some(AttachmentAuthPolicy::Session),
-            _ => None,
-        },
-        [pat, session]
-            if pat.as_str() == Some(PAT_AUTHENTICATION_MODE)
-                && session.as_str() == Some(SESSION_AUTHENTICATION_MODE) =>
-        {
-            Some(AttachmentAuthPolicy::PatAndSession)
-        }
-        _ => None,
+    if matches!(modes.as_slice(), [mode] if mode.as_str() == Some(NO_AUTHENTICATION_MODE)) {
+        return Some(AttachmentAuthPolicy::None);
     }
+    RouteAuthModes::from_modes(modes.iter().map(Value::as_str)).map(Into::into)
 }
 
 /// Stable refusal literal for malformed or unsupported attachment auth policy.

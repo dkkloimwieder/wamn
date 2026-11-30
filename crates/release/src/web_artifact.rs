@@ -153,7 +153,7 @@ fn web_manifest(
         package: wamn_package::PackageCoordinate::new(
             manifest.package.id,
             manifest.package.version,
-        )?,
+        ),
         contract_digest: digest,
     })
 }

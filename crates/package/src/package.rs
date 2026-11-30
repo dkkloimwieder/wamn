@@ -1,10 +1,18 @@
 //! Immutable application-package coordinates and effective-release membership.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::PackageIdentityError;
 
 use std::{borrow::Borrow, fmt};
+
+/// The reserved package id for native control routes.
+pub const CONTROL_PACKAGE_ID: &str = "wamn_control";
+
+/// The reserved package id for native workflow references.
+pub const WORKFLOW_PACKAGE_ID: &str = "wamn_workflow";
+
+const RESERVED_PACKAGE_IDS: [&str; 3] = ["wamn", CONTROL_PACKAGE_ID, WORKFLOW_PACKAGE_ID];
 
 /// A package name in its persisted snake_case spelling.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -17,14 +25,17 @@ pub struct ParsePackageNameError;
 
 impl fmt::Display for ParsePackageNameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("expected a snake_case package name other than wamn")
+        write!(
+            formatter,
+            "expected a snake_case package name outside {RESERVED_PACKAGE_IDS:?}"
+        )
     }
 }
 
 impl std::error::Error for ParsePackageNameError {}
 
 crate::text_name::text_name!(PackageName, ParsePackageNameError, |value| {
-    if !crate::is_snake_name(&value) || value == "wamn" {
+    if !crate::is_snake_name(&value) || RESERVED_PACKAGE_IDS.contains(&value.as_str()) {
         return Err(ParsePackageNameError);
     }
 });
@@ -110,28 +121,11 @@ pub(crate) fn invalid<T>(message: impl Into<String>) -> Result<T, PackageIdentit
 }
 
 /// One immutable package coordinate.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PackageCoordinate {
     package_id: crate::PackageName,
     package_version: crate::package_version::PackageVersion,
-}
-
-impl<'de> Deserialize<'de> for PackageCoordinate {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-        struct Wire {
-            package_id: crate::PackageName,
-            package_version: crate::package_version::PackageVersion,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Self::new(wire.package_id, wire.package_version).map_err(serde::de::Error::custom)
-    }
 }
 
 impl PackageCoordinate {
@@ -139,11 +133,11 @@ impl PackageCoordinate {
     pub fn new(
         package_id: crate::PackageName,
         package_version: crate::package_version::PackageVersion,
-    ) -> Result<Self, PackageIdentityError> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             package_id,
             package_version,
-        })
+        }
     }
 
     /// Package-local identity.
