@@ -6485,9 +6485,11 @@ dependencies = [
  "wamn-digest",
  "wamn-envelope",
  "wamn-identity-protocol",
+ "wamn-key",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
+ "wamn-test-infrastructure",
 ]
 
 [[package]]
@@ -7157,6 +7159,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kube",
  "postgres-protocol",
  "ring",
  "serde",
@@ -7378,7 +7384,6 @@ dependencies = [
  "tokio",
  "url",
  "wamn-build-output",
- "wamn-codegen",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-env",

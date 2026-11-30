@@ -159,6 +159,31 @@ async fn password_exchange_requires_current_org_membership() {
         .unwrap();
     setup.commit().await.unwrap();
 
+    let set_activity = async |admin: &mut sqlx::PgConnection, active| {
+        let mut setup = fixture::transaction(admin, &owner, "wamn:provisioning")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE registry.org SET active = $2 WHERE id = $1")
+            .bind(org.as_str())
+            .bind(active)
+            .execute(&mut *setup)
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+    };
+    set_activity(&mut admin, false).await;
+    let result = session_exchange::login(
+        &mut Issuer(&mut client),
+        exchange(),
+        &work,
+        email,
+        passphrase(),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(ExchangeFailure::Unauthorized)));
+    set_activity(&mut admin, true).await;
+
     sqlx::raw_sql("ALTER POLICY issuer_append ON identity.authentication_event WITH CHECK (false)")
         .execute(&mut admin)
         .await

@@ -191,3 +191,31 @@ impl Constraints {
         exclusion: &[],
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Constraints, Error, StatementErrorType};
+
+    #[test]
+    fn exclusion_violations_report_only_declared_constraints() {
+        const NAME: &str = "widget_maker_id_excl";
+        let constraints = Constraints {
+            exclusion: &[NAME],
+            ..Constraints::NONE
+        };
+        let type_ = StatementErrorType::ExclusionViolation;
+
+        assert_eq!(
+            Error::from_parts(type_, Some(NAME), &constraints, "widget.update"),
+            Error::ExclusionViolation {
+                constraint: NAME.to_owned(),
+            }
+        );
+        for constraint in [None, Some("other_excl")] {
+            assert_eq!(
+                Error::from_parts(type_, constraint, &constraints, "widget.update"),
+                Error::InternalError
+            );
+        }
+    }
+}

@@ -2,6 +2,9 @@ use serde_json::{Value, json};
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_package::manifest::validate_operation_vocabulary;
+use wamn_schema::ir::{
+    CatalogIr, Exclusion, ExclusionAccessMethod, ExclusionElement, ExclusionKey,
+};
 
 use super::{AuthoredSql, GeneratedPackage, derive_model};
 
@@ -23,6 +26,62 @@ fn description_json(package: &GeneratedPackage, local: &str, part: &str) -> Valu
 fn parsed(value: &Value) -> PackageManifest {
     PackageManifest::from_slice(&serde_json::to_vec(value).expect("serialize manifest"))
         .expect("parse manifest")
+}
+
+#[test]
+fn the_generated_update_lists_its_exclusion_constraint() {
+    let name = "widget_maker_id_excl";
+    let catalog = fixture::catalog();
+    let tables = catalog
+        .tables()
+        .iter()
+        .cloned()
+        .map(|table| {
+            if table.name() == "widget" {
+                let constraint = Exclusion::new(
+                    name,
+                    ExclusionAccessMethod::Gist,
+                    vec![ExclusionKey::new(ExclusionElement::column("maker_id"), "=")],
+                    ["maker_id"],
+                )
+                .expect("valid exclusion constraint");
+                table.with_exclusions(vec![constraint])
+            } else {
+                table
+            }
+        })
+        .collect();
+    let catalog = CatalogIr::new(tables).with_views(catalog.views().to_vec());
+    let package = fixture::generate_with(&catalog, &fixture::manifest());
+    let source = package
+        .files()
+        .iter()
+        .find(|file| file.path() == "generated/wamn/widget.rs")
+        .expect("generated widget accessors");
+    let source = std::str::from_utf8(source.bytes()).expect("generated Rust is UTF-8");
+    let module = syn::parse_file(source).expect("generated Rust parses");
+    let exclusions = module
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            syn::Item::Const(item) if item.ident == "UPDATE_EXCLUSION_CONSTRAINTS" => {
+                Some(item.expr)
+            }
+            _ => None,
+        })
+        .expect("generated update exclusion list");
+    let syn::Expr::Reference(reference) = *exclusions else {
+        panic!("the exclusion list must be a slice");
+    };
+    let syn::Expr::Array(array) = *reference.expr else {
+        panic!("the exclusion list must name its constraints");
+    };
+    assert!(array.elems.iter().any(|element| {
+        matches!(
+            element,
+            syn::Expr::Lit(literal) if matches!(&literal.lit, syn::Lit::Str(value) if value.value() == name)
+        )
+    }));
 }
 
 #[test]
