@@ -1,5 +1,7 @@
 //! Registry coordinates, resource names, and domain values.
 
+use std::borrow::Cow;
+
 pub mod configuration;
 mod env_app;
 pub mod resource_names;
@@ -35,6 +37,18 @@ pub fn org_artifact_bases(origin: &str) -> (String, String) {
 /// Return the integration artifact base for a platform registry origin.
 pub fn integration_artifact_base(origin: &str) -> String {
     format!("{origin}/wamn/integrations")
+}
+
+/// Return an explicit platform registry origin and its Docker credential lookup host.
+pub fn platform_registry_location(origin: &str) -> (Cow<'_, str>, &str) {
+    const DOCKER_HUB_INDEX: &str = "index.docker.io";
+
+    let host = origin.split_once('/').map_or(origin, |(host, _)| host);
+    match host {
+        "docker.io" => (Cow::Borrowed(origin), DOCKER_HUB_INDEX),
+        host if host == "localhost" || host.contains(['.', ':']) => (Cow::Borrowed(origin), host),
+        _ => (Cow::Owned(format!("docker.io/{origin}")), DOCKER_HUB_INDEX),
+    }
 }
 
 /// Whether native tools can use HTTP for this registry endpoint.
