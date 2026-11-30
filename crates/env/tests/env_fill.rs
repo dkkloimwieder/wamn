@@ -24,7 +24,7 @@ fn seed_org_project_env_sql() -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let system = common::system(&postgres).await;
@@ -90,7 +90,7 @@ async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let system = common::system(&postgres).await;

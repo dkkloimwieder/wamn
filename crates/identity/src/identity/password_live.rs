@@ -125,7 +125,7 @@ async fn email_delivery_records_acceptance_and_consumes_failed_credentials() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -329,7 +329,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -427,7 +427,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn concurrent_enrollment_creates_exactly_one_password() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await

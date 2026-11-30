@@ -264,8 +264,7 @@ fn emit_data(
     let columns = super::data::change_columns();
     let include = format!("../wamn/{stem}.rs");
     let source = quote! {
-        #[allow(unused_imports)]
-        use wamn_guest::data_access::{Invalid, feed, scalar};
+        use wamn_guest::data_access::feed;
         use wamn_guest::postgres_statements::Connection;
         use super::error::{Constraints, Error};
         /// The statement accessors of the authored read.

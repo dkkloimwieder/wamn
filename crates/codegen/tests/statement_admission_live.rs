@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sqlx::Row as _;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn generated_crud_outcomes_hold_under_column_grants() -> anyhow::Result<()> {
     type Timestamp = sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>;
 

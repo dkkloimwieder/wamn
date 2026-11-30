@@ -25,11 +25,9 @@ wamn-principal.workspace = true
 wamn-registry.workspace = true
 
 [dev-dependencies]
-postgres-protocol.workspace = true
 wamn-env.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wamn-identity-protocol.workspace = true
-url.workspace = true
 wamn-test-infrastructure.workspace = true
 
 [lints]

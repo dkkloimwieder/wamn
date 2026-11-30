@@ -17,6 +17,7 @@ use wamn_authentication::authorization::Authorization;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, WamnPostgres};
 
+use wamn_test_infrastructure::database::PASSWORD;
 use wamn_test_infrastructure::identity as common;
 
 async fn rows(client: &mut Client) -> BTreeSet<String> {
@@ -59,7 +60,7 @@ macro_rules! change {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn permission_grants_and_revokes_store_rows() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -195,22 +196,15 @@ async fn permission_grants_and_revokes_store_rows() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = common::project(&postgres, "role_activity").await;
     let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
-    sqlx::raw_sql(
-        "CREATE ROLE wamn_platform_login LOGIN INHERIT PASSWORD 'test';
-         GRANT wamn_platform TO wamn_platform_login;",
-    )
-    .execute(&mut client)
-    .await
-    .unwrap();
     let platform_url = postgres
-        .database_url("role_activity", "wamn_platform_login", "test")
+        .database_url("role_activity", wamn_role::PLATFORM_LOGIN, PASSWORD)
         .unwrap();
     let credentials =
         ClassCredentials::default().with_class(AuthorityClass::Platform, platform_url);

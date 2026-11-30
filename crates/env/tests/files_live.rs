@@ -3,7 +3,6 @@
 
 use sqlx::Row as _;
 
-mod common;
 #[path = "support/files.rs"]
 #[expect(
     dead_code,
@@ -12,7 +11,7 @@ mod common;
 mod files;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn app_file_writes_are_refused_and_history_uses_the_standard_contract() -> anyhow::Result<()>
 {
     let mut fixture = files::fixture("file_authority").await?;
@@ -60,7 +59,7 @@ async fn app_file_writes_are_refused_and_history_uses_the_standard_contract() ->
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn disabling_a_connection_preserves_file_references_and_referenced_delete_refuses()
 -> anyhow::Result<()> {
     let mut fixture = files::fixture("file_references").await?;
@@ -159,7 +158,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
 /// MinIO's preserved source time supplies aged objects without changing the clock.
 /// Source: https://github.com/minio/minio/blob/76c06ff1d2cc844050fdeb1d54bf8fa70db72278/cmd/object-api-options.go
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn aged_staging_expires_while_unlinked_metadata_and_aged_live_bytes_stay()
 -> anyhow::Result<()> {
     use object_store::{

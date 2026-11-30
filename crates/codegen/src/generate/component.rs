@@ -43,12 +43,7 @@ pub(super) fn emit_model_component(
     let namespace = rust_ident(compiled.package.id.as_str());
     let model = rust_ident(model_name.as_str());
     let mut source = quote! {
-        #[allow(unused_imports)]
         use super::data::#model as model;
-        #[allow(unused_imports)]
-        use super::data::error::Error;
-        #[allow(unused_imports)]
-        use wamn_guest::postgres_statements::{Connection, Transaction};
     };
     for (action, facts) in &compiled.operations {
         let name = rust_ident(action.as_str());
@@ -72,6 +67,11 @@ pub(super) fn emit_model_component(
                 Some(quote!(Connection::new(),)),
             )
         };
+        let error_import = (*action == CrudAction::Query).then(|| {
+            quote!(
+                use super::super::data::error::Error;
+            )
+        });
         let state = quote!(#state_argument: &mut #state_type);
         let path = format!(
             "../wit/{model_name}_{action}_operation.rs",
@@ -79,8 +79,9 @@ pub(super) fn emit_model_component(
         );
         source.extend(quote! {
             pub mod #name {
-                #[allow(unused_imports)]
-                use super::{Connection, Error, Transaction, model};
+                use super::model;
+                #error_import
+                use wamn_guest::postgres_statements::#state_type;
                 use crate::exports::#namespace::#model::#name as contract;
                 pub(crate) mod operation {
                     use super::contract;

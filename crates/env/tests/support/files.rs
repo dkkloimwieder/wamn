@@ -2,11 +2,13 @@
 
 use anyhow::Context as _;
 use hyper::{Request, body::Bytes};
+use postgres_protocol::escape::escape_identifier;
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 
 use wamn_http_client::HttpClient;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_test_infrastructure::database::PASSWORD;
 
 pub const CALLER: &str = "a0000000-0000-4000-8000-0000000000c4";
 pub const CONNECTION: &str = "a0000000-0000-4000-8000-000000000041";
@@ -20,23 +22,14 @@ pub struct Fixture {
     pub writer: Client,
     pub guest: Client,
     pub migrator: Client,
-    database: url::Url,
-    _postgres: wamn_test_infrastructure::containers::Postgres,
+    database: String,
+    postgres: wamn_test_infrastructure::containers::Postgres,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<Client> {
     let client = wamn_postgres::connect(url).await?;
 
     Ok(client)
-}
-
-fn login(url: &str, role: &wamn_role::LoginName) -> anyhow::Result<String> {
-    let mut url = url::Url::parse(url)?;
-    url.set_username(role.as_str())
-        .map_err(|()| anyhow::anyhow!("fixture username"))?;
-    url.set_password(Some("file-fixture-only"))
-        .map_err(|()| anyhow::anyhow!("fixture password"))?;
-    Ok(url.into())
 }
 
 /// Begin a fixture write under its principal and operation.
@@ -56,35 +49,23 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let database = wamn_test_infrastructure::identity::project(&postgres, name).await;
     let mut observer = connect(database.as_str()).await?;
-    let mut logins = Vec::new();
-    for family in [WorkloadRoleFamily::Platform, WorkloadRoleFamily::App] {
-        let role = family.login_name().parse()?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(crate::common::login_sql(
-            family,
-            name,
-            &role,
-            "file-fixture-only",
-        )))
-        .execute(&mut observer)
-        .await
-        .map(drop)?;
-        logins.push(connect(&login(database.as_str(), &role)?).await?);
-    }
+    let writer =
+        postgres.database_url(name, WorkloadRoleFamily::Platform.login_name(), PASSWORD)?;
+    let guest = postgres.database_url(name, WorkloadRoleFamily::App.login_name(), PASSWORD)?;
+    let mut writer = connect(writer.as_str()).await?;
+    let mut guest = connect(guest.as_str()).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE file_fixture_migrator LOGIN PASSWORD 'file-fixture-only' \
          NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; \
-         GRANT CREATE ON DATABASE \"{name}\" TO file_fixture_migrator; \
+         GRANT CONNECT, CREATE ON DATABASE \"{name}\" TO file_fixture_migrator; \
          GRANT USAGE ON SCHEMA platform TO file_fixture_migrator; \
          GRANT REFERENCES (id) ON platform.file TO file_fixture_migrator;"
     )))
     .execute(&mut observer)
     .await
     .map(drop)?;
-    let mut migrator = connect(&login(
-        database.as_str(),
-        &"file_fixture_migrator".parse().unwrap(),
-    )?)
-    .await?;
+    let migrator = postgres.database_url(name, "file_fixture_migrator", "file-fixture-only")?;
+    let mut migrator = connect(migrator.as_str()).await?;
     sqlx::raw_sql(DOCUMENTS)
         .execute(&mut migrator)
         .await
@@ -100,8 +81,6 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
     .execute(&mut observer)
     .await
     .map(drop)?;
-    let mut guest = logins.pop().expect("guest login");
-    let mut writer = logins.pop().expect("administration login");
     for client in [&mut writer, &mut guest, &mut migrator] {
         let row =
             sqlx::query("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user")
@@ -152,8 +131,8 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
         writer,
         guest,
         migrator,
-        database,
-        _postgres: postgres,
+        database: name.to_owned(),
+        postgres,
     })
 }
 
@@ -348,20 +327,21 @@ impl Drop for Minio {
 /// The stamp trigger is restored in the same transaction. All other tests keep
 /// its normal production authority and exercise the unmodified trigger.
 pub async fn age_metadata(fixture: &mut Fixture) -> anyhow::Result<()> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        ("CREATE ROLE file_aged_owner LOGIN PASSWORD 'file-fixture-only' NOSUPERUSER NOBYPASSRLS; \
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE file_aged_owner LOGIN PASSWORD 'file-fixture-only' NOSUPERUSER NOBYPASSRLS; \
+         GRANT CONNECT ON DATABASE {} TO file_aged_owner; \
          GRANT wamn_platform TO file_aged_owner; \
-         ALTER TABLE platform.file OWNER TO file_aged_owner")
-            .to_string(),
-    ))
+         ALTER TABLE platform.file OWNER TO file_aged_owner",
+        escape_identifier(&fixture.database),
+    )))
     .execute(&mut fixture.observer)
     .await
     .map(drop)?;
-    let mut importer = connect(&login(
-        fixture.database.as_str(),
-        &"file_aged_owner".parse().unwrap(),
-    )?)
-    .await?;
+    let importer =
+        fixture
+            .postgres
+            .database_url(&fixture.database, "file_aged_owner", "file-fixture-only")?;
+    let mut importer = connect(importer.as_str()).await?;
     let identity =
         sqlx::query("SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user")
             .fetch_one(&mut importer)

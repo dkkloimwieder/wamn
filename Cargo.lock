@@ -7167,7 +7167,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
- "postgres-protocol",
  "ring",
  "serde",
  "serde_json",
@@ -7175,7 +7174,6 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
- "url",
  "wamn-digest",
  "wamn-env",
  "wamn-identity-protocol",

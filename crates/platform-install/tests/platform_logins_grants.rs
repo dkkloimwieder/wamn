@@ -1,36 +1,42 @@
 //! Platform security definers keep restricted authority.
 
-pub mod common;
-use common::grants;
-use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_test_infrastructure::{containers::start_postgres, database};
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn platform_security_definers_have_restricted_authority() {
     security_definer_rules(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn project_platform_security_definers_have_restricted_authority() {
     security_definer_rules(true).await;
 }
 
 async fn security_definer_rules(project: bool) {
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let url = postgres.create_database("platform_logins").await.unwrap();
-    let mut admin = wamn_postgres::connect(url.as_str()).await.unwrap();
+    let postgres = start_postgres().await.unwrap();
+    let url = if project {
+        database::bootstrap_project(&postgres, "platform_logins")
+            .await
+            .unwrap()
+    } else {
+        database::bootstrap_system(&postgres).await.unwrap()
+    };
+    let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
     let existing_schemas: Vec<String> =
         sqlx::query_scalar("SELECT nspname::text FROM pg_namespace")
-            .fetch_all(&mut admin)
+            .fetch_all(&mut connection)
             .await
             .unwrap();
     if project {
-        grants::prepare(url, WorkloadRoleFamily::Migration).await;
+        wamn_env::project_setup::install_project(&mut connection)
+            .await
+            .unwrap();
     } else {
-        common::database::system(url.as_str()).await;
+        wamn_platform_install::provision_system::install_control_store(&mut connection)
+            .await
+            .unwrap();
     }
 
     // The product bootstrap defines the schema set, including schemas added later.
@@ -46,7 +52,7 @@ async fn security_definer_rules(project: bool) {
                               OR (a.grantee<>p.proowner AND a.is_grantable)))",
     )
     .bind(&existing_schemas)
-    .fetch_all(&mut admin)
+    .fetch_all(&mut connection)
     .await
     .unwrap();
     assert!(

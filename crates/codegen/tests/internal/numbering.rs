@@ -515,7 +515,7 @@ async fn project_database() -> (wamn_test_infrastructure::containers::Postgres, 
 /// Run the emitted statements under their emitted column grants, including
 /// an overlay that omits the owner's field declarations.
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
     let base = stamped_numbered();
     for manifest in [
@@ -601,7 +601,7 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
 
 /// PostgreSQL accepts the generated cast of a rendered number into an integer field.
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn live_a_numbered_integer_field_inserts_the_rendered_number() {
     let (_server, database) = project_database().await;
     let mut manifest = numbered();

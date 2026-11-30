@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     let migration = package.join("migrations/0001_initial.sql");
     let mut sql = std::fs::read_to_string(&migration)?;
     sql.push_str(
-        "\nCREATE EXTENSION btree_gist;\n\
+        "\nCREATE EXTENSION IF NOT EXISTS btree_gist;\n\
          ALTER TABLE inventory.widget ADD CONSTRAINT widget_maker_id_excl \
          EXCLUDE USING gist (maker_id WITH =);\n",
     );

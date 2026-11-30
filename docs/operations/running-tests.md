@@ -143,8 +143,10 @@ The server listens on a random port of `127.0.0.1`.
 - `admin_url()` gives the administrator URL of the `postgres` database.
 - `database_url(database, login, password)` gives a URL for an existing database and login.
 - `create_database(name)` creates an empty database and returns its administrator URL.
-- `create_system_role()` creates the `wamn_system` role that owns the control store.
-- `create_project_database(name)` creates the project roles and database, and returns the `wamn_migration` URL.
+
+The `wamn_test_infrastructure::database` module applies the rendered database charts.
+`bootstrap_system(postgres)` returns the system database administrator URL.
+`bootstrap_project(postgres, name)` returns the project migration login URL.
 
 The helper waits until a client connects.
 Over 10 runs one after another, the median start time of PostgreSQL is 1.05 seconds.

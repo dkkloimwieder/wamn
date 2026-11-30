@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use url::Url;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
 
-use crate::containers::{Postgres, start_postgres};
+use crate::containers::{Postgres, start_postgres, validate_database_name};
 
 /// The password that the stand-in gives each declared login.
 ///
@@ -274,28 +274,22 @@ impl Project {
     }
 }
 
-/// Install a project database the way an environment apply does.
-pub async fn project() -> Result<Project> {
-    let postgres = start_postgres().await?;
-    let org: wamn_registry::OrgId = "acme".parse()?;
-    let database = wamn_registry::name::project_env_database_name(
-        &org,
-        &"billing".parse()?,
-        &"dev".parse()?,
-        &"a1b2c3d4".parse()?,
-    );
+async fn apply_project_chart(
+    postgres: &Postgres,
+    database: &str,
+) -> Result<(wamn_postgres::database::ConnectionConfig, Vec<Resource>)> {
     let owner = WorkloadRoleFamily::Migration.login_name();
     let connection = wamn_postgres::database::ConnectionConfig {
         host: "127.0.0.1".into(),
         port: 5432,
-        database: database.clone(),
+        database: database.to_owned(),
         username: owner.parse()?,
         credentials: wamn_postgres::database::SecretRef {
-            namespace: org.as_str().to_owned(),
-            name: wamn_registry::name::project_login_certificate(&database, owner),
+            namespace: "acme".into(),
+            name: wamn_registry::name::project_login_certificate(database, owner),
         },
         server_ca: wamn_postgres::database::SecretRef {
-            namespace: org.as_str().to_owned(),
+            namespace: "acme".into(),
             name: "ca".into(),
         },
     };
@@ -310,18 +304,45 @@ pub async fn project() -> Result<Project> {
         Some(&values),
         &["templates/cluster.yaml", "templates/database.yaml"],
     )?;
-    cloudnative_pg(&postgres, &documents).await?;
+    cloudnative_pg(postgres, &documents).await?;
+    Ok((connection, documents))
+}
 
-    let owner_url = postgres.database_url(&database, owner, PASSWORD)?;
+/// Apply the project database chart and return the migration login URL.
+pub async fn bootstrap_project(postgres: &Postgres, database: &str) -> Result<Url> {
+    validate_database_name(database)?;
+    let (connection, _) = apply_project_chart(postgres, database).await?;
+    postgres.database_url(database, connection.username.as_str(), PASSWORD)
+}
+
+pub(crate) async fn install_project(
+    postgres: &Postgres,
+    database: &str,
+) -> Result<(PgConnection, Vec<String>)> {
+    let (connection, documents) = apply_project_chart(postgres, database).await?;
+    let owner_url = postgres.database_url(database, connection.username.as_str(), PASSWORD)?;
     let mut project = wamn_postgres::connect(owner_url.as_str()).await?;
     execute(
         &mut project,
-        &wamn_env::project_setup::privilege_sql(&database),
+        &wamn_env::project_setup::privilege_sql(database),
     )
     .await?;
     wamn_env::project_setup::install_project(&mut project).await?;
     let logins = wamn_env::provision_project_env::workload::connections(&connection)?;
     wamn_env::project_setup::grant(&mut project, &logins).await?;
+    Ok((project, declared_extensions(documents)))
+}
+
+/// Install a project database the way an environment apply does.
+pub async fn project() -> Result<Project> {
+    let postgres = start_postgres().await?;
+    let database = wamn_registry::name::project_env_database_name(
+        &"acme".parse()?,
+        &"billing".parse()?,
+        &"dev".parse()?,
+        &"a1b2c3d4".parse()?,
+    );
+    let (mut project, extensions) = install_project(&postgres, &database).await?;
     // A package migration creates each model schema, then the environment grants its capture.
     execute(
         &mut project,
@@ -336,7 +357,7 @@ pub async fn project() -> Result<Project> {
     Ok(Project {
         postgres,
         database,
-        extensions: declared_extensions(documents),
+        extensions,
     })
 }
 
@@ -385,6 +406,26 @@ fn declared_extensions(documents: Vec<Resource>) -> Vec<String> {
         .collect()
 }
 
+fn system_cluster(documents: &[Resource]) -> Result<&ClusterSpec> {
+    documents
+        .iter()
+        .find_map(|resource| match resource {
+            Resource::Cluster { spec } => Some(spec),
+            _ => None,
+        })
+        .context("the platform chart renders no system Cluster")
+}
+
+/// Apply the system database chart and return the administrator URL.
+pub async fn bootstrap_system(postgres: &Postgres) -> Result<Url> {
+    let documents = render("platform", None, &["templates/system-database.yaml"])?;
+    cloudnative_pg(postgres, &documents).await?;
+    database_admin_url(
+        postgres,
+        &system_cluster(&documents)?.bootstrap.initdb.database,
+    )
+}
+
 /// Install the system database the way the platform SQL and org provisioning Jobs do.
 pub async fn system() -> Result<System> {
     let postgres = start_postgres().await?;
@@ -405,12 +446,7 @@ pub async fn system() -> Result<System> {
         .context("the platform chart renders no identity settings")?;
     let identity_settings: IdentitySettings = serde_json::from_str(identity_settings)?;
     cloudnative_pg(&postgres, &documents).await?;
-    let Some(spec) = documents.iter().find_map(|resource| match resource {
-        Resource::Cluster { spec } => Some(spec),
-        _ => None,
-    }) else {
-        bail!("the platform chart renders no system Cluster");
-    };
+    let spec = system_cluster(&documents)?;
     let database = spec.bootstrap.initdb.database.clone();
     let roles = spec.managed.roles.clone();
     let mut admin =

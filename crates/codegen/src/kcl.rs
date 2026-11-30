@@ -21,7 +21,8 @@ fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u
     let kcl = binary()?;
     // A private package cache: kcl prints "waiting for package-cache lock..."
     // to stdout while another run holds the shared one.
-    let output = Command::new(&kcl)
+    let mut command = Command::new(&kcl);
+    command
         .env("KCL_PKG_PATH", module.root.join("packages"))
         .arg("run")
         .arg(file)
@@ -32,9 +33,9 @@ fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u
             module.root.join(&module.name).display()
         ))
         .args(["--format", "json", "--disable_none"])
-        .current_dir(directory)
-        .output()
-        .with_context(|| format!("run {}", kcl.display()))?;
+        .current_dir(directory);
+    let output =
+        crate::command::output(&mut command).with_context(|| format!("run {}", kcl.display()))?;
     if !output.status.success() {
         bail!(
             "compile {}:\n{}",

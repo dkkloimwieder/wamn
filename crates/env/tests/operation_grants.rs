@@ -8,10 +8,11 @@ use wamn_principal::PlatformComponent;
 use wamn_release::package_source::PackageRoot;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let migration = postgres.create_project_database("project").await?;
+    let migration =
+        wamn_test_infrastructure::database::bootstrap_project(&postgres, "project").await?;
     wamn_env::project_setup::install_project(
         &mut wamn_postgres::connect(migration.as_str()).await?,
     )

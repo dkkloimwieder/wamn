@@ -236,12 +236,14 @@ async fn wait_for_blocker(observer: &mut Client, session_name: &str, blocker: i3
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn history_table_creation_waits_for_a_running_prune() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let migration = postgres.create_project_database("project").await.unwrap();
+    let migration = wamn_test_infrastructure::database::bootstrap_project(&postgres, "project")
+        .await
+        .unwrap();
     wamn_env::project_setup::install_project(&mut connect(migration.as_str()).await)
         .await
         .unwrap();

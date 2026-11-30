@@ -45,13 +45,12 @@ fn psql_ok(url: &str, stage: &str, script: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker, bin:psql, bin:helm"]
 async fn control_portable_store_enforces_the_current_record_on_postgres() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let url = postgres
-        .create_database("control_portable_store")
+    let url = wamn_test_infrastructure::database::bootstrap_system(&postgres)
         .await
         .unwrap()
         .to_string();
@@ -59,23 +58,9 @@ async fn control_portable_store_enforces_the_current_record_on_postgres() {
     script.push_str(
         "DROP SCHEMA IF EXISTS catalog CASCADE;\n\
          DROP SCHEMA IF EXISTS wamn_run CASCADE;\n\
-         DROP SCHEMA IF EXISTS wamn_authority CASCADE;\n\
-         DO $roles$ BEGIN\n\
-           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'wamn_system') THEN\n\
-             CREATE ROLE wamn_system NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
-               NOINHERIT NOREPLICATION NOBYPASSRLS;\n\
-           END IF;\n\
-         END $roles$;\n",
+         DROP SCHEMA IF EXISTS wamn_authority CASCADE;\n",
     );
-
-    script.push('\n');
-    script.push_str(wamn_env::project_setup::ensure_project_roles_sql());
-    script.push_str(
-        "DO $database$ BEGIN \
-           EXECUTE format('GRANT CREATE ON DATABASE %I TO wamn_system', current_database()); \
-         END $database$;\n\
-         SET ROLE wamn_system;\n",
-    );
+    script.push_str("SET ROLE wamn_system;\n");
     script.push_str(&wamn_postgres::record_history_sql());
     script.push_str(STORE_SQL);
     script.push_str("\nRESET ROLE;\n");

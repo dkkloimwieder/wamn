@@ -13,6 +13,7 @@ use wamn_package::manifest::{
 /// Emit a row conversion without requiring an application crate dependency.
 pub(super) fn emit_row_adapter<'a>(
     fields: impl IntoIterator<Item = (&'a str, SqlValueType, bool, Option<&'a str>)>,
+    row_used: bool,
 ) -> TokenStream {
     let members = fields.into_iter().filter_map(|(path, ty, nullable, enum_error)| {
         let list = path.strip_suffix("[]");
@@ -70,15 +71,17 @@ pub(super) fn emit_row_adapter<'a>(
         };
         Some(quote!(#member: #value,))
     });
+    let optional_macro = (!row_used).then(|| quote!(#[allow(unused_macros)]));
+    let optional_import = (!row_used).then(|| quote!(#[allow(unused_imports)]));
     quote! {
-        #[allow(unused_macros)]
+        #optional_macro
         macro_rules! row {
             ($row:expr, $target:path) => {{
                 let row = $row;
                 $target { #(#members)* }
             }};
         }
-        #[allow(unused_imports)]
+        #optional_import
         pub(crate) use row;
     }
 }
@@ -89,6 +92,7 @@ pub(super) fn emit_error_mapper<'a>(
     cases: impl IntoIterator<Item = (&'a str, &'a OperationErrorDetailDeclaration)>,
     revision: Option<SqlValueType>,
     guarded_fields: &std::collections::BTreeMap<String, String>,
+    mapper_used: bool,
 ) -> TokenStream {
     let revision_type = if revision == Some(SqlValueType::Int32) {
         quote!(i32)
@@ -131,8 +135,13 @@ pub(super) fn emit_error_mapper<'a>(
         };
         quote!(#literal => { #(#bindings)* #result })
     });
+    let optional = (!mapper_used).then(|| {
+        quote!(
+            #[allow(dead_code, reason = "authored exports can construct their own errors")]
+        )
+    });
     quote! {
-        #[allow(dead_code)]
+        #optional
         pub(crate) fn map_error(code: &str, mut detail: impl FnMut(&str) -> Option<String>) -> contract::#error_type {
             match code {
                 #(#arms)*
@@ -143,7 +152,20 @@ pub(super) fn emit_error_mapper<'a>(
 }
 
 /// Emit an operation export that validates before calling the application.
-pub(super) fn emit_export_adapter(type_name: &str, direct: bool, transacted: bool) -> TokenStream {
+pub(super) fn emit_export_adapter(
+    type_name: &str,
+    direct: bool,
+    transacted: bool,
+    generated_export: bool,
+) -> TokenStream {
+    let optional_type = (!generated_export).then(|| {
+        quote!(
+            #[allow(dead_code, reason = "authored exports can use the operation helpers directly")]
+        )
+    });
+    let optional_import = (!generated_export).then(|| quote!(
+        #[allow(unused_imports, reason = "authored exports can use the operation helpers directly")]
+    ));
     let (input, output, error, export) = if direct {
         let request = rust_ident(&[type_name, "Request"].concat());
         (
@@ -164,17 +186,18 @@ pub(super) fn emit_export_adapter(type_name: &str, direct: bool, transacted: boo
         (
             quote!(Vec<contract::#item>),
             quote!(Vec<contract::#outcome>),
-            Some(quote!(#[allow(dead_code)] pub(crate) type OperationError = contract::#error;)),
+            transacted
+                .then(|| quote!(#optional_type pub(crate) type OperationError = contract::#error;)),
             export,
         )
     };
     quote! {
-        #[allow(dead_code, reason = "authored exports can use the operation helpers directly")]
+        #optional_type
         pub(crate) type Input = #input;
-        #[allow(dead_code, reason = "authored exports can use the operation helpers directly")]
+        #optional_type
         pub(crate) type Output = #output;
         #error
-        #[allow(unused_imports, reason = "authored exports can use the operation helpers directly")]
+        #optional_import
         pub(crate) use wamn_guest::#export as export_operation;
     }
 }

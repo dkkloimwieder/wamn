@@ -14,12 +14,13 @@
 //! - the history tables take no read and no direct write from an App
 //!   generation.
 //!
-//! Each test runs as the superuser of a test database on its own PostgreSQL
-//! server, and the harness prepares one project-targeted App generation.
+//! Each test uses its own PostgreSQL server. The project chart supplies the
+//! migration login for setup and the App login for the authority probes.
 
 use std::fmt::Write as _;
 
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_test_infrastructure::database;
 
 /// The user the seeded rows belong to.
 const U1: &str = "11111111-1111-1111-1111-111111111111";
@@ -31,8 +32,6 @@ const SEQUENCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const APP: &str = "receiving";
 /// The pinned `wamn:provisioning` id, the row a project must not create.
 const PROVISIONING: &str = "770df186-ac15-579e-b46b-c297cae2011b";
-const APP_GENERATION_PASSWORD: &str = "test-owned-app-generation-password";
-
 /// `deploy/sql/record-history.sql`, `deploy/sql/record-history-app-grants.sql`,
 /// and `deploy/sql/app-schema.sql`, the order every project applier uses.
 fn app_schema_sql() -> String {
@@ -43,38 +42,19 @@ fn app_schema_sql() -> String {
     )
 }
 
-fn current_database(url: &str) -> String {
-    use std::process::Command;
-
-    let output = Command::new("psql")
-        .arg(url)
-        .args(["-X", "-Atq", "-c", "SELECT current_database()"])
-        .output()
-        .expect("spawn psql (is it installed?)");
-    assert!(
-        output.status.success(),
-        "current_database() probe failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let database = String::from_utf8(output.stdout).expect("database name is utf-8");
-    let database = database.trim();
-    assert!(!database.is_empty(), "current_database() returned no name");
-    database.to_owned()
-}
-
-/// The superuser prelude: a production-prepared project-targeted App generation,
-/// the stable passwordless `wamn_app` ACL carrier it inherits, a fresh
-/// `platform` applied verbatim from the DDL of record, one project's role rows,
-/// the user of the database, and its application sequence.
-/// Seeded as the superuser, so the seed itself is unaffected by the grants under
-/// test. The fixture writes as U1, its test principal, whose row stamps itself,
-/// under an administrative operation, and both bindings stay for the probes.
-/// Returns the generation name for the probes' `current_user`.
-fn prelude(url: &str) -> (wamn_role::LoginName, String) {
-    let database = current_database(url);
-    let app_generation = WorkloadRoleFamily::App.login_name().parse().unwrap();
-    let mut script = app_login_sql(&database, &app_generation);
-    script.push_str("\nDROP SCHEMA IF EXISTS platform CASCADE;\n");
+/// Grant the App login database access. Set up and seed the schema as its owner.
+/// Return the App login name for the authority probes.
+fn prelude(database: &str) -> (wamn_role::LoginName, String) {
+    let family = WorkloadRoleFamily::App;
+    let app_generation = family.login_name().parse().unwrap();
+    let mut script =
+        wamn_env::project_setup::grant_workload_login_sql(family, database, &app_generation);
+    let migration_login = WorkloadRoleFamily::Migration.login_name();
+    writeln!(
+        script,
+        "\nSET ROLE {migration_login};\nDROP SCHEMA IF EXISTS platform CASCADE;"
+    )
+    .expect("writing to a String cannot fail");
     script.push_str(&app_schema_sql());
     writeln!(
         script,
@@ -92,21 +72,6 @@ COMMIT;"#
     )
     .expect("writing to a String cannot fail");
     (app_generation, script)
-}
-
-/// Create the App login as CNPG would, with the grants that provisioning adds.
-fn app_login_sql(database: &str, login: &wamn_role::LoginName) -> String {
-    use postgres_protocol::escape::{escape_identifier, escape_literal};
-    let family = WorkloadRoleFamily::App;
-    let role = escape_identifier(login.as_str());
-    format!(
-        "{} CREATE ROLE {role} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {}; \
-         GRANT {} TO {role} WITH ADMIN FALSE, INHERIT TRUE, SET FALSE; {}",
-        wamn_env::project_setup::ensure_workload_acl_role_sql(family),
-        escape_literal(APP_GENERATION_PASSWORD),
-        escape_identifier(family.acl_role()),
-        wamn_env::project_setup::grant_workload_login_sql(family, database, login)
-    )
 }
 
 const TEARDOWN: &str = "\nDROP SCHEMA platform CASCADE;\n";
@@ -151,15 +116,18 @@ fn run(url: &str, script: &str) {
 /// not a `WITH CHECK` rejection, which shares the SQLSTATE. That the project base grants
 /// does admit such a row under the App generation is what the counter test shows.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker, bin:psql, bin:helm"]
 async fn author_sql_cannot_write_the_relations_that_authorize_it() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres.create_database("project_authority").await.unwrap();
-    let url = database.as_str();
+    let database = "project_authority";
+    database::bootstrap_project(&postgres, database)
+        .await
+        .unwrap();
+    let url = database::database_admin_url(&postgres, database).unwrap();
 
-    let (app_generation, mut script) = prelude(url);
+    let (app_generation, mut script) = prelude(database);
     writeln!(
         script,
         r#"
@@ -232,7 +200,7 @@ ROLLBACK;"#
     )
     .expect("writing to a String cannot fail");
     script.push_str(TEARDOWN);
-    run(url, &script);
+    run(url.as_str(), &script);
 }
 
 /// An App generation cannot read or write history tables of `platform`.
@@ -240,15 +208,18 @@ ROLLBACK;"#
 /// These history tables have no row security, so `42501` here means that
 /// the caller lacks the privilege to write an entry.
 #[tokio::test]
-#[ignore = "requires: docker, bin:psql"]
+#[ignore = "requires: docker, bin:psql, bin:helm"]
 async fn author_sql_reads_and_writes_no_history_table() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres.create_database("project_history").await.unwrap();
-    let url = database.as_str();
+    let database = "project_history";
+    database::bootstrap_project(&postgres, database)
+        .await
+        .unwrap();
+    let url = database::database_admin_url(&postgres, database).unwrap();
 
-    let (app_generation, mut script) = prelude(url);
+    let (app_generation, mut script) = prelude(database);
     writeln!(
         script,
         r"
@@ -295,5 +266,5 @@ ROLLBACK;"
     )
     .expect("writing to a String cannot fail");
     script.push_str(TEARDOWN);
-    run(url, &script);
+    run(url.as_str(), &script);
 }
