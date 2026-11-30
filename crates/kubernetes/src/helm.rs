@@ -183,6 +183,8 @@ async fn mutation_output(
 #[derive(Clone, Copy, Debug)]
 pub enum Install {
     ExistingNamespace,
+    /// Create the Helm release namespace.
+    CreateNamespace,
     SkipCrds,
 }
 
@@ -308,6 +310,7 @@ pub async fn upgrade(
     }
     match install {
         Install::SkipCrds => arguments.push("--skip-crds".as_ref()),
+        Install::CreateNamespace => arguments.push("--create-namespace".as_ref()),
         Install::ExistingNamespace => {}
     }
     if matches!(wait, Wait::WatcherUntil { .. }) {

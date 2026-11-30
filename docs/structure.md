@@ -108,7 +108,7 @@ Keep org control and environment worker passwords out of Helm records. Use clien
 
 Enforce and warn at the `restricted` pod security level in org, environment, `platform`, and `hosts` namespaces. Run as non-root. Set `runAsUser`, `fsGroup`, and seccomp in the pod specification. Disable privilege escalation and drop all capabilities. Preflight rendered objects and check CloudNativePG pods before enforcement.
 Share nodes by default. An org can use a dedicated node pool. Keep the stock host user in the pod specification. Journeys collect pod logs without a `hostPath` export.
-Store compute limits in `registry.env_quota`. Apply CPU and memory request quotas, a memory limit quota, and the LimitRange at provisioning. Require CPU and memory requests on WAMN pods. Make quota changes effective without chart upgrades or restarts.
+Store compute limits in `registry.env_quota`. Apply CPU and memory request quotas, a memory limit quota, and the LimitRange at provisioning. Require CPU and memory requests on WAMN pods. Run `wamn env create` to apply quota changes without restarting workloads.
 
 Use the environment account and Role for environment apply and `project_env.deactivate` Jobs. Use the project operation account and Role for deploy, rollback, stop, schema diff, schema apply, schema reset, and capture-gap Jobs.
 The owner ruling on B1-02 and D1-08 lets the operation Job upgrade the project chart and its environment host. The Job is trusted for the whole environment.
@@ -146,7 +146,7 @@ Each CDC reader has a publish-only environment user for its project. Each recove
 
 ## Deployment and configuration
 
-The [deployment guide](operations/deployment.md) owns the commands and ordering. Install the infrastructure release first and wait for CloudNativePG. Then install the platform release, wait for rollouts and the system SQL Job, and let identity create its first signing key. Run system SQL from the platform Job. The platform seeds integration types. Org control cannot publish them. Do not run superuser SQL from a developer machine.
+The [deployment guide](operations/deployment.md) owns the commands and ordering. Install the infrastructure release first and wait for CloudNativePG. Then install the platform release. Helm waits for the system SQL Job and platform readiness before it marks the release as deployed. Identity creates its first signing key after SQL provisioning. The platform seeds integration types. Org control cannot publish them. Do not run superuser SQL from a developer machine.
 Use one installation values file with schema validation. The schema validates the Google Cloud project ID, zone, and bucket names. Keep separate provider values files without a key-parity check.
 Give each service one rendered settings file for its inputs. Keep constants in code. Deliver host settings through the stock volume mounts and `--settings`. Keep the stock host arguments. The environment chart sets the host HTTP listener and NATS address.
 Create the local cluster and registry through xtask. Pin kind by checksum in `mise.toml`. Pin the Kubernetes 1.36 node image by digest in `deploy/kind/kind-config.yaml`. Update the deployment guide when the kind requirement changes.
@@ -154,10 +154,24 @@ When changing either pin, cite the upstream checksum or digest in the commit. Ru
 Before moving to Kubernetes 1.37, move to Helm 4.3, cert-manager 1.22, and CloudNativePG 1.31.
 Namespace creation belongs to the platform operator. Environment provisioning can complete a partial run on retry. Use one environment YAML file with its projects, applications, and bindings. The file owns desired setup and records each connection pin once. The registry owns the applied configuration, including timing settings and project facts.
 Keep cluster-wide namespace creation rights out of the in-cluster services and workers. Environment apply requires a provisioned environment.
-Provisioning checks namespace and database name limits. It creates the environment and Helm storage namespaces, quota, worker account, default-deny policy, and registry mapping.
+Provisioning checks namespace and database name limits. The first SQL Job records the environment and returns its quota and worker login name.
+The environment boundary chart uses those values for namespaces, access, quotas, network policies, and worker configuration.
+The org Helm storage namespace holds the boundary release. The boundary chart creates the separate environment storage namespace for env and project releases. Both environment namespaces and the default-deny NetworkPolicy survive boundary removal.
+Helm serializes installation and upgrades of the boundary release.
 Cloud provisioning owns the repository read grants and the environment backup bucket. [Backups and files](plan/review-restructure.md#t7-backups-and-files) and [Registry and deploy credentials](plan/review-restructure.md#t8-registry-and-deploy-credentials) specify the cloud grants.
-The platform chart supplies identity's envelope encryption settings. For local OAuth encryption, provisioning fills each environment's own `wamn-oauth` Secret. Identity fills the NATS operator and runtime-operator Secrets. Control writes the chart-created project credential Secret. It builds project login configuration from `registry.project_env`. Control reads its project platform login certificate and the copied CA. It cannot read the CA Secret.
-Helm can create the initial platform namespace and owns its release records. The org installer creates the optional pull Secret, org SQL Job, and invitation Job. Org provisioning fills the chart-created credentials, and the installer restarts control to read them. Environment apply creates NATS credential Secrets.
+Helm creates the initial platform and org release namespaces. The infrastructure and org charts apply their labels.
+The platform chart supplies identity's envelope encryption settings.
+
+Charts own persistent Kubernetes objects. Rust creates operation and provisioning Jobs and their input ConfigMaps.
+Rust also makes these changes through the Kubernetes API.
+
+- Org and environment provisioning write registry pull Secrets. Environment provisioning also creates local OAuth key Secrets.
+- The platform installer removes the previous system SQL Job before Helm starts a new one.
+- SQL Jobs publish database logins. The org installer patches the control Deployment so that control reloads its new login.
+- Identity writes the NATS operator and runtime-operator Secrets. Environment apply creates NATS user Secrets. Environment deactivation removes them.
+- Control writes and removes individual connection credentials in the project Secret. It builds project login configuration from `registry.project_env`.
+- Environment apply copies each project database's public server certificate authority to a ConfigMap. Control reads the copy and its project platform login certificate. Control cannot read the source Secret.
+- Project removal with `--data` deletes the Cluster, ObjectStore, Certificates, Issuers, and NetworkPolicies that Helm keeps.
 
 Use the CLI, control service, and one operation per deployment verb. Control authorizes the deployer for the project. The worker checks the target and package. The worker consumes its input from a Job-owned ConfigMap mount. Do not run a nested Job. Bound the CLI poll.
 Each chart owns its persistent resources and uses one upgrade. Pull a package once per operation and compile KCL once per build. A source deploy builds and publishes once. Publish a finished build without rebuilding it or pulling it back after push. Check migration appends against the previous digest under the same tag. Pin bases by digest.

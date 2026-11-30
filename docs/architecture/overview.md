@@ -88,6 +88,7 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `deploy/charts/infrastructure` | Cluster infrastructure chart |
 | `deploy/charts/platform` | Shared identity, edge, NATS, system PostgreSQL, and operators |
 | `deploy/charts/org` | Org resources |
+| `deploy/charts/env-boundary` | Environment namespaces, access, quotas, and worker configuration |
 | `deploy/charts/env` | Shared host group for each environment |
 | `deploy/charts/project` | Project PostgreSQL Cluster, backups, accounts, certificates, and change capture |
 | `deploy/charts/app` | Application release and web selection |
@@ -117,8 +118,8 @@ Helm stores the org release in `wamn-helm-<org>`.
 Helm stores host, project, and application releases in `wamn-helm-<org>--<env>`. The environment and project workers can read and write the records in their environment. Projects in the same environment share that access.
 The charts place runtime objects in the environment namespace recorded in `registry.env`.
 The org chart declares the namespace, base RBAC, and default-deny network policy.
-On kind, `wamn env create` applies quotas and container defaults in each env namespace.
-The registry stores the `--prod` choice at first provisioning. The command labels the prod workload namespace after the registry commit.
+On kind, `wamn env create` installs the environment boundary chart with the quota and container defaults that SQL returns.
+The registry stores the `--prod` choice at first provisioning. The chart labels the prod workload namespace after the registry commit.
 The environment chart allows traffic for its host group. The project chart allows traffic for its database and change reader.
 Each application release adds its integration ports to the host group's public egress. The runtime enforces the authorities on each wasm integration.
 The platform chart owns the system PostgreSQL Cluster in namespace `platform`.

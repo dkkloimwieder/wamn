@@ -74,8 +74,9 @@ impl OrgInstaller {
         serde_json::to_writer(values_file.as_file(), values).context("write public org values")?;
 
         let storage = helm::org_release_namespace(org.as_str());
-        org_resources::ensure_helm_storage_namespace(target, &storage).await?;
-        helm::recover_pending(target, &storage, "wamn-org", helm::Wait::None).await?;
+        if org_resources::namespace_exists(target, &storage).await? {
+            helm::recover_pending(target, &storage, "wamn-org", helm::Wait::None).await?;
+        }
         helm::upgrade(
             target,
             &storage,
@@ -83,7 +84,7 @@ impl OrgInstaller {
             "wamn-org",
             &[values_file.path()],
             helm::Wait::None,
-            helm::Install::ExistingNamespace,
+            helm::Install::CreateNamespace,
         )
         .await
     }

@@ -1,6 +1,6 @@
 //! Kubernetes operations used by the operator to provision orgs and envs.
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
@@ -11,47 +11,7 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use crate::Target;
-use wamn_kubernetes_client::client::{
-    APPLY_MANAGER, KubernetesApi, REQUEST_TIMEOUT, resource, status_matches,
-};
-
-/// Apply a namespaced env provisioning object.
-pub async fn apply(target: &Target, object: &Value) -> anyhow::Result<()> {
-    let kind = object["kind"]
-        .as_str()
-        .context("env resource has no kind")?;
-    let (group, plural) = match kind {
-        "ConfigMap" => ("", "configmaps"),
-        "ServiceAccount" => ("", "serviceaccounts"),
-        "ResourceQuota" => ("", "resourcequotas"),
-        "LimitRange" => ("", "limitranges"),
-        "Role" => ("rbac.authorization.k8s.io", "roles"),
-        "RoleBinding" => ("rbac.authorization.k8s.io", "rolebindings"),
-        "NetworkPolicy" => ("networking.k8s.io", "networkpolicies"),
-        _ => bail!("unsupported env provisioning kind {kind}"),
-    };
-    let metadata = &object["metadata"];
-    let namespace = metadata["namespace"]
-        .as_str()
-        .context("env resource has no namespace")?;
-    let name = metadata["name"]
-        .as_str()
-        .context("env resource has no name")?;
-    let api = resource(target.client.client(), namespace, group, "v1", kind, plural);
-    let params = PatchParams::apply(APPLY_MANAGER);
-    let patched = async {
-        tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            api.patch(name, &params, &Patch::Apply(object)),
-        )
-        .await?
-        .map_err(anyhow::Error::from)
-    };
-    patched
-        .await
-        .with_context(|| format!("apply {kind} {namespace}/{name}"))?;
-    Ok(())
-}
+use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT, status_matches};
 
 /// Publish both keys together to the Secret the operator prepared for the Job.
 pub async fn publish_login(

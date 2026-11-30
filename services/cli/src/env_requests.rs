@@ -95,6 +95,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 &coordinate.env,
                 prod,
                 crate::package_verbs::registry_auth_file().as_deref(),
+                &crate::package_verbs::registry_ca_paths(),
             )
             .await;
         }

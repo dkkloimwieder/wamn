@@ -132,6 +132,7 @@ pub fn select(
     for (leaf, name) in [
         ("app", "app"),
         ("env", "wamn-env"),
+        ("env-boundary", "wamn-env-boundary"),
         ("platform", "wamn-platform"),
         ("project", "wamn-project"),
     ] {
@@ -230,6 +231,7 @@ pub fn prepare_payload(repository: &Path, chart: &Path) -> anyhow::Result<()> {
         ("platform", "deploy/charts/platform"),
         ("org", "deploy/charts/org"),
         ("env", "deploy/charts/env"),
+        ("env-boundary", "deploy/charts/env-boundary"),
         ("project", "deploy/charts/project"),
     ] {
         copy_package_output(&repository.join(source), &platform.join(name))?;

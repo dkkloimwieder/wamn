@@ -3,7 +3,7 @@
 use std::{net::IpAddr, path::Path, time::Duration};
 
 use anyhow::Context as _;
-use serde_json::{Value, json};
+use serde_json::Value;
 use wamn_kubernetes::{Target, helm, job, org_resources};
 
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
@@ -12,17 +12,6 @@ const TRUST_MANAGER_WEBHOOK: &str = "trust-manager";
 const PLATFORM_RELEASE: &str = "wamn";
 const SYSTEM_SQL_JOB: &str = "wamn-system-sql";
 const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(16);
-
-/// Build the Namespace that the platform installer owns.
-pub fn platform_namespace(name: &str) -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Namespace",
-        "metadata": {"name": name, "labels": {
-            "pod-security.kubernetes.io/enforce": "restricted",
-            "pod-security.kubernetes.io/warn": "restricted",
-        }},
-    })
-}
 
 pub(crate) async fn install_infrastructure(
     target: &Target,
@@ -156,7 +145,11 @@ async fn upgrade(
             timeout: ROLLOUT_TIMEOUT,
             jobs: release == PLATFORM_RELEASE,
         },
-        helm::Install::ExistingNamespace,
+        if release == INFRASTRUCTURE_RELEASE {
+            helm::Install::CreateNamespace
+        } else {
+            helm::Install::ExistingNamespace
+        },
     )
     .await
     .with_context(|| format!("install or upgrade {release}"))
