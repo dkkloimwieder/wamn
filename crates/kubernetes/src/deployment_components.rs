@@ -355,15 +355,7 @@ impl Target {
         release: &str,
         revision: u32,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        helm::get(self, "manifest", release, revision).await
-    }
-
-    pub async fn release_values(
-        &self,
-        release: &str,
-        revision: u32,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        helm::get(self, "values", release, revision).await
+        helm::get(self, release, revision).await
     }
 
     /// Restore an application release and check the current replica set annotations.

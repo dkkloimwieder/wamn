@@ -307,12 +307,10 @@ pub(super) async fn app(
         }
         App::Rollback(revision) => {
             let (deadline, readiness) = recover_release(platform, &document, &release).await?;
-            let revision = rollback::target(platform, triple, name, &release, revision).await?;
-            let (digest, app) = rollback::app(platform, &release, revision).await?;
-            *journal_release = Some(WorkloadRelease {
-                package_digest: digest,
-                revision,
-            });
+            let (target, app) =
+                rollback::target(platform, triple, name, &release, revision).await?;
+            let (digest, revision) = (target.package_digest, target.revision);
+            *journal_release = Some(target);
             let packages = Packages::open(platform, digest).await?;
             rollback::verify_package_components(&app, &packages.manifests)?;
             env_sql_effects::check_workflows(project, &app).await?;

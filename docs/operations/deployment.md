@@ -1009,8 +1009,8 @@ Environment provisioning installs the catalog and project schemas in each new pr
 Use `wamn rollback APP --revision N --env env.yaml` to restore the content of revision N.
 Without `--revision`, the worker finds the newest earlier deploy. It skips revisions that record a rollback.
 If no older deploy exists, the command reports the current content revision and refuses.
-The worker refuses revisions whose application Service lacks the route annotation.
-It reads the target package digest from Helm, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
+The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
+It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
 Before reporting success, the worker checks the current replica set annotations against the saved manifest.
 The annotation check uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.

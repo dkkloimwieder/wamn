@@ -115,7 +115,11 @@ pub(super) async fn read_host_values(
         return Ok(json!({"org":org, "env":env}));
     }
 
-    let image = super::release::host_image(&platform.chart).await?;
+    let image = platform
+        .selected_chart
+        .as_ref()
+        .context("release chart is not selected")?
+        .image("host")?;
 
     let mut eligible = Map::new();
     for project in projects {
@@ -131,7 +135,7 @@ pub(super) async fn read_host_values(
         org,
         env,
         &platform.cluster.namespace,
-        &image,
+        image,
         drain_bound_seconds,
         &eligible,
         &platform.nats_url,

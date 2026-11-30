@@ -165,11 +165,15 @@ async fn configure_project(
             ["publication"]
             .take();
     values["databaseConfig"] = workload::configuration_values(triple, instance, &connections)?;
-    let image = super::release::host_image(&platform.chart).await?;
+    let image = platform
+        .selected_chart
+        .as_ref()
+        .context("release chart is not selected")?
+        .image("host")?;
     values["cdcReader"] = reader_values(
         triple,
         &capture,
-        &image,
+        image,
         &platform.nats_url,
         platform.packages.registry_token_metadata,
     );
