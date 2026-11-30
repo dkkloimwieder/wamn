@@ -1,0 +1,145 @@
+interface get {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  record get-request {
+    record-type: option<string>,
+    id: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record upstream-error-detail {
+    observed: string,
+  }
+
+  variant get-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+    upstream-error(upstream-error-detail),
+  }
+
+  record get-item {
+    request-id: string,
+    input: result<get-request, invalid-input-detail>,
+  }
+
+  record get-result {
+    status: s32,
+    headers: json-value,
+    body: json-value,
+  }
+
+  record get-outcome {
+    request-id: string,
+    outcome: result<get-result, get-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<get-item>) -> result<list<get-outcome>, node-error>;
+}
+
+interface create {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  record create-request {
+    record-type: option<string>,
+    body: json-value,
+    external-id: option<string>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record upstream-error-detail {
+    observed: string,
+  }
+
+  variant create-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+    upstream-error(upstream-error-detail),
+  }
+
+  record create-item {
+    request-id: string,
+    input: result<create-request, invalid-input-detail>,
+  }
+
+  record create-result {
+    status: s32,
+    headers: json-value,
+    body: json-value,
+  }
+
+  record create-outcome {
+    request-id: string,
+    outcome: result<create-result, create-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<create-item>) -> result<list<create-outcome>, node-error>;
+}
+
+interface update {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  record update-request {
+    record-type: option<string>,
+    id: string,
+    body: json-value,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record upstream-error-detail {
+    observed: string,
+  }
+
+  variant update-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+    upstream-error(upstream-error-detail),
+  }
+
+  record update-item {
+    request-id: string,
+    input: result<update-request, invalid-input-detail>,
+  }
+
+  record update-result {
+    status: s32,
+    headers: json-value,
+    body: json-value,
+  }
+
+  record update-outcome {
+    request-id: string,
+    outcome: result<update-result, update-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<update-item>) -> result<list<update-outcome>, node-error>;
+}

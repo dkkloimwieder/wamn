@@ -1,5 +1,10 @@
 import manifest
 
+_upstream_operations = [
+    "record.get", "record.create", "record.update", "suiteql.query",
+    "restlet.call", "sync.pull", "sync.push",
+]
+
 manifest.Package {
     package = {id = "netsuite", version = "0.1.1"}
     base_dependencies = {
@@ -8,12 +13,6 @@ manifest.Package {
             version = "0.1.2"
             digest = "sha256:e83f95d53bc8b5d08f8e935e889eab54e337f85d832af419cb7d74ee19708220"
             operations = ["setting.read", "setting.write"]
-        }
-        consumer = {
-            package = "rest_consumer_fixture"
-            version = "0.1.2"
-            digest = "sha256:fc11987120e1f32f5a5c71ed97d11c7d6e7c6c5cb4a5eed4fce1b2d20485a3d1"
-            operations = ["item.record"]
         }
     }
     # The composed base owns these relations. They select its SQL schema.
@@ -26,6 +25,14 @@ manifest.Package {
         }
     }
     custom_operations = {
+        name = manifest.Command(name) {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            input: {request_id = "request_id"}
+        } for name in _upstream_operations
+    } | {
         "sync.finish" = manifest.Command("sync.finish") {
             visibility = "private"
             permission = None
@@ -37,5 +44,11 @@ manifest.Package {
         }
     }
     connections = {upstream = {interface = "wamn:connection/http@0.1.0", mode = "write"}}
-    components = {netsuite = {}}
+    components = {netsuite = {connections = ["upstream"]}}
+    routes = {
+        operations = {
+            name = {id = "netsuite-" + name.replace(".", "-"), path = "/" + name.replace(".", "/")}
+            for name in _upstream_operations
+        }
+    }
 }
