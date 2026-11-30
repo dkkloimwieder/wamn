@@ -93,6 +93,10 @@ data:
     "env" (list
         (dict "name" "DOCKER_CONFIG" "value" "/etc/wamn/registry")
         (dict "name" "POD_NAME" "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.name")))
+        (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" "http://otel-collector.platform.svc.cluster.local:4317")
+        (dict "name" "OTEL_SERVICE_NAME" "value" "wamn-host")
+        (dict "name" "OTEL_TRACES_SAMPLER" "value" "parentbased_traceidratio")
+        (dict "name" "OTEL_TRACES_SAMPLER_ARG" "value" "0.1")
     )
     "plugins" $plugins
     "volumes" $volumes

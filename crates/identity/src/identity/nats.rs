@@ -95,7 +95,22 @@ pub async fn accounts_to_refresh(
     client: &mut PgConnection,
     issuer: &str,
 ) -> Result<Vec<(String, String)>, Error> {
-    nats_store::accounts_to_refresh(client, issuer).await
+    nats_store::accounts_to_refresh(client, issuer, None).await
+}
+
+/// Check whether the stored account needs a resolver update under its environment lock.
+pub async fn account_needs_refresh(
+    client: PgConnection,
+    issuer: &str,
+    org: &OrgId,
+    env: &EnvName,
+) -> Result<bool, Error> {
+    nats_store::with_env_lock(client, issuer, (org, env), async |client| {
+        nats_store::accounts_to_refresh(client, issuer, Some((org, env)))
+            .await
+            .map(|accounts| !accounts.is_empty())
+    })
+    .await
 }
 
 /// Persist and publish the environment account under its session lock.
@@ -162,7 +177,7 @@ where
 }
 
 /// Authorize the workload against its current mapping and sign under the account lock.
-/// A project key is recorded before the JWT leaves identity so deactivation can revoke it.
+/// Record revocable user keys before returning their JWTs.
 pub async fn env_user(
     client: PgConnection,
     envelope: &Envelope,
@@ -204,7 +219,7 @@ pub async fn env_user(
             return Err(Error::scope_refused());
         }
         let jwt = nats::sign_user(&key.signer, &key.subject, user, issued_at)?;
-        if let Some(project) = project
+        if (!job_user || project.is_some())
             && !nats_store::record_user(
                 client,
                 issuer,

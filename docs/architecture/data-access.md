@@ -1093,7 +1093,7 @@ The operator command reads the public quota from the Job result and applies the 
 Row policies restrict environment data to that worker's environment. Control still spans its org's environments.
 Only provisioning can add a mapping. Environment apply requires an existing mapping.
 Identity uses this mapping after Kubernetes TokenReview to authorize NATS credentials.
-It records project user public keys in `identity.nats_user` so it can revoke them after deactivation.
+It records revocable public keys in `identity.nats_user`, including shared host user keys.
 Account publication runs after its database transaction commits.
 
 The system database (`wamn_system`) stamps its identity authority relations.

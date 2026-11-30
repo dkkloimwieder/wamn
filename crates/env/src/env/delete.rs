@@ -79,7 +79,7 @@ async fn deactivate_locked(
             lines.push(format!("{triple} has no active deployment"));
         }
         let remaining = env_sql_effects::project_count(system, org, env).await?;
-        super::broker::after_delete(platform, org, env, remaining, deadline).await?;
+        super::broker::after_delete(platform, org, env, remaining).await?;
         return Ok(lines);
     };
     let database = project_env_database_name(org, project, env, &instance);
@@ -146,9 +146,8 @@ async fn deactivate_locked(
         let host = name::env_host_name(org, env);
         platform.cluster.uninstall(&host).await?;
     }
-    super::broker::delete_project_user(platform, triple, deadline).await?;
     lines.extend(env_sql_effects::deactivate_registry_row(system, triple).await?);
-    super::broker::after_delete(platform, org, env, remaining, deadline).await?;
+    super::broker::after_delete(platform, org, env, remaining).await?;
     Ok(lines)
 }
 

@@ -17,6 +17,7 @@ use wamn_authentication::identity_error::IdentityError;
 #[derive(Debug, Clone, Copy)]
 pub enum Attempt<'a> {
     Source(IpAddr),
+    Control(&'a OrgId),
     Enrollment(&'a PrincipalId),
     Login(&'a str),
     Recovery(&'a str),
@@ -35,6 +36,11 @@ pub async fn admit(
             };
             let key = format!("source:{source}");
             store.admit(issuer, &[("global", 120), (&key, 20)]).await
+        }
+        Attempt::Control(org) => {
+            store
+                .admit(issuer, &[(&format!("control:{org}"), 120)])
+                .await
         }
         Attempt::Enrollment(principal) => {
             store

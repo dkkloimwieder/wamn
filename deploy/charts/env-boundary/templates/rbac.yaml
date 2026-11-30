@@ -20,7 +20,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: {{ $worker | quote }}, namespace: {{ $namespace | quote }}}
 rules:
-  - {apiGroups: [""], resources: [secrets], verbs: [get, create, patch, delete]}
+  - {apiGroups: [""], resources: [secrets], verbs: [get]}
+  - {apiGroups: [""], resources: [secrets], resourceNames: {{ required "Set natsUserSecrets." .Values.natsUserSecrets | toJson }}, verbs: [patch]}
   - {apiGroups: [""], resources: [configmaps, services, serviceaccounts], verbs: {{ $manage }}}
   - {apiGroups: [""], resources: [pods, events, pods/log], verbs: [get, list, watch]}
   - {apiGroups: [apps], resources: [deployments, replicasets, statefulsets], verbs: {{ $manage }}}

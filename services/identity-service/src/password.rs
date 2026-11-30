@@ -582,7 +582,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
-    async fn general_listener_throttles_and_records_the_socket_ip() {
+    async fn control_admission_uses_its_org_counter_and_records_the_socket_ip() {
         let system = system().await.unwrap();
         let issuer = &system.identity_issuer;
         let (mut admin, url, _) = demo_members(&system, &[]).await;
@@ -628,18 +628,25 @@ pub(crate) mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
+        sqlx::query(
+            "INSERT INTO identity.password_attempt (bucket, started_at, attempts) VALUES
+             ('global', clock_timestamp(), 120), ($1, clock_timestamp(), 20),
+             ('control:demo', clock_timestamp(), 119)",
+        )
+        .bind(format!("source:{}", address.ip()))
+        .execute(&mut admin.client)
+        .await
+        .unwrap();
         let endpoint = format!("http://{address}/invitations");
-        for _ in 0..20 {
-            let reply = client
-                .post(&endpoint)
-                .bearer_auth("fixture-token")
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
-            response_body(reply).await;
-        }
+        let reply = client
+            .post(&endpoint)
+            .bearer_auth("fixture-token")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        response_body(reply).await;
         let forwarded = "192.0.2.7";
         let reply = client
             .post(&endpoint)
@@ -650,19 +657,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
-        let buckets = sqlx::query_as::<_, (String, i32)>(
-            "SELECT bucket, attempts FROM identity.password_attempt WHERE bucket LIKE 'source:%'",
-        )
-        .fetch_all(&mut admin.client)
-        .await
-        .unwrap();
-        assert_eq!(buckets, [(format!("source:{}", address.ip()), 21)]);
         let recorded = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let event = sqlx::query_as::<_, (String, String, Option<String>)>(
                     "SELECT host(ip_address), ip_source, host(peer_ip_address)
                      FROM identity.authentication_event
-                     WHERE event_type = 'invitation_request' AND outcome = 'source_rate_limited'",
+                     WHERE event_type = 'invitation_request' AND outcome = 'account_rate_limited'",
                 )
                 .fetch_optional(&mut admin.client)
                 .await

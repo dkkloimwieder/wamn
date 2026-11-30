@@ -7,6 +7,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+use wamn_identity_protocol::nats::ENV_USERS;
 use wamn_kubernetes::{Target, env_resources, helm, job};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, name};
@@ -176,12 +177,19 @@ pub fn chart_inputs(
         "credentials": {"namespace": namespace, "name": APPLY_SECRET},
         "server_ca": {"namespace": namespace, "name": crate::org::SYSTEM_DATABASE_CA},
     });
+    let nats_user_secrets: Vec<_> = ENV_USERS
+        .into_iter()
+        .map(|(purpose, _)| purpose)
+        .chain(["cdc"])
+        .map(|purpose| name::env_nats_secret(org, env, purpose))
+        .collect();
     Ok(json!({
         "org": org,
         "namespace": namespace,
         "storageNamespace": helm::org_release_namespace(&namespace),
         "platformNamespace": PLATFORM,
         "hostGroup": name::env_host_name(org, env),
+        "natsUserSecrets": nats_user_secrets,
         "workerAccount": ENV_ACCOUNT,
         "controlAccount": name::control_service_account(org),
         "oauthSecret": OAUTH_SECRET,
@@ -336,7 +344,11 @@ async fn publish_worker(
         worker.login.as_str(),
         &worker.password,
     )
-    .await?;
+    .await
+    .context(
+        "The Secret update failed. The environment worker login is unusable until the provisioning Job succeeds. \
+         Run `wamn env create --env <file>` again with the same environment file.",
+    )?;
     Ok((worker.login, worker.settings))
 }
 

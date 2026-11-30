@@ -144,6 +144,9 @@ The command upgrades the org release and waits for control to restart before it 
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
 
+If the Job fails to update the Secret, the control login stays unusable until the Job succeeds.
+To run the Job again, repeat `wamn org create <org> --owner <email>` with the same owner email.
+
 If the owner email belongs to another org, control refuses the invitation with HTTP 409.
 The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. The invitation Job's log shows the HTTP 409.
 
@@ -185,12 +188,13 @@ The command reads the environment boundary chart from the pinned platform bundle
 The chart adopts the workload namespace and creates the environment Helm storage namespace.
 It adds `wamn.dev/prod=true` to the prod workload namespace.
 The chart prepares the worker Secret. A second Job creates the login in SQL and publishes its credentials after commit.
+The chart also prepares the NATS user Secrets. The worker fills the host credentials before Helm starts the host group.
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
 Control reads the environment OAuth key for authorize and callback.
-A retry publishes the worker’s new password.
-If provisioning fails, retry with the original `prod` value in the environment file.
+If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
+If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
 If Helm reports a pending boundary release, make sure that no installer is active.
 Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
 If the first install stopped, use `helm uninstall` on that release.
@@ -454,8 +458,10 @@ The kstatus watcher retains `list` and `watch` on the non-Secret kinds that envi
 
 `wamn env apply --env env.yaml` holds one environment lock.
 The worker requires a provisioned environment with the same `prod` value as the file.
-The worker reserves the selected projects, asks identity to publish the environment account, and writes the host and admin credential Secrets.
-It upgrades one project chart per project and runs that project's SQL in file order.
+The worker reserves the selected projects and asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
+Before it applies the project chart, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
+The reader mounts only that key as `user.creds`.
+The worker upgrades each project chart and runs its SQL in file order.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
 After the last project succeeds, the worker stages the three timing settings in the registry and upgrades the environment chart with `--wait=watcher`, using the stored drain bound.
 The worker commits the settings and, on a full apply, removes unused connection pins after Helm succeeds.
@@ -489,8 +495,8 @@ Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove resources kep
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
 See [Recover after deactivation](backup-and-recovery.md#recover-after-deactivation) for cleanup when the Cluster is already gone.
 Deactivation stops the reader before it removes the stream, then removes the replication slot and publication.
-It removes the project's CDC credential Secret. Identity revokes the project's NATS users and keeps the environment account.
-For the last active project, the worker removes the host group and the shared host credentials.
+Identity revokes the project's NATS users and keeps the environment account. The old credential stays in the shared CDC Secret until the next apply for this project.
+For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
 If you reactivate a project with a retained deployment, run `wamn env apply` to issue a new CDC credential and restart the reader.
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
 Use `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX` from an org admin session.
@@ -1042,7 +1048,7 @@ Control membership routes project committed authority into affected application 
 
 The identity Deployment in `platform` reads its database connection from the mounted settings file at startup.
 The chart rolls the Deployment when the settings file changes.
-The readiness probe checks that the database answers and that the issuer has an active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 
 ## Platform database initialization
 
@@ -1055,8 +1061,8 @@ Environment provisioning installs the catalog and project schemas in each new pr
 ## Rollback and maintenance
 
 Use `wamn rollback APP --revision N --env env.yaml` to restore the content of revision N.
-Without `--revision`, the worker finds the newest earlier deploy. It skips revisions that record a rollback.
-If no older deploy exists, the command reports the current content revision and refuses.
+Without `--revision`, the worker selects the revision before the latest one in Helm history.
+If that revision is absent, the command fails.
 The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
 It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
 Before reporting success, the worker checks the current replica set annotations against the saved manifest.
@@ -1064,8 +1070,9 @@ The annotation check uses the remaining rollback time. The Helm process deadline
 Rollback keeps installed SQL migrations.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
-Helm restores the saved manifest when it creates a rollback revision. After a rollback to N, status still reports N.
-Use the same revision numbers with `--revision`.
+Helm restores the saved manifest when it creates a rollback revision.
+Status reports the content revision from the restored annotation.
+If revision 3 restored revision 1, a rollback to revision 3 makes status report revision 1.
 
 Retention runs through its owning library interfaces.
 For backup and recovery, use CloudNativePG backup and recovery on the cluster.

@@ -350,16 +350,22 @@ Identity reserves file storage across environments in a short SQL transaction.
 Identity publishes the signed account revision after commit and keeps the previous reservation until the resolver acknowledges a decrease.
 The account contains all the environment's project streams. Accounts exchange no imports or exports.
 
-The environment worker creates the shared host credentials and each project's CDC credential as Secrets in the environment namespace.
+The environment boundary chart owns the shared host Secrets and one CDC Secret for the environment.
+The worker writes each project's credential to `<project>.creds` before it starts the reader. Each reader mounts its project's key as `user.creds`.
 A CDC credential can publish to its own project's event subjects.
 Stream administration and recovery Jobs keep their keys and credentials in memory.
 Identity limits each Job JWT to the verified Job deadline.
 A recovery JWT grants stream information and message reads for the Job's project.
 Each JWT authorizes its own reply inbox.
 
-Identity records project user public keys in `identity.nats_user`.
-Project deactivation revokes those keys. Identity publishes the revocations in the retained account JWT.
-Environment deactivation keeps the namespace, account and streams and blocks new credentials.
+Identity records the public keys of shared host users and project users in `identity.nats_user`.
+Project deactivation revokes its project user keys. The Secret keeps the revoked credential until the next apply for that project replaces it.
+The account key and shared host credentials stay when the last project deactivates.
+
+Environment deactivation revokes all recorded user keys for that environment and blocks new credentials.
+An issued `StreamAdmin` credential remains valid until its Job deadline.
+Identity publishes project and environment revocations in the retained account JWT. The environment keeps its namespace and streams.
+After reactivation, apply the environment again to replace revoked credentials.
 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
 The NATS plugin sets `workloadConfig: deny`.

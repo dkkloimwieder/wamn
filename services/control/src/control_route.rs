@@ -877,9 +877,9 @@ impl ControlRoutes<'_> {
         }
         .await;
 
-        // Finish any pending revocations before a retry can make the project active again.
-        if env.is_none() && active {
-            self.refresh_nats_revocations(&before).await?;
+        // Finish pending revocations before making the project or environment active again.
+        if active {
+            self.refresh_nats_revocations(env, &before).await?;
         }
         let activation_logins = if active {
             Some(logins)
@@ -926,21 +926,24 @@ impl ControlRoutes<'_> {
         if let Some(logins) = activation_logins {
             self.write_statuses(attachment, caller, &mirrors, logins?)
                 .await?;
-        } else if env.is_none() {
-            self.refresh_nats_revocations(&mirrors).await?;
+        } else {
+            self.refresh_nats_revocations(env, &mirrors).await?;
         }
         Ok(())
     }
 
     async fn refresh_nats_revocations(
         &self,
+        env: Option<&wamn_registry::EnvName>,
         mirrors: &[crate::control_sql::StatusMirror],
     ) -> Result<(), Refusal> {
-        for mirror in mirrors {
+        let mirrors = if env.is_some() { &[] } else { mirrors };
+        for env in env
+            .into_iter()
+            .chain(mirrors.iter().map(|mirror| &mirror.env))
+        {
             self.identity
-                .refresh_nats(&wamn_identity_protocol::nats::RefreshAccount {
-                    env: mirror.env.clone(),
-                })
+                .refresh_nats(&wamn_identity_protocol::nats::RefreshAccount { env: env.clone() })
                 .await?;
         }
         Ok(())

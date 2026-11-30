@@ -176,13 +176,13 @@ async fn activate_session_key_if_current(
     client: &mut Client,
     issuer: &str,
     kid: &str,
-    expected: &str,
+    expected: Option<&str>,
 ) -> Result<(), IdentityError> {
     let mut transaction = client.begin().await.map_err(key_database_error)?;
     bind_identity_service(&mut transaction).await?;
     let active = lock_issuer(&mut transaction, issuer).await?;
     // Scheduled activation must not undo a removal.
-    if active.as_deref() != Some(expected) {
+    if active.as_deref() != expected {
         transaction.commit().await.map_err(key_database_error)?;
         return Ok(());
     }
@@ -202,15 +202,30 @@ async fn activate_session_key_if_current(
             "session activation requires an unretired key published ahead of the JWKS cache lifetime",
         ));
     }
-    if active.as_deref() != Some(kid) {
-        sqlx::query("UPDATE identity.session_key SET signing_cutoff = clock_timestamp(), private_key_envelope = NULL \
-             WHERE issuer = $1 AND kid::text = $2").bind(issuer).bind(&active).execute(&mut *transaction).await.map(|result| result.rows_affected()).map_err(key_database_error)?;
-        sqlx::query("UPDATE identity.session_signing_state SET active_kid = $2::text::uuid WHERE issuer = $1").bind(issuer).bind(kid).execute(&mut *transaction).await.map(|result| result.rows_affected()).map_err(key_database_error)?;
+    if let Some(active) = active.as_deref() {
+        sqlx::query(
+            "UPDATE identity.session_key
+             SET signing_cutoff = clock_timestamp(), private_key_envelope = NULL
+             WHERE issuer = $1 AND kid::text = $2",
+        )
+        .bind(issuer)
+        .bind(active)
+        .execute(&mut *transaction)
+        .await
+        .map_err(key_database_error)?;
     }
+    sqlx::query(
+        "UPDATE identity.session_signing_state SET active_kid = $2::text::uuid WHERE issuer = $1",
+    )
+    .bind(issuer)
+    .bind(kid)
+    .execute(&mut *transaction)
+    .await
+    .map_err(key_database_error)?;
     transaction.commit().await.map_err(key_database_error)
 }
 
-/// Rotate a due issuer after the new key has been published for 330 seconds.
+/// Replace a due or missing active key after the new key has been public for 330 seconds.
 /// A session lock serializes schedulers in different identity replicas.
 pub async fn rotate_session_keys(
     client: &mut Client,
@@ -236,30 +251,56 @@ pub async fn rotate_session_keys(
         return Ok(());
     }
     let result: Result<(), IdentityError> = async {
-        let due = sqlx::query(sqlx::AssertSqlSafe(("SELECT s.active_kid::text FROM identity.session_signing_state s \
-             JOIN identity.session_key k ON k.issuer=s.issuer AND k.kid=s.active_kid \
-             WHERE s.issuer=$1 AND k.published_at + ($2::bigint * interval '1 second') <= clock_timestamp()").to_string())).bind(issuer).bind(seconds).fetch_optional(&mut *client).await.map_err(key_database_error)?;
-        if let Some(due) = due {
-            let expected: String = due.get(0);
-            let pending = sqlx::query(sqlx::AssertSqlSafe(("SELECT kid::text, published_at + ($2::bigint * interval '1 second') <= clock_timestamp() FROM identity.session_key WHERE issuer=$1 AND signing_cutoff IS NULL \
-                 AND kid IS DISTINCT FROM (SELECT active_kid FROM identity.session_signing_state WHERE issuer=$1) \
-                 ORDER BY published_at ASC LIMIT 1").to_string())).bind(issuer).bind(KEY_PUBLICATION_DELAY_SECONDS).fetch_optional(&mut *client).await.map_err(key_database_error)?;
-            if let Some(row) = pending {
-                if row.get::<bool, _>(1) {
-                    let kid: String = row.get(0);
-                    activate_session_key_if_current(client, issuer, &kid, &expected).await?;
+        let due = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT s.active_kid::text FROM identity.session_signing_state s
+             LEFT JOIN identity.session_key k ON k.issuer = s.issuer AND k.kid = s.active_kid
+             WHERE s.issuer = $1 AND (s.active_kid IS NULL OR
+                 k.published_at + ($2::bigint * interval '1 second') <= clock_timestamp())",
+        )
+        .bind(issuer)
+        .bind(seconds)
+        .fetch_optional(&mut *client)
+        .await
+        .map_err(key_database_error)?;
+        if let Some(expected) = due {
+            let pending = sqlx::query_as::<_, (String, bool)>(
+                "SELECT kid::text,
+                     published_at + ($2::bigint * interval '1 second') <= clock_timestamp()
+                 FROM identity.session_key WHERE issuer = $1 AND signing_cutoff IS NULL
+                   AND private_key_envelope IS NOT NULL
+                   AND kid IS DISTINCT FROM $3::text::uuid
+                 ORDER BY published_at ASC LIMIT 1",
+            )
+            .bind(issuer)
+            .bind(KEY_PUBLICATION_DELAY_SECONDS)
+            .bind(expected.as_deref())
+            .fetch_optional(&mut *client)
+            .await
+            .map_err(key_database_error)?;
+            if let Some((kid, ready)) = pending {
+                if ready {
+                    activate_session_key_if_current(client, issuer, &kid, expected.as_deref())
+                        .await?;
                 }
             } else {
-                let (public_key, encrypted_private_key) = generate_session_key(issuer, envelope).await?;
+                let (public_key, encrypted_private_key) =
+                    generate_session_key(issuer, envelope).await?;
                 let mut transaction = client.begin().await.map_err(key_database_error)?;
                 bind_identity_service(&mut transaction).await?;
-                insert_session_key(&mut transaction, issuer, public_key.as_ref(), &encrypted_private_key).await?;
+                insert_session_key(
+                    &mut transaction,
+                    issuer,
+                    public_key.as_ref(),
+                    &encrypted_private_key,
+                )
+                .await?;
                 transaction.commit().await.map_err(key_database_error)?;
             }
         }
         retire_session_keys(client, issuer).await?;
         Ok(())
-    }.await;
+    }
+    .await;
     let unlock = sqlx::query(sqlx::AssertSqlSafe(
         ("SELECT pg_advisory_unlock(hashtextextended($1, 0))").to_string(),
     ))
@@ -300,7 +341,7 @@ pub async fn session_jwks(
 /// Remove compromised public and private material without activating another key.
 ///
 /// A concurrent signer finishes before this operation commits. An active-key
-/// removal leaves the issuer unable to sign.
+/// removal leaves the issuer unable to sign until rotation activates a replacement.
 pub async fn remove_compromised_session_key(
     client: &mut Client,
     issuer: &str,
