@@ -53,8 +53,8 @@ pub struct UploadArgs {
     /// `gs://<bucket>[/<prefix>]`. For `s3://` the `AWS_*` variables supply
     /// the endpoint and the credentials. For `gs://` the `GOOGLE_*` variables
     /// and Application Default Credentials do.
-    #[arg(long, required_unless_present = "platform_ui")]
-    pub bucket: Option<String>,
+    #[arg(long)]
+    pub bucket: String,
     /// The platform UI artifact digest, from the prepared chart.
     #[arg(long, required_unless_present = "web", conflicts_with = "web")]
     pub platform_ui: Option<wamn_digest::Digest>,
@@ -86,18 +86,13 @@ async fn upload(args: UploadArgs, registry_auth_file: Option<PathBuf>) -> anyhow
         let registry = artifact_registry(registry_auth_file, |origin| {
             web_artifact::platform_ui::registry_location(origin).0
         })?;
-        upload_platform_ui(
-            &registry,
-            &digest,
-            args.bucket.as_deref().unwrap_or("gs://wamn-dev-web"),
-        )
-        .await?
+        upload_platform_ui(&registry, &digest, &args.bucket).await?
     } else {
         let (registry, _) = package_registry(registry_auth_file)?;
         upload_web_artifact(
             &registry,
             args.web.as_ref().context("upload requires --web")?,
-            args.bucket.as_deref().context("--web requires --bucket")?,
+            &args.bucket,
         )
         .await?
     };
@@ -165,15 +160,18 @@ mod tests {
     }
 
     #[test]
-    fn platform_ui_requires_a_digest() {
+    fn platform_ui_requires_a_digest_and_bucket() {
         let valid = [
             "web",
             "upload",
             "--platform-ui",
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--bucket",
+            "gs://web/prefix",
         ];
         assert!(Cli::try_parse_from(valid).is_ok());
-        assert!(Cli::try_parse_from(&valid[..3]).is_err());
+        assert!(Cli::try_parse_from(&valid[..4]).is_err());
+        assert!(Cli::try_parse_from([valid[0], valid[1], valid[2], valid[4], valid[5]]).is_err());
         let mut both = valid.to_vec();
         both.extend(["--web", valid[3]]);
         assert!(Cli::try_parse_from(both).is_err());

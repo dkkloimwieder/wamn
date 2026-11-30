@@ -160,7 +160,6 @@ impl Execution<'_> {
                     env,
                     document: Some(request.document),
                     app,
-                    disposable: request.disposable,
                     data: false,
                 };
                 let result: AppDeployResult = serde_json::from_value(
@@ -180,7 +179,6 @@ impl Execution<'_> {
                     env,
                     document: None,
                     app: None,
-                    disposable: None,
                     data: request.data,
                 };
                 let result: AppDeployResult = serde_json::from_value(

@@ -51,7 +51,7 @@ impl<'a> DescribeMode<'a> {
         }
         let url = url
             .filter(|url| !url.is_empty())
-            .context("set --database-url or DATABASE_URL")?;
+            .context("set DATABASE_URL")?;
         if refresh {
             Ok(Self::Refresh(url))
         } else {

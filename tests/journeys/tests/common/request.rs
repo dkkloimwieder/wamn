@@ -68,7 +68,7 @@ impl<'a> OtherEnv<'a> {
         let file = scratch.path().join("env.yaml");
         std::fs::write(
             &file,
-            serde_json::to_vec(&env_document(&org.name, env, app))?,
+            serde_json::to_vec(&env_document(&org.name, env, app, false))?,
         )?;
         let env = Self {
             org,
@@ -77,7 +77,7 @@ impl<'a> OtherEnv<'a> {
             _scratch: scratch,
         };
         failure::env(&env.triple);
-        org.create_env(&env.triple.env).await?;
+        org.create_env(&env.file).await?;
         let mut command = org.command();
         command.args(["env", "apply", "--env"]).arg(&env.file);
         run(command).await?;

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { opensOffline, savedUser, savedView } from "../src/saved-user.js";
+import { opensOffline, savedUser } from "../src/saved-user.js";
 
 /** The runtime tests run in Node, which has no local storage. */
 function stubStorage(): void {
@@ -43,17 +43,6 @@ it("allows the page to open when local storage refuses access", () => {
   expect(savedUser("/warehouse/wms/").load()).toBeUndefined();
   expect(() => savedUser("/warehouse/wms/").save(user("user"))).not.toThrow();
   expect(() => savedUser("/warehouse/wms/").clear()).not.toThrow();
-  expect(savedView("/warehouse/wms/").load("user")).toBeUndefined();
-  expect(() => savedView("/warehouse/wms/").save({ userId: "user", held: [], admin: false })).not.toThrow();
-});
-
-it("restores the saved view only for the user who saved it", () => {
-  stubStorage();
-  const view = { userId: "first", held: ["receiving.load_open_receipt_lines"], admin: false };
-  savedView("/warehouse/wms/").save(view);
-  expect(savedView("/warehouse/wms/").load("first")).toEqual(view);
-  expect(savedView("/warehouse/wms/").load("second")).toBeUndefined();
-  expect(savedView("/warehouse/receiving/").load("first")).toBeUndefined();
 });
 
 it("opens offline only before the login expires", () => {

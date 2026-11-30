@@ -1,7 +1,5 @@
 use wamn_env::registry::deployment::{self, Registration};
-use wamn_platform_install::{
-    provision_org::create_env_worker_login, provision_system::install_control_store,
-};
+use wamn_platform_install::provision_org::create_env_worker_login;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::Triple;
 use wamn_test_infrastructure::database::System;
@@ -50,7 +48,8 @@ async fn system_schema_enforces_project_roots_and_app_slugs() -> anyhow::Result<
         "cloud",
         "fixture-secret",
         &"abcd1234".parse()?,
-        None,
+        false,
+        false,
     )
     .await?;
     transaction.commit().await?;
@@ -133,7 +132,8 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
             "cloud",
             "fixture-secret",
             &"abcd1234".parse()?,
-            None,
+            false,
+            false,
         )
         .await
         .is_err()
@@ -158,80 +158,13 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
         "cloud",
         "fixture-secret",
         &candidate,
-        None,
+        false,
+        false,
     )
     .await?;
     transaction.commit().await?;
     assert_eq!(reserved, candidate);
     Ok(())
-}
-
-/// A deployment update with no marker preserves the stored disposable setting.
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn a_record_without_a_marker_keeps_the_disposable_row() {
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let database = wamn_test_infrastructure::database::bootstrap_system(&postgres)
-        .await
-        .unwrap();
-    let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
-    install_control_store(&mut client).await.unwrap();
-
-    sqlx::raw_sql("SET ROLE wamn_system")
-        .execute(&mut client)
-        .await
-        .map(drop)
-        .unwrap();
-    let mut transaction = provisioning_transaction(&mut client).await.unwrap();
-    sqlx::raw_sql("INSERT INTO registry.org (id) VALUES ('demo')")
-        .execute(&mut *transaction)
-        .await
-        .map(drop)
-        .unwrap();
-    sqlx::query("SELECT registry.provision_env('demo', 'dev')")
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-    let triple = Triple::new(
-        "demo".parse().unwrap(),
-        "dev".parse().unwrap(),
-        "inventory".parse().unwrap(),
-    );
-    let mut transaction = provisioning_transaction(&mut client).await.unwrap();
-    deployment::record_project(&mut transaction, &triple.org, &triple.project)
-        .await
-        .unwrap();
-    let target = deployment::target_id(&mut transaction, "cloud")
-        .await
-        .unwrap()
-        .unwrap();
-    let mut registration = Registration {
-        triple: &triple,
-        secret_name: "db-first",
-        secret_namespace: Some("system"),
-        instance_suffix: &"abcd1234".parse().unwrap(),
-        disposable: Some(true),
-        target_id: &target,
-    };
-    deployment::record(&mut transaction, &registration)
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-
-    registration.disposable = None;
-    let mut transaction = provisioning_transaction(&mut client).await.unwrap();
-    deployment::record(&mut transaction, &registration)
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-    let disposable = deployment::disposable(&mut client, &triple).await.unwrap();
-    assert!(
-        disposable,
-        "a record without a marker keeps the registry row"
-    );
 }
 
 /// A project save uses the applied environment timings without replacing them.
@@ -255,7 +188,8 @@ async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()>
         &document.settings.target,
         "fixture-secret",
         &"abcd1234".parse()?,
-        None,
+        false,
+        false,
     )
     .await?;
     let stored = (321, 432, 30);
@@ -313,7 +247,8 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
         secret_name: "fixture-secret",
         secret_namespace: None,
         instance_suffix: &original,
-        disposable: None,
+        prod: false,
+        disposable: false,
         target_id: &target,
     };
     let mut tx = provisioning_transaction(&mut apply).await?;
@@ -434,7 +369,8 @@ projects:
         "cloud",
         "fixture-secret",
         &"abcd1234".parse()?,
-        None,
+        false,
+        false,
     )
     .await?;
     transaction.commit().await?;

@@ -693,7 +693,9 @@ Identity returns tokens as JSON to `wamn-web`, which sets the browser cookies an
 The web proxy checks the source of unsafe cookie-authenticated requests before forwarding the session as a bearer token.
 Host and control admit sessions only through `Authorization: Bearer`.
 The browser stores access and renewal tokens in HttpOnly cookies.
-The shared browser runtime signs in directly to the deployment's org and renews on load and before expiry.
+The shared browser runtime signs in to the deployment's org and renews on load.
+If it can extend the token, it aims to renew a minute before token expiry.
+At the login limit, it waits until login expiry.
 
 ### Connection memory
 
@@ -1235,8 +1237,9 @@ A pending command blocks a second submission.
 A confirmed refusal without completion keeps the draft editable.
 A completed command spends the submission.
 A reply that reports partial completion leaves the command's outcome uncertain.
-Unknown errors, malformed responses, and transport failures retain uncertainty about completion.
-A `schema-invalid` body whose `data` holds only a string `pointer` is a refusal before delivery, and the client reports that pointer.
+Unknown operation outcomes, malformed responses, and transport failures retain uncertainty about completion.
+A 4xx reply with a code in its error object reports a refusal.
+The client keeps the other error fields as detail.
 
 Uncertainty belongs to the whole submitted intent.
 A later retry refusal does not clear uncertainty from an earlier attempt.

@@ -10,7 +10,7 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::AsyncReadExt as _;
-use wamn_registry::{EnvName, OrgId};
+use wamn_registry::OrgId;
 
 use super::cluster_support::{
     OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE, secret_key,
@@ -87,9 +87,9 @@ impl Cluster {
     }
 
     /// Prepare the env provisioning command.
-    pub fn env_create_command(&self, org: &OrgId, env: &EnvName) -> std::process::Command {
+    pub fn env_create_command(&self, file: &Path) -> std::process::Command {
         let mut command = self.command();
-        command.args(["env", "create"]).arg(format!("{org}/{env}"));
+        command.args(["env", "create", "--env"]).arg(file);
         command
     }
 

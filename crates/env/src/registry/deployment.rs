@@ -7,7 +7,8 @@ pub struct Registration<'a> {
     pub secret_name: &'a str,
     pub secret_namespace: Option<&'a str>,
     pub instance_suffix: &'a InstanceSuffix,
-    pub disposable: Option<bool>,
+    pub prod: bool,
+    pub disposable: bool,
     pub target_id: &'a str,
 }
 
@@ -123,6 +124,7 @@ pub async fn record(
         .bind(r.instance_suffix.as_str())
         .bind(r.disposable)
         .bind(r.target_id)
+        .bind(r.prod)
         .fetch_one(&mut **transaction)
         .await?;
     if reactivated {
@@ -179,11 +181,10 @@ pub async fn deactivate(
     Ok(())
 }
 
-/// Update the provisioned environment, then record its project database. Parameters follow the caller's
-/// org, project, environment, Secret, namespace, suffix, disposable, and target values.
+/// Update the environment and record its project database if the prod value agrees.
 fn upsert_project_env_sql() -> &'static str {
-    "WITH parent AS (UPDATE registry.env SET disposable=COALESCE($7,disposable), \
-       target_id=$8::text::uuid WHERE org=$1 AND env=$3 RETURNING org,env) \
+    "WITH parent AS (UPDATE registry.env SET disposable=$7, target_id=$8::text::uuid \
+       WHERE org=$1 AND env=$3 AND prod=$9 RETURNING org,env) \
      INSERT INTO registry.project_env AS deployment \
        (org,env,project,secret_name,secret_namespace,instance_suffix) \
        SELECT org,env,$2,$4,$5,$6 FROM parent \

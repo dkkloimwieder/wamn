@@ -3,7 +3,7 @@
  *
  * The web proxy sets the session and renewal cookies at sign-in.
  * The body holds the user id and two expiry times. The page keeps no token
- * in browser storage. The keeper renews on load and again before expiry.
+ * in browser storage. The keeper renews on load and schedules the next renewal.
  */
 
 import * as z from "zod/mini";
@@ -119,8 +119,15 @@ export async function signIn(
   return times(response);
 }
 
-/** A renewal that the network or the identity service could not answer. The keeper tries it again. */
-class Unreachable extends Error {}
+/** A renewal failure that the keeper can retry. */
+class Unreachable extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterMs?: number,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * Renew the session from its renewal cookie, or null when the identity service
@@ -132,7 +139,11 @@ export async function renew(aud: string, options: SessionOptions = {}): Promise<
   try {
     response = await post("/password/renew", { aud }, options, signal);
     if (response.status === 401) return null;
-    if (response.status >= 500) throw new Unreachable(refusedBy("/password/renew", response).message);
+    if (response.status === 429 || response.status >= 500) {
+      const seconds = response.headers.get("retry-after");
+      const retryAfterMs = seconds !== null && /^\d+$/.test(seconds) ? Number(seconds) * 1_000 : undefined;
+      throw new Unreachable(refusedBy("/password/renew", response).message, retryAfterMs);
+    }
     if (!response.ok) throw refusedBy("/password/renew", response);
     return await times(response);
   } catch (error) {
@@ -183,26 +194,27 @@ const RENEW_BEFORE = 60_000;
 /** The first wait before a renewal that could not reach the service is tried again, in milliseconds. Each attempt doubles it. */
 const RETRY_FIRST = 5_000;
 
-/** The longest wait between two attempts, in milliseconds. */
+/** The longest default retry delay, in milliseconds. */
 const RETRY_MOST = 60_000;
 
 /**
  * Keep one cookie session alive.
  *
- * It renews at once, which restores the session after a reload, and again a
- * minute before each token expires. A refused renewal reports the page signed
- * out and stops. A renewal that cannot reach the identity service keeps the
- * session as it is and tries again: after 5 s, doubled per attempt up to 60 s,
- * and at once when the network returns. Any other failure reports why and
- * stops, so the page asks again rather than guess.
+ * It renews on load to restore the session. After success, it waits at least 5 s.
+ * It aims to renew a minute before token expiry, or at login expiry if the token
+ * cannot be extended. A 401 reports sign-out and stops renewal.
+ * A temporary failure keeps the session as it is. The keeper uses the retry
+ * delay from the service, or starts at 5 s and doubles the wait up to 60 s.
+ * It retries at once when the network returns. Any other failure reports why
+ * and stops.
  */
 export function keepSession(options: KeeperOptions): SessionKeeper {
   const onlineTarget = typeof window === "undefined" ? undefined : window;
-  // Each start, sign in, sign out and stop moves the generation, so a reply
-  // that arrives after one of them changes nothing.
+  // The generation marks which replies still belong to this session.
   let generation = 0;
+  let stopGeneration = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  // The attempts since the identity service last answered, and the state last reported.
+  // The number of consecutive temporary failures.
   let retries = 0;
   let reported: SessionState | null = null;
 
@@ -225,7 +237,11 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     }
     retries = 0;
     report({ status: "signedIn", ...session });
-    const delay = Math.max(0, session.expiresAt * 1000 - RENEW_BEFORE - Date.now());
+    const renewAt =
+      session.expiresAt >= session.loginExpiresAt
+        ? session.loginExpiresAt * 1000
+        : session.expiresAt * 1000 - RENEW_BEFORE;
+    const delay = Math.max(RETRY_FIRST, renewAt - Date.now());
     timer = setTimeout(() => void renewal(current), delay);
   }
 
@@ -244,7 +260,7 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     if (reported?.status !== "signedIn" && reported?.status !== "unreachable") {
       report({ status: "unreachable", reason: error.message });
     }
-    const delay = Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST);
+    const delay = error.retryAfterMs ?? Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST);
     timer = setTimeout(() => void renewal(current), delay);
   }
 
@@ -278,10 +294,9 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
 
   return {
     async signIn(email, password) {
-      // A refused password throws to the form that sent it, and the state
-      // stays as it was.
-      const current = halt();
-      keep(current, await signIn(email, password, options.aud, options));
+      const currentStop = stopGeneration;
+      const session = await signIn(email, password, options.aud, options);
+      if (currentStop === stopGeneration) keep(halt(), session);
     },
     async signOut() {
       const current = halt();
@@ -296,6 +311,7 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
       }
     },
     stop() {
+      stopGeneration += 1;
       onlineTarget?.removeEventListener("online", retryOnline);
       halt();
     },

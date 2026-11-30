@@ -1,6 +1,6 @@
 //! Deployment operations through the authenticated control host.
 
-use std::time::Duration;
+use std::{env::VarError, time::Duration};
 
 use anyhow::{Context as _, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -17,12 +17,18 @@ pub(crate) struct ControlHost {
 }
 
 impl ControlHost {
-    pub(crate) fn from_env(token: Option<String>) -> anyhow::Result<Self> {
-        let url = std::env::var("WAMN_CONTROL_URL").context("set WAMN_CONTROL_URL")?;
-        ensure!(!url.trim().is_empty(), "WAMN_CONTROL_URL is empty");
-        let token = token
-            .map_or_else(|| std::env::var("WAMN_TOKEN"), Ok)
-            .context("set WAMN_TOKEN for the control host")?;
+    pub(crate) fn from_env(app_url: Option<String>) -> anyhow::Result<Self> {
+        let url = if let Some(url) = app_url {
+            url
+        } else {
+            let url = std::env::var("WAMN_CONTROL_URL").context("set WAMN_CONTROL_URL")?;
+            ensure!(!url.trim().is_empty(), "WAMN_CONTROL_URL is empty");
+            url
+        };
+        let token = std::env::var("WAMN_TOKEN").map_err(|error| match error {
+            VarError::NotPresent => anyhow::anyhow!("set WAMN_TOKEN for the control host"),
+            VarError::NotUnicode(_) => anyhow::anyhow!("WAMN_TOKEN must contain valid Unicode"),
+        })?;
         ensure!(
             !token.trim().is_empty(),
             "the selected session token is empty"
@@ -30,8 +36,8 @@ impl ControlHost {
         Ok(Self { url, token })
     }
 
-    pub(crate) fn for_org_from_env(token: Option<String>, org: &OrgId) -> anyhow::Result<Self> {
-        let host = Self::from_env(token)?;
+    pub(crate) fn for_org_from_env(org: &OrgId) -> anyhow::Result<Self> {
+        let host = Self::from_env(None)?;
         // Read the audience to check the selected org. Control verifies the token.
         let claims: AccessTokenClaims = host
             .token
