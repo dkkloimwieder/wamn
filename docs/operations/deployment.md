@@ -773,7 +773,6 @@ Select the relevant tests from [running tests](running-tests.md) and interpret t
 
 Deploy the platform before using the separate application commands.
 Platform deployment owns system initialization, the initial organization, and the identity issuer.
-Do not repeat the removed numbered installer or its initial application pass.
 
 Application publication is independent of the destination database.
 `wamn env apply` provisions shared environment resources.
@@ -836,7 +835,6 @@ Browser sign-in uses the web host over HTTPS.
 For unsafe requests with a session cookie, web accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`.
 If that header is absent, web requires an HTTPS `Origin` that matches the incoming `Host`.
 The bucket must allow reads without credentials.
-Edge deployment remains outside the local platform milestone.
 
 The app HTTP Service carries native files, workflows, and other application calls.
 Web translates `/<project>/<app>/api/files` and `/<project>/<app>/api/flow` to the host paths `/api/<app>/files` and `/api/<app>/flow`.
@@ -856,10 +854,6 @@ A web-only apply changes the bundle and `web`, while `release` stays the same.
 
 - An application never learns a deployment fact at build time. The same static files serve every environment.
 
-Ruled: keep `max-age=10, stale-while-revalidate=60`, because no shared cache stores an authenticated list under option 3.3 A. Revisit them with a measurement from the real deployment.
-
-Ruled: the files under `assets/` carry a content hash in their names, so they are `public, max-age=31536000, immutable`. `index.html` is `no-cache`, so a new release reaches the browser at the next load.
-
 ## Platform UI files
 
 Use [Web upload](web-upload.md#platform-ui) with the artifact digest that the prepared org chart pins in `control.platformUi`.
@@ -876,7 +870,7 @@ The control root is `https://<org>.<base>`, where `<base>` is the platform chart
 The org chart runs `wamn-control platform` in the org namespace.
 The native service has no route guest or application release.
 The control Service selects that Deployment.
-Local platform deployment installs control without a UI upload. GCP integration for public control access remains unfinished.
+Local platform deployment installs control without a UI upload.
 
 The control Service annotation contains the control host and Service address.
 The edge forwards `/api/` to the control Service and `/password/` to the identity password listener.
@@ -891,7 +885,7 @@ The infrastructure chart installs a default TLS ingress controller on non-GCP cl
 The Rust front owns response headers and proxies password requests to identity over HTTPS.
 The CDN caches only what the origin marks as cacheable.
 Set `neg: true` in the edge values. The edge Service then carries the annotation that makes GKE create the network endpoint group.
-The chart renders Kubernetes resources. Edge egress remains open on GCP so the proxy can reach its web bucket. Deployment integration remains unfinished. [Google Cloud prerequisites](gcp.md#cloud-credentials-and-prerequisites)
+The chart renders Kubernetes resources. Edge egress stays open on GCP so that the proxy can reach its web bucket. [Google Cloud prerequisites](gcp.md#cloud-credentials-and-prerequisites)
 The edge keeps `/api` for native file requests and removes it for other API requests.
 It makes sure of the identity certificate, as it does in kind.
 

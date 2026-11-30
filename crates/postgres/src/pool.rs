@@ -18,18 +18,10 @@ pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
 // Credential resolution (per-project connection + policy)
 // ---------------------------------------------------------------------------
 
-/// The credential each [`AuthorityClass`] authenticates with for one project
-/// (`wamn-0h0g.22.16`).
+/// The credentials that one project configures by authority class.
 ///
-/// A class this map does not name has NO credential. That is the whole point:
-/// resolution REFUSES for such a class rather than handing back whatever login
-/// another class was configured with, so an un-provisioned authority is
-/// distinguishable from a provisioned one instead of quietly borrowing a shared
-/// principal.
-///
-/// There is deliberately no `From<&str>` for [`AuthorityClass`] here or
-/// anywhere: `wamn-0h0g.22.14` ruled the class one-way, so a class is named in
-/// code and matched against a configuration key, never parsed out of one.
+/// Resolution requires a credential for the requested class. The caller
+/// selects the class in code and the configuration supplies its login.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ClassCredentials {
     urls: HashMap<AuthorityClass, String>,
@@ -112,24 +104,17 @@ impl fmt::Debug for ResolvedCredential {
     }
 }
 
-/// Resolves a project id to its database connection + policy. This is the seam
-/// that separates *which project am I* (a host-injected identity, non-spoofable)
-/// from *where does that project's data live* (a deployment/secret concern).
+/// Resolves the database credentials and policy for a host-selected project.
 pub trait CredentialProvider: Send + Sync {
     /// `Ok(Some)` = resolved; `Ok(None)` = unknown project (the caller returns
     /// `connection-unavailable`); `Err` = provider failure (also surfaced as
     /// `connection-unavailable`, logged).
     ///
-    /// `class` is the trusted caller's [`AuthorityClass`]. It never originates
-    /// from a guest (`wamn-0h0g.22.8`), and it SELECTS THE CREDENTIAL
-    /// (`wamn-0h0g.22.16`): a project names one login per class, and a class it
-    /// does not name resolves to an error rather than to another class's login.
+    /// The host selects `class`. Resolution fails if the project has no login
+    /// for that class.
     ///
-    /// `project_env_key` is `Some` for guest-SQL and `None` for host-owned platform
-    /// work. After `wamn-0h0g.22.6` the guest's project comes from
-    /// `current_user`, so for that class THE CREDENTIAL IS THE PROJECT
-    /// AUTHORITY: resolution must refuse rather than hand back a credential
-    /// issued for someone else.
+    /// Guest SQL requires a `project_env_key` that matches the credential.
+    /// Host-owned platform work passes `None`.
     fn resolve(
         &self,
         project: &wamn_registry::ProjectId,
@@ -173,14 +158,10 @@ impl StaticCredentialProvider {
 }
 
 impl CredentialProvider for StaticCredentialProvider {
-    /// THE CLASS SELECTS THE CREDENTIAL (`wamn-0h0g.22.16`). A project names one
-    /// login per authority class; a class it does not name is REFUSED here, so
-    /// an authority that was never provisioned cannot authenticate as one that
-    /// was. The class remains part of the POOL KEY as well: two authorities must
-    /// never share a pooled session even when they resolve to the same URL.
+    /// Select the login for the requested authority class.
     ///
-    /// Guest SQL credentials must match the selected login class and the
-    /// endpoint of the requested project database generation.
+    /// Guest SQL credentials must match the project environment key and the
+    /// database endpoint.
     fn resolve(
         &self,
         project: &wamn_registry::ProjectId,
@@ -356,12 +337,7 @@ mod tests {
             )
     }
 
-    /// *** THE REFUSAL THAT MAKES THE CREDENTIAL THE AUTHORITY. ***
-    ///
-    /// After `wamn-0h0g.22.6` a guest's project_env_key is its LOGIN, so handing back a
-    /// credential issued for another project_env_key is not a mis-selection, it is a
-    /// cross-project_env_key read. Resolution refuses instead, and refuses again when the
-    /// caller names no project_env_key at all.
+    /// Resolve the guest credential only for its own project environment key.
     #[test]
     fn a_guest_credential_resolves_for_its_own_project_env_key_and_no_other() {
         let mut provider = StaticCredentialProvider::default();
@@ -405,13 +381,6 @@ mod tests {
         );
     }
 
-    // The identity-time record must match `runs_release_record_check` exactly, or a
-    // identity that would otherwise succeed dies on a CHECK inside the lease grant.
-    // The hand-rolled shape test this used to exercise is retired: the invariant
-    // now rides `wamn_digest::Digest`, so what is pinned here is that the TYPE admits
-    // exactly what the run-plane CHECK admits. Same coupling, one owner.
-    // wamn-cjv.2 — the in-band identity/role mutation guard.
-
     fn config(url: &str) -> ProjectConfig {
         project_config(ClassCredentials::default().with_class(AuthorityClass::Platform, url))
     }
@@ -426,13 +395,7 @@ mod tests {
         }
     }
 
-    /// *** THE `wamn-0h0g.22.6.7` REFUSAL, ON THE SELECTED CREDENTIAL. ***
-    ///
-    /// The test must read the credential the GUEST would actually connect with,
-    /// not whatever url the project happens to carry for some other authority.
-    /// This project's platform login carries `acme`'s project key and its
-    /// guest login carries `evil`'s, so a test that read the wrong credential
-    /// would ADMIT a cross-project guest read. Both directions are asserted.
+    /// Match the project environment key against the selected guest credential.
     #[test]
     fn the_guest_project_env_key_requirement_reads_the_credential_the_guest_would_connect_with() {
         let credentials = ClassCredentials::default()

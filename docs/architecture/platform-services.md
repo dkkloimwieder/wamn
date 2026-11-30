@@ -154,7 +154,7 @@ Link paging uses `{"style":"link-header"}` and follows relative links with `rel=
 If the next path repeats the current path, the node returns `invalid-page`.
 The node returns the same error if page 1,000 requests another page.
 The node checks the invocation deadline around each request and returns `cancelled` if it has passed.
-Absolute next links return a terminal error, because the guest does not see the binding's origin (`wamn-62h0t`).
+Absolute next links return a terminal error because the guest does not see the binding's origin.
 A 429 returns `rate-limited` with numeric `Retry-After` seconds converted to milliseconds.
 HTTP 408 and 5xx responses return `retryable`. Other 4xx responses return `terminal`.
 The [REST connector](../../apps/rest_connector/README.md) carries the schedule due time and maps items with JSONata.
@@ -363,7 +363,6 @@ The workflow service acknowledges admitted data change messages and ends deliver
 `POST /password/session` accepts an org audience in `aud` and performs one password check.
 An active user with an active membership in that org receives one RFC 9068 access token.
 Identity reads no application roles and opens no project database connection for login or renewal.
-Session target declarations and the environment discovery route are removed.
 Identity returns tokens in JSON. The web proxy owns the browser cookies.
 For unsafe requests with a session cookie, the proxy checks `Sec-Fetch-Site` or, if that header is absent, compares `Origin` with `Host`.
 The [execution page](execution.md#caller-authentication) owns the token profile and renewal bounds.
@@ -383,40 +382,20 @@ Use `pat.revoke` with `project`, `env`, and `token_prefix` to revoke one token.
 
 ## Registry credentials
 
-A release-backed host takes exactly one registry credential: `--registry-auth-file` or `--registry-token-metadata`.
-With `--registry-auth-file`, server pulls read one explicitly configured projected credential file.
-For pulls and pushes, the file must have an exact registry authority entry.
-An explicit empty entry, `{"auths":{"<registry>":{}}}`, allows anonymous access.
-An authenticated entry must contain a plaintext username and password.
-A missing or partial entry causes the reader to refuse the request.
-It does not consult `DOCKER_CONFIG`, invoke helpers, normalize Docker Hub names, or accept identity tokens and base64-only entries.
-With `--registry-token-metadata`, the host reads no credential file.
-Each pull gets its credential from the shared pod metadata service and sends it as the password of `oauth2accesstoken`.
-Registry, GCS and KMS share that service's token and account email.
-The service serializes token refreshes and stops reusing a token thirty seconds before expiry.
-Each pull builds a new upstream registry client because that client remembers its first credential.
+The environment chart sets `DOCKER_CONFIG` to `/etc/wamn/registry` on the host.
+If `registryTokenMetadata` is `true`, the chart mounts the `wamn-registry-helper` ConfigMap there.
+If it is `false`, the chart mounts the `wamn-registry-pull` Secret and exposes its `.dockerconfigjson` key as `config.json`.
+
+The ConfigMap sets the registry's `credHelpers` value to `wamn` in `config.json`.
+For that registry, wash-runtime calls `docker-credential-wamn get`.
+The helper reads an access token from the GKE metadata server and returns it as the password for `oauth2accesstoken`.
+The ConfigMap contains no credentials. [Credential helper source](../../crates/oci/src/bin/docker-credential-wamn.rs)
+
+`wamn publish` and source-based `wamn deploy` read `WAMN_REGISTRY_AUTH_FILE`.
 The registry credential module owns the file and metadata readers. [Source](../../crates/oci/src/package_artifact/registry_credentials.rs)
 The artifact crate also owns the shared registry client configuration, trust roots and release artifact transfer.
 Platform endpoint calls share its Hyper client. They use explicit trust, bounded bodies and request deadlines, without proxies or redirects.
 The upstream transports inside `oci-client` and `object_store` stay with those libraries.
 
-The host image also carries [`docker-credential-wamn`](../../crates/oci/src/bin/docker-credential-wamn.rs), a Docker credential helper for wash-runtime's own pulls.
-It answers `get` with the same token function, and supports no other command.
-A `config.json` that names it under `credHelpers` holds no credential.
-
 Client certificate loading and OCI transfer retain their WAMN artifact contracts.
 The [native alignment page](native-alignment.md) names the conditions for replacing those native adapters.
-
-- The kind clusters keep the projected docker configuration file for their in-cluster registry. Only the GKE host changes.
-
-- `wamn publish` and source-based `wamn deploy` read `WAMN_REGISTRY_AUTH_FILE`. Operators run these commands outside the cluster.
-
-- A host that is set up for the metadata server and cannot get a token refuses the pull with a named outcome. It never falls back to an anonymous pull.
-
-The host gets its registry token from the GKE metadata server: `GET http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token` with `Metadata-Flavor: Google`. The token is the `access_token` field. The registry credential is `oauth2accesstoken` and that token, the form Artifact Registry accepts and the CronJob writes today. The shared metadata service supplies the token. It never writes tokens to a file or a log.
-
-A ConfigMap mounted at `DOCKER_CONFIG` holds `{"credHelpers":{"us-central1-docker.pkg.dev":"wamn"}}`. The ConfigMap holds no credential. wash-runtime runs the helper at each pull.
-
-- The host's existing Google service account, `wamn-blob`, gets `roles/artifactregistry.reader` on repository `wamn`. A pod has one Workload Identity binding, and the host needs both roles. The name `wamn-blob` now understates the account. Renaming it is not this finding.
-
-- `wamn-edge`. It pulls nothing from a registry.

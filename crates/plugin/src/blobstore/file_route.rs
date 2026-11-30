@@ -449,8 +449,8 @@ impl FileRoutes {
             .await?;
         file_catalog::delete(lock, &request.app, file_id).await?;
         if let Err(error) = store.delete(&row.blob_key, &mut lock.source()).await {
-            // Metadata deletion is committed. The collector (wamn-2wdsf.4)
-            // owns orphan cleanup, so this path does not retry object deletion.
+            // The host logs the object deletion failure. It returns success
+            // because the metadata deletion committed.
             tracing::warn!(%error, file_id = %file_id, connection_id = %row.connection_id,
                 generation = store.generation(), object_key = %row.blob_key,
                 bucket = store.bucket(), prefix = store.prefix(),

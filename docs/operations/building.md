@@ -183,7 +183,6 @@ The platform owns palette guests under `wamn_palette`, independently of applicat
 The build publishes each palette guest as an OCI component under `<registry>/wamn/palette/<name>`.
 The output directory contains the palette guest files named by digest beside `ingress.wasm`.
 Palette components receive no public HTTP routes.
-Packages no longer bundle palette guests.
 Transfer the whole output directory to another deployment machine.
 [Local deployment](deployment.md#local-platform) consumes it through `--chart`.
 

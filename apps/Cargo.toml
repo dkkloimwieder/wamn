@@ -20,20 +20,13 @@ members = [
     "crates/guest",
 ]
 
-# Lint policy. IDENTICAL to the root workspace's by intent -- see the root
-# `Cargo.toml` for the full rationale and the measured exemption counts. It is
-# duplicated rather than inherited because Cargo has no way to share a lints
-# table ACROSS workspaces, and this is a separate workspace by necessity, not by
-# preference. Keep the two in step: if the root policy moves, move this too.
-#
-# M-LINT-OVERRIDE-EXPECT: override with `#[expect(..., reason = "...")]`, never
-# `#[allow]`.
+# Keep the lint policy in sync with the root Cargo.toml.
+# Use #[expect(..., reason = "...")] for lint exceptions.
 [workspace.lints.rust]
 ambiguous_negative_literals = "deny"
 redundant_lifetimes = "deny"
 trivial_numeric_casts = "deny"
-# 19 component crates, measured at 9f74f86c8, each have a crate-root expect.
-# Owner ruling 2026-11-04 retains their generated FFI glue and unsafe items.
+# Guest crates use crate-root lint exceptions for generated FFI code.
 # Keep existing guest line numbers when adding lint attributes.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
@@ -50,19 +43,19 @@ pedantic = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 
-# 0 at c6233b962. Spell shared ownership explicitly.
+# Spell shared ownership explicitly.
 clone_on_ref_ptr = "deny"
-# 0 at c6233b962. Move values instead of copying their last use.
+# Move values instead of copying their last use.
 redundant_clone = "deny"
-# 0 at c6233b962. Reuse the destination allocation when replacing a clone.
+# Reuse the destination allocation when replacing a clone.
 assigning_clones = "deny"
-# 0 at c6233b962. Make implicit copies explicit.
+# Make implicit copies explicit.
 implicit_clone = "deny"
-# 0 at c6233b962. Borrow instead of allocating an unnecessary owned value.
+# Borrow instead of allocating an unnecessary owned value.
 unnecessary_to_owned = "deny"
-# 0 at c6233b962. Borrow parameters that do not need ownership.
+# Borrow parameters that do not need ownership.
 needless_pass_by_value = "deny"
-# 0 at c6233b962. Borrow large parameters instead of copying them.
+# Borrow large parameters instead of copying them.
 large_types_passed_by_value = "deny"
 
 must_use_candidate = "allow"
@@ -73,7 +66,7 @@ too_many_lines = "allow"
 missing_panics_doc = "allow"
 multiple_crate_versions = "allow"
 return_self_not_must_use = "allow"
-# Rust 1.99 adds this assertion style rule; keep the root workspace policy.
+# Match the root workspace policy for assertion style.
 assert_is_empty = "allow"
 
 [workspace.package]
@@ -87,8 +80,7 @@ wamn-routes = { path = "../crates/routes", version = "0.1.0" }
 wamn-scalar = { path = "../crates/scalar", version = "0.1.0" }
 wamn-number-pattern = { path = "../crates/number-pattern" }
 wamn-jsonata = { path = "../crates/jsonata", version = "0.1.0" }
-# Inherited by the four relocated guest-consumed rlibs, pinned exactly as the
-# root workspace pins them so a crate resolves identically from either side.
+# Match the root workspace versions for shared guest dependencies.
 url = "2"
 chrono = { version = "0.4", default-features = false }
 uuid = "1"
