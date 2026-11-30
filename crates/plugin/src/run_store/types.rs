@@ -157,21 +157,21 @@ pub enum CompletionResult {
     NotFound,
 }
 
+/// Result of saving a Response checkpoint under the queue lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointResult {
+    Recorded,
+    AlreadyTerminal,
+    LeaseLost,
+    NotFound,
+    CheckpointDiffers,
+}
+
 /// Result of a lease renewal that checks the lease generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseRenewal {
     Renewed,
     LeaseLost,
-}
-
-/// Result of one host-owned crash-budget janitor turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProductionReapResult {
-    /// No exhausted row was visible to this project.
-    Empty,
-    /// The selected row was marked infrastructure-failure and
-    /// dequeued under the queue locks.
-    Reaped { run_id: String },
 }
 
 /// The source of a durable workflow execution.
