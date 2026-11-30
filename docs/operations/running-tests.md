@@ -283,7 +283,6 @@ The fixture contains the `edge_device` and `ingress` guests and the documents th
 ### Local saved-edit acceptance
 
 No automated test runs the saved-edit case.
-The `wamn dev` tests in `services/cli/tests/dev_command.rs` check only that the command refuses a missing or unreadable environment document.
 [Development loop](development-loop.md) gives the commands that build, publish and deploy one saved edit.
 
 ## Development on kind
