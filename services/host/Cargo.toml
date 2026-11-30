@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 wamn-app.workspace = true
+wamn-oci-reference.workspace = true
 wamn-package.workspace = true
 wamn-routes.workspace = true
 wamn-workflow-graph.workspace = true
@@ -38,7 +39,7 @@ wash-runtime = { workspace = true, features = ["washlet", "wasi-config", "wasi-l
 anyhow = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde = { workspace = true, features = ["derive"] }
 serde_yaml = { workspace = true }
 humantime = { workspace = true }

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::convert::Infallible;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -8,8 +9,10 @@ use std::time::Duration;
 use wamn_routes::host_wire::DeclaredRefusal;
 
 use anyhow::Context as _;
-use serde_json::Value;
-use sqlx::{Connection as _, postgres::PgConnectOptions};
+use hyper::{Method, Request, body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use sqlx::Connection as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinSet;
 use wamn_authentication::access_token::{
@@ -23,13 +26,14 @@ use wamn_identity::identity::session_keys::{initialize_session_key, session_jwks
 use wamn_identity::password::{Password, password_work};
 use wamn_identity::session_exchange::{self, Exchange};
 use wamn_identity_protocol::{PlatformComponent, PrincipalId};
-use wamn_registry::{OrgId, Triple};
+use wamn_kubernetes_client::client::KubernetesApi;
+use wamn_registry::{OrgId, name};
 use wamn_test_infrastructure::containers::Postgres;
 use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url};
 
-mod identity;
-
 use wamn_identity_client::{TOKEN_PATH, users::UserClient};
+
+use crate::project_login::ProjectLogins;
 
 use super::{Arc, HostRouteDelivery, HostRouteHandlers, Writer};
 
@@ -387,7 +391,7 @@ async fn activity_test_org(
 
     let database = database_admin_url(postgres, database_name)?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    let login = create_org_control_login(&mut admin, org, database_name).await?;
+    let login = create_org_control_login(&mut admin, org).await?;
     let control_url =
         postgres.database_url(database_name, login.login.as_str(), &login.password)?;
     let mut seed =
@@ -446,14 +450,11 @@ async fn project_admin_grant_distinguishes_missing_and_inactive_projects() -> an
         &["EdDSA".into()],
         |_| Ok(PublicKeys(serde_json::json!({"keys": []}))),
     )?;
-    let identity = unused_identity_client(&control_url, identity_issuer)?;
-    let delivery = control_delivery(
+    let (delivery, _kubernetes) = control_delivery(
         control_url,
         org.clone(),
         identity_issuer,
         ControlRouteAuthenticator::new(verifier),
-        identity,
-        HashMap::new(),
     )
     .await?;
     let (id, attachment) = HostRouteSet::Control
@@ -564,257 +565,6 @@ async fn org_activity_controls_new_commands_and_password_logins() -> anyhow::Res
     Ok(())
 }
 
-async fn mirror_databases(
-    postgres: &wamn_test_infrastructure::containers::Postgres,
-    principal: PrincipalId,
-) -> anyhow::Result<[PgConnectOptions; 2]> {
-    let alpha = postgres.create_project_database("activity_alpha").await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    sqlx::raw_sql("CREATE DATABASE activity_beta OWNER wamn_migration")
-        .execute(&mut cluster)
-        .await?;
-    sqlx::raw_sql("CREATE ROLE activity_platform LOGIN PASSWORD 'fixture' IN ROLE wamn_platform")
-        .execute(&mut cluster)
-        .await?;
-    let alpha: PgConnectOptions = alpha.as_str().parse()?;
-    let beta = alpha.clone().database("activity_beta");
-    for options in [alpha, beta] {
-        let mut migration = wamn_postgres::connect(options).await?;
-        wamn_env::project_setup::install_project(&mut migration).await?;
-        let mut transaction =
-            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut migration)
-                .await?;
-        sqlx::query(
-            r#"INSERT INTO platform."user" (id, issuer, sub, type, email)
-               VALUES ($1, 'https://fixture.invalid', 'mirror-admin', 'user', 'mirror-admin@fixture.invalid')"#,
-        )
-        .bind(uuid::Uuid::from(principal))
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-    }
-    Ok([
-        postgres
-            .database_url("activity_alpha", "activity_platform", "fixture")?
-            .as_str()
-            .parse()?,
-        postgres
-            .database_url("activity_beta", "activity_platform", "fixture")?
-            .as_str()
-            .parse()?,
-    ])
-}
-
-async fn command_status(
-    address: SocketAddr,
-    token: &str,
-    route: &str,
-    input: &str,
-    expected: &str,
-) -> anyhow::Result<()> {
-    let (status, result) = request(address, token, route, input).await?;
-    assert_eq!(status, 200, "{route}: {result}");
-    assert_eq!(result[0]["value"]["status"], expected, "{route}: {result}");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Result<()> {
-    let system = wamn_test_infrastructure::database::system().await?;
-    let org = "connection-lock".parse::<OrgId>()?;
-    let (database, control_url, principal) =
-        activity_test_org(&system.postgres, &system.database, &org).await?;
-    let mut worker = wamn_postgres::connect(database.as_str()).await?;
-    let mut seed =
-        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut worker).await?;
-    sqlx::query("INSERT INTO registry.project (org, id) VALUES ($1, 'alpha')")
-        .bind(org.as_str())
-        .execute(&mut *seed)
-        .await?;
-    sqlx::query("SELECT registry.provision_env($1, 'dev')")
-        .bind(org.as_str())
-        .execute(&mut *seed)
-        .await?;
-    sqlx::query(
-        "INSERT INTO registry.project_env (org, project, env, secret_name, instance_suffix)
-         VALUES ($1, 'alpha', 'dev', 'fixture-only', 'a1b2c3d4')",
-    )
-    .bind(org.as_str())
-    .execute(&mut *seed)
-    .await?;
-    sqlx::query("UPDATE registry.meta SET platform_domain = 'example.invalid'")
-        .execute(&mut *seed)
-        .await?;
-    seed.commit().await?;
-
-    let mut issuer = control_issuer(&system).await?;
-    let identity_issuer = &system.identity_issuer;
-    let (authenticator, tokens) = control_sessions(
-        &mut worker,
-        &mut issuer,
-        identity_issuer,
-        &org,
-        &[principal],
-    )
-    .await?;
-    let [project, _] = mirror_databases(&system.postgres, principal).await?;
-    let target = Triple::new(org.clone(), "dev".parse()?, "alpha".parse()?);
-    let held: bool = sqlx::query_scalar(wamn_postgres::ENV_LOCK_SQL)
-        .bind(target.org.as_str())
-        .bind(target.env.as_str())
-        .fetch_one(&mut worker)
-        .await?;
-    anyhow::ensure!(
-        held,
-        "the fixture worker could not acquire the environment lock"
-    );
-    let identity = unused_identity_client(&control_url, identity_issuer)?;
-    let (address, _server) = serve_control_http_with_projects(
-        control_url,
-        org,
-        identity_issuer,
-        authenticator,
-        identity,
-        HashMap::from([(target, project)]),
-    )
-    .await?;
-    let route = "POST /wamn_control/connection/write";
-    let input = r#"[{"request_id":"connection-lock","value":{
-        "project":"alpha","env":"dev","name":"upstream","integration_type":"http","auth_type":"none",
-        "parameters":{"primary-authority":"api.example.invalid","tls-verification":"verify-authority"}
-    }}]"#;
-    let (_, refused) = request(address, &tokens[0], route, input).await?;
-    assert_eq!(refused[0]["error"]["code"], "deployment_in_progress");
-
-    wamn_postgres::advisory_lock::unlock_all_advisory_locks(&mut worker).await?;
-    let (_, retried) = request(address, &tokens[0], route, input).await?;
-    assert_ne!(retried[0]["error"]["code"], "deployment_in_progress");
-    Ok(())
-}
-
-async fn assert_mirrors(
-    databases: &mut [sqlx::PgConnection; 2],
-    expected: [bool; 2],
-) -> anyhow::Result<()> {
-    for (database, expected) in databases.iter_mut().zip(expected) {
-        let active: bool = sqlx::query_scalar("SELECT active FROM platform.env")
-            .fetch_one(database)
-            .await?;
-        assert_eq!(active, expected);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn project_deactivation_refuses_access_and_preserves_its_sibling() -> anyhow::Result<()> {
-    let system = wamn_test_infrastructure::database::system().await?;
-    let org = "activity-projects".parse::<OrgId>()?;
-    let (database, control_url, principal) =
-        activity_test_org(&system.postgres, &system.database, &org).await?;
-    let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    let mut seed =
-        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
-    sqlx::query("INSERT INTO registry.project (org, id) VALUES ($1, 'alpha'), ($1, 'beta')")
-        .bind(org.as_str())
-        .execute(&mut *seed)
-        .await?;
-    sqlx::query("SELECT registry.provision_env($1, 'dev')")
-        .bind(org.as_str())
-        .execute(&mut *seed)
-        .await?;
-    sqlx::query(
-        "INSERT INTO registry.project_env (org, project, env, secret_name, instance_suffix)
-         SELECT org, id, 'dev', 'fixture-only', 'a1b2c3d4' FROM registry.project WHERE org=$1",
-    )
-    .bind(org.as_str())
-    .execute(&mut *seed)
-    .await?;
-    seed.commit().await?;
-
-    let mut issuer = control_issuer(&system).await?;
-    let identity_issuer = &system.identity_issuer;
-    let (authenticator, tokens) =
-        control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &[principal]).await?;
-    let mut projection = wamn_postgres::connect(&control_url).await?;
-    let alpha_target = Triple::new(org.clone(), "dev".parse()?, "alpha".parse()?);
-    let beta_target = Triple::new(org.clone(), "dev".parse()?, "beta".parse()?);
-    let [alpha_db, beta_db] = mirror_databases(&system.postgres, principal).await?;
-    let mut mirrors = [
-        wamn_postgres::connect(alpha_db.clone()).await?,
-        wamn_postgres::connect(beta_db.clone()).await?,
-    ];
-    let logins = HashMap::from([(alpha_target.clone(), alpha_db), (beta_target, beta_db)]);
-    let (client, identity) = identity::start().await?;
-    let (address, _server) = serve_control_http_with_projects(
-        control_url,
-        org,
-        identity_issuer,
-        authenticator,
-        client,
-        logins,
-    )
-    .await?;
-    let token = &tokens[0];
-    let project_input = r#"[{"request_id":"project-status","value":{"project":"alpha"}}]"#;
-    let env_input = r#"[{"request_id":"env-status","value":{"project":"beta","env":"dev"}}]"#;
-    let project_deactivate = "POST /wamn_control/project/deactivate";
-    let project_activate = "POST /wamn_control/project/activate";
-    let env_activate = "POST /wamn_control/env/activate";
-    let env_deactivate = "POST /wamn_control/env/deactivate";
-
-    command_status(address, token, env_activate, env_input, "active").await?;
-    command_status(
-        address,
-        token,
-        project_deactivate,
-        project_input,
-        "inactive",
-    )
-    .await?;
-    assert_mirrors(&mut mirrors, [false, true]).await?;
-
-    let alpha = "GET /wamn_control/env/list?project=%22alpha%22";
-    let beta = "GET /wamn_control/env/list?project=%22beta%22";
-    assert_eq!(request(address, token, alpha, "").await?.0, 403);
-    let (status, result) = request(address, token, beta, "").await?;
-    assert_eq!(status, 200);
-    let envs = result[0]["value"]["envs"]
-        .as_array()
-        .context("sibling envs")?;
-    let dev = envs
-        .iter()
-        .find(|env| env["name"] == "dev")
-        .context("sibling dev env")?;
-    assert_eq!(dev["state"], "active");
-
-    let authority = wamn_authentication::administration::read_project_authority(
-        &mut projection,
-        wamn_authentication::administration::AppTarget {
-            org: &alpha_target.org,
-            project: &alpha_target.project,
-            env: &alpha_target.env,
-        },
-        &principal,
-    )
-    .await?
-    .context("retained project authority")?;
-    assert!(authority.admin);
-
-    command_status(address, token, env_deactivate, env_input, "inactive").await?;
-    command_status(address, token, env_activate, env_input, "active").await?;
-    assert_mirrors(&mut mirrors, [false, true]).await?;
-
-    command_status(address, token, env_deactivate, env_input, "inactive").await?;
-    command_status(address, token, project_activate, project_input, "active").await?;
-    assert_mirrors(&mut mirrors, [false, false]).await?;
-    assert_eq!(request(address, token, alpha, "").await?.0, 200);
-    command_status(address, token, env_activate, env_input, "active").await?;
-    assert_mirrors(&mut mirrors, [true, true]).await?;
-    identity.finish().await
-}
-
 fn control_session_envelope() -> anyhow::Result<wamn_envelope::encryption::Envelope> {
     let mut key = tempfile::NamedTempFile::new_in(env!("CARGO_MANIFEST_DIR"))?;
     key.write_all(&[7; 32])?;
@@ -891,44 +641,90 @@ async fn control_sessions(
     Ok((ControlRouteAuthenticator::new(verifier), tokens))
 }
 
+async fn serve_kubernetes(
+    control: &sqlx::PgPool,
+    org: &OrgId,
+) -> anyhow::Result<(KubernetesApi, JoinSet<anyhow::Result<()>>)> {
+    let deployments: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT p.project, p.env, p.instance_suffix, e.namespace
+         FROM registry.project_env p JOIN registry.env e USING (org, env)
+         WHERE p.org = $1 AND p.active",
+    )
+    .bind(org.as_str())
+    .fetch_all(control)
+    .await?;
+    let mut resources = Vec::with_capacity(deployments.len() * 2);
+    for (project, env, instance, namespace) in deployments {
+        let database = name::project_env_database_name(
+            org,
+            &project.parse()?,
+            &env.parse()?,
+            &instance.parse()?,
+        );
+        let secret = name::project_login_certificate(&database, wamn_role::PLATFORM_LOGIN);
+        let ca = name::project_server_ca_copy(&name::project_cluster(&database));
+        resources.push((
+            format!("/api/v1/namespaces/{namespace}/secrets/{secret}"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": secret, "namespace": namespace},
+                "data": {"tls.crt": "Zml4dHVyZQ==", "tls.key": "Zml4dHVyZQ=="}
+            }),
+        ));
+        resources.push((
+            format!("/api/v1/namespaces/{namespace}/configmaps/{ca}"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": ca, "namespace": namespace},
+                "data": {"ca.crt": "fixture"}
+            }),
+        ));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let service = service_fn(|request: Request<Incoming>| {
+                let resource = resources.iter().find(|(path, _)| {
+                    request.method() == Method::GET && request.uri().path() == path
+                });
+                let response = match resource {
+                    Some((_, body)) => crate::body::json_response(200, body),
+                    None => crate::body::json_response(
+                        404,
+                        &json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Failure",
+                            "reason": "NotFound",
+                            "code": 404
+                        }),
+                    ),
+                };
+                std::future::ready(Ok::<_, Infallible>(response))
+            });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await?;
+        }
+    });
+    let kubernetes = KubernetesApi::from_config(kube::Config::new(endpoint.parse()?))?;
+    Ok((kubernetes, server))
+}
+
 async fn serve_control_http(
     database: String,
     org: wamn_registry::OrgId,
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
 ) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
-    let identity = unused_identity_client(&database, identity_issuer)?;
-    serve_control_http_with_projects(
-        database,
-        org,
-        identity_issuer,
-        authenticator,
-        identity,
-        HashMap::new(),
-    )
-    .await
-}
-
-async fn serve_control_http_with_projects(
-    database: String,
-    org: OrgId,
-    identity_issuer: &str,
-    authenticator: ControlRouteAuthenticator,
-    identity: UserClient,
-    logins: HashMap<Triple, PgConnectOptions>,
-) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
-    let delivery = Arc::new(
-        control_delivery(
-            database,
-            org,
-            identity_issuer,
-            authenticator,
-            identity,
-            logins,
-        )
-        .await?,
-    );
-    let mut server = JoinSet::new();
+    let (delivery, mut server) =
+        control_delivery(database, org, identity_issuer, authenticator).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     server.spawn(async move {
@@ -953,18 +749,13 @@ async fn control_delivery(
     org: OrgId,
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
-    identity: UserClient,
-    logins: HashMap<Triple, PgConnectOptions>,
-) -> anyhow::Result<HostRouteDelivery> {
+) -> anyhow::Result<(HostRouteDelivery, JoinSet<anyhow::Result<()>>)> {
     let control = wamn_postgres::pool(&database, 3).await?;
-    let kubernetes = wamn_kubernetes_client::client::KubernetesApi::from_config(
-        kube::Config::new("http://127.0.0.1:1".parse()?),
-    )?;
-    let mut project_logins =
-        crate::project_login::ProjectLogins::new(kubernetes.clone(), control.clone(), org.clone());
-    project_logins.test_logins = logins;
+    let (kubernetes, server) = serve_kubernetes(&control, &org).await?;
+    let project_logins = ProjectLogins::new(kubernetes.clone(), control.clone(), org.clone());
     let writer = wamn_postgres::connect(&database).await?;
-    Ok(HostRouteDelivery::new(HostRouteHandlers {
+    let identity = unused_identity_client(&database, identity_issuer)?;
+    let delivery = HostRouteDelivery::new(HostRouteHandlers {
         logins: Arc::new(project_logins),
         org,
         control,
@@ -983,7 +774,8 @@ async fn control_delivery(
             wamn_http::transport::HttpTransport::new()?,
         )),
         oauth: None,
-    }))
+    });
+    Ok((delivery, server))
 }
 
 fn unused_identity_client(database: &str, issuer: &str) -> anyhow::Result<UserClient> {

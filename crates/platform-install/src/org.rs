@@ -140,14 +140,6 @@ pub fn org_values(
     let oauth_encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
-    let connection = |host: &str, username: &str, secret: &str| {
-        json!({
-            "host": host, "port": database.port, "database": database.database,
-            "username": username, "credentials": {"namespace": org, "name": secret},
-            "server_ca": {"namespace": org, "name": SYSTEM_DATABASE_CA},
-        })
-    };
-    let control = crate::provision_org::control_login(org, &database.database);
     Ok(json!({
         "org": org, "base": field(inputs, "base")?, "registry": internal_registry,
         "provider": provider,
@@ -156,7 +148,13 @@ pub fn org_values(
             "image": image,
             "configuration": {
                 "org": org,
-                "database": connection(field(inputs, "controlDatabaseHost")?, control.as_str(), CONTROL_SECRET),
+                "database": {
+                    "host": field(inputs, "controlDatabaseHost")?,
+                    "port": database.port,
+                    "database": database.database,
+                    "credentials": {"namespace": org, "name": CONTROL_SECRET},
+                    "server_ca": {"namespace": org, "name": SYSTEM_DATABASE_CA},
+                },
                 "identity_issuer": field(inputs, "identityIssuer")?,
                 "nats_url": field(inputs, "natsUrl")?,
                 "registry": internal_registry,

@@ -1,6 +1,6 @@
 //! Entry-owned operations on the Store's host transaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::registered_operation::RegisteredOperation;
@@ -10,16 +10,21 @@ use anyhow::Context as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppOperation, AppOperationType};
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{DeliveryClass, OperationRefusal};
-use wamn_app::result_signing::ResultSigning;
-use wamn_app::session_identity::SessionIdentity;
+use wamn_app::result_signing::{ResultSigning, ResultSigningError};
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
-use wamn_engine::entry_operation::operation::{self as wit, Begun, Refusal};
+use wamn_engine::entry_operation::operation::{self as wit, Refusal};
+use wamn_engine::operation::logged::{
+    self, Answer, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
+};
+use wamn_engine::operation::node_types::{ErrorDetail, NodeContext, NodeError};
 use wamn_engine::operation::{OPERATION_ID, WamnOperation};
+use wamn_postgres::SessionIdentity;
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
+use super::operation_sql::Claim;
 use super::scope_registry;
-use super::write_log::{Claim, WriteLogStore};
+use super::write_log::WriteLogStore;
 use super::{OperationHost, OperationTransaction, PgCommitFailure, WAMN_POSTGRES_ID};
 use wamn_authentication::authorization::{SessionIdentityError, SessionIdentityErrorType};
 
@@ -131,7 +136,7 @@ impl OperationHost {
     }
 }
 
-/// Store-local authority for a begun write or an authorized read.
+/// Store-local authority for an authorized read.
 #[derive(Debug, Clone)]
 struct StoreOperation {
     workload: Arc<str>,
@@ -144,8 +149,7 @@ struct OpenOperation {
     authority: Arc<AuthorizedInvocation>,
     operation: CanonicalName,
     key: String,
-    write: bool,
-    source: CanonicalName,
+    source: Option<CanonicalName>,
     settled: bool,
     signed_result: Option<SigningAuthority>,
 }
@@ -174,6 +178,12 @@ impl OpenOperation {
             });
     }
 
+    fn record(&self, class: DeliveryClass) {
+        if let Some(source) = &self.source {
+            self.postgres.operation_metrics.record(source, class);
+        }
+    }
+
     fn store(&self) -> WriteLogStore {
         let identity = scope_registry::session_identity(&self.postgres.scopes, self.scope())
             .expect("active invocation identity");
@@ -192,9 +202,7 @@ impl OpenOperation {
 impl Drop for OpenOperation {
     fn drop(&mut self) {
         if !self.settled {
-            self.postgres
-                .operation_metrics
-                .record(&self.source, DeliveryClass::ExecutionFailed);
+            self.record(DeliveryClass::ExecutionFailed);
         }
     }
 }
@@ -355,6 +363,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
                     .and_then(|operation| operation.signed_result.as_ref())
                     .expect("admitted signed operation retains its result facts"),
                 payload,
+                response_bytes: usize::MAX,
                 deadline: current
                     .postgres
                     .scopes
@@ -373,10 +382,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             return Ok(Err(Refusal::NotBegun));
         };
         let mut current = store.open.lock().await;
-        if current
-            .as_ref()
-            .is_none_or(|open| open.write || open.settled)
-        {
+        if current.as_ref().is_none_or(|open| open.settled) {
             return Ok(Err(Refusal::NotBegun));
         }
         let mut open = current.take().expect("authorized read exists");
@@ -386,9 +392,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         {
             return Ok(Err(Refusal::Postgres(error)));
         }
-        open.postgres
-            .operation_metrics
-            .record(&open.source, DeliveryClass::Delivered);
+        open.record(DeliveryClass::Delivered);
         open.settled = true;
         open.end_execution();
         *current = Some(open);
@@ -414,141 +418,149 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         Ok(transaction.wal_position().await.map_err(Refusal::Postgres))
     }
 
-    async fn rollback(
-        accessor: &Accessor<T, Self>,
-    ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        let Some(store) = accessor.with(|mut access| state(access.get().table).cloned()) else {
-            return Ok(Err(Refusal::NotBegun));
-        };
-        let mut current = store.open.lock().await;
-        if current
-            .as_ref()
-            .is_some_and(|open| !open.write || open.settled)
-        {
-            return Ok(Err(Refusal::NotBegun));
-        }
-        let Some(mut open) = current.take() else {
-            return Ok(Err(Refusal::NotBegun));
-        };
-        let rolled_back = match open.transaction() {
-            Some(transaction) => transaction.rollback().await.map_err(Refusal::Postgres),
-            None => open
-                .store()
-                .release_claim(&open.operation, &open.key)
-                .await
-                .map_err(Refusal::Postgres),
-        };
-        open.postgres.operation_metrics.record(
-            &open.source,
-            if rolled_back.is_ok() {
-                DeliveryClass::Delivered
-            } else {
-                DeliveryClass::ExecutionFailed
-            },
-        );
-        open.settled = true;
-        open.end_execution();
-        *current = Some(open);
-        Ok(rolled_back)
-    }
     async fn authorize(
         accessor: &Accessor<T, Self>,
         caller: Option<Resource<AuthenticatedCaller>>,
         operation: String,
     ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        Ok(
-            enter(accessor, caller, operation, String::new(), Vec::new(), true)
-                .await?
-                .map(drop),
-        )
-    }
-
-    async fn begin_operation(
-        accessor: &Accessor<T, Self>,
-        caller: Option<Resource<AuthenticatedCaller>>,
-        operation: String,
-        idempotency_key: String,
-        request_hash: Vec<u8>,
-    ) -> wash_runtime::wasmtime::Result<Result<Begun, Refusal>> {
-        enter(
-            accessor,
-            caller,
-            operation,
-            idempotency_key,
-            request_hash,
-            false,
-        )
-        .await
-    }
-
-    async fn commit(
-        accessor: &Accessor<T, Self>,
-        result: String,
-    ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        let store = accessor.with(|mut access| state(access.get().table).cloned());
-        let Some(store) = store else {
-            return Ok(Err(Refusal::NotBegun));
+        let (store, postgres, caller) = match entry_state(accessor, caller)? {
+            Ok(entry) => entry,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Ok(operation) = CanonicalName::try_from(operation) else {
+            return Ok(Err(Refusal::UnknownOperation));
         };
         let mut current = store.open.lock().await;
-        if current
-            .as_ref()
-            .is_some_and(|open| !open.write || open.settled)
-        {
-            return Ok(Err(Refusal::NotBegun));
+        if current.as_ref().is_some_and(|open| !open.settled) {
+            return Ok(Err(Refusal::AlreadyBegun));
         }
-        let Some(mut open) = current.take() else {
-            return Ok(Err(Refusal::NotBegun));
+        current.take();
+        let trace = accessor.with(|mut access| {
+            let mut ctx = access.get();
+            ctx.component_id = Arc::clone(&store.workload);
+            wamn_engine::invocation_trace::invocation_trace(&mut ctx)
+        });
+        let result = trace
+            .run(async {
+                let (mut open, _) = authorize_entry(
+                    &postgres,
+                    &store.workload,
+                    caller.as_ref(),
+                    &operation,
+                    false,
+                )?;
+                let transaction = postgres
+                    .begin_operation_transaction(open.scope())
+                    .await
+                    .map_err(Refusal::Postgres)?;
+                scope_registry::bind_operation_transaction(
+                    &postgres.scopes,
+                    open.scope(),
+                    &transaction,
+                )
+                .map_err(|error| {
+                    binding_error(OperationErrorType::Transaction, open.scope(), error)
+                })?;
+                open.settled = false;
+                Ok(open)
+            })
+            .await;
+        match result {
+            Ok(open) => {
+                accessor.with(|mut access| access.get().component_id = Arc::from(open.scope()));
+                *current = Some(open);
+                Ok(Ok(()))
+            }
+            Err(refusal) => {
+                record_refusal(&postgres, caller.as_ref(), &operation, &refusal);
+                Ok(Err(refusal))
+            }
+        }
+    }
+
+    async fn invoke_write(
+        accessor: &Accessor<T, Self>,
+        caller: Option<Resource<AuthenticatedCaller>>,
+        attachment_id: String,
+        operation: String,
+        context: NodeContext,
+        input: String,
+    ) -> wash_runtime::wasmtime::Result<Result<Result<String, NodeError>, Refusal>> {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(
+                context
+                    .deadline_ms
+                    .unwrap_or(wamn_app::MAX_HOST_CALL_MS)
+                    .min(wamn_app::MAX_HOST_CALL_MS),
+            );
+        let (store, postgres, caller) = match entry_state(accessor, caller)? {
+            Ok(entry) => entry,
+            Err(refusal) => return Ok(Err(refusal)),
         };
-        let committed = complete_operation(&open, result).await;
-        open.postgres.operation_metrics.record(
-            &open.source,
-            if committed.is_ok() {
-                DeliveryClass::Delivered
-            } else {
-                DeliveryClass::ExecutionFailed
-            },
-        );
-        open.settled = true;
-        open.end_execution();
-        *current = Some(open);
-        Ok(committed)
+        let Ok(attachment_id) = CanonicalName::try_from(attachment_id) else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        if caller
+            .as_ref()
+            .is_some_and(|caller| caller.attachment_id() != &attachment_id)
+        {
+            return Ok(Err(Refusal::InvalidCaller));
+        }
+        let Some(routes) = postgres.scopes.routes(&store.workload) else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        let Some(route) = routes.definition(&attachment_id) else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        if route.sealed_operation_id != operation {
+            return Ok(Err(Refusal::UnknownOperation));
+        }
+        let Ok(operation) = route.sealed_operation_id.parse::<CanonicalName>() else {
+            return Ok(Err(Refusal::UnknownOperation));
+        };
+        drop(routes);
+        let mut current = store.open.lock().await;
+        if current.as_ref().is_some_and(|open| !open.settled) {
+            return Ok(Err(Refusal::AlreadyBegun));
+        }
+        current.take();
+        let (invoker, trace) = accessor.with(|mut access| {
+            let mut ctx = access.get();
+            ctx.component_id = Arc::clone(&store.workload);
+            Ok::<_, wash_runtime::wasmtime::Error>((
+                ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?,
+                wamn_engine::invocation_trace::invocation_trace(&mut ctx),
+            ))
+        })?;
+        let outcome = trace
+            .run(invoke_http_write(
+                &postgres,
+                &store.workload,
+                caller.as_ref(),
+                &operation,
+                &invoker,
+                HttpWrite {
+                    context,
+                    input,
+                    deadline,
+                },
+            ))
+            .await;
+        Ok(outcome)
     }
 }
 
-async fn enter<T: 'static + Send>(
+type EntryState = (
+    StoreOperation,
+    Arc<OperationHost>,
+    Option<AuthenticatedCaller>,
+);
+
+fn entry_state<T: 'static + Send>(
     accessor: &Accessor<T, PostgresOperation>,
     caller: Option<Resource<AuthenticatedCaller>>,
-    operation: String,
-    idempotency_key: String,
-    request_hash: Vec<u8>,
-    authorize_only: bool,
-) -> wash_runtime::wasmtime::Result<Result<Begun, Refusal>> {
-    let Ok(operation) = CanonicalName::try_from(operation) else {
-        return Ok(Err(Refusal::UnknownOperation));
-    };
-    let store = accessor.with(|mut access| {
-        let ctx = access.get();
-        if state(ctx.table).is_none() {
-            ctx.table.push(StoreOperation {
-                workload: Arc::clone(&ctx.component_id),
-                open: Arc::default(),
-            })?;
-        }
-        Ok::<_, wash_runtime::wasmtime::Error>(
-            state(ctx.table).expect("Store state exists").clone(),
-        )
-    })?;
-    // Serialize lifecycle calls without marking an unfinished begin as open.
-    let mut current = store.open.lock().await;
-    // The open operation and its scope stay as they are.
-    if current.as_ref().is_some_and(|open| !open.settled) {
-        return Ok(Err(Refusal::AlreadyBegun));
-    }
-    current.take();
+) -> wash_runtime::wasmtime::Result<Result<EntryState, Refusal>> {
     accessor.with(|mut access| {
-        access.get().component_id = Arc::clone(&store.workload);
-    });
-    let input = accessor.with(|mut access| {
         let ctx = access.get();
         let Ok(caller) = caller
             .map(|caller| ctx.table.get(&caller).cloned())
@@ -556,65 +568,136 @@ async fn enter<T: 'static + Send>(
         else {
             return Ok(Err(Refusal::InvalidCaller));
         };
-        let postgres = ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?;
-        Ok::<_, wash_runtime::wasmtime::Error>(Ok((postgres, caller)))
-    })?;
-    let (postgres, caller) = match input {
-        Ok(input) => input,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    let source = caller.as_ref().map_or_else(
-        || operation.clone(),
-        |caller| caller.attachment_id().to_owned(),
-    );
-    let trace = accessor
-        .with(|mut access| wamn_engine::invocation_trace::invocation_trace(&mut access.get()));
-    let result = trace
-        .clone()
-        .run(begin(
-            Arc::clone(&postgres),
-            &store.workload,
-            caller.as_ref(),
-            operation,
-            idempotency_key,
-            request_hash,
-            authorize_only,
-        ))
-        .await;
-    if !matches!(&result, Ok((Some(open), _)) if !open.settled) {
-        let class = match &result {
-            Ok(_) | Err(Refusal::Conflict | Refusal::InProgress | Refusal::OutcomeUnknown) => {
-                DeliveryClass::Delivered
-            }
-            Err(Refusal::GrantDenied | Refusal::InvalidCaller) => DeliveryClass::PermissionDenied,
-            Err(_) => DeliveryClass::ExecutionFailed,
-        };
-        postgres.operation_metrics.record(&source, class);
-    }
-    match result {
-        Ok((mut open, begun)) => {
-            if let Some(open) = &mut open {
-                accessor.with(|mut access| {
-                    let mut ctx = access.get();
-                    ctx.component_id = Arc::from(open.scope());
-                });
-            }
-            *current = open;
-            Ok(Ok(begun))
+        if state(ctx.table).is_none() {
+            ctx.table.push(StoreOperation {
+                workload: Arc::clone(&ctx.component_id),
+                open: Arc::default(),
+            })?;
         }
-        Err(refusal) => Ok(Err(refusal)),
+        let store = state(ctx.table).expect("Store state exists").clone();
+        let postgres = ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?;
+        Ok(Ok((store, postgres, caller)))
+    })
+}
+
+fn record_refusal(
+    postgres: &OperationHost,
+    caller: Option<&AuthenticatedCaller>,
+    operation: &CanonicalName,
+    refusal: &Refusal,
+) {
+    let source = caller.map_or(operation, AuthenticatedCaller::attachment_id);
+    postgres.operation_metrics.record(
+        source,
+        match refusal {
+            Refusal::GrantDenied | Refusal::InvalidCaller => DeliveryClass::PermissionDenied,
+            _ => DeliveryClass::ExecutionFailed,
+        },
+    );
+}
+
+struct HttpWrite {
+    context: NodeContext,
+    input: String,
+    deadline: tokio::time::Instant,
+}
+
+async fn invoke_http_write(
+    postgres: &Arc<OperationHost>,
+    workload: &str,
+    caller: Option<&AuthenticatedCaller>,
+    operation: &CanonicalName,
+    invoker: &WamnOperation,
+    HttpWrite {
+        context,
+        input,
+        deadline,
+    }: HttpWrite,
+) -> Result<Result<String, NodeError>, Refusal> {
+    let (first, facts) = authorize_entry(postgres, workload, caller, operation, true)
+        .inspect_err(|refusal| record_refusal(postgres, caller, operation, refusal))?;
+    let (component, _) = &facts.operations[operation];
+    let policy = &facts.app.components[*component].operations[operation];
+    let mut first = Some(first);
+    let prepare = |key: &str| {
+        let mut open = match first.take() {
+            Some(open) => open,
+            None => authorize_entry(postgres, workload, caller, operation, true)?.0,
+        };
+        key.clone_into(&mut open.key);
+        Ok(open)
+    };
+    let input = match serde_json::from_str(&input) {
+        Ok(input) => input,
+        Err(error) => {
+            return Ok(Err(NodeError::InvalidInput(ErrorDetail {
+                code: Some("invalid_input".into()),
+                message: error.to_string(),
+            })));
+        }
+    };
+    let invoke = |scope: Arc<str>, input| {
+        let delivery = postgres
+            .scopes
+            .read::<scope_registry::Authority, _>(&scope, |record| {
+                record.causation.as_ref().map(|cause| cause.run.clone())
+            })
+            .flatten()
+            .unwrap_or_default();
+        let mut context = context.clone();
+        context.delivery_id = delivery;
+        context.deadline_ms = Some(
+            u64::try_from(
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(wamn_app::MAX_HOST_CALL_MS),
+        );
+        invoker.invoke(
+            workload,
+            &postgres.scopes,
+            scope,
+            operation.clone(),
+            context,
+            input,
+        )
+    };
+    let result = OperationHost::invoke_logged_node(
+        operation,
+        policy,
+        &input,
+        prepare,
+        invoke,
+        Entry::Http {
+            deadline,
+            response_bytes: postgres.ingress_memory_bytes,
+        },
+        WriteSigning {
+            workload: &facts.workload,
+            deadline,
+        },
+    )
+    .await;
+    match result {
+        Ok(result) => result.map(|outcome| outcome.map(|emission| emission.payload)),
+        Err(error) => {
+            tracing::warn!(%error, %operation, "operation execution failed");
+            Ok(Err(NodeError::Retryable(ErrorDetail {
+                code: Some("execution-failed".into()),
+                message: "operation execution failed".into(),
+            })))
+        }
     }
 }
 
-async fn begin(
-    postgres: Arc<OperationHost>,
+fn authorize_entry(
+    postgres: &Arc<OperationHost>,
     workload: &str,
     caller: Option<&AuthenticatedCaller>,
-    operation: CanonicalName,
-    key: String,
-    request: Vec<u8>,
-    authorize_only: bool,
-) -> Result<(Option<OpenOperation>, Begun), Refusal> {
+    operation: &CanonicalName,
+    write: bool,
+) -> Result<(OpenOperation, Arc<OperationWorkload>), Refusal> {
     let facts = postgres
         .operation_workloads
         .read()
@@ -624,12 +707,12 @@ async fn begin(
         .ok_or(Refusal::UnknownOperation)?;
     let (component_index, grant) = facts
         .operations
-        .get(&operation)
+        .get(operation)
         .ok_or(Refusal::UnknownOperation)?;
     let component = &facts.app.components[*component_index];
-    let policy = &component.operations[&operation];
+    let policy = &component.operations[operation];
     let read = policy.type_ == Some(AppOperationType::Read);
-    if read && !authorize_only {
+    if read && write {
         return Err(Refusal::ReadsClaimNothing);
     }
     // A caller handle belongs to a configured route of this workload.
@@ -665,12 +748,12 @@ async fn begin(
             registered_operation: grant.as_ref(),
             causation: Some(wamn_event::Causation {
                 run: delivery.clone(),
-                root: delivery.clone(),
+                root: delivery,
                 depth: 0,
             }),
             invocation: Some(
                 wamn_connection::connection::ConnectionInvocation::for_operation(
-                    &facts.app, &operation,
+                    &facts.app, operation,
                 )
                 .map_err(|error| binding_error(OperationErrorType::Identity, workload, error))?,
             ),
@@ -684,58 +767,24 @@ async fn begin(
             binding_error(OperationErrorType::Identity, workload, error)
         }
     })?;
-    let mut open = OpenOperation {
-        postgres: Arc::clone(&postgres),
+    let open = OpenOperation {
+        postgres: Arc::clone(postgres),
         authority,
-        operation,
-        key,
-        source,
-        write: !authorize_only,
+        operation: operation.clone(),
+        key: String::new(),
+        source: Some(source),
         settled: true,
-        signed_result: policy
-            .signed_result
-            .as_ref()
-            .is_some_and(|result| !result.fields.is_empty())
-            .then(|| SigningAuthority {
-                workload: Arc::clone(&facts),
-                deadline: tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION,
-            }),
+        signed_result: (!write
+            && policy
+                .signed_result
+                .as_ref()
+                .is_some_and(|result| !result.fields.is_empty()))
+        .then(|| SigningAuthority {
+            workload: Arc::clone(&facts),
+            deadline: tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION,
+        }),
     };
-    if authorize_only {
-        let transaction = open
-            .postgres
-            .begin_operation_transaction(open.scope())
-            .await
-            .map_err(Refusal::Postgres)?;
-        scope_registry::bind_operation_transaction(
-            &open.postgres.scopes,
-            open.scope(),
-            &transaction,
-        )
-        .map_err(|error| binding_error(OperationErrorType::Transaction, open.scope(), error))?;
-        open.settled = false;
-        return Ok((Some(open), Begun::New(delivery)));
-    }
-    let claim = claim_operation(
-        &open,
-        policy.host_transaction,
-        policy.type_ == Some(AppOperationType::Delete),
-        request,
-    )
-    .await?;
-    match claim {
-        Claim::New => {
-            open.settled = false;
-            Ok((Some(open), Begun::New(delivery)))
-        }
-        Claim::Finished(result) => {
-            open.end_execution();
-            Ok((Some(open), Begun::Finished(result)))
-        }
-        Claim::InProgress => Err(Refusal::InProgress),
-        Claim::OutcomeUnknown => Err(Refusal::OutcomeUnknown),
-        Claim::Conflict => Err(Refusal::Conflict),
-    }
+    Ok((open, facts))
 }
 
 async fn claim_operation(
@@ -777,198 +826,205 @@ async fn claim_operation(
     })
 }
 
-async fn complete_operation(open: &OpenOperation, result: String) -> Result<(), Refusal> {
+async fn complete_operation(open: &OpenOperation, result: String) -> Result<(), SettlementError> {
     if let Some(transaction) = open.transaction() {
         transaction.finish_opaque(&open.operation, &open.key, result);
         transaction.commit().await.map_err(|error| match error {
-            PgCommitFailure::RolledBack(error) => Refusal::Postgres(error),
-            PgCommitFailure::Uncertain(_) => Refusal::OutcomeUnknown,
+            PgCommitFailure::RolledBack(error) => SettlementError::RolledBack(error),
+            PgCommitFailure::Uncertain(_) => Refusal::OutcomeUnknown.into(),
         })
     } else {
         open.store()
             .complete(&open.operation, &open.key, result)
             .await
-            .map_err(Refusal::Postgres)
+            .map_err(SettlementError::Completion)
     }
 }
 
-type NodeOutcome = Result<
-    wamn_engine::operation::node_types::Emission,
-    wamn_engine::operation::node_types::NodeError,
->;
+struct WriteSigning<'a> {
+    workload: &'a str,
+    deadline: tokio::time::Instant,
+}
 
-/// Workflow nodes borrow the same concrete claim and transaction owner as HTTP.
+struct PostgresLogged<'a, Prepare, Invoke> {
+    policy: &'a AppOperation,
+    prepare: Prepare,
+    invoke: Invoke,
+    open: Option<OpenOperation>,
+    signing: Option<WriteSigning<'a>>,
+    signing_invocations: VecDeque<OpenOperation>,
+}
+
+impl<Prepare, Invoke, Fut> LoggedOperation for PostgresLogged<'_, Prepare, Invoke>
+where
+    Prepare: FnMut(&str) -> Result<OpenOperation, Refusal> + Send,
+    Invoke: FnMut(Arc<str>, String) -> Fut + Send,
+    Fut: Future<Output = anyhow::Result<NodeOutcome>> + Send,
+{
+    async fn claim(&mut self, key: &str, hash: Vec<u8>) -> Result<Claim, Refusal> {
+        self.open.take();
+        let mut open = (self.prepare)(key)?;
+        let claim = claim_operation(
+            &open,
+            self.policy.host_transaction,
+            self.policy.type_ == Some(AppOperationType::Delete),
+            hash,
+        )
+        .await;
+        match &claim {
+            Ok(Claim::New) => {
+                open.settled = false;
+                self.open = Some(open);
+            }
+            Ok(Claim::Finished(_)) if self.signing.is_some() => {
+                open.record(DeliveryClass::Delivered);
+                if open.source.is_some() {
+                    open.end_execution();
+                }
+                self.open = Some(open);
+            }
+            Ok(_) => open.record(DeliveryClass::Delivered),
+            Err(_) => open.record(DeliveryClass::ExecutionFailed),
+        }
+        claim
+    }
+
+    async fn invoke(&mut self, element: &serde_json::Value) -> anyhow::Result<NodeOutcome> {
+        let open = self.open.as_ref().expect("the element holds a new claim");
+        (self.invoke)(Arc::from(open.scope()), serde_json::to_string(&[element])?).await
+    }
+
+    async fn settle(&mut self, settlement: Settlement) -> Result<(), SettlementError> {
+        let mut open = self.open.take().expect("the element holds a new claim");
+        let abandoned = matches!(settlement, Settlement::Abandon);
+        let committed = matches!(settlement, Settlement::Commit(_));
+        let result = match settlement {
+            Settlement::Commit(result) => complete_operation(&open, result).await,
+            Settlement::Rollback | Settlement::Abandon => match open.transaction() {
+                Some(transaction) => transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| Refusal::Postgres(error).into()),
+                None if abandoned => Ok(()),
+                None => open
+                    .store()
+                    .release_claim(&open.operation, &open.key)
+                    .await
+                    .map_err(|error| Refusal::Postgres(error).into()),
+            },
+        };
+        if result.is_ok() && !abandoned {
+            open.record(DeliveryClass::Delivered);
+            open.settled = true;
+        }
+        let retain = result.is_ok() && committed && self.signing.is_some();
+        if retain && open.source.is_some() {
+            open.end_execution();
+        } else {
+            scope_registry::revoke_operation_transaction(&open.postgres.scopes, open.scope());
+        }
+        if retain {
+            self.open = Some(open);
+        }
+        result
+    }
+
+    fn queue_signing(&mut self) -> bool {
+        if self.signing.is_none() {
+            return false;
+        }
+        let open = self
+            .open
+            .take()
+            .expect("the element retains its signing authority");
+        self.signing_invocations.push_back(open);
+        true
+    }
+
+    async fn sign_answer(
+        &mut self,
+        answer: Answer,
+        response_bytes: usize,
+    ) -> Result<Answer, ResultSigningError> {
+        let Some(signing) = &self.signing else {
+            return Ok(answer);
+        };
+        let open = self
+            .signing_invocations
+            .pop_front()
+            .expect("each signing answer retains its authority");
+        let Some(reads) = self
+            .policy
+            .signed_result
+            .as_ref()
+            .filter(|reads| !reads.fields.is_empty())
+        else {
+            return Ok(answer);
+        };
+        let signing_failed = || ResultSigningError {
+            code: Some("result_signing_failed".into()),
+            message: "file result signing failed".into(),
+        };
+        let signer = open
+            .postgres
+            .result_signer
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(signing_failed)?;
+        let payload = signer
+            .sign(ResultSigning {
+                workload: signing.workload,
+                operation: &open.operation,
+                caller: open.authority.caller.as_ref(),
+                reads,
+                payload: logged::encode_result(&[answer], response_bytes)?,
+                response_bytes,
+                deadline: signing.deadline.into_std(),
+            })
+            .await?;
+        if payload.len() > response_bytes {
+            return Err(logged::response_too_large());
+        }
+        let [answer] = serde_json::from_str(&payload).map_err(|_| signing_failed())?;
+        Ok(answer)
+    }
+}
+
 impl OperationHost {
-    async fn invoke_logged_node<Fut>(
-        self: &Arc<Self>,
-        authority: &Arc<AuthorizedInvocation>,
+    async fn invoke_logged_node<Prepare, Invoke, Fut>(
         operation: &CanonicalName,
         policy: &AppOperation,
         input: &serde_json::Value,
-        mut invoke: impl FnMut(&str, String) -> Fut + Send,
-    ) -> anyhow::Result<NodeOutcome>
+        prepare: Prepare,
+        invoke: Invoke,
+        entry: Entry,
+        signing: WriteSigning<'_>,
+    ) -> anyhow::Result<Result<NodeOutcome, Refusal>>
     where
+        Prepare: FnMut(&str) -> Result<OpenOperation, Refusal> + Send,
+        Invoke: FnMut(Arc<str>, String) -> Fut + Send,
         Fut: Future<Output = anyhow::Result<NodeOutcome>> + Send,
     {
-        use serde_json::{Value, json};
-        use wamn_engine::operation::node_types;
-        let parsed = (|| {
-            let elements = input
-                .as_array()
-                .context("operation input is not a request element list")?;
-            let mut keys = std::collections::HashSet::new();
-            let mut requests = Vec::with_capacity(elements.len());
-            for element in elements {
-                let id = element["request_id"]
-                    .as_str()
-                    .context("request element has no request_id")?;
-                let key = policy
-                    .idempotency_key
-                    .as_deref()
-                    .map_or(Some(id), |field| {
-                        field
-                            .split('.')
-                            .try_fold(element, |value, field| value.get(field))
-                            .and_then(Value::as_str)
-                    })
-                    .context("request element has no caller key")?;
-                anyhow::ensure!(keys.insert(key), "caller key repeats within one operation");
-                let mut body = element.clone();
-                body.as_object_mut()
-                    .context("request element is not an object")?
-                    .remove("request_id");
-                if let Some(field) = &policy.idempotency_key {
-                    let segments = field.split('.').collect::<Vec<_>>();
-                    if let Some((last, parents)) = segments.split_last()
-                        && let Some(Value::Object(parent)) = parents
-                            .iter()
-                            .try_fold(&mut body, |value, name| value.get_mut(*name))
-                    {
-                        parent.remove(*last);
-                    }
-                }
-                requests.push((element, id, key, wamn_digest::canonical_json_sha256(&body)));
-            }
-            Ok::<_, anyhow::Error>((elements, requests))
-        })();
-        let (elements, requests) = match parsed {
-            Ok(requests) => requests,
-            Err(error) => {
-                return Ok(Err(node_types::NodeError::InvalidInput(
-                    node_types::ErrorDetail {
-                        code: Some("invalid_input".into()),
-                        message: error.to_string(),
-                    },
-                )));
-            }
-        };
-        let mut answers = Vec::with_capacity(elements.len());
-        let mut port = None;
-        for (element, id, key, hash) in requests {
-            scope_registry::revoke_operation_transaction(&self.scopes, authority.id());
-            let open = OpenOperation {
-                postgres: Arc::clone(self),
-                authority: Arc::clone(authority),
-                operation: operation.clone(),
-                key: key.into(),
-                write: true,
-                source: operation.clone(),
-                settled: true,
-                signed_result: None,
-            };
-            let claim = claim_operation(
-                &open,
-                policy.host_transaction,
-                policy.type_ == Some(AppOperationType::Delete),
-                hash.to_string().into_bytes(),
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("operation claim refused: {error:?}"))?;
-            let refusal = |code: &str| json!({"error":{"code":code}});
-            let body = match claim {
-                Claim::Finished(result) => serde_json::from_str(&result)?,
-                Claim::InProgress => refusal("in-progress"),
-                Claim::OutcomeUnknown => refusal("outcome-unknown"),
-                Claim::Conflict => refusal("idempotency_conflict"),
-                Claim::New => {
-                    let outcome =
-                        invoke(authority.id(), serde_json::to_string(&json!([element]))?).await?;
-                    match outcome {
-                        Err(node_types::NodeError::Cancelled) => {
-                            if let Some(transaction) = open.transaction() {
-                                transaction.rollback().await?;
-                            }
-                            scope_registry::revoke_operation_transaction(
-                                &self.scopes,
-                                authority.id(),
-                            );
-                            return Ok(Err(node_types::NodeError::Cancelled));
-                        }
-                        Err(error) => {
-                            if let Some(transaction) = open.transaction() {
-                                transaction.rollback().await?;
-                            } else {
-                                open.store().release_claim(operation, key).await?;
-                            }
-                            if elements.len() == 1 {
-                                return Ok(Err(error));
-                            }
-                            let detail = match &error {
-                                node_types::NodeError::Retryable(detail)
-                                | node_types::NodeError::Terminal(detail)
-                                | node_types::NodeError::InvalidInput(detail) => detail,
-                                node_types::NodeError::RateLimited(detail) => &detail.detail,
-                                node_types::NodeError::Cancelled => return Ok(Err(error)),
-                            };
-                            json!({"error":{"code":detail.code,"message":detail.message}})
-                        }
-                        Ok(emission) => {
-                            port = emission.port.or(port);
-                            let results: Vec<Value> = serde_json::from_str(&emission.payload)?;
-                            let mut result = results
-                                .into_iter()
-                                .find(|result| result["request_id"].as_str() == Some(id))
-                                .context("operation returned no correlated result")?;
-                            result
-                                .as_object_mut()
-                                .context("operation result is not an object")?
-                                .remove("request_id");
-                            if result.get("error").is_some() {
-                                if let Some(transaction) = open.transaction() {
-                                    transaction.rollback().await?;
-                                } else {
-                                    open.store().release_claim(operation, key).await?;
-                                }
-                                result
-                            } else {
-                                match complete_operation(&open, serde_json::to_string(&result)?)
-                                    .await
-                                {
-                                    Ok(()) => result,
-                                    Err(Refusal::OutcomeUnknown) => refusal("outcome-unknown"),
-                                    Err(error) => {
-                                        return Err(anyhow::anyhow!(
-                                            "operation completion refused: {error:?}"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            scope_registry::revoke_operation_transaction(&self.scopes, authority.id());
-            let mut answer = body;
-            answer
-                .as_object_mut()
-                .context("stored operation result is not an object")?
-                .insert("request_id".into(), Value::from(id));
-            answers.push(answer);
-        }
-        Ok(Ok(node_types::Emission {
-            payload: serde_json::to_string(&answers)?,
-            port,
-        }))
+        let signing = policy
+            .signed_result
+            .as_ref()
+            .is_some_and(|reads| !reads.fields.is_empty())
+            .then_some(signing);
+        logged::invoke(
+            &mut PostgresLogged {
+                policy,
+                prepare,
+                invoke,
+                open: None,
+                signing,
+                signing_invocations: VecDeque::new(),
+            },
+            operation,
+            input,
+            policy.idempotency_key.as_deref(),
+            entry,
+        )
+        .await
     }
 }
 
@@ -1080,7 +1136,6 @@ impl OperationHost {
     where
         Fut: Future<Output = anyhow::Result<NodeOutcome>> + Send,
     {
-        use wamn_engine::operation::node_types::{ErrorDetail, NodeError};
         let facts = self.sibling_workload(node.route)?;
         let component = facts.component(node.sibling)?;
         let operation = component
@@ -1105,10 +1160,11 @@ impl OperationHost {
                 read: operation.type_ == Some(AppOperationType::Read),
             },
         )?;
-        let mut outcome = if matches!(
+        let write = matches!(
             operation.type_,
             Some(AppOperationType::Write | AppOperationType::Delete)
-        ) {
+        );
+        let mut outcome = if write {
             let input = match serde_json::from_str(&input) {
                 Ok(input) => input,
                 Err(error) => {
@@ -1118,8 +1174,31 @@ impl OperationHost {
                     })));
                 }
             };
-            self.invoke_logged_node(&authority, node.operation, operation, &input, invoke)
-                .await?
+            let prepare = |key: &str| {
+                Ok(OpenOperation {
+                    postgres: Arc::clone(self),
+                    authority: Arc::clone(&authority),
+                    operation: node.operation.clone(),
+                    key: key.to_owned(),
+                    source: None,
+                    settled: true,
+                    signed_result: None,
+                })
+            };
+            Self::invoke_logged_node(
+                node.operation,
+                operation,
+                &input,
+                prepare,
+                |scope, input| invoke(&scope, input),
+                Entry::Workflow,
+                WriteSigning {
+                    workload: &facts.workload,
+                    deadline,
+                },
+            )
+            .await?
+            .map_err(|error| anyhow::anyhow!("operation write refused: {error:?}"))?
         } else {
             let transaction = self
                 .sibling_transaction(
@@ -1154,7 +1233,8 @@ impl OperationHost {
             }
             outcome
         };
-        if let Ok(emission) = &mut outcome
+        if !write
+            && let Ok(emission) = &mut outcome
             && let Some(reads) = &operation.signed_result
             && !reads.fields.is_empty()
         {
@@ -1170,6 +1250,7 @@ impl OperationHost {
                     caller: authority.caller.as_ref(),
                     reads,
                     payload: std::mem::take(&mut emission.payload),
+                    response_bytes: usize::MAX,
                     deadline: deadline.into_std(),
                 })
                 .await;

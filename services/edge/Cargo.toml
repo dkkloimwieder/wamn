@@ -29,7 +29,7 @@ wamn-role.workspace = true
 # The configured project and environment.
 wamn-registry = { workspace = true }
 # The plain host, its ingress and the route guest's workload. No `oci`.
-wash-runtime = { workspace = true, features = ["wasi-config", "wasm_component_model_implements"] }
+wash-runtime = { workspace = true, features = ["wasm_component_model_implements"] }
 # The host owns the serial port: raw mode and the baud rate, with no serial
 # crate.
 rustix = { workspace = true, features = ["termios"] }

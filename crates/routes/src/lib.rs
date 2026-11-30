@@ -19,7 +19,7 @@ pub use host_route::{
 };
 pub use route_identity::{route_attachment_id, route_path};
 
-/// The route configuration key read by the HTTP component.
+/// The route configuration key read by the host at bind.
 pub const HTTP_ROUTES_CONFIG: &str = "wamn.http.routes";
 
 /// Maximum request body size in bytes for buffered host routes.

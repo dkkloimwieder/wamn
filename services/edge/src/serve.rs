@@ -132,17 +132,8 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
         host_memory_budgets(MEMORY_CAP_BYTES, core_instances)?,
         GuestMemoryMode::Count,
         EgressMode::Enforce,
-        &compile_cache_dir(db)?,
+        &status::run_state_dir(db)?.join(COMPILE_CACHE_DIR),
     )
-}
-
-/// The absolute compile cache path beside `db`.
-fn compile_cache_dir(db: &Path) -> anyhow::Result<PathBuf> {
-    let db = std::path::absolute(db).context("resolve the run-state file path")?;
-    Ok(db
-        .parent()
-        .context("the run-state file has no directory")?
-        .join(COMPILE_CACHE_DIR))
 }
 
 /// Load the pinned release, serve its routes, and run the device loop when
@@ -179,6 +170,7 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         app,
         store,
         config.target.org.clone(),
+        engine.host_memory().default_heap_memory,
         Arc::clone(&scopes),
     ));
 
@@ -193,12 +185,9 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         .context("bind the ingress")?,
     );
     let addr = ingress.addr();
-    let route_workload = ingress_workload(&release, &config.http.route_host)?;
+    let route_workload = ingress_workload(&release, &config.http.route_host);
     let host = HostBuilder::default()
         .with_engine((*engine).clone())
-        .with_plugin(Arc::new(
-            wash_runtime::plugin::wasi_config::DynamicConfig::builder().build(),
-        ))?
         .with_plugin(Arc::clone(&scopes) as Arc<dyn wash_runtime::plugin::HostPlugin>)?
         .with_plugin(Arc::new(routing))?
         .with_plugin(Arc::clone(&operation) as _)?
@@ -277,21 +266,12 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
 }
 
 /// The standalone ingress workload, with its bytes from the bundle.
-fn ingress_workload(
-    release: &EdgeRelease,
-    route_host: &str,
-) -> anyhow::Result<WorkloadStartRequest> {
+fn ingress_workload(release: &EdgeRelease, route_host: &str) -> WorkloadStartRequest {
     let mut handler = WitInterface::from("wasi:http/handler@0.3.0");
     handler
         .config
         .insert("host".to_owned(), route_host.to_owned());
-    let routes = wamn_edge_document::http_routes::route_data(
-        release.release().manifest(),
-        &release.release().release().manifest_digest,
-        wamn_app::MAX_HOST_CALL_MS,
-    )
-    .context("project ingress routes")?;
-    Ok(WorkloadStartRequest {
+    WorkloadStartRequest {
         workload_id: INGRESS_WORKLOAD.to_owned(),
         workload: Workload {
             namespace: release.release().target().env.to_string(),
@@ -302,15 +282,7 @@ fn ingress_workload(
                 name: INGRESS_WORKLOAD.to_owned(),
                 bytes: release.ingress().to_vec().into(),
                 digest: Some(bytes_sha256(release.ingress()).to_string()),
-                local_resources: LocalResources {
-                    config: std::collections::BTreeMap::from([(
-                        wamn_routes::HTTP_ROUTES_CONFIG.into(),
-                        serde_json::to_string(&routes).expect("release route data is JSON"),
-                    )])
-                    .into_iter()
-                    .collect(),
-                    ..LocalResources::default()
-                },
+                local_resources: LocalResources::default(),
                 pool_size: 0,
                 max_invocations: 0,
                 max_concurrency: 0,
@@ -319,11 +291,10 @@ fn ingress_workload(
             }],
             host_interfaces: vec![
                 handler,
-                WitInterface::from("wasi:config/store@0.2.0-rc.1"),
                 WitInterface::from("wamn:ingress/routing@0.1.0"),
                 WitInterface::from("wamn:operation/operation@0.1.0"),
             ],
             volumes: Vec::new(),
         },
-    })
+    }
 }

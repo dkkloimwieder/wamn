@@ -14,6 +14,7 @@ pub struct ResultSigning<'a> {
     pub caller: Option<&'a AuthenticatedCaller>,
     pub reads: &'a SignedFileReads,
     pub payload: String,
+    pub response_bytes: usize,
     pub deadline: Instant,
 }
 

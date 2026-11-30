@@ -6,7 +6,7 @@ pub use plan::{Scheme, Sink, content_type, validate_path};
 
 use anyhow::{Context as _, bail, ensure};
 use std::path::{Path, PathBuf};
-use wamn_build_output::fingerprint;
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint};
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
 use wamn_oci::package_artifact::registry_credentials::read_registry_credentials;
 use wamn_oci::package_artifact::{
@@ -204,7 +204,7 @@ pub async fn build_web_artifact(
         let output = wamn_build_output::output_root(package_root);
         let finished = fingerprint::read(&output)?;
         let (compiled, digest) =
-            fingerprint::read_artifact(&output, &finished, Path::new("wamn.json"))?;
+            fingerprint::read_artifact(&output, &finished, Path::new(COMPILED_MANIFEST_NAME))?;
         let path = package_root.join("web/package.json");
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let package: serde_json::Value =
@@ -451,7 +451,10 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use wamn_build_output::fingerprint::{self, Fingerprint};
+    use wamn_build_output::{
+        COMPILED_MANIFEST_NAME,
+        fingerprint::{self, Fingerprint},
+    };
     use wamn_digest::{bytes_sha256, canonical_json_bytes};
     use wamn_test_infrastructure::publish::{
         Server, WEB_MANIFEST, artifact_fixture, fixture_registry,
@@ -480,7 +483,7 @@ mod tests {
         let compiled = canonical_json_bytes(&manifest);
         let record = Fingerprint {
             input: bytes_sha256(b"fixture"),
-            outputs: BTreeMap::from([("wamn.json".into(), bytes_sha256(&compiled))]),
+            outputs: BTreeMap::from([(COMPILED_MANIFEST_NAME.into(), bytes_sha256(&compiled))]),
         };
         (record, compiled)
     }
@@ -492,7 +495,7 @@ mod tests {
         let output = wamn_build_output::output_root(&package);
         fs::create_dir_all(&output).unwrap();
         fingerprint::write(&output, record).unwrap();
-        fs::write(output.join("wamn.json"), compiled).unwrap();
+        fs::write(output.join(COMPILED_MANIFEST_NAME), compiled).unwrap();
         package
     }
 
@@ -598,7 +601,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
             (metadata.contract_digest.to_string())
                 .parse::<wamn_digest::Digest>()
                 .unwrap(),
-            (record.outputs[Path::new("wamn.json")].to_string())
+            (record.outputs[Path::new(COMPILED_MANIFEST_NAME)].to_string())
                 .parse::<wamn_digest::Digest>()
                 .unwrap()
         );

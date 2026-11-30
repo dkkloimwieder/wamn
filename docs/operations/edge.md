@@ -1,6 +1,6 @@
 # Edge device
 
-Run the `wamn-edge` commands on the edge device. See [building the binary](building.md#the-edge-box-binary) and [edge architecture](../architecture/edge.md).
+Run the `wamn-edge` commands on the edge device. See [building the binary](building.md#the-edge-device-binary) and [edge architecture](../architecture/edge.md).
 
 ## Serve
 

@@ -208,8 +208,11 @@ mod tests {
     #[tokio::test]
     async fn the_platform_handler_checks_egress_addresses() {
         let pools = Arc::new(
-            wamn_postgres::WamnPostgres::from_host_config(std::collections::BTreeMap::new())
-                .expect("empty pools"),
+            wamn_postgres::WamnPostgres::from_host_config(
+                std::collections::BTreeMap::new(),
+                wamn_app::MAX_HOST_CALL_MS,
+            )
+            .expect("empty pools"),
         );
         let authorization = Arc::new(wamn_authentication::authorization::Authorization::new(
             Arc::clone(&pools),
@@ -218,6 +221,7 @@ mod tests {
             Arc::clone(&pools),
             Arc::clone(&authorization),
             None,
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
         ));
         let files = Arc::new(Files::new(
             &postgres,

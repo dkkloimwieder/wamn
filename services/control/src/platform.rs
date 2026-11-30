@@ -216,7 +216,7 @@ fn worker_outcome(result: &anyhow::Result<Value>) -> Outcome {
 #[test]
 fn worker_outcome_records_a_restored_upgrade_as_rolled_back() {
     let source = anyhow::anyhow!("upgrade failed");
-    let restored = UpgradeRolledBack::new("wamn-helm-example", "shop", 2, source);
+    let restored = UpgradeRolledBack::new("wamn-helm-example", "shop", source);
     let result = Err(anyhow::Error::new(restored).context("deploy application"));
     assert!(matches!(worker_outcome(&result), Outcome::RolledBack));
 

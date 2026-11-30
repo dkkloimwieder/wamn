@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, bail, ensure};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 use wamn_oci_reference::{
@@ -35,7 +36,6 @@ const TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
 const CREATED_FILE: &str = "artifact-created-at";
 const PACKAGE_ID_ANNOTATION: &str = "wamn.package.id";
 const PACKAGE_VERSION_ANNOTATION: &str = "wamn.package.version";
-const MANIFEST_TITLE: &str = "wamn.json";
 const MIGRATIONS_TITLE: &str = "migrations";
 
 /// The platform packages every package-owned component is admitted with,
@@ -108,7 +108,10 @@ fn pack_layers(manifest_bytes: Vec<u8>, migrations: PackedLayer) -> anyhow::Resu
     let layers = vec![
         PackedLayer {
             media_type: PACKAGE_MANIFEST_MEDIA_TYPE.to_owned(),
-            annotations: BTreeMap::from([(TITLE_ANNOTATION.to_owned(), MANIFEST_TITLE.to_owned())]),
+            annotations: BTreeMap::from([(
+                TITLE_ANNOTATION.to_owned(),
+                COMPILED_MANIFEST_NAME.to_owned(),
+            )]),
             bytes: manifest_bytes,
         },
         migrations,
@@ -162,7 +165,7 @@ pub fn verify_package(
     wamn_build_output::fingerprint::verify_digest(
         &output,
         &finished,
-        Path::new("wamn.json"),
+        Path::new(COMPILED_MANIFEST_NAME),
         bytes_sha256(&directory.manifest_bytes),
     )?;
     let coordinate = wamn_package::package_schema::package_metadata::<
@@ -751,7 +754,7 @@ mod tests {
         let version = "1.0.0-dev.h0123456789ab";
         write(
             &root,
-            "generated/wamn.json",
+            wamn_build_output::COMPILED_MANIFEST,
             &serde_json::to_vec(&serde_json::json!({
                 "package": {"id": "orders", "version": version},
                 "models": {}, "connections": {}, "components": {}, "deploy": {"routes": {}}
@@ -811,7 +814,7 @@ mod tests {
         write(&root, "wamn.k", b"# package\n");
         write(
             &root,
-            "generated/wamn.json",
+            wamn_build_output::COMPILED_MANIFEST,
             br#"{"package":{"id":"wamn_receiving","version":"2.1.0"},"models":{},"connections":{},"components":{}}"#,
         );
         write(&root, "generated/web/index.html", b"old output\n");

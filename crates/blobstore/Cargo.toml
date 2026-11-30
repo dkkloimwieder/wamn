@@ -17,6 +17,7 @@ moka = { workspace = true, features = ["sync"] }
 tokio = { workspace = true, features = ["io-util", "time"] }
 url.workspace = true
 uuid.workspace = true
+wamn-app.workspace = true
 wamn-connection.workspace = true
 wamn-connection-type.workspace = true
 wamn-digest.workspace = true
@@ -28,7 +29,6 @@ bytes.workspace = true
 object_store.workspace = true
 sqlx = { workspace = true, features = ["postgres", "uuid"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-wamn-app.workspace = true
 wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true
 wamn-test-infrastructure.workspace = true

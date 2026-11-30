@@ -7,10 +7,10 @@ mod transaction;
 mod values;
 mod write_log;
 
+use std::fmt;
 use std::sync::Arc;
 
-use wamn_app::database::{Claim, DatabaseTarget, SqlError};
-use wamn_app::session_identity::SessionIdentity;
+use futures_util::{future::BoxFuture, stream::BoxStream};
 use wamn_event::Causation;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
@@ -18,8 +18,59 @@ use wamn_package::canonical_name::CanonicalName;
 pub use native::{administration_transaction, begin_administration, executor_write};
 pub(crate) use transaction::Transaction;
 use values::checkout_pg_error;
-use wamn_postgres::{ConnectionGuard, WamnPostgres, prepare_identity};
+pub(super) use wamn_engine::operation::logged::Claim;
+use wamn_postgres::{ConnectionGuard, SessionIdentity, SqlError, WamnPostgres, prepare_identity};
+use wamn_registry::{ProjectEnvKey, ProjectId};
 use write_log::WriteLog;
+
+/// Values at the application SQL boundary.
+#[derive(Debug)]
+pub(super) enum SqlValue {
+    Null,
+    Boolean(bool),
+    Int32(i32),
+    Int64(i64),
+    Float64(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Numeric(String),
+    Timestamptz(String),
+    Json(String),
+    Uuid(String),
+}
+
+/// The project database selected by the host.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DatabaseTarget<'a> {
+    pub(super) project: &'a ProjectId,
+    pub(super) env: &'a ProjectEnvKey,
+}
+
+type RowBatches = BoxStream<'static, Vec<Vec<SqlValue>>>;
+type QueryCompletion = BoxFuture<'static, anyhow::Result<Result<(), SqlError>>>;
+
+/// Column names, bounded row batches, and the separate completion result.
+pub(super) struct SqlRows {
+    pub(super) columns: Vec<String>,
+    pub(super) batches: RowBatches,
+    pub(super) finished: QueryCompletion,
+}
+
+impl fmt::Debug for SqlRows {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SqlRows")
+            .field("columns", &self.columns)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a failed commit could have changed durable data.
+#[derive(Debug)]
+pub(super) enum CommitFailure {
+    RolledBack(SqlError),
+    Uncertain(SqlError),
+}
 
 pub(crate) async fn begin(
     postgres: &WamnPostgres,

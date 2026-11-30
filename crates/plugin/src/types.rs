@@ -1,7 +1,8 @@
 //! Translate SQL values and refusals at the guest interface.
 
-use wamn_app::database::{SqlError, SqlValue as DatabaseValue};
+use wamn_postgres::SqlError;
 
+use super::operation_sql::SqlValue as DatabaseValue;
 use super::{PgError, SqlValue};
 
 pub(super) fn into_database_value(value: SqlValue) -> DatabaseValue {

@@ -7,14 +7,12 @@ use sqlx::postgres::PgRow as Row;
 use std::fmt::Write as _;
 
 use std::sync::Arc;
-use wamn_app::database::{Claim, DatabaseTarget, SqlError};
 
-use wamn_postgres::WamnPostgres;
+use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
 use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
-use wamn_postgres::ConnectionGuard;
-use wamn_postgres::map_pg_error;
+use super::{Claim, DatabaseTarget};
 
 /// Insert the claim of one key, or nothing when a committed row holds the key.
 ///

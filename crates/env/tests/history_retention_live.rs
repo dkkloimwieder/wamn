@@ -5,6 +5,7 @@ use sqlx::{Connection as _, Row as _};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use wamn_build_output::COMPILED_MANIFEST;
 use wamn_env::apply_package::{self, ApplyPackageRequest};
 use wamn_release::package_source::PackageRoot;
 
@@ -115,7 +116,7 @@ fn write_package(root: &Path) {
     std::fs::create_dir_all(root.join("migrations")).expect("create the fixture package");
     std::fs::create_dir_all(root.join("generated")).expect("create the generated package output");
     std::fs::write(
-        root.join("generated/wamn.json"),
+        root.join(COMPILED_MANIFEST),
         serde_json::to_vec_pretty(&manifest).expect("serialize the fixture manifest"),
     )
     .expect("write the fixture manifest");

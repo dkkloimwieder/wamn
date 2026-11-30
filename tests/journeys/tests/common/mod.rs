@@ -45,6 +45,7 @@ use kube::api::{
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::local_operation::LocalOperation;
@@ -354,6 +355,25 @@ impl Drop for Env {
     }
 }
 
+/// Collect diagnostics and clean up a project alongside the main project.
+pub(super) struct AdditionalProject<'a> {
+    org: &'a Org,
+    pub(super) triple: Triple,
+}
+
+impl<'a> AdditionalProject<'a> {
+    pub(super) fn track(org: &'a Org, triple: Triple) -> Self {
+        failure::env(&triple);
+        Self { org, triple }
+    }
+}
+
+impl Drop for AdditionalProject<'_> {
+    fn drop(&mut self) {
+        failure::delete_env(self.org, &self.triple);
+    }
+}
+
 /// A deployed fixture application and routes that an admin API service calls.
 pub struct App {
     pub routes: Routes,
@@ -412,7 +432,7 @@ pub(super) async fn prepare_caller(
             .context("fixture workspace")?
             .join("target/wamn")
             .join(package)
-            .join("wamn.json"),
+            .join(COMPILED_MANIFEST_NAME),
     )?;
     let owners = wamn_package::manifest::OperationOwners::from_slice(&manifest)?;
     let document: Value = serde_json::from_slice(&manifest)?;

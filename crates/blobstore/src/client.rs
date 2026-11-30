@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use wamn_app::MAX_HOST_CALL_DURATION;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition, ConnectionFacts};
 use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_connection::invocation::ReleaseContext;
@@ -152,12 +153,18 @@ impl ObjectStorage {
                     )
                     .await?;
                 self.stores.try_get_with(key, || {
-                    client::s3(endpoint, &bound.container, secret.expose()).map(Arc::new)
+                    client::s3(
+                        endpoint,
+                        &bound.container,
+                        secret.expose(),
+                        MAX_HOST_CALL_DURATION,
+                    )
+                    .map(Arc::new)
                 })
             }
-            BlobstoreProvider::Gcs => self
-                .stores
-                .try_get_with(key, || client::gcs(&bound.container).map(Arc::new)),
+            BlobstoreProvider::Gcs => self.stores.try_get_with(key, || {
+                client::gcs(&bound.container, MAX_HOST_CALL_DURATION).map(Arc::new)
+            }),
         };
         client.map_err(|error| anyhow::anyhow!("storage client construction failed: {error}"))
     }

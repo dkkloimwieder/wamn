@@ -506,7 +506,10 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
                 args.user_config.display()
             )
         })?;
-    let pools = Arc::new(WamnPostgres::from_host_config(settings.projects)?);
+    let pools = Arc::new(WamnPostgres::from_host_config(
+        settings.projects,
+        wamn_app::MAX_HOST_CALL_MS,
+    )?);
     let envelope = settings
         .oauth_encryption
         .as_ref()
@@ -533,6 +536,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         Arc::clone(&pools),
         Arc::clone(&authorization),
         Some(Arc::clone(&authorization) as _),
+        host_memory.default_heap_memory,
     ));
     let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
         Arc::clone(&authorization) as _,

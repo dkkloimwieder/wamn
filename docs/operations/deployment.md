@@ -118,7 +118,8 @@ Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate
 Deactivation refuses new commands and logins for the org. Its workloads keep running.
 Activation restores admission under the existing grants.
 On kind, the command copies the registry entry into the org's `wamn-registry-pull` Secret.
-The command installs the org chart with public platform settings. Its platform Job writes the control password to the org Secret before the invitation Job runs.
+The command installs the org chart and creates the control Secret.
+Its platform Job writes the control username and password before the invitation Job runs.
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
 
@@ -299,6 +300,8 @@ Kubernetes removes completed Jobs after one hour.
 The system database keeps an append-only journal for environment apply and project deactivation, deploy, rollback, schema apply and reset, and capture-gap repair.
 Control records the authenticated caller and command start.
 Control records dispatch failures and refusals, and workers record the results of operations they run.
+After an upgrade fails, the worker reads Helm history once.
+It records `rolled_back` if the two latest entries are `failed` then `deployed` and both timestamps fall within the upgrade command.
 The journal remains after Kubernetes removes the Job and its logs.
 
 The server selects the image, command, namespace, actor, chart, and credential references.
@@ -358,7 +361,7 @@ The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` val
 An application connection alias names a connection from the shared `connections` map.
 Set `revocation_seconds` to an integer from 0 to 3600 for the environment.
 Deploy takes this applied value from the registry and sets the project fact cache lifetime on each application workload. Zero disables the cache. Each call reads role activity from the database.
-The optional `readiness_budget_seconds` field caps the wait for the selected application template after Helm returns. The wait also shares the Helm command's time budget.
+The optional `readiness_budget_seconds` field caps the replica set annotation check after Helm returns. The check uses the time left in the Helm phase.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
@@ -456,13 +459,13 @@ Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
 Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
-Before deployment or explicit rollback, the worker checks that the deployed Helm revision is serving. If it is unready, the worker restores the newest earlier successful Helm revision before it proceeds. The worker uninstalls an interrupted first install.
+Before deployment or explicit rollback, the worker recovers pending Helm releases.
+It uninstalls an interrupted first install. If an upgrade or rollback is pending, it lets Helm select the previous revision.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.
 It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
-The worker starts the Helm upgrade only if at least 120 seconds remain in the Job. The Helm command and the worker's check for the new template share at most half the remaining time. Helm uses the same timeout for its own rollback.
-If Helm returns success, the worker verifies that each workload from the release is serving its selected template. The current replica set must report Ready for its current generation.
-If that check fails, the worker restores the previous release and checks that it serves again. If this was the first install, the worker uninstalls it. The operation reports the original failure and any rollback or cleanup failure.
+The worker starts the Helm upgrade only if at least 120 seconds remain in the Job. The Helm command and the worker's annotation check share at most half the remaining time. Helm uses the same timeout for rollback.
+If Helm reports success, the worker checks each current replica set for the selected package digest and content revision. If an annotation differs, the worker reports a deployment failure.
 Committed migrations remain installed. Application developers choose schema compatibility and migrate forward if the restored code cannot use the migrated schema. See [Application schema changes](../application-schema-changes.md).
 Environment apply refuses unfinished runs in the selected application.
 When the env file omits an app, `wamn env apply` stops its release and marks the app inactive.
@@ -992,7 +995,7 @@ Without `--revision`, the worker finds the newest earlier deploy. It skips revis
 If no older deploy exists, the command reports the current content revision and refuses.
 The worker refuses revisions whose application Service lacks the route annotation.
 It reads the target package digest from Helm, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
-Before reporting success, the worker verifies that the restored templates are serving. The Helm command and the readiness check share the rollback phase budget within the Job deadline.
+Before reporting success, the worker checks the current replica set annotations against the saved manifest. The Helm command and the check share the rollback phase budget within the Job deadline.
 Rollback keeps installed SQL migrations.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
@@ -1019,12 +1022,13 @@ Before you replace a signing root, plan a coordinated rollout.
 Include trust bundle updates, leaf certificate reissuance, and restarts for clients that load trust at startup.
 
 Runtime pools, OAuth transactions, and resource leases use SQLx with verified TLS.
-Component configuration names the database host, port, database, login, login Secret, and CNPG CA Secret.
+Component configuration names the database host, port, database, login Secret, and server CA source.
+Control reads its system database username from the mounted Secret. Other clients get the username from their configuration.
 The login and CA Secrets live in the consumer’s namespace. Shared identity, the platform SQL Job, and the org provisioning Jobs mount them in `platform`. Hosts and CDC readers mount their database credentials in the environment namespace. Control mounts its system login in the org namespace and reads project logins through Kubernetes.
 Operation workers copy the selected Secret keys to a memory-backed volume as the database names become known.
 The database client reads `ca.crt` from `/etc/wamn/db/<login-secret>/` to verify the server.
 For a password login, the client reads `username` and `password` from that directory.
-It makes sure that the username matches the configured login.
+The client makes sure that the mounted username matches the username that it uses to connect.
 For project logins and platform logins on the system database, SQLx reads `tls.crt` and `tls.key` on each new connection. PostgreSQL matches the certificate's common name to the configured login.
 The namespaced system database issuer signs the platform certificates. The platform SQL Job and org provisioning Jobs mount the `postgres` certificate.
 Project clients use `ca.crt` from the CloudNativePG server CA Secret to verify the server.

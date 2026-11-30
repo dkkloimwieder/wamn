@@ -26,9 +26,6 @@ mod project_env_key;
 pub use env_name::{EnvName, ParseEnvNameError};
 pub use project_env_key::{ParseProjectEnvKeyError, ProjectEnvKey};
 
-mod project_identity;
-pub use project_identity::control_identity_hash;
-
 /// Return the package and component artifact bases for an org origin, in that order.
 pub fn org_artifact_bases(origin: &str) -> (String, String) {
     (

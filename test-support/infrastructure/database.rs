@@ -435,7 +435,6 @@ pub async fn system() -> Result<System> {
     let control_login = wamn_platform_install::provision_org::create_org_control_login(
         &mut admin,
         &"acme".parse()?,
-        &database,
     )
     .await?;
     Ok(System {

@@ -639,19 +639,29 @@ CREATE TABLE registry.env_quota (
 CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON registry.env_quota
     FOR EACH ROW EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- The hash binds the worker to one environment and database. The prefix keeps
--- worker logins distinct from the org apply logins used by SQL fixtures.
+-- Prefix each UTF-8 field with its byte length to keep field boundaries distinct.
+CREATE FUNCTION registry.login_hash(VARIADIC parts text[]) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+    SELECT left(encode(sha256(string_agg(
+        int8send(octet_length(bytes)::bigint) || bytes, ''::bytea ORDER BY position
+    )), 'hex'), 40)
+    FROM unnest(parts) WITH ORDINALITY AS part(value, position)
+    CROSS JOIN LATERAL (SELECT convert_to(value, 'UTF8') AS bytes) AS encoded
+$$;
+REVOKE ALL ON FUNCTION registry.login_hash(text[]) FROM PUBLIC;
+
+CREATE FUNCTION registry.control_login(org_id text) RETURNS text
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT 'wamn_control_' || registry.login_hash(
+        'wamn.control.identity.v0.1', 'org', org_id, 'database', current_database()::text)
+$$;
+REVOKE ALL ON FUNCTION registry.control_login(text) FROM PUBLIC;
+
+-- The hash binds the worker to one environment and database.
 CREATE FUNCTION registry.env_worker_login(org_id text, env_name text, database_name text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
-    SELECT 'wamn_apply_env_' || left(encode(sha256(
-        int8send(28) || convert_to('wamn.apply.env.identity.v0.1', 'UTF8')
-        || int8send(3) || convert_to('org', 'UTF8')
-        || int8send(octet_length(convert_to(org_id, 'UTF8'))::bigint) || convert_to(org_id, 'UTF8')
-        || int8send(3) || convert_to('env', 'UTF8')
-        || int8send(octet_length(convert_to(env_name, 'UTF8'))::bigint) || convert_to(env_name, 'UTF8')
-        || int8send(8) || convert_to('database', 'UTF8')
-        || int8send(octet_length(convert_to(database_name, 'UTF8'))::bigint) || convert_to(database_name, 'UTF8')
-    ), 'hex'), 40)
+    SELECT 'wamn_apply_env_' || registry.login_hash(
+        'wamn.apply.env.identity.v0.1', 'org', org_id, 'env', env_name, 'database', database_name)
 $$;
 REVOKE ALL ON FUNCTION registry.env_worker_login(text, text, text) FROM PUBLIC;
 
@@ -697,19 +707,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
     SELECT org FROM registry.worker_coordinate()
     UNION ALL
     SELECT o.id FROM registry.org o
-    CROSS JOIN (VALUES
-        ('wamn_control_', 'wamn.control.identity.v0.1'),
-        ('wamn_apply_', 'wamn.apply.identity.v0.1')
-    ) AS family(prefix, domain)
-    WHERE o.active AND starts_with(session_user::text, prefix)
-      AND session_user::text = prefix || left(encode(sha256(
-          int8send(octet_length(convert_to(domain, 'UTF8'))::bigint) || convert_to(domain, 'UTF8')
-          || int8send(3) || convert_to('org', 'UTF8')
-          || int8send(octet_length(convert_to(o.id, 'UTF8'))::bigint) || convert_to(o.id, 'UTF8')
-          || int8send(8) || convert_to('database', 'UTF8')
-          || int8send(octet_length(convert_to(current_database(), 'UTF8'))::bigint)
-          || convert_to(current_database(), 'UTF8')
-      ), 'hex'), 40)
+    WHERE o.active AND (
+        (starts_with(session_user::text, 'wamn_control_')
+         AND session_user::text = registry.control_login(o.id))
+        OR (starts_with(session_user::text, 'wamn_apply_')
+            AND session_user::text = 'wamn_apply_' || registry.login_hash(
+                'wamn.apply.identity.v0.1', 'org', o.id, 'database', current_database()::text))
+    )
 $$;
 REVOKE ALL ON FUNCTION registry.login_org() FROM PUBLIC;
 
@@ -1432,7 +1436,8 @@ BEGIN
                     USING (%s) WITH CHECK (%s)', predicate, predicate);
 
     IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(), registry.login_principal(uuid),
+        GRANT EXECUTE ON FUNCTION registry.control_login(text), registry.login_org(),
+            registry.login_env(), registry.login_principal(uuid),
             identity.principal_in_login_org_only(uuid) TO wamn_control;
         GRANT SELECT ON registry.env TO wamn_control;
         GRANT USAGE ON SCHEMA provisioning TO wamn_control;

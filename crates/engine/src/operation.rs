@@ -25,6 +25,7 @@ use crate::invocation_trace::InvocationTrace;
 
 pub mod ambient_cli;
 pub mod json;
+pub mod logged;
 pub mod native_call;
 
 mod bindings {

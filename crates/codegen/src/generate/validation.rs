@@ -7,6 +7,7 @@ use super::{
     stamp_principal_key_column,
 };
 use crate::key::KeyType;
+use crate::materialize::validate_authored_path;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
@@ -1301,7 +1302,9 @@ fn validate_authored_variants(
     authored: &AuthoredSqlDeclaration,
 ) -> Result<(), GenerateError> {
     let variant_count = sort.fields.len() * sort.directions.len();
-    if !safe_sql_path(&authored.default) || authored.variants.len() != variant_count {
+    if validate_authored_path(&authored.default).is_err()
+        || authored.variants.len() != variant_count
+    {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
             format!(
@@ -1318,7 +1321,7 @@ fn validate_authored_variants(
     for ((expected_field, expected_direction), variant) in expected.zip(&authored.variants) {
         if variant.field != expected_field
             || variant.direction != expected_direction
-            || !safe_sql_path(&variant.path)
+            || validate_authored_path(&variant.path).is_err()
             || !paths.insert(variant.path.as_str())
         {
             return Err(GenerateError::new(
@@ -1343,10 +1346,17 @@ pub(super) fn validate_authored_sources(
     manifest: &PackageManifest,
     authored_sql: &[AuthoredSql<'_>],
 ) -> Result<(), GenerateError> {
-    let expected = authored_paths(manifest);
+    let expected = authored_paths(
+        &manifest.models,
+        manifest
+            .custom_operations
+            .values()
+            .flat_map(|operation| operation.statements.values())
+            .map(|statement| statement.path.as_str()),
+    );
     let mut supplied = BTreeSet::new();
     for source in authored_sql {
-        if !safe_sql_path(source.path) || !supplied.insert(source.path) {
+        if validate_authored_path(source.path).is_err() || !supplied.insert(source.path) {
             return Err(GenerateError::for_path(
                 GenerateErrorType::DuplicatePath,
                 "authored SQL path is unsafe or repeated",
@@ -1499,27 +1509,24 @@ fn refuse_generator_owned_queries(
     Ok(())
 }
 
-fn authored_paths(manifest: &PackageManifest) -> BTreeSet<&str> {
-    let mut paths = manifest
-        .models
+pub(crate) fn authored_paths<'a>(
+    models: &'a BTreeMap<SourceName, ModelDeclaration>,
+    statements: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<&'a str> {
+    models
         .values()
         .flat_map(|model| model.operations.values())
         .filter_map(|operation| operation.authored_sql.as_ref())
         .flat_map(|authored| {
-            authored
-                .variants
-                .iter()
-                .map(|variant| variant.path.as_str())
+            std::iter::once(authored.default.as_str()).chain(
+                authored
+                    .variants
+                    .iter()
+                    .map(|variant| variant.path.as_str()),
+            )
         })
-        .collect::<BTreeSet<_>>();
-    paths.extend(
-        manifest
-            .custom_operations
-            .values()
-            .flat_map(|operation| operation.statements.values())
-            .map(|statement| statement.path.as_str()),
-    );
-    paths
+        .chain(statements)
+        .collect()
 }
 
 pub(super) fn authored_sql_map(
@@ -1553,18 +1560,6 @@ fn validate_field<'a>(
             field,
         )
     })
-}
-
-fn safe_sql_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && path
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| extension == "sql")
-        && !path.contains('\\')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
 #[cfg(test)]
