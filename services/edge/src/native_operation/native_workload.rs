@@ -16,7 +16,7 @@ use wash_runtime::host::HostRef;
 use wash_runtime::host::http::{HostHandler, NullServer};
 use wash_runtime::observability::Meters;
 use wash_runtime::plugin::{HostPlugin, PluginBindings};
-use wash_runtime::types::{Component, LocalResources, Workload};
+use wash_runtime::types::{Component, Workload};
 use wash_runtime::wit::WitInterface;
 
 use crate::policy::EdgePolicy;
@@ -38,7 +38,6 @@ pub struct NativeWorkloadSpec {
     pub namespace: String,
     pub name: String,
     pub components: Vec<NativeComponent>,
-    pub local_resources: LocalResources,
     pub host_interfaces: Vec<WitInterface>,
 }
 
@@ -140,12 +139,10 @@ pub async fn load_native_app(
     spec: NativeWorkloadSpec,
     policy: Arc<EdgePolicy>,
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
-    plugin_bindings: &PluginBindings,
     meters: &Meters,
 ) -> anyhow::Result<Arc<NativeApp>> {
     let cleanup = NativePolicyCleanup(Arc::clone(&policy));
-    let workload =
-        Arc::new(load_native_workload(engine, spec, plugins, plugin_bindings, meters).await?);
+    let workload = Arc::new(load_native_workload(engine, spec, plugins, meters).await?);
     let mut dispatch_targets = BTreeMap::new();
     for (id, resolved) in &workload.workloads {
         let target = match resolved.dispatch_target(id, policy.id()).await {
@@ -190,9 +187,9 @@ pub(super) async fn load_native_workload(
     engine: Arc<Engine>,
     spec: NativeWorkloadSpec,
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
-    plugin_bindings: &PluginBindings,
     meters: &Meters,
 ) -> anyhow::Result<NativeWorkload> {
+    let plugin_bindings = PluginBindings::new();
     let mut plugins: HashMap<_, _> = plugins
         .iter()
         .map(|(id, plugin)| (*id, Arc::clone(plugin)))
@@ -216,7 +213,6 @@ pub(super) async fn load_native_workload(
             name: name.clone(),
             bytes: input.bytes.into(),
             digest: Some(input.fact.component_digest.to_string()),
-            local_resources: spec.local_resources.clone(),
             ..Component::default()
         };
         components.push(component);
@@ -262,7 +258,7 @@ pub(super) async fn load_native_workload(
             component,
             &spec.host_interfaces,
             &plugins,
-            plugin_bindings,
+            &plugin_bindings,
             &host,
             meters,
         ))

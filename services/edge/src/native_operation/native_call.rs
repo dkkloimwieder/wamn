@@ -23,16 +23,11 @@ use super::node_types;
 pub struct NativeInvocation {
     pub operation: wamn_package::canonical_name::CanonicalName,
     pub context: node_types::NodeContext,
-    pub input: NativeInput,
+    /// The JSON input for dynamic routing. Nested known calls retain WIT values.
+    pub input: String,
     /// The facts of this call that only the policy reads.
     pub facts: EdgeFacts,
     pub app: Arc<NativeApp>,
-}
-
-/// JSON exists only at dynamic routing. Nested known calls retain WIT values.
-#[derive(Debug)]
-pub enum NativeInput {
-    Encoded(String),
 }
 
 impl fmt::Debug for NativeInvocation {
@@ -109,13 +104,12 @@ impl GuestCall for NativeCall {
                     }
                     Ok::<_, anyhow::Error>(())
                 })?;
-                let NativeInput::Encoded(input) = request.input;
                 call_operation(
                     accessor,
                     instance,
                     &request.operation,
                     request.context,
-                    input,
+                    request.input,
                     &execution,
                     result,
                 )

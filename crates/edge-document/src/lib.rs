@@ -7,7 +7,7 @@ pub mod http_routes;
 mod serving_manifest;
 
 pub use serving_manifest::{
-    AttachmentRef, MAX_SERVING_MANIFEST_BYTES, RELEASE_MANIFEST_FILE_NAME, RouteAttachment,
+    MAX_SERVING_MANIFEST_BYTES, RELEASE_MANIFEST_FILE_NAME, RouteAttachment,
     SERVING_MANIFEST_FORMAT_VERSION, ServedAttachment, ServingComponent, ServingManifest,
     ServingRelation, ServingRelease, ServingRoute, UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL,
     route_attachments,

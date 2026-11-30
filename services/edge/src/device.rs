@@ -71,10 +71,9 @@ pub fn start(
         Some(config.role.as_str().into()),
     );
     let manifest = release.release().manifest();
-    let attachment = manifest
+    let target = manifest
         .attachment(&config.attachment)
         .context("device attachment is missing")?;
-    let target = attachment.route();
     let route = manifest
         .route(&target.package_id, &target.component, &target.operation)
         .context("device route is missing")?;

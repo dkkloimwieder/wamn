@@ -12,7 +12,7 @@ use crate::policy::EdgeFacts;
 pub mod native_call;
 pub mod native_workload;
 
-use native_call::{NativeInput, NativeInvocation, invoke_raw};
+use native_call::{NativeInvocation, invoke_raw};
 use native_workload::NativeApp;
 
 use wamn_engine::operation::{ambient_cli, next_scope, node_types};
@@ -56,7 +56,7 @@ pub async fn invoke_operation(
         NativeInvocation {
             operation: call.operation.to_owned(),
             context: call.context,
-            input: NativeInput::Encoded(json),
+            input: json,
             facts: call.facts,
             app: Arc::clone(app),
         },

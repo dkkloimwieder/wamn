@@ -10,7 +10,7 @@ use crate::native_operation::native_workload::{NativeApp, NativeWorkloadSpec, lo
 use wamn_engine::operation::next_scope;
 use wash_runtime::engine::Engine;
 use wash_runtime::observability::{MeterKind, Meters};
-use wash_runtime::plugin::{HostPlugin, PluginBindings};
+use wash_runtime::plugin::HostPlugin;
 
 use crate::policy::{EDGE_POLICY_ID, EdgePolicy};
 use crate::release::EdgeRelease;
@@ -43,12 +43,10 @@ impl EdgeApp {
                 namespace: target.project_env_key.to_string(),
                 name: target.env.to_string(),
                 components: release.native_components(),
-                local_resources: wash_runtime::types::LocalResources::default(),
                 host_interfaces,
             },
             policy,
             &plugins,
-            &PluginBindings::new(),
             &Meters::new(MeterKind::Duration),
         )
         .await?;

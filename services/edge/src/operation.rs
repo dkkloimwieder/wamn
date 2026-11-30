@@ -74,8 +74,7 @@ impl EdgeOperation {
         let manifest = self.release.release().manifest();
         let attachment = manifest
             .attachment(attachment_id)
-            .ok_or(Refusal::UnknownOperation)?
-            .route();
+            .ok_or(Refusal::UnknownOperation)?;
         manifest
             .route(
                 &attachment.package_id,

@@ -116,6 +116,12 @@ pub enum OperatorDecision {
     OperatorJudgment,
 }
 impl OperatorDecision {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::ExternalEvidence,
+        Self::CounterpartyConfirmation,
+        Self::OperatorJudgment,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ExternalEvidence => "external-evidence",
@@ -132,11 +138,9 @@ impl std::fmt::Display for OperatorDecision {
 impl std::str::FromStr for OperatorDecision {
     type Err = anyhow::Error;
     fn from_str(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "external-evidence" => Ok(Self::ExternalEvidence),
-            "counterparty-confirmation" => Ok(Self::CounterpartyConfirmation),
-            "operator-judgment" => Ok(Self::OperatorJudgment),
-            _ => anyhow::bail!("unknown sample operator decision: {value}"),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|decision| decision.as_str() == value)
+            .ok_or_else(|| anyhow::anyhow!("unknown sample operator decision: {value}"))
     }
 }

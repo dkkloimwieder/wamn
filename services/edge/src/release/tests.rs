@@ -149,8 +149,8 @@ async fn a_pinned_bundle_loads_and_grants_permissions_by_role() {
         .expect("load");
     assert_eq!(release.bundle_digest(), &digest);
     assert_eq!(
-        release.release().release().manifest_digest,
-        release.release().manifest().digest()
+        release.release().manifest_digest(),
+        &release.release().manifest().digest()
     );
     assert_eq!(release.components().as_ref(), [fact()]);
     assert_eq!(release.ingress(), INGRESS);

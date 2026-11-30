@@ -12,8 +12,6 @@
 //! The manifest digest is the SHA-256 of its RFC 8785 canonical JSON.
 //! Sets and maps give the collections a fixed order.
 
-use wamn_package::canonical_name::CanonicalName;
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -21,11 +19,16 @@ use serde_json::Value;
 
 use crate::CatalogIdentityError;
 use wamn_component_policy::{AdmittedComponent, ComponentDescriptor};
+use wamn_package::canonical_name::CanonicalName;
+use wamn_package::package_version::PackageVersion;
 use wamn_package::{
-    ComponentConnection, OperationType, PackageCoordinate, ServingAttachment,
+    ComponentConnection, OperationType, PackageCoordinate, PackageName, ServingAttachment,
     parse_attachment_auth_policy, validate_canonical_operation_for_package,
 };
 use wamn_routes::{HostAttachment, HostRouteSet};
+
+type PackageVersions<'a> = BTreeMap<&'a PackageName, &'a PackageVersion>;
+type RouteTargets<'a> = BTreeSet<(&'a str, &'a str, &'a str)>;
 
 /// The only serving-manifest format admitted by this revision.
 pub const SERVING_MANIFEST_FORMAT_VERSION: u32 = 13;
@@ -177,60 +180,25 @@ pub struct RouteAttachment {
     pub registered_operation: Option<wamn_package::registered_operation::RegisteredOperation>,
 }
 
-/// One borrowed route attachment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AttachmentRef<'a> {
-    Route(&'a RouteAttachment),
-}
-
-impl<'a> AttachmentRef<'a> {
-    pub fn definition(self) -> &'a Value {
-        match self {
-            Self::Route(attachment) => &attachment.definition,
-        }
-    }
-
-    pub fn auth_policy(self) -> &'a Value {
-        match self {
-            Self::Route(attachment) => &attachment.auth_policy,
-        }
-    }
-
-    pub fn registered_operation(
-        self,
-    ) -> Option<&'a wamn_package::registered_operation::RegisteredOperation> {
-        match self {
-            Self::Route(attachment) => attachment.registered_operation.as_ref(),
-        }
-    }
-
-    /// The HTTP attachment and its operation coordinates.
-    pub fn route(self) -> &'a RouteAttachment {
-        match self {
-            Self::Route(attachment) => attachment,
-        }
-    }
-}
-
 /// One attachment a release serves: authored by a package, or a fixed host
 /// route of the platform.
 #[derive(Debug, Clone, Copy)]
 pub enum ServedAttachment<'a> {
-    Authored(AttachmentRef<'a>),
+    Authored(&'a RouteAttachment),
     Host(&'static HostAttachment),
 }
 
 impl<'a> ServedAttachment<'a> {
     pub fn definition(self) -> &'a Value {
         match self {
-            Self::Authored(attachment) => attachment.definition(),
+            Self::Authored(attachment) => &attachment.definition,
             Self::Host(attachment) => &attachment.definition,
         }
     }
 
     pub fn auth_policy(self) -> &'a Value {
         match self {
-            Self::Authored(attachment) => attachment.auth_policy(),
+            Self::Authored(attachment) => &attachment.auth_policy,
             Self::Host(attachment) => &attachment.auth_policy,
         }
     }
@@ -239,7 +207,7 @@ impl<'a> ServedAttachment<'a> {
         self,
     ) -> Option<&'a wamn_package::registered_operation::RegisteredOperation> {
         match self {
-            Self::Authored(attachment) => attachment.registered_operation(),
+            Self::Authored(attachment) => attachment.registered_operation.as_ref(),
             Self::Host(attachment) => attachment.registered_operation(),
         }
     }
@@ -317,8 +285,8 @@ impl ServingManifest {
     }
 
     /// One route attachment by id.
-    pub fn attachment(&self, id: &CanonicalName) -> Option<AttachmentRef<'_>> {
-        self.attachments.get(id).map(AttachmentRef::Route)
+    pub fn attachment(&self, id: &CanonicalName) -> Option<&RouteAttachment> {
+        self.attachments.get(id)
     }
 
     /// The route that calls `operation` of `component` in package `package_id`.
@@ -376,7 +344,10 @@ impl ServingManifest {
                 message: format!("serving manifest JSON is invalid: {error}"),
             }
         })?;
-        manifest.validate()?;
+        let package_versions = manifest.validate_packages()?;
+        manifest.validate_components(&package_versions)?;
+        let routes = manifest.validate_routes(&package_versions)?;
+        manifest.validate_attachments(&package_versions, &routes)?;
         if manifest.as_value() != document || wamn_digest::canonical_json_bytes(&document) != bytes
         {
             return Err(CatalogIdentityError::NonCanonicalJson);
@@ -389,7 +360,7 @@ impl ServingManifest {
         serde_json::to_value(self).expect("serving manifest serializes")
     }
 
-    fn validate(&self) -> Result<(), CatalogIdentityError> {
+    fn validate_packages(&self) -> Result<PackageVersions<'_>, CatalogIdentityError> {
         if self.release.packages.is_empty() {
             return invalid("an effective release must contain at least one exact package pair");
         }
@@ -409,7 +380,13 @@ impl ServingManifest {
                 });
             }
         }
+        Ok(package_versions)
+    }
 
+    fn validate_components(
+        &self,
+        package_versions: &PackageVersions<'_>,
+    ) -> Result<(), CatalogIdentityError> {
         let mut component_names = BTreeSet::new();
         for component in &self.components {
             let descriptor = &component.descriptor;
@@ -428,7 +405,7 @@ impl ServingManifest {
                     );
                 }
             } else {
-                validate_package_member(&package_versions, &component.package_id)?;
+                validate_package_member(package_versions, &component.package_id)?;
             }
 
             if component.descriptor.operations.is_empty() {
@@ -443,7 +420,7 @@ impl ServingManifest {
             }
             for (export, operation) in &component.descriptor.operations {
                 validate_registered_operation(
-                    &package_versions,
+                    package_versions,
                     &component.package_id,
                     operation.registered_operation.as_ref(),
                 )?;
@@ -465,10 +442,16 @@ impl ServingManifest {
                 })?;
             }
         }
+        Ok(())
+    }
 
+    fn validate_routes(
+        &self,
+        package_versions: &PackageVersions<'_>,
+    ) -> Result<RouteTargets<'_>, CatalogIdentityError> {
         let mut routes = BTreeSet::new();
         for route in &self.routes {
-            validate_package_member(&package_versions, &route.package_id)?;
+            validate_package_member(package_versions, &route.package_id)?;
 
             if route.type_ == OperationType::EventHandler {
                 return invalid(format!(
@@ -505,12 +488,19 @@ impl ServingManifest {
                 ));
             }
         }
+        Ok(routes)
+    }
 
+    fn validate_attachments(
+        &self,
+        package_versions: &PackageVersions<'_>,
+        routes: &RouteTargets<'_>,
+    ) -> Result<(), CatalogIdentityError> {
         for (attachment_id, attachment) in &self.attachments {
-            validate_package_member(&package_versions, &attachment.package_id)?;
-            validate_route_target(&routes, attachment_id, attachment)?;
+            validate_package_member(package_versions, &attachment.package_id)?;
+            validate_route_target(routes, attachment_id, attachment)?;
             validate_attachment(
-                &package_versions,
+                package_versions,
                 attachment_id,
                 &attachment.package_id,
                 &attachment.definition,
@@ -538,7 +528,7 @@ fn validate_format_version(document: &Value) -> Result<(), CatalogIdentityError>
 }
 
 fn validate_route_target(
-    routes: &BTreeSet<(&str, &str, &str)>,
+    routes: &RouteTargets<'_>,
     attachment_id: &CanonicalName,
     attachment: &RouteAttachment,
 ) -> Result<(), CatalogIdentityError> {
@@ -567,10 +557,7 @@ fn validate_route_target(
 
 /// The tests that every attachment passes, whatever it targets.
 fn validate_attachment(
-    package_versions: &BTreeMap<
-        &wamn_package::PackageName,
-        &wamn_package::package_version::PackageVersion,
-    >,
+    package_versions: &PackageVersions<'_>,
     attachment_id: &CanonicalName,
     package_id: &wamn_package::PackageName,
     definition: &Value,
@@ -594,10 +581,7 @@ fn validate_attachment(
 }
 
 fn validate_package_member(
-    package_versions: &BTreeMap<
-        &wamn_package::PackageName,
-        &wamn_package::package_version::PackageVersion,
-    >,
+    package_versions: &PackageVersions<'_>,
     package_id: &wamn_package::PackageName,
 ) -> Result<(), CatalogIdentityError> {
     if !package_versions.contains_key(package_id) {
@@ -609,10 +593,7 @@ fn validate_package_member(
 }
 
 fn validate_registered_operation(
-    package_versions: &BTreeMap<
-        &wamn_package::PackageName,
-        &wamn_package::package_version::PackageVersion,
-    >,
+    package_versions: &PackageVersions<'_>,
     package_id: &wamn_package::PackageName,
     operation: Option<&wamn_package::registered_operation::RegisteredOperation>,
 ) -> Result<(), CatalogIdentityError> {
