@@ -18,7 +18,7 @@ common::journey! {
     async fn connection_write_refuses_while_worker_holds_env_lock() -> anyhow::Result<()> {
         let env = Org::create().await?.apply(FIXTURE).await?;
         let org = &env.org;
-        let mut system = org.cluster.observe_system().await?;
+        let mut project = env.observe().await?;
         let source = fixture();
         let input = || json!({
             "project": env.triple.project,
@@ -32,10 +32,10 @@ common::journey! {
             }
         });
         let (deployment, refused) = tokio::join!(env.deploy(&source, FIXTURE), async {
-            wait_for_worker_lock(&mut system, &env.triple, true).await?;
+            wait_for_worker_lock(&mut project, &env.triple, true).await?;
             control_reply(org, "connection.write", input()).await
         });
-        let released = wait_for_worker_lock(&mut system, &env.triple, false).await;
+        let released = wait_for_worker_lock(&mut project, &env.triple, false).await;
         deployment?;
         let refused = refused?;
         released?;
@@ -48,7 +48,7 @@ common::journey! {
 }
 
 async fn wait_for_worker_lock(
-    system: &mut Observed,
+    project: &mut Observed,
     target: &Triple,
     held: bool,
 ) -> anyhow::Result<()> {
@@ -61,7 +61,9 @@ async fn wait_for_worker_lock(
                     WHERE locks.locktype = 'advisory' AND locks.mode = 'ExclusiveLock'
                       AND locks.granted AND locks.database = worker.datid
                       AND worker.datname = current_database()
-                      AND worker.usename = registry.env_worker_login($1, $2, current_database())
+                      AND worker.usename = pg_get_userbyid((
+                          SELECT datdba FROM pg_database WHERE oid = worker.datid
+                      ))
                       AND locks.objsubid = 1
                       AND ((locks.classid::bigint << 32) | locks.objid::bigint)
                           = hashtextextended('wamn-env/' || $1 || '/' || $2, 0)
@@ -69,7 +71,7 @@ async fn wait_for_worker_lock(
             )
             .bind(target.org.as_str())
             .bind(target.env.as_str())
-            .fetch_one(&mut system.connection)
+            .fetch_one(&mut project.connection)
             .await?;
             if locked == held {
                 return anyhow::Ok(());
