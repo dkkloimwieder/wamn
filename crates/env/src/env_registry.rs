@@ -35,7 +35,8 @@ pub async fn record_project_env(
     target: &str,
     secret_name: &str,
     candidate: &InstanceSuffix,
-    disposable: Option<bool>,
+    prod: bool,
+    disposable: bool,
 ) -> anyhow::Result<InstanceSuffix> {
     let namespace = deployment::namespace(transaction, &triple.org, &triple.env)
         .await?
@@ -59,19 +60,27 @@ pub async fn record_project_env(
         .await
         .context("read deployment target")?
         .with_context(|| format!("target {target:?} is not registered"))?;
-    deployment::record(
+    let result = deployment::record(
         transaction,
         &deployment::Registration {
             triple,
             secret_name,
             secret_namespace: Some(&namespace),
             instance_suffix: candidate,
+            prod,
             disposable,
             target_id: &target_id,
         },
     )
-    .await
-    .context("record project deployment")
+    .await;
+    match result {
+        Err(sqlx::Error::RowNotFound) => anyhow::bail!(
+            "environment {}/{} is missing or its provisioned prod value differs from the file",
+            triple.org,
+            triple.env
+        ),
+        result => result.context("record project deployment"),
+    }
 }
 
 /// Require the environment's registry coordinate to exist.

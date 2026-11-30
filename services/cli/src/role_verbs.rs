@@ -4,15 +4,14 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use wamn_role::RoleName;
 
-/// The application host and the caller's session.
+use crate::operation_verbs::ControlHost;
+
+/// The application host.
 #[derive(Debug, Args)]
 pub struct EnvArgs {
     /// Application API base URL, including /<project>/<app>/api.
     #[arg(long)]
     pub app_url: String,
-    /// The caller's session token.
-    #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
-    pub token: String,
 }
 
 /// An authored role assignment for one user.
@@ -87,5 +86,9 @@ pub async fn run(command: RoleCommand) -> anyhow::Result<()> {
             json!({"role": args.role, "operation": args.operation}),
         ),
     };
-    crate::component_verbs::call(&env.app_url, &env.token, operation, &value).await
+    let result = ControlHost::from_env(Some(env.app_url))?
+        .call(operation, &value)
+        .await?;
+    println!("{result}");
+    Ok(())
 }

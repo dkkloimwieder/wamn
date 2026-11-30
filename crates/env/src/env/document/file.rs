@@ -22,6 +22,12 @@ pub struct EnvFile {
     pub org: OrgId,
     #[schemars(with = "String")]
     pub env: EnvName,
+    /// Whether this environment serves the org's primary domain.
+    #[serde(default)]
+    pub prod: bool,
+    /// Whether this environment permits a schema reset.
+    #[serde(default)]
+    pub disposable: bool,
     #[schemars(regex(pattern = r"\S"))]
     pub target: String,
     #[serde(default = "default_readiness_budget_seconds")]

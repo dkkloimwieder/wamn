@@ -87,7 +87,8 @@ pub async fn create(
     let namespace = namespace.as_str();
     async {
         set_chart_settings(&mut values, &committed, &login)?;
-        let values_file = tempfile::NamedTempFile::new().context("create a file for env chart values")?;
+        let values_file =
+            tempfile::NamedTempFile::new().context("create a file for env chart values")?;
         serde_json::to_writer(values_file.as_file(), &values).context("write env chart values")?;
         let storage = helm::org_release_namespace(org.as_str());
         let release = boundary_release(env);
@@ -102,22 +103,30 @@ pub async fn create(
             helm::Install::ExistingNamespace,
         )
         .await?;
-        let worker_job = env_provision_job(org, env, committed.prod, image, &database, EnvSqlStep::PublishWorker);
+        let worker_job = env_provision_job(
+            org,
+            env,
+            committed.prod,
+            image,
+            &database,
+            EnvSqlStep::PublishWorker,
+        );
         run_sql_job(&target, &worker_job).await?;
         org_resources::write_registry_credentials_in(&target, namespace, &credentials).await?;
         if encryption["provider"] == "local" {
             let mut key = [0_u8; 32];
-            SystemRandom::new()
-                .fill(&mut key)
-                .map_err(|_| anyhow::anyhow!("generate the OAuth encryption key for {org}/{env}"))?;
+            SystemRandom::new().fill(&mut key).map_err(|_| {
+                anyhow::anyhow!("generate the OAuth encryption key for {org}/{env}")
+            })?;
             env_resources::ensure_oauth_key(&target, namespace, OAUTH_SECRET, &key).await?;
         }
         crate::org_install::wait_for_trust(&target, namespace).await
     }
     .await
     .with_context(|| {
-        let prod_arg = if committed.prod { " --prod" } else { "" };
-        format!("env {org}/{env} is recorded. Run wamn env create {org}/{env}{prod_arg} again to finish provisioning")
+        format!(
+            "env {org}/{env} is recorded. Run wamn env create again with the same environment file"
+        )
     })
 }
 

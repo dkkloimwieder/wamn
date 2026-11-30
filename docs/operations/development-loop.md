@@ -8,7 +8,7 @@ The deployed release stays available after the command exits.
 ## Prepare the platform
 
 Use the [deployment procedure](deployment.md) to install a disposable development platform.
-Provision the env with `wamn env create <org>/<env>` using the admin kubeconfig.
+Provision the environment from its file with `wamn env create --env env.yaml` using the admin kubeconfig.
 Apply its authored `env.yaml` through `wamn env apply`.
 Make the registry and control endpoint reachable from the development machine.
 Use the platform's own credential and identity services for connections and sign-in.
@@ -16,7 +16,7 @@ Use the platform's own credential and identity services for connections and sign
 Set `WAMN_CONTROL_URL` to the control service URL and `WAMN_TOKEN` to the caller's token.
 If SQL or the verification schema changes, refresh the [committed describe evidence](building.md#wamn-build).
 Pass `--refresh-describe` to a dev invocation to refresh with the dev base pins.
-Set `DATABASE_URL` or pass `--database-url` for that invocation.
+Set `DATABASE_URL` for that invocation.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 Set `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
 If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.

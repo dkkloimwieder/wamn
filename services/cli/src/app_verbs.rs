@@ -60,7 +60,8 @@ pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> an
         Some(package) => {
             let document =
                 env::analyse::select_app(&file.into_project(&triple.project)?, Some(&args.app))?;
-            let describe = args.describe.mode(false)?;
+            let database_url = std::env::var("DATABASE_URL").ok();
+            let describe = args.describe.mode(database_url.as_deref(), false)?;
             let (registry, component_base) =
                 crate::package_verbs::package_registry(registry_auth_file)?;
             let published = wamn_build::source_deploy::publish_from_env(

@@ -8,36 +8,19 @@ use std::{
     path::{Path, PathBuf},
 };
 use wamn_env::env::document::EnvFile;
-use wamn_registry::{EnvName, OrgId, ProjectId, Triple};
+use wamn_registry::{ProjectId, Triple};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Provision an env using the admin kubeconfig for a kind platform.
     Create {
-        #[arg(value_name = "ORG/ENV", value_parser = parse_env)]
-        coordinate: EnvCoordinate,
-        /// Mark this env as prod on first provisioning.
+        /// The environment file.
         #[arg(long)]
-        prod: bool,
+        env: PathBuf,
     },
     Apply(Apply),
     DeactivateProject(DeactivateProject),
 }
-/// An operator env coordinate without a project.
-#[derive(Clone, Debug)]
-pub struct EnvCoordinate {
-    org: OrgId,
-    env: EnvName,
-}
-
-fn parse_env(coordinate: &str) -> anyhow::Result<EnvCoordinate> {
-    let (org, env) = coordinate.split_once('/').context("expected org/env")?;
-    Ok(EnvCoordinate {
-        org: org.parse()?,
-        env: env.parse()?,
-    })
-}
-
 #[derive(Debug, Args)]
 pub struct Apply {
     /// The target environment file.
@@ -45,8 +28,6 @@ pub struct Apply {
     pub env: PathBuf,
     #[arg(long)]
     pub app: Option<wamn_registry::AppName>,
-    #[arg(long)]
-    pub disposable: bool,
 }
 #[derive(Debug, Args)]
 pub struct DeactivateProject {
@@ -77,7 +58,7 @@ pub(crate) fn project_coordinate(file: &Path, project: ProjectId) -> anyhow::Res
 
 pub async fn revoke_pat(args: RevokePat) -> anyhow::Result<()> {
     let target = project_coordinate(&args.env, args.project)?;
-    let result = ControlHost::for_org_from_env(None, &target.org)?
+    let result = ControlHost::for_org_from_env(&target.org)?
         .call(
             "pat.revoke",
             &json!({"project":target.project,"env":target.env,"token_prefix":args.prefix}),
@@ -89,11 +70,12 @@ pub async fn revoke_pat(args: RevokePat) -> anyhow::Result<()> {
 
 pub async fn run(command: Command, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let (operation, triple, value) = match command {
-        Command::Create { coordinate, prod } => {
+        Command::Create { env } => {
+            let document = EnvFile::compile(&env)?;
             return wamn_platform_install::env_install::create(
-                &coordinate.org,
-                &coordinate.env,
-                prod,
+                &document.org,
+                &document.env,
+                document.prod,
                 registry_auth_file,
                 &crate::package_verbs::registry_ca_paths(),
             )
@@ -109,7 +91,7 @@ pub async fn run(command: Command, registry_auth_file: Option<&Path>) -> anyhow:
             (
                 "env.configure",
                 triple,
-                json!({"document":document,"disposable":args.disposable.then_some(true),"app":args.app}),
+                json!({"document":document,"app":args.app}),
             )
         }
         Command::DeactivateProject(args) => {

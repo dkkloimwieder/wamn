@@ -12,9 +12,6 @@ use wamn_routes::{HostAttachment, HostRouteSet};
 /// A route request with a separate, write-only credential file.
 #[derive(Debug, Args)]
 pub struct ConfigurationArgs {
-    /// The caller's session token.
-    #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
-    pub token: String,
     /// JSON request with project, name, environment, and route parameters.
     #[arg(long)]
     pub file: PathBuf,
@@ -110,22 +107,8 @@ fn request(args: &ConfigurationArgs, operation: &str) -> anyhow::Result<Value> {
 /// Call one route with the caller's token and print its response.
 pub async fn configuration(args: ConfigurationArgs, operation: &str) -> anyhow::Result<()> {
     let value = request(&args, operation)?;
-    let result = ControlHost::from_env(Some(args.token))?
-        .call(operation, &value)
-        .await?;
+    let result = ControlHost::from_env(None)?.call(operation, &value).await?;
     println!("{result}");
-    Ok(())
-}
-
-/// Call a control route with an already assembled request value.
-pub(crate) async fn call(
-    host_url: &str,
-    token: &str,
-    operation: &str,
-    value: &Value,
-) -> anyhow::Result<()> {
-    let value = invoke(host_url, token, operation, value).await?;
-    println!("{value}");
     Ok(())
 }
 
