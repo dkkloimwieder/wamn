@@ -17,13 +17,11 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_package::manifest::AuthoredManifest;
 use wamn_package::manifest::{
     CommandIdempotence, CrudAction, ENVELOPE, PAGE_LIMIT, RAW_BODY_MAXIMUM,
 };
-
-/// A source-root JSON manifest is refused.
-const HAND_WRITTEN_MANIFEST: &str = "wamn.json";
 
 const SCHEMA_MODULE: &str = include_str!("../kcl/manifest/manifest.k");
 const SCHEMA_MODULE_DECLARATION: &str = include_str!("../kcl/manifest/kcl.mod");
@@ -41,8 +39,8 @@ const SCHEMA_MODULE_DECLARATION: &str = include_str!("../kcl/manifest/kcl.mod");
 /// when KCL refuses the file, or when the file states a derived member.
 pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<AuthoredManifest> {
     ensure!(
-        !package_root.join(HAND_WRITTEN_MANIFEST).exists(),
-        "{}: the manifest is authored in wamn.k; wamn.json is generated",
+        !package_root.join(COMPILED_MANIFEST_NAME).exists(),
+        "{}: the manifest is authored in wamn.k; {COMPILED_MANIFEST_NAME} is generated",
         package_root.display()
     );
     let bytes =

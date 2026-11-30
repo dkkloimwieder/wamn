@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use sqlx::Row as _;
 use tempfile::TempDir;
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_codegen::build::{
     BuildRequest, DescribeMode, generate_prepared, package_output, prepare_source,
 };
@@ -149,7 +150,7 @@ async fn build(package: &Path, output_root: &Path, database: &str) -> anyhow::Re
             .parse()
             .expect("valid fixture name"),
     )
-    .join("wamn.json");
+    .join(COMPILED_MANIFEST_NAME);
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
@@ -465,7 +466,8 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
                 .expect("valid fixture name"),
         );
         let manifest: Value =
-            serde_json::from_slice(&fs::read(output.join("wamn.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(output.join(COMPILED_MANIFEST_NAME)).unwrap())
+                .unwrap();
         let projection = &manifest["custom_operations"]["widget.list"];
         assert_eq!(projection["statements"]["list"]["row"][1]["type"], "text");
         for field in projection["statements"]["list"]["row"].as_array().unwrap() {
@@ -521,7 +523,7 @@ async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
     );
     let source = prepare_source(&request.package_root).unwrap();
     let base = source.bases().values().next().expect("fixture base");
-    let base = package_output(&output, &base.package).join("wamn.json");
+    let base = package_output(&output, &base.package).join(COMPILED_MANIFEST_NAME);
     let base = PackageManifest::from_slice(&fs::read(base).unwrap()).unwrap();
     generate_prepared(&request, &source, &[base], None)
         .await
@@ -534,7 +536,7 @@ async fn overlay_builds_inherit_owner_fields_from_compiled_manifests() {
                     .parse()
                     .expect("valid fixture name"),
             )
-            .join("wamn.json"),
+            .join(COMPILED_MANIFEST_NAME),
         )
         .unwrap(),
     )

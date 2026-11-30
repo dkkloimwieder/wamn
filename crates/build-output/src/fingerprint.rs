@@ -9,6 +9,8 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wamn_digest::{Digest, bytes_sha256};
 
+use crate::COMPILED_MANIFEST_NAME;
+
 /// A finished build's input key and the files produced by that build.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,8 +48,10 @@ pub fn read(output: &Path) -> Result<Fingerprint> {
     )
     .with_context(|| format!("decode {}", marker.display()))?;
     ensure!(
-        fingerprint.outputs.contains_key(Path::new("wamn.json")),
-        "build has no wamn.json"
+        fingerprint
+            .outputs
+            .contains_key(Path::new(COMPILED_MANIFEST_NAME)),
+        "build has no {COMPILED_MANIFEST_NAME}"
     );
     for file in fingerprint.outputs.keys() {
         ensure!(

@@ -4,14 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use wamn_scalar::SqlValueType;
 
-use pg_query::NodeEnum;
 use pg_query::protobuf::{JoinType, Node, RangeVar, SelectStmt, SetOperation};
+use pg_query::{NodeEnum, NodeRef};
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_schema::ir::{CatalogIr, ConstraintType, Table, View, ViewColumnOrigin};
 
 use crate::generate::AuthoredSql;
+use crate::sql_analysis::{is_grouped, is_window, nodes};
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::CustomOperationDeclaration;
+use wamn_package::local_operation::LocalOperation;
+use wamn_package::manifest::{CustomOperationDeclaration, StaticSqlStatementDeclaration};
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
@@ -32,20 +34,14 @@ fn table_ref(table: &Table) -> FeedTable {
     }
 }
 
-fn refusal(
-    operation: &wamn_package::local_operation::LocalOperation,
-    reason: impl std::fmt::Display,
-) -> GenerateError {
+fn refusal(operation: &LocalOperation, reason: impl std::fmt::Display) -> GenerateError {
     GenerateError::new(
         GenerateErrorType::InvalidOperation,
         format!("{operation} feed: {reason}"),
     )
 }
 
-fn parse(
-    sql: &str,
-    operation: &wamn_package::local_operation::LocalOperation,
-) -> Result<pg_query::ParseResult, GenerateError> {
+fn parse(sql: &str, operation: &LocalOperation) -> Result<pg_query::ParseResult, GenerateError> {
     pg_query::parse(sql).map_err(|error| refusal(operation, format!("cannot read SELECT: {error}")))
 }
 
@@ -118,12 +114,30 @@ pub(crate) fn derive(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
     sources: &[AuthoredSql<'_>],
-    name: &wamn_package::local_operation::LocalOperation,
+    name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<Option<FeedSource>, GenerateError> {
     if operation.feed != Some(true) {
         return Ok(None);
     }
+    let (root, key, statement) = validate_feed_declaration(catalog, manifest, name, operation)?;
+    let view = feed_select(catalog, sources, name, root, key, statement)?;
+    feed_links(catalog, manifest, view, name, root).map(Some)
+}
+
+fn validate_feed_declaration<'catalog, 'operation>(
+    catalog: &'catalog CatalogIr,
+    manifest: &PackageManifest,
+    name: &LocalOperation,
+    operation: &'operation CustomOperationDeclaration,
+) -> Result<
+    (
+        &'catalog Table,
+        &'operation str,
+        &'operation StaticSqlStatementDeclaration,
+    ),
+    GenerateError,
+> {
     let fail = |reason: &str| refusal(name, reason);
     let lists = operation
         .lists
@@ -142,7 +156,8 @@ pub(crate) fn derive(
     if crate::key::primary_key(root) != Some("id") {
         return Err(fail("the root needs a single primary key named id"));
     }
-    let [statement] = operation.statements.values().collect::<Vec<_>>()[..] else {
+    let mut statements = operation.statements.values();
+    let (Some(statement), None) = (statements.next(), statements.next()) else {
         return Err(fail(
             "an authored feeding read needs exactly one SELECT statement",
         ));
@@ -196,57 +211,68 @@ pub(crate) fn derive(
             ));
         }
     }
+    Ok((root, key.as_str(), statement))
+}
+
+fn feed_select<'a>(
+    catalog: &'a CatalogIr,
+    sources: &[AuthoredSql<'_>],
+    name: &LocalOperation,
+    root: &Table,
+    key: &str,
+    statement: &StaticSqlStatementDeclaration,
+) -> Result<&'a View, GenerateError> {
+    let fail = |reason: &str| refusal(name, reason);
     let sql = sources
         .iter()
         .find(|source| source.path() == statement.path)
         .ok_or_else(|| fail("the authored statement is missing"))?;
     let sql = std::str::from_utf8(sql.bytes()).map_err(|_| fail("the statement is not UTF-8"))?;
-    if crate::sql_analysis::groups_or_windows(sql.as_bytes()) {
+    let parsed = parse(sql, name)?;
+    if nodes(&parsed)
+        .iter()
+        .any(|node| is_grouped(node) || is_window(node))
+    {
         return Err(fail(
             "the authored statement has GROUP BY or a window function",
         ));
     }
-    let parsed = parse(sql, name)?;
     let query = select(&parsed).ok_or_else(|| fail("the authored statement must be one SELECT"))?;
-    if !query.group_clause.is_empty() || !query.window_clause.is_empty()
-        || parsed.protobuf.nodes().iter().any(|(node, _, _, _)| matches!(node, pg_query::NodeRef::FuncCall(call) if call.over.is_some()))
-    {
-        return Err(fail("the authored statement has GROUP BY or a window function"));
-    }
     if query.limit_count.is_some() || query.limit_offset.is_some() {
         return Err(fail("the authored statement has LIMIT or OFFSET"));
     }
-    let relations = parsed
-        .protobuf
-        .nodes()
-        .into_iter()
-        .filter_map(|(node, _, _, _)| {
-            if let pg_query::NodeRef::RangeVar(relation) = node {
-                Some(relation)
-            } else {
-                None
-            }
+    let shape = parsed.protobuf.nodes();
+    let views = shape
+        .iter()
+        .filter_map(|(node, _, _, _)| match node {
+            NodeRef::RangeVar(relation) => Some(*relation),
+            _ => None,
         })
-        .collect::<Vec<_>>();
-    for relation in &relations {
-        if !catalog.views().iter().any(|view| {
-            view.name() == relation.relname
-                && (relation.schemaname.is_empty() || view.schema() == relation.schemaname)
-        }) {
-            return Err(refusal(
-                name,
-                format!("relation {} is not an authored view", relation.relname),
-            ));
-        }
-    }
-    let [relation] = relations.as_slice() else {
+        .map(|relation| {
+            let view = catalog
+                .views()
+                .iter()
+                .find(|view| {
+                    view.name() == relation.relname
+                        && (relation.schemaname.is_empty() || view.schema() == relation.schemaname)
+                })
+                .ok_or_else(|| {
+                    refusal(
+                        name,
+                        format!("relation {} is not an authored view", relation.relname),
+                    )
+                })?;
+            Ok((relation, view))
+        })
+        .collect::<Result<Vec<_>, GenerateError>>()?;
+    let [(relation, view)] = views.as_slice() else {
         return Err(refusal(
             name,
             format!(
                 "the authored statement must read exactly one authored view, found relations {}",
-                relations
+                views
                     .iter()
-                    .map(|relation| relation.relname.as_str())
+                    .map(|(relation, _)| relation.relname.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -255,11 +281,9 @@ pub(crate) fn derive(
     if !matches!(query.from_clause.as_slice(), [node] if matches!(node.node.as_ref(), Some(NodeEnum::RangeVar(_))))
         || query.with_clause.is_some()
         || query.op != SetOperation::SetopNone as i32
-        || parsed
-            .protobuf
-            .nodes()
+        || shape
             .iter()
-            .filter(|(node, _, _, _)| matches!(node, pg_query::NodeRef::SelectStmt(_)))
+            .filter(|(node, _, _, _)| matches!(node, NodeRef::SelectStmt(_)))
             .count()
             != 1
     {
@@ -271,14 +295,6 @@ pub(crate) fn derive(
             ),
         ));
     }
-    let view = catalog
-        .views()
-        .iter()
-        .find(|view| {
-            view.name() == relation.relname
-                && (relation.schemaname.is_empty() || view.schema() == relation.schemaname)
-        })
-        .expect("view resolved above");
     let key_column = result_column(query, key, alias(relation))
         .and_then(|field| view.columns().iter().find(|column| column.name() == field));
     if key_column
@@ -294,6 +310,16 @@ pub(crate) fn derive(
             ),
         ));
     }
+    Ok(view)
+}
+
+fn feed_links(
+    catalog: &CatalogIr,
+    manifest: &PackageManifest,
+    view: &View,
+    name: &LocalOperation,
+    root: &Table,
+) -> Result<FeedSource, GenerateError> {
     let joins = validate_view(catalog, view, root);
     let used = |table: &Table, from: &Table, column: &str| {
         joins.as_ref().map_or(true, |joins| {
@@ -401,11 +427,11 @@ pub(crate) fn derive(
             format!("view {}.{}: {reason}", view.schema(), view.name()),
         )
     })?;
-    Ok(Some(FeedSource {
+    Ok(FeedSource {
         root: table_ref(root),
         read_set,
         join_path,
-    }))
+    })
 }
 
 fn result_column<'a>(query: &'a SelectStmt, key: &'a str, relation: &str) -> Option<&'a str> {
@@ -445,10 +471,21 @@ fn validate_view(
     if !query.distinct_clause.is_empty() {
         return Err("DISTINCT is not supported".into());
     }
-    if crate::sql_analysis::groups_or_windows(view.definition().as_bytes()) && query.group_clause.is_empty()
-        || !query.window_clause.is_empty()
-        || parsed.protobuf.nodes().iter().any(|(node, _, _, _)| matches!(node, pg_query::NodeRef::FuncCall(call) if call.over.is_some()))
-    { return Err("window functions are not supported".into()) }
+    let grouped = !query.group_clause.is_empty();
+    let shape = parsed.protobuf.nodes();
+    let refuses_window = if grouped {
+        !query.window_clause.is_empty()
+            || shape
+                .iter()
+                .any(|(node, _, _, _)| matches!(node, NodeRef::FuncCall(_)) && is_window(node))
+    } else {
+        nodes(&parsed)
+            .iter()
+            .any(|node| is_window(node) || is_grouped(node))
+    };
+    if refuses_window {
+        return Err("window functions are not supported".into());
+    }
     if query.op != SetOperation::SetopNone as i32 {
         return Err("set operations are not supported".into());
     }
@@ -459,11 +496,9 @@ fn validate_view(
         return Err("LIMIT and OFFSET are not supported".into());
     }
     if query.with_clause.is_some()
-        || parsed
-            .protobuf
-            .nodes()
+        || shape
             .iter()
-            .filter(|(node, _, _, _)| matches!(node, pg_query::NodeRef::SelectStmt(_)))
+            .filter(|(node, _, _, _)| matches!(node, NodeRef::SelectStmt(_)))
             .count()
             != 1
     {
@@ -472,7 +507,6 @@ fn validate_view(
     let [from] = query.from_clause.as_slice() else {
         return Err("FROM must start at the root table".into());
     };
-    let grouped = !query.group_clause.is_empty();
     let mut aliases = BTreeMap::new();
     let mut joins = Vec::new();
     view_from(from, catalog, root, grouped, &mut aliases, &mut joins)?;

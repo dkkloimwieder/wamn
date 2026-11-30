@@ -15,7 +15,7 @@ use wamn_schema::ir::CatalogIr;
 use crate::describe::DescribedStatement;
 
 const DIRECTORY: &str = ".wamn/describe";
-const FILE: &str = "v3.json";
+const FILE: &str = "describe.json";
 const POSTGRES_MAJOR: u32 = 18;
 
 #[derive(Debug, Serialize, Deserialize)]

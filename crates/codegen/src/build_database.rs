@@ -14,7 +14,7 @@ use sqlx::{
 use wamn_package::manifest::CONTROL_OWNED_RELATION_TABLES;
 use wamn_schema::ir::CatalogIr;
 
-use crate::catalog::read_catalog_excluding_relations;
+use crate::catalog::{PLATFORM_REFERENCE_TABLES, read_catalog_excluding_relations};
 use crate::describe::{DescribedColumn, DescribedStatement};
 use crate::generate::AuthoredSql;
 use wamn_postgres::package_migrations::migrator;
@@ -137,15 +137,19 @@ pub(crate) async fn migrate(
         }
         // Public platform identity keys support application foreign keys.
         // These verification relations contain no system database or registry data.
-        sqlx::raw_sql(
-            "CREATE SCHEMA IF NOT EXISTS platform;
-             CREATE TABLE IF NOT EXISTS platform.external_system (id uuid PRIMARY KEY);
-             CREATE TABLE IF NOT EXISTS platform.file (id uuid PRIMARY KEY);
-             CREATE TABLE IF NOT EXISTS platform.\"user\" (id uuid PRIMARY KEY)",
-        )
-        .execute(&client)
-        .await
-        .context("create platform references for package verification")?;
+        let mut sql = String::from("CREATE SCHEMA IF NOT EXISTS platform;");
+        for table in PLATFORM_REFERENCE_TABLES {
+            let table = escape_identifier(table);
+            writeln!(
+                sql,
+                "CREATE TABLE IF NOT EXISTS platform.{table} (id uuid PRIMARY KEY);"
+            )
+            .expect("writing to a String cannot fail");
+        }
+        sqlx::raw_sql(AssertSqlSafe(sql).into_sql_str())
+            .execute(&client)
+            .await
+            .context("create platform references for package verification")?;
         // Platform helpers precede generated SQL in every verification database.
         create_history_tables(&client, history).await?;
         register_verification_principal(&client).await?;

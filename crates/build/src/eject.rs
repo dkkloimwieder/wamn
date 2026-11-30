@@ -3,14 +3,16 @@ use anyhow::{Context as _, Result};
 use quote::quote;
 use std::{fs, io::Write as _, path::Path};
 use syn::{Item, spanned::Spanned as _};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 
 /// Replace an empty action implementation with its current generated default.
 /// The operation's types, SQL and validation continue to come from the compiler.
 pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
     let (model, action) = local.split_once('.').context("use model.action")?;
     let output = wamn_build_output::output_root(package);
-    let manifest =
-        wamn_component_policy::PackageManifest::from_slice(&fs::read(output.join("wamn.json"))?)?;
+    let manifest = wamn_component_policy::PackageManifest::from_slice(&fs::read(
+        output.join(COMPILED_MANIFEST_NAME),
+    )?)?;
     let declaration = manifest
         .models
         .get(model)
@@ -187,7 +189,7 @@ mod tests {
         .unwrap();
         let output = wamn_build_output::output_root(&package);
         fs::create_dir_all(output.join("component")).unwrap();
-        fs::write(output.join("wamn.json"), serde_json::to_vec(&serde_json::json!({
+        fs::write(output.join(COMPILED_MANIFEST_NAME), serde_json::to_vec(&serde_json::json!({
             "package": {"id": "package", "version": "1.0.0"},
             "models": {"thing": {"schema": "data", "table": "thing", "owner": "package", "default_sort": {"field": "id", "direction": "ascending"}, "audit_log": {"columns": [], "retention": "none"}, "operations": {"get": {"permission": "thing.get", "result": "one"}}}},
             "connections": {}, "components": {"component": {}}

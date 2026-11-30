@@ -10,6 +10,7 @@ test = false
 
 [dependencies]
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "json"] }
+wamn-build-output.workspace = true
 
 [lints]
 workspace = true

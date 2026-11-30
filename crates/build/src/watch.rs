@@ -693,8 +693,11 @@ mod tests {
             fs::create_dir_all(self.package().join("generated")).expect("create generated root");
             fs::create_dir_all(self.package().join("migrations")).expect("create migrations root");
             fs::create_dir_all(self.component().join("src")).expect("create component source root");
-            fs::write(self.package().join("generated/wamn.json"), "{}")
-                .expect("write package manifest");
+            fs::write(
+                self.package().join(wamn_build_output::COMPILED_MANIFEST),
+                "{}",
+            )
+            .expect("write package manifest");
             fs::write(self.package().join("query/widget_list.sql"), "SELECT 1")
                 .expect("write authored SQL");
             fs::write(self.component().join("src/lib.rs"), "pub fn value() {}")

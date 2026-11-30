@@ -69,16 +69,16 @@ pub(crate) fn read_sql_sources<'a>(
         .collect()
 }
 
-fn validate_authored_path(path: &str) -> Result<()> {
-    let path = Path::new(path);
+pub(crate) fn validate_authored_path(path: &str) -> Result<()> {
+    let mut components = path.split('/');
     ensure!(
-        (path.starts_with("query") || path.starts_with("command"))
-            && path.extension().is_some_and(|extension| extension == "sql")
-            && path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_))),
-        "authored SQL path must be a safe package-relative query/*.sql or command/*.sql path: {}",
-        path.display()
+        matches!(components.next(), Some("query" | "command"))
+            && Path::new(path)
+                .extension()
+                .is_some_and(|extension| extension == "sql")
+            && !path.contains('\\')
+            && components.all(|component| !matches!(component, "" | "." | "..")),
+        "authored SQL path must be a safe package-relative query/*.sql or command/*.sql path: {path}"
     );
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! PostgreSQL syntax facts used by compilation and release effect review.
 
+use pg_query::protobuf::{ColumnRef, DeleteStmt, FuncCall, InsertStmt, SelectStmt, UpdateStmt};
 use pg_query::{NodeEnum, NodeRef};
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_package::manifest::{ManifestError, ManifestErrorType};
@@ -31,7 +32,7 @@ fn strings(nodes: &[pg_query::protobuf::Node]) -> Vec<&str> {
 
 // pg_query's convenience walk omits returning lists, VALUES and several
 // expression children. Include them so effect facts cover the whole statement.
-fn nodes(parsed: &pg_query::ParseResult) -> Vec<NodeRef<'_>> {
+pub(crate) fn nodes(parsed: &pg_query::ParseResult) -> Vec<NodeRef<'_>> {
     fn append<'a>(out: &mut Vec<NodeRef<'a>>, node: &'a pg_query::protobuf::Node) {
         if let Some(node) = &node.node {
             out.extend(node.nodes().into_iter().map(|(node, _, _, _)| node));
@@ -242,6 +243,112 @@ fn relation_effects(
     relations: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<BTreeMap<String, RelationAccess>, &'static str> {
     let mut access = BTreeMap::<String, RelationAccess>::new();
+    for (table, _) in &parsed.tables {
+        if parsed.cte_names.contains(table) {
+            continue;
+        }
+        access.entry(table.clone()).or_default();
+    }
+    for node in nodes {
+        match node {
+            NodeRef::InsertStmt(statement) => insert_effects(statement, relations, &mut access)?,
+            NodeRef::UpdateStmt(statement) => update_effects(statement, relations, &mut access)?,
+            NodeRef::DeleteStmt(statement) => delete_effects(statement, relations, &mut access)?,
+            NodeRef::ColumnRef(column) => {
+                column_ref_effects(column, parsed, relations, &mut access)?;
+            }
+            NodeRef::SelectStmt(statement) if !statement.locking_clause.is_empty() => {
+                lock_effects(statement, &mut access);
+            }
+            _ => {}
+        }
+    }
+    Ok(access)
+}
+
+fn insert_effects(
+    statement: &InsertStmt,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+    access: &mut BTreeMap<String, RelationAccess>,
+) -> Result<(), &'static str> {
+    let table = &statement
+        .relation
+        .as_ref()
+        .ok_or("INSERT has no target")?
+        .relname;
+    let fields = relations
+        .get(table)
+        .ok_or("INSERT references an undeclared relation")?;
+    let entry = access.entry(table.clone()).or_default();
+    if statement.cols.is_empty() {
+        entry.insert_fields.extend(fields.iter().cloned());
+    }
+    for column in &statement.cols {
+        if let Some(NodeEnum::ResTarget(target)) = &column.node {
+            if !fields.contains(&target.name) {
+                return Err("INSERT names an unknown column");
+            }
+            entry.insert_fields.insert(target.name.clone());
+        }
+    }
+    if let Some(conflict) = &statement.on_conflict_clause {
+        for target in &conflict.target_list {
+            if let Some(NodeEnum::ResTarget(target)) = &target.node {
+                entry.update_fields.insert(target.name.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn update_effects(
+    statement: &UpdateStmt,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+    access: &mut BTreeMap<String, RelationAccess>,
+) -> Result<(), &'static str> {
+    let table = &statement
+        .relation
+        .as_ref()
+        .ok_or("UPDATE has no target")?
+        .relname;
+    let fields = relations
+        .get(table)
+        .ok_or("UPDATE references an undeclared relation")?;
+    let entry = access.entry(table.clone()).or_default();
+    for column in &statement.target_list {
+        if let Some(NodeEnum::ResTarget(target)) = &column.node {
+            if !fields.contains(&target.name) {
+                return Err("UPDATE names an unknown column");
+            }
+            entry.update_fields.insert(target.name.clone());
+        }
+    }
+    Ok(())
+}
+
+fn delete_effects(
+    statement: &DeleteStmt,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+    access: &mut BTreeMap<String, RelationAccess>,
+) -> Result<(), &'static str> {
+    let table = &statement
+        .relation
+        .as_ref()
+        .ok_or("DELETE has no target")?
+        .relname;
+    if !relations.contains_key(table) {
+        return Err("DELETE references an undeclared relation");
+    }
+    access.entry(table.clone()).or_default().delete = true;
+    Ok(())
+}
+
+fn column_ref_effects(
+    column: &ColumnRef,
+    parsed: &pg_query::ParseResult,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+    access: &mut BTreeMap<String, RelationAccess>,
+) -> Result<(), &'static str> {
     let resolve = |name: &str| {
         parsed
             .aliases
@@ -256,158 +363,101 @@ fn relation_effects(
                     .flatten()
             })
     };
-    for (table, _) in &parsed.tables {
-        if parsed.cte_names.contains(table) {
+    let names = strings(&column.fields);
+    let star = column
+        .fields
+        .iter()
+        .any(|field| matches!(field.node, Some(NodeEnum::AStar(_))));
+    if let [qualifier, field] = names.as_slice() {
+        if let Some(table) = resolve(qualifier) {
+            if !relations[table].contains(*field) {
+                return Err("SQL names an unknown column");
+            }
+            access
+                .entry(table.clone())
+                .or_default()
+                .select_fields
+                .insert((*field).to_owned());
+        }
+    } else if let [field] = names.as_slice() {
+        if let Some(table) = resolve(field) {
+            access
+                .entry(table.clone())
+                .or_default()
+                .select_fields
+                .extend(relations[table].iter().cloned());
+        } else if !star {
+            for (table, entry) in &mut *access {
+                if relations[table].contains(*field) {
+                    entry.select_fields.insert((*field).to_owned());
+                }
+            }
+        }
+    }
+    if star {
+        for (table, entry) in &mut *access {
+            if names.is_empty() || names.first().and_then(|name| resolve(name)) == Some(table) {
+                entry.select_fields.extend(relations[table].iter().cloned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lock_effects(statement: &SelectStmt, access: &mut BTreeMap<String, RelationAccess>) {
+    let selected = statement
+        .from_clause
+        .iter()
+        .filter_map(|node| node.node.as_ref())
+        .flat_map(NodeEnum::nodes)
+        .filter_map(|(node, _, _, _)| match node {
+            NodeRef::RangeVar(relation) => Some(relation),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for clause in &statement.locking_clause {
+        let Some(NodeEnum::LockingClause(clause)) = &clause.node else {
             continue;
-        }
-        access.entry(table.clone()).or_default();
-    }
-    for node in nodes {
-        match node {
-            NodeRef::InsertStmt(statement) => {
-                let table = &statement
-                    .relation
-                    .as_ref()
-                    .ok_or("INSERT has no target")?
-                    .relname;
-                let fields = relations
-                    .get(table)
-                    .ok_or("INSERT references an undeclared relation")?;
-                let entry = access.entry(table.clone()).or_default();
-                if statement.cols.is_empty() {
-                    entry.insert_fields.extend(fields.iter().cloned());
-                }
-                for column in &statement.cols {
-                    if let Some(NodeEnum::ResTarget(target)) = &column.node {
-                        if !fields.contains(&target.name) {
-                            return Err("INSERT names an unknown column");
-                        }
-                        entry.insert_fields.insert(target.name.clone());
-                    }
-                }
-                if let Some(conflict) = &statement.on_conflict_clause {
-                    for target in &conflict.target_list {
-                        if let Some(NodeEnum::ResTarget(target)) = &target.node {
-                            entry.update_fields.insert(target.name.clone());
-                        }
-                    }
-                }
+        };
+        for relation in &selected {
+            let alias = relation
+                .alias
+                .as_ref()
+                .map_or(relation.relname.as_str(), |alias| alias.aliasname.as_str());
+            let locks = clause.locked_rels.is_empty() || clause.locked_rels.iter().any(|node| matches!(&node.node, Some(NodeEnum::RangeVar(target)) if target.relname == alias));
+            if locks && let Some(entry) = access.get_mut(&relation.relname) {
+                entry.lock = true;
             }
-            NodeRef::UpdateStmt(statement) => {
-                let table = &statement
-                    .relation
-                    .as_ref()
-                    .ok_or("UPDATE has no target")?
-                    .relname;
-                let fields = relations
-                    .get(table)
-                    .ok_or("UPDATE references an undeclared relation")?;
-                let entry = access.entry(table.clone()).or_default();
-                for column in &statement.target_list {
-                    if let Some(NodeEnum::ResTarget(target)) = &column.node {
-                        if !fields.contains(&target.name) {
-                            return Err("UPDATE names an unknown column");
-                        }
-                        entry.update_fields.insert(target.name.clone());
-                    }
-                }
-            }
-            NodeRef::DeleteStmt(statement) => {
-                let table = &statement
-                    .relation
-                    .as_ref()
-                    .ok_or("DELETE has no target")?
-                    .relname;
-                if !relations.contains_key(table) {
-                    return Err("DELETE references an undeclared relation");
-                }
-                access.entry(table.clone()).or_default().delete = true;
-            }
-            NodeRef::ColumnRef(column) => {
-                let names = strings(&column.fields);
-                let star = column
-                    .fields
-                    .iter()
-                    .any(|field| matches!(field.node, Some(NodeEnum::AStar(_))));
-                if let [qualifier, field] = names.as_slice() {
-                    if let Some(table) = resolve(qualifier) {
-                        if !relations[table].contains(*field) {
-                            return Err("SQL names an unknown column");
-                        }
-                        access
-                            .entry(table.clone())
-                            .or_default()
-                            .select_fields
-                            .insert((*field).to_owned());
-                    }
-                } else if let [field] = names.as_slice() {
-                    if let Some(table) = resolve(field) {
-                        access
-                            .entry(table.clone())
-                            .or_default()
-                            .select_fields
-                            .extend(relations[table].iter().cloned());
-                    } else if !star {
-                        for (table, entry) in &mut access {
-                            if relations[table].contains(*field) {
-                                entry.select_fields.insert((*field).to_owned());
-                            }
-                        }
-                    }
-                }
-                if star {
-                    for (table, entry) in &mut access {
-                        if names.is_empty()
-                            || names.first().and_then(|name| resolve(name)) == Some(table)
-                        {
-                            entry.select_fields.extend(relations[table].iter().cloned());
-                        }
-                    }
-                }
-            }
-            NodeRef::SelectStmt(statement) if !statement.locking_clause.is_empty() => {
-                let selected = statement
-                    .from_clause
-                    .iter()
-                    .filter_map(|node| node.node.as_ref())
-                    .flat_map(NodeEnum::nodes)
-                    .filter_map(|(node, _, _, _)| match node {
-                        NodeRef::RangeVar(relation) => Some(relation),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                for clause in &statement.locking_clause {
-                    let Some(NodeEnum::LockingClause(clause)) = &clause.node else {
-                        continue;
-                    };
-                    for relation in &selected {
-                        let alias = relation
-                            .alias
-                            .as_ref()
-                            .map_or(relation.relname.as_str(), |alias| alias.aliasname.as_str());
-                        let locks = clause.locked_rels.is_empty() || clause.locked_rels.iter().any(|node| matches!(&node.node, Some(NodeEnum::RangeVar(target)) if target.relname == alias));
-                        if locks && let Some(entry) = access.get_mut(&relation.relname) {
-                            entry.lock = true;
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
-    Ok(access)
+}
+
+pub(crate) fn is_grouped(node: &NodeRef<'_>) -> bool {
+    matches!(node, NodeRef::SelectStmt(statement) if !statement.group_clause.is_empty())
+}
+
+pub(crate) fn is_window(node: &NodeRef<'_>) -> bool {
+    match node {
+        NodeRef::SelectStmt(statement) => !statement.window_clause.is_empty(),
+        NodeRef::FuncCall(call) => call.over.is_some(),
+        _ => false,
+    }
 }
 
 pub fn groups_or_windows(sql: &[u8]) -> bool {
     parse(sql).is_ok_and(|parsed| {
-        nodes(&parsed).iter().any(|node| match node {
-            NodeRef::SelectStmt(statement) => {
-                !statement.group_clause.is_empty() || !statement.window_clause.is_empty()
-            }
-            NodeRef::FuncCall(call) => call.over.is_some(),
-            _ => false,
-        })
+        nodes(&parsed)
+            .iter()
+            .any(|node| is_grouped(node) || is_window(node))
     })
+}
+
+fn function_mode(call: &FuncCall) -> Option<FilterMatch> {
+    match strings(&call.funcname).last().copied() {
+        Some("strpos") => Some(FilterMatch::Contains),
+        Some("starts_with") => Some(FilterMatch::Prefix),
+        _ => None,
+    }
 }
 
 pub fn filter_predicate(sql: &[u8], parameter: u32) -> Option<(Option<FilterMatch>, usize)> {
@@ -490,12 +540,9 @@ pub fn filter_predicate(sql: &[u8], parameter: u32) -> Option<(Option<FilterMatc
                 .iter()
                 .filter_map(|node| node.node.as_ref())
                 .any(|node| uses(node, parameter, &aliases))
+                && let Some(mode) = function_mode(call)
             {
-                match strings(&call.funcname).last().copied() {
-                    Some("strpos") => return Some((Some(FilterMatch::Contains), line)),
-                    Some("starts_with") => return Some((Some(FilterMatch::Prefix), line)),
-                    _ => {}
-                }
+                return Some((Some(mode), line));
             }
         }
     }
@@ -510,10 +557,8 @@ pub fn filter_predicate(sql: &[u8], parameter: u32) -> Option<(Option<FilterMatc
                     .filter_map(|node| node.node.as_ref())
                     .any(|node| uses(node, parameter, &aliases)) =>
             {
-                match strings(&call.funcname).last().copied() {
-                    Some("strpos") => return Some((Some(FilterMatch::Contains), line)),
-                    Some("starts_with") => return Some((Some(FilterMatch::Prefix), line)),
-                    _ => {}
+                if let Some(mode) = function_mode(call) {
+                    return Some((Some(mode), line));
                 }
             }
             NodeRef::TypeCast(cast)

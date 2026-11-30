@@ -3,6 +3,7 @@
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Result<()> {
+    use wamn_build_output::COMPILED_MANIFEST;
     use wamn_env::apply_package::{self, ApplyPackageRequest};
     use wamn_release::package_source::PackageRoot;
 
@@ -28,10 +29,7 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
                 "default_sort":{"field":"id","direction":"ascending"},
                 "audit_log":{"columns":[],"retention":"none"},"operations":{}}},
             "connections":{},"components":{}});
-            std::fs::write(
-                root.join("generated/wamn.json"),
-                serde_json::to_vec(&manifest)?,
-            )?;
+            std::fs::write(root.join(COMPILED_MANIFEST), serde_json::to_vec(&manifest)?)?;
             std::fs::write(root.join("migrations/0001_initial.up.sql"), initial)?;
             std::fs::write(
                 root.join("migrations/0001_initial.down.sql"),

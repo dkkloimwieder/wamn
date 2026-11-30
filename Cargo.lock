@@ -6667,6 +6667,7 @@ dependencies = [
  "wamn-authentication",
  "wamn-authority",
  "wamn-broker",
+ "wamn-build-output",
  "wamn-component-policy",
  "wamn-connection",
  "wamn-connection-type",
@@ -6727,6 +6728,7 @@ name = "wamn-fixture-package"
 version = "0.1.0"
 dependencies = [
  "sqlx",
+ "wamn-build-output",
 ]
 
 [[package]]
@@ -7026,6 +7028,7 @@ dependencies = [
  "url",
  "uuid",
  "wamn-authentication",
+ "wamn-build-output",
  "wamn-env",
  "wamn-http-client",
  "wamn-identity-client",
