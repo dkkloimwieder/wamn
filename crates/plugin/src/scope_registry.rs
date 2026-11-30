@@ -157,7 +157,9 @@ pub fn bind_operation_transaction(
 
 /// Drop the binding of `scope`. The transaction stays open for its owner.
 pub fn revoke_operation_transaction(scopes: &InvocationScopes, scope: &str) {
-    scopes.update_existing::<Authority, _>(scope, |record| record.transaction = None);
+    let transaction =
+        scopes.update_existing::<Authority, _>(scope, |record| record.transaction.take());
+    drop(transaction);
 }
 
 pub(super) fn operation_transaction_for(

@@ -1,10 +1,5 @@
 //! Shared fixtures for tests that run the edge.
 
-#![allow(
-    dead_code,
-    reason = "each test binary uses part of the shared fixtures"
-)]
-
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,15 +12,11 @@ use wamn_digest::bytes_sha256;
 use wamn_edge::read_status;
 use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
 
-pub const PACKAGE: &str = "edge_device";
-/// A registered export is keyed by its permission identity.
-pub const OPERATION: &str = "edge-device:sample/read@2.1.0";
 pub const ATTACHMENT: &str = "sample-read-http";
 /// The built-in role that holds every served operation.
 pub const ROLE: &str = "admin";
 /// The route host of the release.
 pub const HOST: &str = "receiving.localhost";
-pub const PATH: &str = "/sample/read";
 pub const ORG: &str = "org-a";
 pub const PRINCIPAL: &str = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b";
 /// The project and environment of the release.
@@ -118,6 +109,7 @@ impl Edge {
     }
 
     /// Ask the edge to stop and wait for it to close the run-state file.
+    #[allow(dead_code, reason = "only the device test stops the child this way")]
     pub async fn stop(mut self) {
         kill_process(Pid::from_child(&self.child), Signal::INT).expect("interrupt wamn-edge");
         let deadline = Instant::now() + STEP;
@@ -132,6 +124,7 @@ impl Edge {
     }
 
     /// Stop the child as a power loss stops the device.
+    #[allow(dead_code, reason = "only the forward test stops the child this way")]
     pub fn kill(mut self) {
         self.child.kill().expect("kill wamn-edge");
         self.child.wait().expect("reap wamn-edge");

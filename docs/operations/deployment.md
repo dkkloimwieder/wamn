@@ -502,7 +502,7 @@ If you reactivate a project with a retained deployment, run `wamn env apply` to 
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
 Use `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX` from an org admin session.
 Other lifecycle operations take the coordinate and read the registry.
-Helm history records the applied release. The top package's deploy section pins its dependency closure.
+Helm history records the applied release. The top package's deploy section pins its dependencies, including indirect dependencies.
 The configuration export contains no code selection.
 Run `wamn env apply --env env.yaml` before deploying the application.
 Use the source directory or set `RELEASE_DIGEST` to the full digest of a published release.
@@ -760,11 +760,6 @@ The Modbus type declares `wamn:modbus/write@1.0.0` as its write interface.
 Host types use an empty list and enforce the declared mode at run time.
 Environment apply refuses a read requirement that imports a declared write interface.
 
-For an exclusive cloud binding, set `replicas: 1` in the body from `WAMN_RELEASE_HOST_GROUP`.
-Apply refuses another count or a missing key and names the connection.
-The chart default does not satisfy this requirement.
-Local targets are exempt.
-
 ## Deployment ordering
 
 Build and exercise the exact selected source and artifacts before publication.
@@ -1008,7 +1003,7 @@ Run this transaction in `psql` on that administrative connection:
 \prompt 'Replacement email: ' replacement_email
 BEGIN;
 SET LOCAL ROLE wamn_system;
-INSERT INTO platform.tx_identity(principal_id, role, application, operation)
+INSERT INTO platform.tx_identity(principal_id, role, app, operation)
 VALUES (:'administrator_id'::uuid, '', '', 'admin:change-email');
 SELECT EXISTS (
     SELECT 1 FROM identity.principal
@@ -1083,7 +1078,6 @@ These maintenance verbs do not authorize shared development targets or a new sch
 
 ## Environment apply credentials
 
-Set `WAMN_SYSTEM_ADMIN_URL` to the administrator connection configuration for the ensure phase.
 CloudNativePG declares the restricted apply login. The platform SQL Job grants its system database privileges.
 The installer supplies that public apply connection object in the native control configuration.
 The other apply phases use the restricted credential from the worker's database volume.

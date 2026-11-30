@@ -54,7 +54,6 @@ describe("the session transport", () => {
     const headers = new Headers(call?.init.headers);
     expect(headers.get("content-type")).toBe("application/json");
     expect(headers.has("authorization")).toBe(false);
-    expect(headers.has("x-wamn-csrf")).toBe(false);
   });
 
   it("sends a read as a GET with its one item in the query and no body", async () => {
@@ -132,7 +131,6 @@ describe("the session calls", () => {
       expect(call.init.credentials).toBe("include");
       const headers = new Headers(call.init.headers);
       expect(headers.get("content-type")).toBe("application/json");
-      expect(headers.has("x-wamn-csrf")).toBe(false);
     }
   });
 

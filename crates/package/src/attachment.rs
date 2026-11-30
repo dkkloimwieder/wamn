@@ -170,3 +170,72 @@ pub struct ServingAttachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_operation: Option<crate::registered_operation::RegisteredOperation>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentAuthPolicy, parse_attachment_auth_policy};
+    use serde_json::json;
+
+    #[test]
+    fn attachment_auth_policy_accepts_only_supported_shapes() {
+        let accepted = [
+            (json!({"modes": ["none"]}), Some(AttachmentAuthPolicy::None)),
+            (json!({"modes": ["pat"]}), Some(AttachmentAuthPolicy::Pat)),
+            (
+                json!({"modes": ["session"]}),
+                Some(AttachmentAuthPolicy::Session),
+            ),
+            (
+                json!({"modes": ["pat", "session"]}),
+                Some(AttachmentAuthPolicy::PatAndSession),
+            ),
+            (
+                json!({"modes": ["signature"], "header": "X-Signature", "credential": "webhook"}),
+                Some(AttachmentAuthPolicy::Signature {
+                    header: "X-Signature".into(),
+                    credential: "webhook".into(),
+                }),
+            ),
+        ];
+        let refused = [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"mode": "pat"}),
+            json!({"modes": null}),
+            json!({"modes": "pat"}),
+            json!({"modes": []}),
+            json!({"modes": [null]}),
+            json!({"modes": [1]}),
+            json!({"modes": [""]}),
+            json!({"modes": ["unknown"]}),
+            json!({"modes": ["PAT"]}),
+            json!({"modes": ["pat", "pat"]}),
+            json!({"modes": ["session", "session"]}),
+            json!({"modes": ["none", "none"]}),
+            json!({"modes": ["none", "pat"]}),
+            json!({"modes": ["session", "none"]}),
+            json!({"modes": ["session", "pat"]}),
+            json!({"modes": ["pat", "unknown"]}),
+            json!({"modes": ["pat", "session", "session"]}),
+            json!({"modes": ["pat"], "mode": "pat"}),
+            json!({"modes": ["pat"], "unknown": true}),
+            json!({"modes": ["signature"]}),
+            json!({"modes": ["signature"], "header": "", "credential": "webhook"}),
+            json!({"modes": ["signature"], "header": "X-Signature", "credential": ""}),
+            json!({"modes": ["signature"], "header": null, "credential": "webhook"}),
+            json!({"modes": ["signature"], "header": "X-Signature", "credential": 1}),
+            json!({"modes": ["signature"], "header": "X-Signature", "credential": "webhook", "extra": true}),
+            json!({"modes": ["signature", "pat"], "header": "X-Signature", "credential": "webhook"}),
+            json!({"modes": ["session", "signature"], "header": "X-Signature", "credential": "webhook"}),
+            json!({"modes": ["none", "signature"], "header": "X-Signature", "credential": "webhook"}),
+            json!({"modes": ["signature", "signature"], "header": "X-Signature", "credential": "webhook"}),
+        ];
+        for (policy, expected) in accepted
+            .into_iter()
+            .chain(refused.map(|policy| (policy, None)))
+        {
+            assert_eq!(parse_attachment_auth_policy(&policy), expected, "{policy}");
+        }
+    }
+}
