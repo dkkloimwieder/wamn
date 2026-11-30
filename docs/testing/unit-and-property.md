@@ -7,7 +7,6 @@ Finite samples are not a mathematical proof over all possible inputs or historie
 ## Inputs and expected results
 
 Call the real decision function.
-Use the existing Proptest strategies or `Arbitrary` pattern where combinations matter.
 Retain explicit boundary examples and regression cases alongside generated inputs.
 
 Generated command inputs cover numeric boundaries, absent/null/value distinctions, missing records, invalid status, stale revisions, repeated keys, and changed bodies.

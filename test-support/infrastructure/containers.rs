@@ -443,7 +443,7 @@ pub(crate) fn validate_database_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn random_password() -> Result<String> {
+pub(crate) fn random_password() -> Result<String> {
     let random = ring::rand::generate::<[u8; 24]>(&ring::rand::SystemRandom::new())
         .map_err(|_| anyhow!("generate test database password"))?;
     Ok(hex::encode(random.expose()))

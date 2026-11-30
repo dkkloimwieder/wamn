@@ -2,7 +2,7 @@
 //! operation, one claim and one sample.
 //!
 //! The loop calls as the fixed local principal that the configuration names,
-//! with the permissions of its role in the release grants (spec 4.4). Each
+//! with the permissions of its role in the release grants. Each
 //! frame gets a new sample key, which is the request id and so the caller key
 //! of its one request element. The input is `[{"request_id", "value": {"frame",
 //! "captured_at"}}]`. Calls run one at a time. A completed request element stores its

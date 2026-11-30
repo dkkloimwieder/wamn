@@ -27,8 +27,12 @@ wamn-principal.workspace = true
 wamn-registry.workspace = true
 
 [dev-dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+kube.workspace = true
 wamn-env.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 wamn-test-infrastructure.workspace = true
 
 [lints]

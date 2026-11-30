@@ -37,7 +37,7 @@ Application baseline initialization takes a separate migration database connecti
 An explicit SQL connection must use the restricted migration login and its own credentials.
 The administrator connection prepares database privileges. It does not run package SQL.
 
-The catalog reader reads tables and views. It no longer scans schemas to refuse routines, triggers, rules, policies, ACLs, unused types or standalone sequences.
+The catalog reader reads tables and views.
 Selected column types and generated properties must still fit the generated action.
 A migration can opt out of a transaction with `-- no-transaction`.
 Its SQL must support retries after partial execution.
@@ -989,12 +989,8 @@ No file byte transfer changes WIT.
 Uploads stream to `<env>/_wamn_files/staging/<uuid>` under the binding prefix.
 The host commits metadata, copies staging to `<env>/_wamn_files/live/<uuid>`, and deletes staging.
 Reads repair a missing live object from staging.
-The host collector reconciles staged objects before applying the one-day age rule to live objects.
-It reads exact file keys through its application login and promotes staged bytes when their metadata row exists.
-It removes staged bytes without a row after the 30-second invocation limit plus a 60-second margin.
-The collector matches connection identities to the same physical store before reconciliation.
-Each storage request uses the client timeout. The scan has no overall deadline.
-The bucket lifecycle rule aborts incomplete multipart uploads after one day.
+If the metadata insert fails, staged bytes can remain in the bucket.
+If object deletion fails after the metadata deletion commits, the host logs the failure and the bytes can remain.
 Unlinked metadata and live objects never expire by age alone.
 Raw blobstore operations reserve the `_wamn_files` path segment anywhere in the bucket.
 List and clear apply only to author objects.
@@ -1032,7 +1028,6 @@ Unexpose deletes the origin object at once and clears the URL, without a cache p
 Expose and unexpose are idempotent.
 
 If an object delete fails after the row deletion commits, the host logs the object key and does not retry.
-Collector follow-up belongs to `wamn-2wdsf.4`.
 
 The full schema files own the platform schemas and build fresh installations.
 
@@ -1057,7 +1052,7 @@ These system database paths pin a backend across statements or transactions.
 | `crates/env/src/registry/lifecycle_lock.rs` | The worker calls `LifecycleLock::open`. The session uses an advisory lock and `idle_session_timeout` during lifecycle operations. |
 | `crates/platform-install/src/platform_database.rs` — `lock_org_login` | The org SQL Job holds a session advisory lock across role changes and Secret writes in `provision_org::provision`. |
 | `crates/identity/src/identity/session_keys.rs` — `rotate_session_keys` | Direct maintenance session serializes scheduled signing-key rotation with a session advisory lock. |
-| `crates/identity/src/identity/nats_store.rs` — `ensure_env` | E5.7 uses the pinned workload connection for the per-env account advisory lock, including publication after commit. |
+| `crates/identity/src/identity/nats_store.rs`, `with_env_lock` | Identity publishes the NATS environment account after commit. It holds a session advisory lock through publication. |
 
 Control's serialized writer, the worker's environment mapping read, its final settings write, and its outcome journal use transaction poolers. Transaction-local settings and transaction advisory locks stay within the owning transaction. The install Job runs bootstrap and password lookup setup using its direct admin certificate.
 

@@ -13,7 +13,9 @@ use url::Url;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
 
-use crate::containers::{Postgres, render_platform_with, start_postgres, validate_database_name};
+use crate::containers::{
+    Postgres, random_password, render_platform_with, start_postgres, validate_database_name,
+};
 
 /// The password that the stand-in gives each declared login.
 ///
@@ -126,6 +128,27 @@ pub fn database_admin_url(postgres: &Postgres, database: &str) -> Result<Url> {
         .clear()
         .push(database);
     Ok(url)
+}
+
+/// Open a login that can read stored rows across policies on a private test server.
+pub async fn observer(postgres: &Postgres, database: &str) -> Result<PgConnection> {
+    const LOGIN: &str = "wamn_test_observer";
+    let password = random_password()?;
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
+    let mut admin =
+        wamn_postgres::connect(database_admin_url(postgres, database)?.as_str()).await?;
+    let statement = format!(
+        "CREATE ROLE {LOGIN} LOGIN BYPASSRLS IN ROLE pg_read_all_data PASSWORD {};
+         GRANT CONNECT ON DATABASE {} TO {LOGIN}",
+        escape_literal(&verifier),
+        escape_identifier(database),
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        .execute(&mut admin)
+        .await
+        .context("create the read-only test login")?;
+    let url = postgres.database_url(database, LOGIN, &password)?;
+    wamn_postgres::connect(url.as_str()).await
 }
 
 /// Render chart templates with `helm template` and return the documents.

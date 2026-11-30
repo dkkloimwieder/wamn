@@ -1,4 +1,4 @@
-//! Protected edge routes refuse requests pending the edge identity design.
+//! The edge authenticator refuses requests to protected HTTP routes.
 
 use wamn_app::ingress::{
     AuthRejection, AuthenticatedCaller, AuthenticationRequest, RouteAuthenticator,

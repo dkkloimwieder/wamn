@@ -336,7 +336,7 @@ Connection requests share the invocation deadline and stop when the invocation e
 A late completion records its result, and the next retry returns it.
 Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
-Sample refusals have their own local operator decision. The generic intent resolution commands are removed.
+Sample refusals have their own local operator decision.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
 Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
@@ -377,7 +377,6 @@ Release preparation does not control process readiness.
 Each project deployment, application, and digest has one execution owner.
 Applications can select identical release bytes. They share verified bytes and compiled code, while each keeps its own execution authority.
 The host prepares releases independently and starts each ready queue immediately.
-Each resident release runs file orphan collection. Unloading stops its collector, and host shutdown cancels and joins every collector.
 A release stays resident while selected, while an unfinished run pins it, or while a workload or invocation retains it.
 Native dispatch reuses compiled component bytes. Each call gets a fresh store for guest memory and resources.
 The [application chart](../../deploy/charts/app/templates/workloads.yaml) sets `poolSize: 0` for `ingress` and omits `poolSize` for application components. Both settings use fresh stores.
@@ -902,8 +901,6 @@ platform.permission
 
 No guest component writes an authorization relation. No guest component receives a `wamn_system` connection.
 
-`operator` is removed.
-
 `permission.grant X` requires an active authored role and an operation `X` that the current serving release serves. It inserts one row. The operation is idempotent.
 
 `permission.revoke X` deletes that row.
@@ -1074,8 +1071,6 @@ The terminal supports recovery through the same endpoints and requires normal lo
 The web shell does the same at `/recover` and `/reset#<secret>`, and then opens sign in.
 For mailbox loss, an authorized administrator updates the existing principal's email through the [operator procedure](../operations/deployment.md#mailbox-loss-recovery).
 That transaction consumes outstanding email secrets and revokes renewal families. The user then uses normal recovery at the replacement address.
-
-`/password/environments` and the session target declarations are removed.
 
 The issuer never supplies application addresses.
 

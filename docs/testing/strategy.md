@@ -128,16 +128,9 @@ Reset exclusion and concurrent independent application deployment are separate p
 ## Independent deployed cases
 
 See [Development on kind](../operations/running-tests.md#development-on-kind) for current test entry points.
-The table lists intended coverage.
 Any execution remains subject to the approval and preflight rules above.
 
-| Case | Minimal starting state | Distinct observation |
-|---|---|---|
-| `platform_install_recovery_kind` | Prepared artifacts, empty platform target | Product installation, reapply and platform recovery |
-| `application_deploy_kind` | Existing disposable platform, fresh test environment, two application artifacts | Independent updates, rollback, actual routes and retained data |
-| `sql_job_kind` | Existing platform, initialized application, published migration | Actual image/credentials execute selected SQL without changing code selection |
-| `same_name_reset_kind` | Existing platform, shared test environment with two applications and data | CNPG reset, fresh initialization identity, restored access and reconnection |
-| Event isolation | Supported authoring path and event infrastructure | Admission uses each application's loaded release and respects reset |
+For event isolation, use the supported authoring path and make sure that admission uses each application's loaded release.
 
 Each case prepares its own minimal state through existing product owners.
 A SQL-Job case must not depend on previous quota exhaustion, application rollback or two destructive resets.

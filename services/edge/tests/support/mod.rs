@@ -23,10 +23,8 @@ pub const PRINCIPAL: &str = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b";
 pub const PROJECT: &str = "plant";
 pub const ENV: &str = "edge";
 
-/// Copy the bundle into a directory named for the test and
-/// return the directory with the bundle digest. The directory lies under the
-/// system temporary directory, not the target directory, so the edge's
-/// `status.sock` in it stays within the Unix socket path limit (wamn-xvk3e).
+/// Copy the bundle and return its directory and digest.
+/// Use the system temporary directory to keep the `status.sock` path short.
 pub fn bundle(test: &str) -> (PathBuf, wamn_digest::Digest) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/edge-device");
     let directory = std::env::temp_dir().join(format!("edge-{test}-{}", std::process::id()));

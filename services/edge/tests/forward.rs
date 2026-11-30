@@ -1,6 +1,5 @@
-//! The forward survives a kill between the store and the forward, and a kill
-//! during the forward (spec 4.10). A PAT that the platform refuses stops the
-//! forward after `credential_bound` failures in a row.
+//! The forwarder resumes after a process kill before or during a send.
+//! The forwarder stops after `credential_bound` consecutive credential failures.
 //!
 //! The test runs `wamn-edge` with a configuration file and a pseudo-terminal
 //! as its device. An HTTPS server in the test checks the device PAT and applies

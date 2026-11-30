@@ -6,7 +6,6 @@ Use [running tests](../operations/running-tests.md) for prerequisites, database 
 
 The journeys in `wamn-journey-tests` apply environments and deploy applications through `wamn` on an installed kind platform.
 Use the [kind procedure](../operations/running-tests.md#development-on-kind) for platform setup and test commands.
-See [removed coverage](../operations/running-tests.md#removed-application-cluster-coverage) for test combinations that have no replacement.
 Use the [deployed queue recovery case](../operations/running-tests.md#deployed-queue-recovery-on-wamn-dev) to observe recovery after a host stops during a run.
 
 ## Test owners

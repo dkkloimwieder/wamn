@@ -987,8 +987,10 @@ CREATE TABLE registry.event_reader (
 );
 
 -- ---------------------------------------------------------------------------
--- A capture gap records a lost replication slot for a CDC reader. The reader
--- exits on a lost slot. Recovery records the gap, and closing it sets `resync_at`.
+-- A capture gap records a lost replication slot for a CDC reader.
+-- See docs/operations/backup-and-recovery.md#recover-a-lost-cdc-slot.
+-- The reader exits on a lost slot. `wamn recover-capture-gap` records the gap.
+-- `wamn close-capture-gap` sets `resync_at`.
 -- Control stops the reader Deployment before recovery and restarts it after
 -- the operator closes the gap. `slot` names the lost slot. For a missing slot,
 -- `start_lsn` uses the last valid event's position if available. For an

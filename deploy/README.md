@@ -4,7 +4,7 @@ These files supply infrastructure, platform workloads, test Jobs, and database s
 
 - [charts/](charts/): cluster infrastructure and charts for the platform, orgs, environments, projects, and apps.
 - [kind/](kind/): the local cluster configuration.
-- [gcp/](gcp/): Google Cloud cost guard and file bucket policy. Deployment integration remains unfinished.
+- [gcp/](gcp/): Google Cloud cost guard and file bucket policy.
 - [sql/](sql/): control, catalog, run-state, and test database schema inputs.
 
 Platform deployment consumes a prepared chart with pinned artifacts and bundled resources.
