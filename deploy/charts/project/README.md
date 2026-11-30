@@ -18,8 +18,8 @@ To restore into a separate release, see [Backup and recovery](../../../docs/oper
 The CDC reader mounts its client certificate, key, and `ca.crt` from its login Secret under `/etc/wamn/db/<login-secret>/`.
 Operation Jobs fetch these files from the project login Secret and stage them in their own volume.
 
-The `credentials` values name the project Secret and the control ServiceAccount that can read and patch it. Deactivating a connection removes its keys from this Secret. Helm removes the Secret when it uninstalls the project release. `credentials.platformLogin` names the Secret that gives control its client certificate, key, and server CA.
-Control writes data keys after install. Helm uses server-side apply to keep those keys on upgrade.
+The `controlLogin` values name the control ServiceAccount and its permission to read the platform login Secret.
+The Secret contains the client certificate, key, and server CA.
 The project NetworkPolicies allow its host group, control, the worker Jobs, and its CDC reader to reach the project database.
 Set `networkPolicy.objectStorage` to the CIDR and TCP port pairs that the database and backup process use.
 

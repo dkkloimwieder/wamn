@@ -19,7 +19,6 @@ wamn-envelope.workspace = true
 wamn-key.workspace = true
 wamn-blobstore.workspace = true
 wamn-connection.workspace = true
-wamn-kubernetes-client.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 wasmtime-wasi-http.workspace = true

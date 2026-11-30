@@ -5,11 +5,18 @@ use crate::tasks::checkout_key;
 use anyhow::{Context as _, ensure};
 use clap::Args as ClapArgs;
 use docker_credential::{CredentialRetrievalError, DockerCredential};
+use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use wamn_build::GuestTarget;
 use wamn_component_admission::EngineComponentAdmission;
+use wamn_digest::Digest;
+use wamn_oci::package_artifact::{
+    PackageRegistry, REGISTRY_CA_PATHS_ENV, Repository, parse_registry_ca_paths,
+    registry_credentials::RegistryCredentials,
+};
 use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
 use wamn_release::web_artifact::platform_ui;
@@ -72,6 +79,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
     } else {
         false
     };
+    publish_modbus(&root, &args.registry, registry_auth_file, args.stamp_only).await?;
     // Even stamp-only runs resolve the named builder for imagetools inspect.
     let status = process::status(&root, "docker", &["buildx", "inspect", BUILDER]).await?;
     if !status.success() {
@@ -252,24 +260,9 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
             Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
         } else {
             let packed = platform_ui::pack(&root.join("apps/platform_ui/dist"), &version.parse()?)?;
-            let credentials = match docker_credential::get_credential(credential_host) {
-                Ok(DockerCredential::UsernamePassword(user, password)) => Some(
-                    wamn_oci::package_artifact::registry_credentials::RegistryCredentials::new(
-                        user, password,
-                    ),
-                ),
-                Ok(DockerCredential::IdentityToken(_)) => {
-                    anyhow::bail!("an identity token is not a registry credential")
-                }
-                Err(
-                    CredentialRetrievalError::ConfigNotFound
-                    | CredentialRetrievalError::ConfigReadError
-                    | CredentialRetrievalError::NoCredentialConfigured,
-                ) => None,
-                Err(error) => return Err(error).context("read registry credential"),
-            };
-            let repository = wamn_oci::package_artifact::Repository::with_credentials(
-                &wamn_oci::package_artifact::PackageRegistry {
+            let credentials = docker_credentials(credential_host)?;
+            let repository = Repository::with_credentials(
+                &PackageRegistry {
                     artifact_base,
                     credentials: None,
                     registry_auth_file: PathBuf::default(),
@@ -348,6 +341,92 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         .with_context(|| format!("write {}", reference_file.display()))?;
     println!("{reference}");
     Ok(())
+}
+
+async fn publish_modbus(
+    root: &Path,
+    origin: &str,
+    auth_file: Option<&Path>,
+    stamp_only: bool,
+) -> anyhow::Result<()> {
+    let schema = root.join("deploy/sql/system-schema.sql");
+    let sql =
+        std::fs::read_to_string(&schema).with_context(|| format!("read {}", schema.display()))?;
+    let (_, rows) = sql
+        .split_once("INSERT INTO registry.integration_type_version\n")
+        .and_then(|(_, statement)| statement.split_once("VALUES"))
+        .context("missing integration versions in system-schema.sql")?;
+    let (rows, _) = rows
+        .split_once(";\n")
+        .context("missing end of integration versions in system-schema.sql")?;
+    let row = Regex::new(r"(?m)^[ \t]*\('modbus',\s*[0-9]+,\s*'([^']+)'")?;
+    let mut pins = row.captures_iter(rows);
+    let pin = pins
+        .next()
+        .context("missing Modbus digest in system-schema.sql")?;
+    ensure!(
+        pins.next().is_none(),
+        "multiple Modbus digests in system-schema.sql"
+    );
+    let expected: Digest = pin[1]
+        .parse()
+        .context("invalid Modbus digest in system-schema.sql")?;
+    let built = if stamp_only {
+        None
+    } else {
+        let built = wamn_build::integration::build(root, "modbus".parse()?).await?;
+        let actual = built.digest();
+        ensure!(
+            actual == expected,
+            "built Modbus manifest digest {actual} differs from {expected} in system-schema.sql"
+        );
+        Some(built)
+    };
+    let (origin, credential_host) = wamn_registry::platform_registry_location(origin);
+    let registry = PackageRegistry {
+        artifact_base: wamn_registry::integration_artifact_base(&origin),
+        credentials: None,
+        registry_auth_file: auth_file.map_or_else(PathBuf::new, Path::to_owned),
+        insecure_registry: wamn_registry::registry_is_loopback(&origin),
+        oci_ca_paths: parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref()),
+    };
+    let credentials = if auth_file.is_some() {
+        registry.resolve_credentials()?.map(Cow::into_owned)
+    } else {
+        docker_credentials(credential_host)?
+    };
+    if let Some(built) = built {
+        built.push(&registry, credentials).await?;
+    } else {
+        let repository = Repository::with_credentials(&registry, &expected, credentials)?;
+        repository
+            .manifest()
+            .await?
+            .with_context(|| format!("missing Modbus manifest {}", repository.reference()))?;
+    }
+    Ok(())
+}
+
+fn docker_credentials(host: &str) -> anyhow::Result<Option<RegistryCredentials>> {
+    match docker_credential::get_credential(host) {
+        Ok(DockerCredential::UsernamePassword(user, password)) => {
+            Ok(Some(RegistryCredentials::new(user, password)))
+        }
+        Ok(DockerCredential::IdentityToken(_)) => {
+            anyhow::bail!("an identity token is not a registry credential")
+        }
+        Err(
+            CredentialRetrievalError::ConfigNotFound
+            | CredentialRetrievalError::ConfigReadError
+            | CredentialRetrievalError::NoCredentialConfigured,
+        ) => Ok(None),
+        Err(CredentialRetrievalError::HelperFailure { stdout, .. })
+            if stdout.contains("credentials not found in native keychain") =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("read registry credential"),
+    }
 }
 
 async fn inspect(root: &std::path::Path, reference: &str) -> anyhow::Result<wamn_digest::Digest> {

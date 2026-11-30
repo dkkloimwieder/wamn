@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use wamn_connection::connection_facts::ConnectionFacts;
+use wamn_connection::connection_facts::{ConnectionFacts, ConnectionSource};
 use wamn_connection::connection_memory::ConnectionStatus;
 pub use wamn_storage::store::ObjectErrorType;
 use wamn_storage::store::{ObjectError, ObjectPath, Objects};
@@ -182,15 +182,30 @@ impl BoundContainer {
     }
 
     pub(super) async fn permit_connection(&self, verb: &'static str) -> Result<(), StoreError> {
+        self.permit_connection_from(verb, &mut ConnectionSource::Pool)
+            .await
+    }
+
+    pub(super) async fn permit_connection_from(
+        &self,
+        verb: &'static str,
+        source: &mut ConnectionSource<'_>,
+    ) -> Result<(), StoreError> {
         let ConnectionAuthority::Live {
             facts,
             id,
             generation,
         } = &self.authority;
-        if !facts.answer(id).await.ok().flatten().is_some_and(|answer| {
-            answer.fact.status == ConnectionStatus::Active
-                && answer.fact.active_generation == *generation
-        }) {
+        if !facts
+            .answer_from(id, source)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|answer| {
+                answer.fact.status == ConnectionStatus::Active
+                    && answer.fact.active_generation == *generation
+            })
+        {
             return Err(StoreError::Refused {
                 verb,
                 reason: "the connection is disabled, unavailable, or its generation changed",

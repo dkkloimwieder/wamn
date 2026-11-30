@@ -174,7 +174,6 @@ pub fn host_project_values(
         "database":connection.database,
         "cluster":name::project_cluster(&connection.database),
         "logins":logins,
-        "credentialSecret":name::credential_secret_name(org, project, env),
         "stream":name::stream_name(org, project, env),
     }))
 }

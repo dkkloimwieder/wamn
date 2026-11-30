@@ -676,15 +676,8 @@ async fn plugins(
         })
         .transpose()?
         .map(Arc::new);
-    let authorization = Arc::new(
-        Authorization::new(Arc::clone(&pools))
-            .with_credential_store(
-                wamn_connection::connection_credentials::CredentialReader::new(
-                    wamn_kubernetes_client::kubernetes::KubernetesCredentials::for_host(),
-                ),
-            )
-            .with_oauth_encryption(envelope),
-    );
+    let authorization =
+        Arc::new(Authorization::new(Arc::clone(&pools)).with_oauth_encryption(envelope));
     let storage = Arc::new(wamn_blobstore::client::ObjectStorage::default());
     let postgres = Arc::new(OperationHost::new(
         Arc::clone(&pools),

@@ -118,13 +118,23 @@ pub fn org_values(
         .context("decode workloadNetwork from wamn-org-inputs")?;
     let oauth_encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
+    let mut network_policy = json!({"apiServer": api_server, "registry": registry_egress});
+    if oauth_encryption["provider"] == "gcp" {
+        network_policy["gcpEncryption"] = json!([
+            // GKE Workload Identity endpoints for standard and Dataplane V2 clusters.
+            {"cidr": "169.254.169.252/32", "port": 988},
+            {"cidr": "169.254.169.254/32", "port": 80},
+            // The restricted Google API addresses that serve Cloud KMS.
+            {"cidr": "199.36.153.4/30", "port": 443}
+        ]);
+    }
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
     Ok(json!({
         "org": org, "base": field(inputs, "base")?, "registry": internal_registry,
         "provider": provider,
         "controlName": name::control_resource(org),
         "controlAccount": name::control_service_account(org),
-        "networkPolicy": {"apiServer": api_server, "registry": registry_egress},
+        "networkPolicy": network_policy,
         "control": {
             "image": image,
             "registrySecret": if provider == Provider::Kind { name::REGISTRY_PULL } else { "" },

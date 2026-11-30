@@ -767,7 +767,8 @@ Every other value keeps the `to_jsonb` spelling.
 The log function and the stamp function compare row values as JSONB text, so a change of numeric scale alone is a change.
 The generated functions of a package relation compare each column as text, with the same result.
 
-`platform.credential_history` keeps credential references and versions with unlimited retention.
+`platform.credential_history` keeps credential metadata with unlimited retention.
+`platform.credential_value` stores the encrypted value without a history table.
 Among the project runtime logins, only the platform login can read it, as with `platform.pat_history`.
 A primary key column of type `timestamptz` keeps the canonical spelling in `row_key`, so every entry of one row has one key.
 Such a change moves the stamps and writes an entry. A true no-op moves no stamp and writes no entry.
@@ -971,7 +972,7 @@ Their stamps apply to administrative writes and future writers that bind an acto
 
 The project catalog stamps `catalog.package` rows and keeps their row history.
 `catalog.connection_requirement` stores each package's declared names, interfaces, and modes and keeps row history.
-The project database owns immutable `platform.connection_generation` rows with parameters and credential references.
+The project database owns immutable `platform.connection_generation` rows with parameters and credential IDs.
 Package application binds `wamn:apply-package` for migrations and catalog writes.
 Environment staging, connection administration, local development bindings, and minimum recording bind `wamn:provisioning`, as the platform configuration projection does.
 `platform.connection` and `catalog.workflow` keep their existing metadata and have record history triggers.
@@ -1030,9 +1031,8 @@ The roles that hold the operation can read the private file through that result.
 The optional `lifetime_seconds` accepts 1 through 900 and defaults to 900. Signed URLs last at most 15 minutes.
 GCS uses IAM `signBlob` with the pod identity and stores no signing key.
 The host reads the S3 credential through the `wamn-connection` reader.
-The reader uses `wamn-kubernetes-client` to read the value from a project Secret.
-Control selects Kubernetes to store the credential. Each write names the environment coordinate.
-PostgreSQL stores the credential reference in `ref` and its version in `version`.
+The reader reads the encrypted value from the project database and decrypts it outside the transaction.
+The credential ID binds the value to its record during encryption and decryption.
 Reads and deletes use the bucket and prefix of the recorded generation.
 
 Public exposure requires the optional `cdn_host` store parameter.

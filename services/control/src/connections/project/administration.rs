@@ -7,12 +7,11 @@ use sqlx::postgres::PgRow;
 use sqlx::{Connection as _, PgConnection, Postgres, Row as _, Transaction};
 use uuid::Uuid;
 use wamn_connection::administration::{ConnectionError, refuse};
-use wamn_connection::project_connections::store::CredentialReference;
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, platform_domain::PlatformDomain};
 
-use crate::connections::administration::StoredCredential;
+use crate::connections::administration::EncryptedCredential;
 
 /// Whether administration needs to hold the row until transaction end.
 #[derive(Debug, Clone, Copy)]
@@ -104,34 +103,12 @@ pub(crate) struct TypeVersion {
 }
 
 #[derive(Debug, sqlx::FromRow)]
-struct CredentialRow {
-    reference: String,
-    version: String,
-}
-
-impl From<CredentialRow> for CredentialReference {
-    fn from(row: CredentialRow) -> Self {
-        Self {
-            reference: row.reference,
-            version: row.version,
-        }
-    }
-}
-
-#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct TestContext {
     active: bool,
     pub(crate) integration_type: String,
     pub(crate) auth_type: String,
     pub(crate) parameters: Value,
-    reference: Option<String>,
-    version: Option<String>,
-}
-
-impl TestContext {
-    pub(crate) fn credential(&self) -> Option<(&str, &str)> {
-        self.reference.as_deref().zip(self.version.as_deref())
-    }
+    pub(crate) credential_id: Option<Uuid>,
 }
 
 #[derive(Debug)]
@@ -316,19 +293,29 @@ impl<'a, 'session> Administration<'a, 'session> {
         &mut self,
         id: Uuid,
         credential_id: Option<Uuid>,
-        stored: Option<&StoredCredential>,
+        stored: Option<&EncryptedCredential>,
         token_change: TokenChange,
         parameters: &Value,
     ) -> Result<i64, ConnectionError> {
+        let credential_id = stored.map(|credential| credential.id).or(credential_id);
         let next: i64=sqlx::query_scalar("SELECT coalesce(max(generation),0)+1 FROM platform.connection_generation WHERE connection_id=$1").bind(id).fetch_one(&mut **self.project).await.map_err(database_error)?;
         if let Some(stored) = stored {
+            sqlx::query("INSERT INTO platform.credential(id,connection_id) VALUES($1,$2)")
+                .bind(stored.id)
+                .bind(id)
+                .execute(&mut **self.project)
+                .await
+                .map_err(database_error)?;
+            let encrypted = &stored.encrypted;
             sqlx::query(
-                "INSERT INTO platform.credential(id,connection_id,ref,version) VALUES($1,$2,$3,$4)",
+                "INSERT INTO platform.credential_value(credential_id,ciphertext,nonce,wrapped_key,key_id)
+                 VALUES($1,$2,$3,$4,$5)",
             )
             .bind(stored.id)
-            .bind(id)
-            .bind(&stored.version.reference)
-            .bind(&stored.version.version)
+            .bind(&encrypted.ciphertext)
+            .bind(&encrypted.nonce)
+            .bind(&encrypted.wrapped_key)
+            .bind(&encrypted.key_id)
             .execute(&mut **self.project)
             .await
             .map_err(database_error)?;
@@ -417,12 +404,10 @@ impl<'a, 'session> Administration<'a, 'session> {
         facts: &IntegrationFacts,
     ) -> Result<TestContext, ConnectionError> {
         let row: TestContext = sqlx::query_as(
-            "SELECT c.active, c.integration_type, c.auth_type, g.parameters,
-                    k.ref AS reference, k.version
+            "SELECT c.active, c.integration_type, c.auth_type, g.parameters, g.credential_id
              FROM platform.connection c
              JOIN platform.connection_generation g
                ON (g.connection_id,g.generation)=(c.id,c.active_generation)
-             LEFT JOIN platform.credential k ON k.id=g.credential_id
              WHERE c.id=$1",
         )
         .bind(id)
@@ -453,7 +438,7 @@ impl<'a, 'session> Administration<'a, 'session> {
     pub(crate) async fn deactivate_connection(
         &mut self,
         id: Uuid,
-    ) -> Result<(String, Uuid, Vec<CredentialReference>), ConnectionError> {
+    ) -> Result<(String, Uuid), ConnectionError> {
         let (name, principal, generation) = sqlx::query_as(
             "UPDATE platform.connection SET active=false WHERE id=$1
              RETURNING name, service_principal_id, active_generation",
@@ -462,16 +447,14 @@ impl<'a, 'session> Administration<'a, 'session> {
         .fetch_one(&mut **self.project)
         .await
         .map_err(connection_write_error)?;
-        let credentials = sqlx::query_as::<_, CredentialRow>(
-            "SELECT ref AS reference, version FROM platform.credential WHERE connection_id=$1",
+        sqlx::query(
+            "DELETE FROM platform.credential_value value USING platform.credential credential
+             WHERE value.credential_id=credential.id AND credential.connection_id=$1",
         )
         .bind(id)
-        .fetch_all(&mut **self.project)
+        .execute(&mut **self.project)
         .await
-        .map_err(database_error)?
-        .into_iter()
-        .map(CredentialReference::from)
-        .collect();
+        .map_err(database_error)?;
         sqlx::query("DELETE FROM platform.oauth_token WHERE connection_id=$1")
             .bind(id)
             .execute(&mut **self.project)
@@ -484,7 +467,7 @@ impl<'a, 'session> Administration<'a, 'session> {
             .map_err(database_error)?;
         self.record_success(id, generation, EventType::Deactivate)
             .await?;
-        Ok((name, principal, credentials))
+        Ok((name, principal))
     }
 
     pub(crate) async fn record_success(

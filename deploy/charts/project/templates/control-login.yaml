@@ -1,0 +1,27 @@
+{{- with .Values.controlLogin }}
+# The platform login Secret also holds the public server CA.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .name | quote }}
+  namespace: {{ include "project.namespace" $ | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ .platformLogin | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .name | quote }}
+  namespace: {{ include "project.namespace" $ | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .name | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .controlAccount | quote }}
+    namespace: {{ required "Set controlLogin.controlNamespace." .controlNamespace | quote }}
+{{- end }}

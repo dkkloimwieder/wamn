@@ -278,7 +278,7 @@ fn run(url: &str, script: &str) -> String {
     String::from_utf8(out.stdout).expect("psql output is utf-8")
 }
 
-/// Project history covers the platform and catalog, including credential references.
+/// Project history covers the platform and catalog, including credential metadata.
 #[tokio::test]
 #[ignore = "requires: docker, bin:psql, bin:helm"]
 async fn project_history_covers_platform_and_catalog_writes() {
@@ -302,7 +302,7 @@ BEGIN
   LOOP
     relation := to_regclass(format('%I.%I', source.schemaname, source.tablename));
     logs_rows := source.schemaname = 'catalog' OR (source.tablename NOT IN (
-      'oauth_token', 'oauth_authorization', 'number_counter', 'write_log',
+      'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter', 'write_log',
       'tx_identity', 'login_principal', 'connection_event'
     ) AND NOT EXISTS (
       SELECT FROM pg_constraint
@@ -332,8 +332,8 @@ WITH connection AS (
   VALUES ('fixture', 'http', 'api_key', uuidv7(), 1, uuidv7())
   RETURNING id
 ), credential AS (
-  INSERT INTO platform.credential (connection_id, ref, version)
-  SELECT id, 'fixture-store', 'fixture-version' FROM connection
+  INSERT INTO platform.credential (connection_id)
+  SELECT id FROM connection
   RETURNING id, connection_id
 )
 INSERT INTO platform.connection_generation (connection_id, generation, credential_id)
@@ -351,7 +351,7 @@ DO $$ BEGIN
     JOIN platform.credential_history h ON h.row_key = jsonb_build_object('id', c.id)
     WHERE h.type = 'insert' AND h.changed_by = c.created_by
       AND h.operation = 'admin:project-history-fixture'
-      AND h.after ->> 'ref' = c.ref AND h.after ->> 'version' = c.version
+      AND h.after ->> 'connection_id' = c.connection_id::text
       AND NOT (h.after ? 'hint')
   );
 END $$;

@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::time::Duration;
 use wamn_connection::administration::validates;
+use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
 use wamn_identity_protocol::PrincipalId;
 use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{ConnectionTest, ConnectionTestRequest};
@@ -10,7 +11,6 @@ use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
 use crate::connections::{
     administration::{self, ConnectionLookup},
-    credentials::KubernetesStore,
     project::{Administration, required_connection_version},
 };
 
@@ -63,7 +63,7 @@ impl ControlRoutes<'_> {
         let project = request.project;
         let env = request.env;
         let operation = HostOperation::ConnectionTest;
-        let (context, facts) = {
+        let (mut client, context, facts) = {
             let mut writer = self.writer.lock().await?;
             let mut authorized = self
                 .begin_in(&mut writer, attachment, caller, Some(&project))
@@ -107,7 +107,7 @@ impl ControlRoutes<'_> {
                 unreachable!("connection.test always returns health context");
             };
             transaction.rollback().await.map_err(anyhow::Error::from)?;
-            (context, facts)
+            (client, context, facts)
         };
         let pin = facts.required_version;
         let integration = facts.integration.expect("test reads its integration facts");
@@ -159,24 +159,32 @@ impl ControlRoutes<'_> {
         )
         .map_err(connection_refusal)?;
         let auth = &context.auth_type;
-        let credential = match request.credential {
-            Some(value) => Some(value),
-            None => match context.credential() {
-                Some((reference, version)) => {
-                    let namespace = self.logins.namespace(&env).await?;
-                    let bytes = KubernetesStore::in_namespace(
-                        &self.execution.handlers.kubernetes,
-                        &namespace,
-                    )
-                    .read(reference, version)
-                    .await
-                    .map_err(|_| invalid("credential"))?;
-                    Some(String::from_utf8(bytes).map_err(|_| invalid("credential"))?)
-                }
-                None => None,
-            },
+        let encrypted = if request.credential.is_none()
+            && let Some(id) = context.credential_id
+        {
+            let value = read_encrypted_credential(&mut client, id)
+                .await
+                .map_err(|_| invalid("credential"))?
+                .ok_or_else(|| invalid("credential"))?;
+            Some((id, value))
+        } else {
+            None
         };
-        if let Some(value) = &credential {
+        drop(client);
+        let saved;
+        let credential = if let Some((id, encrypted)) = encrypted {
+            let envelope = self
+                .credential_envelope(&env)
+                .await
+                .map_err(|_| invalid("credential"))?;
+            saved = decrypt_credential(&envelope, id, &encrypted)
+                .await
+                .map_err(|_| invalid("credential"))?;
+            Some(saved.expose())
+        } else {
+            request.credential.as_deref()
+        };
+        if let Some(value) = credential {
             let value: Value = serde_json::from_str(value).map_err(|_| invalid("credential"))?;
             if auth == "none" || !validates(&value, &metadata.credential_schema) {
                 return Err(invalid("credential"));
@@ -189,7 +197,6 @@ impl ControlRoutes<'_> {
             .parse::<wamn_registry::integration_code::IntegrationCode>()
             .map_err(|_| invalid("integration_type"))?;
         let parameters = &request.parameters;
-        let credential = credential.as_deref();
         let result = self
             .connection_health
             .probe(

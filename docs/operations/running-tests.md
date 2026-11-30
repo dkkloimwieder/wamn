@@ -241,7 +241,7 @@ The `project` and `system` targets also hold the cross-org row policy tests, the
 
 `wamn_system_reader` is a group with no deployed login. Its test enters the group with `SET ROLE`.
 
-`credential_tables` makes sure that `wamn_app_login` has no grant on `platform.credential`, `platform.oauth_token` or `platform.oauth_authorization`.
+`credential_tables` makes sure that `wamn_app_login` has no grant on credential metadata, encrypted credential values, or OAuth tables.
 It makes sure that `wamn_platform_login` can read `platform.credential_history`.
 It also makes sure that PostgreSQL refuses reads from `wamn_app_login`.
 `transaction_identity` binds identities with `wamn_postgres::bind_transaction_identity`. A bound identity holds for its own transaction only.

@@ -95,6 +95,14 @@ pub(super) async fn lock(
     }))
 }
 
+#[derive(FromRow)]
+pub(super) struct CallbackConnection {
+    pub active_generation: i64,
+    pub auth_type: String,
+    pub parameters: Value,
+    pub credential_id: Option<Uuid>,
+}
+
 /// Lock the pending state’s live connection before locking the state itself.
 ///
 /// # Errors
@@ -102,9 +110,17 @@ pub(super) async fn lock(
 pub(super) async fn lock_connection(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     state: &str,
-) -> Result<Option<Value>, sqlx::Error> {
-    sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('parameters',g.parameters,'credential',jsonb_build_object('ref',k.ref,'version',k.version)) FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) LEFT JOIN platform.credential k ON k.id=g.credential_id WHERE c.id=(SELECT connection_id FROM platform.oauth_authorization WHERE state=$1) AND c.active FOR NO KEY UPDATE OF c")
-        .bind(state).fetch_optional(&mut **transaction).await
+) -> Result<Option<CallbackConnection>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.active_generation,c.auth_type,g.parameters,g.credential_id
+         FROM platform.connection c
+         JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation)
+         WHERE c.id=(SELECT connection_id FROM platform.oauth_authorization WHERE state=$1)
+           AND c.active FOR NO KEY UPDATE OF c",
+    )
+    .bind(state)
+    .fetch_optional(&mut **transaction)
+    .await
 }
 
 /// Delete the authorization state inside the transaction that uses it.

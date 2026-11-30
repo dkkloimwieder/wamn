@@ -7,6 +7,7 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::ConnectionFact;
 use crate::oauth_token::{Available, Error, Fetch, Refresh};
 use anyhow::Context as _;
@@ -18,7 +19,7 @@ use wamn_registry::ProjectId;
 
 use wamn_postgres::{ConnectionGuard, ExecutorOpenError, WamnPostgres, open_executor_read};
 
-use self::store::{ConnectionGeneration, ConnectionStore, CredentialReference};
+use self::store::{ConnectionGeneration, ConnectionStore};
 
 pub use event::{ConnectionEvent, EventOutcome, EventType};
 pub use oauth::{
@@ -50,7 +51,7 @@ impl ProjectDatabase<'_> {
         &self,
         operation: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut guard = self.oauth_connection().await?;
+        let mut guard = self.platform_connection().await?;
         let mut tx = guard.connection().begin().await?;
         let result = operation(&mut tx).await?;
         tx.commit().await?;
@@ -58,7 +59,7 @@ impl ProjectDatabase<'_> {
         Ok(result)
     }
 
-    async fn oauth_connection(&self) -> anyhow::Result<ConnectionGuard> {
+    async fn platform_connection(&self) -> anyhow::Result<ConnectionGuard> {
         let (connection, _) = self
             .pools
             .checkout_platform(self.project, AuthorityClass::Platform)
@@ -93,16 +94,25 @@ pub(crate) async fn connection_generation(
         .await
 }
 
-pub(crate) async fn credential_reference(
+pub(crate) async fn encrypted_credential(
     pools: &WamnPostgres,
     project: &ProjectId,
-    id: &Uuid,
-) -> anyhow::Result<Option<CredentialReference>> {
-    ProjectDatabase { pools, project }
-        .read("read credential reference", async |store| {
-            store.credential(id).await
-        })
+    id: Uuid,
+    source: &mut ConnectionSource<'_>,
+) -> anyhow::Result<Option<wamn_envelope::encryption::Encrypted>> {
+    if let ConnectionSource::Session(connection) = source {
+        return crate::connection_credentials::read_encrypted_credential(connection, id)
+            .await
+            .context("read encrypted credential");
+    }
+    let mut guard = ProjectDatabase { pools, project }
+        .platform_connection()
+        .await?;
+    let value = crate::connection_credentials::read_encrypted_credential(guard.connection(), id)
         .await
+        .context("read encrypted credential")?;
+    guard.repool();
+    Ok(value)
 }
 
 pub(crate) async fn env_connections(

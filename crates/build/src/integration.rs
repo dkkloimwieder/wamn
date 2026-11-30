@@ -8,7 +8,10 @@ use serde_json::json;
 use wamn_component_policy::{ComponentImports, PolicyProfile, analyze, instance_type};
 use wamn_connection_type::RuntimeType;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
-use wamn_oci::package_artifact::{PackageRegistry, Repository, integration::encode_manifest};
+use wamn_oci::package_artifact::{
+    PackageRegistry, Repository, integration::encode_manifest,
+    registry_credentials::RegistryCredentials,
+};
 use wamn_oci_reference::OciTag;
 use wamn_registry::integration_code::IntegrationCode;
 use wasmparser::{Parser, Payload, Validator};
@@ -76,17 +79,67 @@ fn source_digest(root: &Path) -> anyhow::Result<Digest> {
     Ok(bytes_sha256(&canonical_json_bytes(&json!(files))))
 }
 
-/// Build, admit, and push an integration. Return its OCI manifest digest.
+/// A built integration ready for publication by its manifest digest.
+#[derive(Debug)]
+pub struct BuiltIntegration {
+    code: IntegrationCode,
+    config: Vec<u8>,
+    component: Vec<u8>,
+    manifest: Vec<u8>,
+    digest: Digest,
+}
+
+impl BuiltIntegration {
+    /// The digest of the exact manifest that publication sends.
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// Publish the integration under a tag derived from its manifest digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository cannot open or the registry refuses the push.
+    pub async fn push(
+        self,
+        registry: &PackageRegistry,
+        credentials: Option<RegistryCredentials>,
+    ) -> anyhow::Result<()> {
+        let tag = OciTag::try_from(self.digest.hex())?;
+        let destination = Repository::with_credentials(registry, &tag, credentials)?;
+        let code = self.code;
+        for bytes in [self.config, self.component] {
+            let blob_digest = bytes_sha256(&bytes).to_string();
+            destination
+                .push_blob(bytes, &blob_digest)
+                .await
+                .with_context(|| {
+                    format!(
+                        "push integration {code} blob to {}",
+                        destination.reference()
+                    )
+                })?;
+        }
+        destination
+            .push_image_manifest(self.manifest)
+            .await
+            .with_context(|| {
+                format!(
+                    "push integration {code} manifest to {}",
+                    destination.reference()
+                )
+            })?;
+        Ok(())
+    }
+}
+
+/// Build and admit an integration before any registry access.
 ///
 /// # Errors
 ///
 /// Returns an error if the source changes during the build, the build fails,
-/// the component fails admission, or the registry refuses the push.
-pub async fn build(
-    repository: &Path,
-    code: &IntegrationCode,
-    registry: &PackageRegistry,
-) -> anyhow::Result<Digest> {
+/// or the component fails admission.
+pub async fn build(repository: &Path, code: IntegrationCode) -> anyhow::Result<BuiltIntegration> {
     let repository = repository.canonicalize()?;
     let guest = repository.join("apps/guests").join(code.as_str());
     let source = if guest.join("Cargo.toml").is_file() {
@@ -100,37 +153,20 @@ pub async fn build(
     let inputs = source_digest(&root)?;
     let component_path = build_component(&repository, &root.join("Cargo.toml")).await?;
     let component = std::fs::read(component_path)?;
-    validate_imports(&component, code)?;
+    validate_imports(&component, &code)?;
     ensure!(
         inputs == source_digest(&root)?,
         "integration sources changed during the build"
     );
-    let (config, manifest) = encode_artifact(code, inputs, &component);
+    let (config, manifest) = encode_artifact(&code, inputs, &component);
     let digest = bytes_sha256(&manifest);
-    let tag = OciTag::try_from(digest.hex())?;
-    let destination = Repository::open(registry, &tag)?;
-    for bytes in [config, component] {
-        let blob_digest = bytes_sha256(&bytes).to_string();
-        destination
-            .push_blob(bytes, &blob_digest)
-            .await
-            .with_context(|| {
-                format!(
-                    "push integration {code} blob to {}",
-                    destination.reference()
-                )
-            })?;
-    }
-    destination
-        .push_image_manifest(manifest)
-        .await
-        .with_context(|| {
-            format!(
-                "push integration {code} manifest to {}",
-                destination.reference()
-            )
-        })?;
-    Ok(digest)
+    Ok(BuiltIntegration {
+        code,
+        config,
+        component,
+        manifest,
+        digest,
+    })
 }
 
 fn validate_imports(bytes: &[u8], code: &IntegrationCode) -> anyhow::Result<()> {

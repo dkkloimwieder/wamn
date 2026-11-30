@@ -3,7 +3,6 @@ use std::cell::Cell;
 use wamn_authentication::administration::AppTarget;
 use wamn_identity::identity::{create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
-use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_platform_install::provision_org::create_org_control_login;
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_test_infrastructure::database::PASSWORD;
@@ -76,12 +75,10 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let dev_login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     let prod_login = postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     let attempted_dev = Cell::new(false);
-    let kubernetes = KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse()?))?;
     super::identities(
         &control,
         &org,
         issuer,
-        &kubernetes,
         &mut super::HistoryPositions::default(),
         |triple, instance| {
             let url = match triple.env.as_str() {
@@ -107,5 +104,92 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     .fetch_all(&mut target)
     .await?;
     assert_eq!(roles, [authored_role]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn retention_deletes_only_values_with_a_successor_at_least_five_minutes_old()
+-> anyhow::Result<()> {
+    use uuid::Uuid;
+    use wamn_connection::connection_credentials::read_encrypted_credential;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_test_infrastructure::database;
+
+    let database = database::project().await?;
+    let mut admin = database.admin().await?;
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    let connection: Uuid = sqlx::query_scalar(
+        "INSERT INTO platform.connection
+             (name,integration_type,auth_type,target_id,active_generation,service_principal_id)
+         VALUES ('retention','http','api_key',uuidv7(),4,uuidv7()) RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE platform.connection_generation DISABLE TRIGGER wamn_record_history_stamp",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let [expired, recent, active] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    sqlx::query(
+        "WITH credentials AS (
+             INSERT INTO platform.credential(id,connection_id)
+             SELECT unnest(ARRAY[$2,$3,$4]::uuid[]),$1 RETURNING id
+         )
+         INSERT INTO platform.credential_value(credential_id,ciphertext,nonce,wrapped_key,key_id)
+         SELECT id,'','','','fixture' FROM credentials",
+    )
+    .bind(connection)
+    .bind(expired)
+    .bind(recent)
+    .bind(active)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO platform.connection_generation
+             (connection_id,generation,credential_id,created_at,created_by)
+         SELECT $1,generation,credential,now() - age,wamn_authority.current_principal_id()
+         FROM (VALUES (1,$2::uuid,interval '20 minutes'),(2,$2,interval '15 minutes'),
+                      (3,$3,interval '6 minutes'),(4,$4,interval '4 minutes')) generations(generation,credential,age)",
+    )
+    .bind(connection)
+    .bind(expired)
+    .bind(recent)
+    .bind(active)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE platform.connection_generation ENABLE TRIGGER wamn_record_history_stamp",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let login = database.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut platform = wamn_postgres::connect(login.as_str()).await?;
+    super::prune_identities(&mut platform).await?;
+
+    assert!(
+        read_encrypted_credential(&mut platform, expired)
+            .await?
+            .is_none()
+    );
+    assert!(
+        read_encrypted_credential(&mut platform, recent)
+            .await?
+            .is_some()
+    );
+    assert!(
+        read_encrypted_credential(&mut platform, active)
+            .await?
+            .is_some()
+    );
+    let retained: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM platform.credential WHERE id=$1)")
+            .bind(expired)
+            .fetch_one(&mut platform)
+            .await?;
+    assert!(retained);
     Ok(())
 }

@@ -19,6 +19,7 @@ use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
+use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
 
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -404,14 +405,13 @@ fn classify(e: &ReplicationError) -> SessionFate {
 /// Resolve one WAL relation OID against the two closed package classifications:
 /// a publishable entity or an explicitly excluded internal relation.
 fn relation_classification_lookup_sql(schema: &str) -> String {
+    let schema = escape_identifier(schema);
     format!(
         "SELECT entity.package_id AS entity_package_id, entity.entity_id, \
                 excluded.package_id AS excluded_package_id, excluded.relation_id \
            FROM (SELECT $1::oid AS relation_oid) AS lookup \
-           LEFT JOIN {}.wamn_entity AS entity USING (relation_oid) \
-           LEFT JOIN {}.wamn_cdc_exclusion AS excluded USING (relation_oid)",
-        escape_identifier(schema),
-        escape_identifier(schema),
+           LEFT JOIN {schema}.{ENTITY_TABLE} AS entity USING (relation_oid) \
+           LEFT JOIN {schema}.{CDC_EXCLUSION_TABLE} AS excluded USING (relation_oid)",
     )
 }
 

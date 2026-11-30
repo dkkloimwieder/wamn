@@ -239,15 +239,11 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
             let envelope = match configuration {
                 wamn_envelope::encryption::Configuration::Local => None,
                 wamn_envelope::encryption::Configuration::Gcp { project, region } => {
-                    Some(wamn_key::from_kms(project, region)?)
+                    Some(Arc::new(wamn_key::from_kms(project, region)?))
                 }
             };
-            control_route::oauth_authorization::Authorization::new(
-                &config.public_origin,
-                envelope,
-                kubernetes.clone(),
-            )
-            .map(Arc::new)
+            control_route::oauth_authorization::Authorization::new(&config.public_origin, envelope)
+                .map(Arc::new)
         })
         .transpose()?;
     let transport = Arc::new(wamn_http::transport::HttpTransport::new()?);
@@ -279,7 +275,6 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
                 &pool,
                 &config.org,
                 &config.identity_issuer,
-                &kubernetes,
                 &mut history,
                 |triple, instance| {
                     let logins = &retention_logins;

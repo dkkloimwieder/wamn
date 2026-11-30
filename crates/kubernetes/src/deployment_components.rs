@@ -296,18 +296,6 @@ impl Target {
         .await
     }
 
-    /// Wait for Helm to remove a Secret within the operation deadline.
-    pub async fn wait_secret_deleted(&self, name: &str, deadline: Instant) -> anyhow::Result<()> {
-        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
-        let timeout = (deadline - JOB_RESULT_TIME)
-            .saturating_duration_since(Instant::now())
-            .min(DELETE_WAIT);
-        wait_named(&secrets, name, timeout, |object| {
-            Ok(object.is_none().then_some(()))
-        })
-        .await
-    }
-
     pub async fn workload_annotations(
         &self,
         triple: &Triple,

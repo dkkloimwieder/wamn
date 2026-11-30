@@ -41,8 +41,7 @@ fn manifest() -> ServingManifest {
             packages: BTreeSet::from([PackageCoordinate::new(
                 PACKAGE.parse().unwrap(),
                 VERSION.parse().unwrap(),
-            )
-            .expect("package")]),
+            )]),
         },
         components: BTreeSet::from([ServingComponent::project(&fact(), Vec::new())]),
         routes: BTreeSet::new(),

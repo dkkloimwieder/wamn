@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, bail, ensure};
 use wamn_component_policy::PackageManifest;
+use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
 pub(super) async fn reconcile_entity_maps(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -17,14 +18,14 @@ pub(super) async fn reconcile_entity_maps(
         .execute(&mut **tx)
         .await
         .map(drop)
-        .with_context(|| format!("ensure {schema}.wamn_entity"))?;
+        .with_context(|| format!("ensure {schema}.{ENTITY_TABLE}"))?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(
             crate::capture_sql::ensure_cdc_exclusion_map_sql(schema),
         ))
         .execute(&mut **tx)
         .await
         .map(drop)
-        .with_context(|| format!("ensure {schema}.wamn_cdc_exclusion"))?;
+        .with_context(|| format!("ensure {schema}.{CDC_EXCLUSION_TABLE}"))?;
     }
 
     for model in &plan.models {
@@ -73,16 +74,16 @@ async fn reconcile_map(
 ) -> anyhow::Result<()> {
     let (map_table, id_column, other_table, label, schema_context) = match map {
         RelationMap::Entity => (
-            "wamn_entity",
+            ENTITY_TABLE,
             "entity_id",
-            "wamn_cdc_exclusion",
+            CDC_EXCLUSION_TABLE,
             "entity map",
             "validate manifest model schema for entity-map query",
         ),
         RelationMap::CdcExclusion => (
-            "wamn_cdc_exclusion",
+            CDC_EXCLUSION_TABLE,
             "relation_id",
-            "wamn_entity",
+            ENTITY_TABLE,
             "CDC exclusion map",
             "validate internal relation schema for CDC-exclusion query",
         ),

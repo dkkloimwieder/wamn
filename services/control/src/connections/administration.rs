@@ -5,7 +5,6 @@ use std::{borrow::Cow, fmt};
 use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection, Postgres};
 use uuid::Uuid;
-use wamn_connection::project_connections::store::CredentialReference;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, ProjectId};
 use wamn_routes::host_wire::ConnectionTestRequest;
@@ -14,22 +13,19 @@ use wamn_routes::{HostOperation, host_operations as routes};
 use wamn_connection::administration::{
     ConnectionError, refuse, validate_required_fields, validates,
 };
+use wamn_connection::connection_credentials::credential_context;
 use wamn_connection::project_connections::EventType;
-use wamn_kubernetes_client::kubernetes::CredentialSecret;
+use wamn_envelope::encryption::{Encrypted, Envelope};
+use zeroize::Zeroizing;
 
 use crate::control_route::{decode_route, invalid_input};
 use wamn_app::native_routes::Refusal;
 
-use super::credentials::{StoreVersion, WriteCredentials};
 use super::project::{
     Administration, ConnectionInsert, ConnectionRow, ConnectionState, CopySource, EventRow,
     IntegrationFacts, Lookup, SystemFacts, TestContext, TokenChange, connection_types,
     integration_metadata, required_version, target, versions,
 };
-
-pub(crate) fn store_error(source: anyhow::Error) -> ConnectionError {
-    ConnectionError::with_source("store_error", "credential", source)
-}
 
 /// The project databases selected by a parsed integration request.
 pub(crate) struct RequestTarget {
@@ -299,12 +295,11 @@ pub(crate) enum Outcome {
         id: Uuid,
         name: String,
         principal_id: Uuid,
-        credentials: Vec<CredentialReference>,
     },
     Other(Value),
 }
 
-/// A validated write that can stage its Secret after the read transaction ends.
+/// A validated write ready to encrypt any new credential outside the transaction.
 pub(crate) struct ConnectionWrite {
     expected: Option<ConnectionState>,
     id: Uuid,
@@ -632,46 +627,37 @@ fn token_change(
 }
 
 impl ConnectionWrite {
-    /// Stage a fresh credential version with no transaction open.
-    pub(crate) async fn stage(
-        mut self,
-        store: &dyn WriteCredentials,
-        org: &OrgId,
-        project: &ProjectId,
-        env: &EnvName,
-    ) -> Result<StagedWrite, ConnectionError> {
-        let stored = match self.credential.take() {
-            Some(value) => Some(store_credential(store, org, project, env, &value).await?),
-            None => None,
+    /// Encrypt a new credential after closing the read transaction.
+    pub(crate) async fn encrypt_credential(
+        &mut self,
+        envelope: &Envelope,
+    ) -> Result<Option<EncryptedCredential>, ConnectionError> {
+        let Some(value) = self.credential.take().map(Zeroizing::new) else {
+            return Ok(None);
         };
-        Ok(StagedWrite {
-            write: self,
-            stored,
-        })
+        let id = Uuid::now_v7();
+        let encrypted = envelope
+            .encrypt(value.as_bytes(), &credential_context(id))
+            .await
+            .map_err(|source| {
+                ConnectionError::with_source("credential_key_unavailable", "env", source.into())
+            })?;
+        Ok(Some(EncryptedCredential { id, encrypted }))
     }
-}
 
-/// A validated write whose new credential, if any, is available in the store.
-#[derive(Debug)]
-pub(crate) struct StagedWrite {
-    write: ConnectionWrite,
-    stored: Option<StoredCredential>,
-}
-
-impl StagedWrite {
     /// Publish the validated generation. The caller commits before using the result.
     pub(crate) async fn publish(
         &self,
         database: &mut Administration<'_, '_>,
         env: &EnvName,
         facts: &mut SystemFacts,
+        stored: Option<&EncryptedCredential>,
     ) -> Result<Outcome, ConnectionError> {
-        let write = &self.write;
-        let current = database.lock_connection(&write.name).await?;
-        if current.map(|row| row.state) != write.expected {
+        let current = database.lock_connection(&self.name).await?;
+        if current.map(|row| row.state) != self.expected {
             return Err(refuse("invalid_input", "connection"));
         }
-        if let Some(connection) = &write.insert {
+        if let Some(connection) = &self.insert {
             let domain = facts
                 .platform_domain
                 .take()
@@ -680,62 +666,48 @@ impl StagedWrite {
                     ConnectionError::with_source("database_error", "principal_id", source.into())
                 })?;
             let principal = database
-                .write_service(&domain, &format!("connection-{}", write.id), &write.name)
+                .write_service(&domain, &format!("connection-{}", self.id), &self.name)
                 .await?;
             database
-                .insert_connection(connection, &write.name, principal)
+                .insert_connection(connection, &self.name, principal)
                 .await?;
         }
         let generation = database
             .write_generation(
-                write.id,
-                self.stored
-                    .as_ref()
-                    .map(|credential| credential.id)
-                    .or(write.credential_id),
-                self.stored.as_ref(),
-                write.token_change,
-                &write.parameters,
+                self.id,
+                self.credential_id,
+                stored,
+                self.token_change,
+                &self.parameters,
             )
             .await?;
-        if let Some(principal) = write.activation_principal {
-            database.activate_connection(write.id).await?;
+        if let Some(principal) = self.activation_principal {
+            database.activate_connection(self.id).await?;
             database
-                .record_success(write.id, generation, EventType::Activate)
+                .record_success(self.id, generation, EventType::Activate)
                 .await?;
             return Ok(Outcome::Other(json!({
-                "id": write.id,
-                "name": write.name,
+                "id": self.id,
+                "name": self.name,
                 "env": env,
                 "principal_id": principal,
             })));
         }
-        if self.stored.is_some() {
+        if stored.is_some() {
             database
-                .record_success(write.id, generation, EventType::CredentialChange)
+                .record_success(self.id, generation, EventType::CredentialChange)
                 .await?;
         }
         Ok(Outcome::Connection(
-            details(database, facts, write.id).await?,
+            details(database, facts, self.id).await?,
         ))
-    }
-
-    /// Discard a staged version when publication fails before commit.
-    pub(crate) async fn discard(self, store: &dyn WriteCredentials) -> Result<(), ConnectionError> {
-        if let Some(stored) = self.stored {
-            store
-                .destroy(&stored.version.reference, &stored.version.version)
-                .await
-                .map_err(store_error)?;
-        }
-        Ok(())
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct StoredCredential {
+pub(crate) struct EncryptedCredential {
     pub(crate) id: Uuid,
-    pub(crate) version: StoreVersion,
+    pub(crate) encrypted: Encrypted,
 }
 
 /// Read connection configuration or change local state in the caller's transaction.
@@ -792,12 +764,11 @@ pub(crate) async fn configure(
         .await?
         .ok_or_else(|| refuse("not_found", "connection"))?;
     if operation == HostOperation::ConnectionDeactivate {
-        let (name, principal_id, credentials) = database.deactivate_connection(id).await?;
+        let (name, principal_id) = database.deactivate_connection(id).await?;
         return Ok(Outcome::Deactivated {
             id,
             name,
             principal_id,
-            credentials,
         });
     }
     if operation == HostOperation::ConnectionGet {
@@ -862,27 +833,6 @@ async fn details(
         versions,
         deprecated_fields,
     })
-}
-
-async fn store_credential(
-    store: &dyn WriteCredentials,
-    org: &OrgId,
-    project: &ProjectId,
-    env: &EnvName,
-    value: &str,
-) -> Result<StoredCredential, ConnectionError> {
-    let id = Uuid::now_v7();
-    let secret = CredentialSecret {
-        name: wamn_registry::credential_secret_name(org, project, env),
-        org: org.as_str(),
-        env: env.as_str(),
-        project: project.as_str(),
-    };
-    let version = store
-        .put(secret, id, value.as_bytes())
-        .await
-        .map_err(store_error)?;
-    Ok(StoredCredential { id, version })
 }
 
 /// Validate the fields required by one selected or live version.
@@ -976,50 +926,8 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Default)]
-    struct RecordingStore(std::sync::Mutex<Vec<Vec<u8>>>);
-
-    #[async_trait::async_trait]
-    impl WriteCredentials for RecordingStore {
-        async fn put(
-            &self,
-            _target: CredentialSecret<'_>,
-            id: uuid::Uuid,
-            value: &[u8],
-        ) -> anyhow::Result<StoreVersion> {
-            self.0.lock().unwrap().push(value.to_vec());
-            Ok(StoreVersion {
-                reference: format!("reference-{id}"),
-                version: "1".into(),
-            })
-        }
-        async fn destroy(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn credential_value_reaches_the_store_with_a_new_reference() {
-        let store = RecordingStore::default();
-        let value = r#"{"key":"private-1234"}"#;
-        let metadata = store_credential(
-            &store,
-            &"acme".parse().unwrap(),
-            &"app".parse().unwrap(),
-            &"dev".parse().unwrap(),
-            value,
-        )
-        .await
-        .unwrap();
-        assert_eq!(*store.0.lock().unwrap(), vec![value.as_bytes()]);
-        assert_eq!(
-            metadata.version.reference,
-            format!("reference-{}", metadata.id)
-        );
-    }
-
     #[test]
-    fn staged_parameters_use_the_union_and_immutable_fields_stay_fixed() {
+    fn parameters_use_the_union_and_immutable_fields_stay_fixed() {
         let schemas = vec![
             json!({"properties":{"bucket":{"type":"string","immutable":true}}}),
             json!({"properties":{"bucket":{"type":"string","immutable":true},"region":{"type":"string"}}}),

@@ -35,7 +35,7 @@ fn strict_manifest_and_ir_references_fail_loudly() {
     mismatch["models"]["gadget"]["table"] = json!("missing");
     let error = run(&ir, &mismatch, &QUERY_SOURCES).unwrap_err();
     assert_eq!(error.error_type(), GenerateErrorType::UnknownRelation);
-    assert_eq!(error.object(), Some("inventory.missing"));
+    assert!(error.to_string().contains("inventory.missing"));
 
     let mut model = manifest();
     model["models"]["gadget"]["operations"]
@@ -699,7 +699,7 @@ fn duplicate_filters_and_schema_qualified_authored_sql_refuse() {
     });
     let error = run(&ir, &manifest(), &qualified).unwrap_err();
     assert_eq!(error.error_type(), GenerateErrorType::SchemaQualifiedSql);
-    assert_eq!(error.path(), Some("query/open_gadget.sql"));
+    assert!(error.to_string().contains("query/open_gadget.sql"));
 
     let quoted = QUERY_SOURCES.map(|source| {
         if source.path() == "query/open_gadget.sql" {
@@ -736,9 +736,10 @@ fn authored_query_sql_that_does_not_implement_a_filter_mode_refuses() {
         json!({"field": "part_code", "match": "contains"});
     let error = run(&ir, &contains, &QUERY_SOURCES).unwrap_err();
     assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
-    assert_eq!(
-        error.path(),
-        Some("query/open_gadget_by_part_code_ascending.sql")
+    assert!(
+        error
+            .to_string()
+            .contains("query/open_gadget_by_part_code_ascending.sql")
     );
 
     let substring = QUERY_SOURCES.map(|source| {
@@ -1034,7 +1035,7 @@ fn a_tombstone_requires_its_principal_key() {
     )
     .unwrap_err();
     assert_eq!(refusal.error_type(), GenerateErrorType::InvalidModel);
-    assert_eq!(refusal.object(), Some("inventory.gadget.deleted_by"));
+    assert!(refusal.to_string().contains("inventory.gadget.deleted_by"));
 }
 
 #[test]
@@ -1299,7 +1300,7 @@ fn audit_log_columns_refuse_against_the_catalog() {
             "{label}"
         );
         let object = format!("inventory.gadget.{column}");
-        assert_eq!(refusal.object(), Some(object.as_str()), "{label}");
+        assert!(refusal.to_string().contains(&object), "{label}");
     }
 
     let mut writable = all_stamps_manifest();
@@ -1494,7 +1495,7 @@ fn history_names_are_reserved_and_fit_in_a_postgres_name() {
     for (label, mut manifest, type_, object) in cases {
         let refusal = validate_operation_vocabulary(&parsed_manifest(&manifest)).expect_err(label);
         assert_eq!(refusal.error_type(), type_, "{label}");
-        assert_eq!(refusal.object(), Some(object), "{label}");
+        assert!(refusal.to_string().contains(object), "{label}");
         let mut sources = QUERY_SOURCES.to_vec();
         if let Some(operation) = manifest
             .get_mut("custom_operations")
@@ -1556,7 +1557,7 @@ fn a_logged_relation_needs_a_primary_key() {
     );
     let refusal = run(&keyless, &logged, &QUERY_SOURCES).expect_err("a keyless logged relation");
     assert_eq!(refusal.error_type(), GenerateErrorType::InvalidModel);
-    assert_eq!(refusal.object(), Some("inventory.gadget"));
+    assert!(refusal.to_string().contains("inventory.gadget"));
 }
 
 #[test]
@@ -1762,7 +1763,7 @@ fn generated_operations_require_a_supported_single_column_key() {
         } else {
             let error = result.unwrap_err();
             assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
-            assert_eq!(error.object(), Some("inventory.gadget.id"));
+            assert!(error.to_string().contains("inventory.gadget.id"));
         }
     }
     for keys in [vec![], vec!["id", "stock_id"], vec!["stock_id"]] {
@@ -1781,7 +1782,7 @@ fn generated_operations_require_a_supported_single_column_key() {
         );
         let error = run(&catalog, &manifest, &QUERY_SOURCES).unwrap_err();
         assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
-        assert_eq!(error.object(), Some("inventory.gadget"));
+        assert!(error.to_string().contains("inventory.gadget"));
     }
 }
 

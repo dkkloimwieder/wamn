@@ -93,21 +93,6 @@ pub fn env_key(org: &crate::OrgId, env: &crate::EnvName) -> String {
     format!("{org}--{env}")
 }
 
-/// Prefix of each project deployment's credential Secret.
-pub const CREDENTIAL_SECRET_PREFIX: &str = "wamn-credential-";
-
-/// The Secret that stores a project deployment's credential values.
-pub fn credential_secret_name(
-    org: &crate::OrgId,
-    project: &crate::ProjectId,
-    env: &crate::EnvName,
-) -> String {
-    format!(
-        "{CREDENTIAL_SECRET_PREFIX}{}",
-        project_env_key(org, project, env)
-    )
-}
-
 /// Name budget or prefix.
 const DB_PREFIX: &str = "wamn-db-";
 
