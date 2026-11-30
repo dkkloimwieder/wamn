@@ -91,7 +91,8 @@ A host-run route is a route that the host answers with a fixed handler instead o
 It follows the same rules for routing, credentials, browser request checks and operation grants.
 The fixed route sets live in [`wamn-routes`](../../crates/routes/src/host_route.rs) and are built with the platform.
 An edge serving manifest names the sets it serves in `host-routes` and leaves out the member when the list is empty.
-The native route table declares its package id `wamn_control`, its version and its route prefixes in [`host_route.rs`](../../crates/routes/src/host_route.rs).
+The package crate reserves the `wamn_control` id for native routes and the `wamn_workflow` id for workflow references.
+The native route table uses the `wamn_control` id and declares its version and path prefix in [`host_route.rs`](../../crates/routes/src/host_route.rs).
 A host route derives its sealed operation ID and attachment ID from those constants.
 A JSON host route also derives its path from the route prefix.
 For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wamn_control/permission/mine`, with the attachment id `wamn-control-permission-mine-http`.

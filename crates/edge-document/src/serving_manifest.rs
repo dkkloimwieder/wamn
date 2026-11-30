@@ -643,9 +643,8 @@ mod tests {
     fn release() -> ServingRelease {
         ServingRelease {
             packages: BTreeSet::from([
-                PackageCoordinate::new("base".parse().unwrap(), "1.0.0".parse().unwrap()).unwrap(),
-                PackageCoordinate::new("overlay".parse().unwrap(), "3.0.0".parse().unwrap())
-                    .unwrap(),
+                PackageCoordinate::new("base".parse().unwrap(), "1.0.0".parse().unwrap()),
+                PackageCoordinate::new("overlay".parse().unwrap(), "3.0.0".parse().unwrap()),
             ]),
         }
     }
@@ -966,9 +965,10 @@ mod tests {
     #[test]
     fn one_effective_release_selects_only_one_version_of_each_package() {
         let mut duplicate = release();
-        duplicate.packages.insert(
-            PackageCoordinate::new("base".parse().unwrap(), "2.0.0".parse().unwrap()).unwrap(),
-        );
+        duplicate.packages.insert(PackageCoordinate::new(
+            "base".parse().unwrap(),
+            "2.0.0".parse().unwrap(),
+        ));
         let error = admit(duplicate, components(), routes(), BTreeMap::new())
             .expect_err("two versions of one package must refuse");
         assert_eq!(

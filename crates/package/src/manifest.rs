@@ -14,10 +14,10 @@ mod manifest_error;
 pub mod source_name;
 
 use self::source_name::SourceName;
-use crate::OperationType;
 use crate::canonical_name::CanonicalName;
 use crate::local_operation::LocalOperation;
 use crate::schema::FilterMatch;
+use crate::{OperationType, RouteAuthModes};
 pub use manifest_error::{ManifestError, ManifestErrorType};
 
 /// Accepted request element count for the public envelope.
@@ -39,7 +39,13 @@ pub fn is_idempotency_key_path(path: &str) -> bool {
     path.strip_prefix("value.").unwrap_or(path) == IDEMPOTENCY_KEY_FIELD
 }
 
-pub const CONTROL_OWNED_RELATION_TABLES: [&str; 2] = ["wamn_entity", "wamn_cdc_exclusion"];
+/// The control-owned table that maps relation OIDs to package entities.
+pub const ENTITY_TABLE: &str = "wamn_entity";
+
+/// The control-owned table that records relations excluded from CDC.
+pub const CDC_EXCLUSION_TABLE: &str = "wamn_cdc_exclusion";
+
+pub const CONTROL_OWNED_RELATION_TABLES: [&str; 2] = [ENTITY_TABLE, CDC_EXCLUSION_TABLE];
 
 macro_rules! package_manifests {
     ($($(#[$attribute:meta])* $field:ident: $type:ty,)*) => {
@@ -1182,20 +1188,6 @@ fn validate_routes(routes: &RoutesDeclaration) -> Result<(), ManifestError> {
             detail,
         ))
     };
-    if let Some(modes) = &routes.auth_modes {
-        let policy = serde_json::json!({ "modes": modes });
-        match crate::parse_attachment_auth_policy(&policy) {
-            None
-            | Some(
-                crate::AttachmentAuthPolicy::None | crate::AttachmentAuthPolicy::Signature { .. },
-            ) => {
-                return invalid(format!(
-                    "routes.auth_modes {modes:?} must be [\"pat\"], [\"session\"] or [\"pat\", \"session\"]"
-                ));
-            }
-            Some(_) => {}
-        }
-    }
     if let Some(prefix) = &routes.path_prefix {
         let segments = prefix.strip_prefix('/').map(|rest| rest.split('/'));
         if !segments.is_some_and(|mut segments| {
@@ -2878,7 +2870,7 @@ pub struct RoutesDeclaration {
     pub operations: BTreeMap<LocalOperation, HttpExposure>,
     /// The authentication modes of each route. Absent means `pat` and `session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_modes: Option<Vec<String>>,
+    pub auth_modes: Option<RouteAuthModes>,
     /// A path that every route starts with, such as `/acme`. Absent means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_prefix: Option<String>,

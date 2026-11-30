@@ -12,7 +12,6 @@ pub enum ManifestErrorType {
     InvalidOperation,
     InvalidConnection,
     InvalidComponent,
-    InvalidClientPackage,
     MissingAuthoredSql,
     UnexpectedAuthoredSql,
     SchemaQualifiedSql,
@@ -38,16 +37,6 @@ impl ManifestError {
     /// Package, model, operation, field, or path that caused the refusal.
     pub fn context(&self) -> &str {
         &self.context
-    }
-
-    /// Referenced manifest or IR object, when the refusal is object-targeted.
-    pub fn object(&self) -> Option<&str> {
-        self.object.as_deref()
-    }
-
-    /// Package-relative source or artifact path, when the refusal is path-targeted.
-    pub fn path(&self) -> Option<&str> {
-        self.path.as_deref()
     }
 
     #[doc(hidden)]
@@ -109,7 +98,14 @@ impl ManifestError {
 
 impl fmt::Display for ManifestError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:?}: {}", self.type_, self.context)
+        write!(formatter, "{:?}: {}", self.type_, self.context)?;
+        if let Some(object) = &self.object {
+            write!(formatter, " (object: {object})")?;
+        }
+        if let Some(path) = &self.path {
+            write!(formatter, " (path: {path})")?;
+        }
+        Ok(())
     }
 }
 

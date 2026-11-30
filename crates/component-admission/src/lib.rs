@@ -619,8 +619,7 @@ mod tests {
                 target: wamn_package::PackageCoordinate::new(
                     "orders".parse().unwrap(),
                     "1.0.0".parse().unwrap(),
-                )
-                .unwrap(),
+                ),
                 component: "transform".parse().unwrap(),
                 interface_version: "0.1.0".parse().unwrap(),
                 operations: BTreeMap::from([(
