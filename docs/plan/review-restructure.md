@@ -408,7 +408,7 @@ Do not build a fault-injection framework, a crash-point matrix, a WIT-wide prope
 - Measure the NATS limits before changing the provisional defaults.
 - Translated field labels remain undesigned.
 - Identity's shared request budget: password and machine requests share eight permits per identity replica. Not verified and not measured.
-- The two meanings of "operation": a platform action run as a Job, and an application's operation (`wit/wamn-operation-0.1`). The account name `<project>-operation` uses the first.
+- The two meanings of "operation": a platform action run as a Job, and an application's operation (`wit/wamn-operation`). The account name `<project>-operation` uses the first.
 - More efficient message formats for the whole system, covering the data change message, which is always JSON today, and what moves between workflow nodes.
 
 ## 10. Sources

@@ -230,7 +230,7 @@ common::journey! {
             )
             .await?;
         for (id, source, deadline) in [
-            ("change", "event", RUN_DEADLINE),
+            ("change", "data_change", RUN_DEADLINE),
             ("minute", "schedule", SCHEDULE_DEADLINE),
         ] {
             let end = Instant::now() + deadline;

@@ -10,7 +10,7 @@
 //! Migrations author PostgreSQL schema selection. Generated and authored query
 //! corpus files therefore use unqualified relations and inherit the host-owned
 //! search path frozen by
-//! `wit/wamn-postgres-0.4/package.wit`.
+//! `wit/wamn-postgres/package.wit`.
 
 mod authored_wit;
 mod authoring;

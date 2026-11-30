@@ -11,7 +11,7 @@ use wamn_postgres::{
 };
 use wamn_registry::ProjectId;
 
-use crate::run_store::{ProductionLeaseError, executor_commit_error, executor_open_error};
+use crate::run_store::{LeaseError, executor_commit_error, executor_open_error};
 
 use super::identity::finish_transaction;
 
@@ -22,7 +22,7 @@ pub async fn executor_write<T, E>(
     write: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, E>,
 ) -> Result<T, E>
 where
-    E: From<ProductionLeaseError>,
+    E: From<LeaseError>,
 {
     let connection = open_executor_transaction(postgres, project, Some("wamn_run"), false)
         .await

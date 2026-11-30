@@ -10,7 +10,7 @@ use wamn_app::native_routes::DeliveryError;
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_plugin::operation_sql::{administration_transaction, begin_administration};
-use wamn_plugin::workflow;
+use wamn_plugin::workflow::{self, WorkflowTrigger};
 use wamn_postgres::{WamnPostgres, advisory_lock};
 use wamn_routes::HostAttachment;
 use wamn_routes::HostOperation;
@@ -294,10 +294,11 @@ async fn enable(
     } else {
         None
     };
-    let had_data_change =
+    let previous_trigger =
         workflow::enable_version(connection, app, &version.workflow_id, version.version)
             .await
             .map_err(anyhow::Error::from)?;
+    let had_data_change = previous_trigger == Some(WorkflowTrigger::DataChange);
     if let Some((consumer, start, entity, ops)) = data_change {
         let already_owned = had_data_change && consumer.exists().await?;
         let filters = ops
@@ -337,7 +338,7 @@ async fn disable(
         .await
         .map_err(anyhow::Error::from)?
         .ok_or_else(unknown_version)?;
-    if trigger != "data_change" {
+    if trigger != WorkflowTrigger::DataChange {
         return Ok(ConsumerChange::Keep);
     }
     if workflow::has_enabled_data_change(connection, app, &version.workflow_id)

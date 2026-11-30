@@ -112,7 +112,7 @@ CREATE TABLE wamn_run.run (
     CHECK (
       (event_source_run_id IS NULL AND event_root_run_id IS NULL AND event_depth IS NULL)
       OR
-      (trigger_source = 'event'
+      (trigger_source = 'data_change'
        AND event_source_run_id IS NOT NULL AND event_source_run_id <> ''
        AND event_root_run_id IS NOT NULL AND event_root_run_id <> ''
        AND event_depth IS NOT NULL)
@@ -135,7 +135,7 @@ CREATE TABLE wamn_run.run (
     ),
     -- Only workflow executions enter the durable queue.
     CONSTRAINT run_execution_grain_check CHECK (
-      trigger_source IS NOT NULL AND trigger_source IN ('request', 'schedule', 'event', 'manual')
+      trigger_source IS NOT NULL AND trigger_source IN ('request', 'schedule', 'data_change', 'manual')
       AND graph_id IS NOT NULL AND graph_id <> ''
       AND graph_version IS NOT NULL AND graph_version > 0
       AND graph_hash IS NOT NULL AND graph_hash ~ '^sha256:[0-9a-f]{64}$'
@@ -144,7 +144,7 @@ CREATE TABLE wamn_run.run (
       AND invoked_by IS NOT NULL AND invoked_by <> ''
       AND ((trigger_source IN ('request', 'manual') AND invoked_by = trigger_source AND invoked_by_user_id IS NOT NULL)
         OR (trigger_source = 'schedule' AND invoked_by = 'schedule' AND invoked_by_user_id IS NULL)
-        OR trigger_source = 'event')
+        OR trigger_source = 'data_change')
     ),
     PRIMARY KEY (run_id)
 );

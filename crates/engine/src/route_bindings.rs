@@ -6,9 +6,9 @@
 wash_runtime::wasmtime::component::bindgen!({
     path: [
         "../../wit/wamn-ingress",
-        "../../wit/wamn-postgres-0.4",
+        "../../wit/wamn-postgres",
         "../../wit/wamn-node",
-        "../../wit/wamn-operation-0.1",
+        "../../wit/wamn-operation",
         "wit",
     ],
     world: "wamn:engine/route-plugins@0.1.0",

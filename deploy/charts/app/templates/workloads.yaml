@@ -58,7 +58,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       components:
-        - name: ingress
+        - name: {{ required "route.name is required" .Values.route.name | quote }}
           image: {{ required "platform.roles.ingress.image is required: stamp the platform image set" .Values.platform.roles.ingress.image | quote }}
           imagePullPolicy: Always
           poolSize: 0

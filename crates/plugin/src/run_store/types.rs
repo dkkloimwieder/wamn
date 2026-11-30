@@ -1,32 +1,29 @@
 //! Results and errors from the queued-run lifecycle.
 
+use crate::workflow::WorkflowTrigger;
 use crate::{FailType, RunStatus};
 use std::fmt::{Debug, Display, Formatter};
 
-/// Stable category for a production-lease failure.
+/// Stable category for a lease failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProductionLeaseErrorType {
+pub enum LeaseErrorType {
     /// PostgreSQL checkout, transaction, query, or commit failed.
     Storage,
     /// Stored data or a typed database result violated the lease contract.
     Contract,
 }
 
-/// Contextual failure from the host-only production lease boundary.
-pub struct ProductionLeaseError {
-    type_: ProductionLeaseErrorType,
+/// A lease failure with its operation and source.
+pub struct LeaseError {
+    type_: LeaseErrorType,
     operation: &'static str,
     detail: String,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
-impl ProductionLeaseError {
+impl LeaseError {
     /// Build a failure of `type` for the named `operation`.
-    pub fn new(
-        type_: ProductionLeaseErrorType,
-        operation: &'static str,
-        detail: impl Into<String>,
-    ) -> Self {
+    pub fn new(type_: LeaseErrorType, operation: &'static str, detail: impl Into<String>) -> Self {
         Self {
             type_,
             operation,
@@ -37,7 +34,7 @@ impl ProductionLeaseError {
 
     /// Retain the underlying failure at a host admission boundary.
     pub fn with_source(
-        type_: ProductionLeaseErrorType,
+        type_: LeaseErrorType,
         operation: &'static str,
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> Self {
@@ -55,12 +52,12 @@ impl ProductionLeaseError {
         operation: &'static str,
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> Self {
-        Self::with_source(ProductionLeaseErrorType::Storage, operation, source)
+        Self::with_source(LeaseErrorType::Storage, operation, source)
     }
 
     /// A refusal of the run persistence contract.
     pub fn contract(operation: &'static str, detail: impl Into<String>) -> Self {
-        Self::new(ProductionLeaseErrorType::Contract, operation, detail)
+        Self::new(LeaseErrorType::Contract, operation, detail)
     }
 
     /// Invalid stored or supplied data, retaining its parser error.
@@ -68,14 +65,14 @@ impl ProductionLeaseError {
         operation: &'static str,
         source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> Self {
-        Self::with_source(ProductionLeaseErrorType::Contract, operation, source)
+        Self::with_source(LeaseErrorType::Contract, operation, source)
     }
 }
 
-impl Debug for ProductionLeaseError {
+impl Debug for LeaseError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("ProductionLeaseError")
+            .debug_struct("LeaseError")
             .field("type_", &self.type_)
             .field("operation", &self.operation)
             .field("detail", &self.detail)
@@ -84,7 +81,7 @@ impl Debug for ProductionLeaseError {
     }
 }
 
-impl Display for ProductionLeaseError {
+impl Display for LeaseError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
@@ -94,7 +91,7 @@ impl Display for ProductionLeaseError {
     }
 }
 
-impl std::error::Error for ProductionLeaseError {
+impl std::error::Error for LeaseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.as_deref().map(|source| source as _)
     }
@@ -102,14 +99,14 @@ impl std::error::Error for ProductionLeaseError {
 
 /// Storage-shaped terminal fact derived from one router outcome.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProductionCompletion {
+pub struct Completion {
     status: RunStatus,
     terminal_reason: &'static str,
     result: serde_json::Value,
     fail_type: Option<FailType>,
 }
 
-impl ProductionCompletion {
+impl Completion {
     /// A completed router walk, with its result.
     pub fn completed(result: serde_json::Value) -> Self {
         Self {
@@ -153,7 +150,7 @@ impl ProductionCompletion {
 
 /// Result of committing a router outcome under the queue lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProductionCompletionResult {
+pub enum CompletionResult {
     Terminalized,
     AlreadyTerminal(RunStatus),
     LeaseLost,
@@ -162,7 +159,7 @@ pub enum ProductionCompletionResult {
 
 /// Result of a lease renewal that checks the lease generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProductionLeaseRenewal {
+pub enum LeaseRenewal {
     Renewed,
     LeaseLost,
 }
@@ -175,4 +172,89 @@ pub enum ProductionReapResult {
     /// The selected row was marked infrastructure-failure and
     /// dequeued under the queue locks.
     Reaped { run_id: String },
+}
+
+/// The source of a durable workflow execution.
+#[derive(Debug, Clone, Copy)]
+pub enum RunTrigger {
+    Request,
+    Schedule,
+    DataChange,
+    RunNow,
+}
+
+impl RunTrigger {
+    /// Persisted trigger vocabulary.
+    pub const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Request => WorkflowTrigger::Request.as_sql(),
+            Self::Schedule => WorkflowTrigger::Schedule.as_sql(),
+            Self::DataChange => WorkflowTrigger::DataChange.as_sql(),
+            Self::RunNow => "manual",
+        }
+    }
+}
+
+/// Frozen workflow version, input, and execution identity.
+#[derive(Debug)]
+pub struct RunAdmission<'a> {
+    pub app: &'a wamn_registry::AppName,
+    pub env: &'a wamn_registry::EnvName,
+    pub workflow_id: &'a wamn_package::canonical_name::CanonicalName,
+    pub workflow_version: i32,
+    pub graph_hash: &'a wamn_digest::Digest,
+    pub execution_principal_id: &'a wamn_identity_protocol::PrincipalId,
+    pub execution_role: &'a str,
+    pub trigger: RunTrigger,
+    pub invoked_by: &'a str,
+    pub invoked_by_user_id: Option<&'a wamn_identity_protocol::PrincipalId>,
+    pub idempotency_key: &'a str,
+    pub input: &'a serde_json::Value,
+    pub source_run: Option<&'a str>,
+    pub root_run: Option<&'a str>,
+    pub depth: Option<i32>,
+}
+
+/// Only the winning insert returns execution authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunAdmitted {
+    Leased { run_id: String, generation: i64 },
+    Existing { run_id: String },
+    Conflict,
+}
+
+/// Result of one lease request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseResult {
+    /// No eligible row was visible to this project.
+    Empty,
+    /// A fresh lease for router execution after the caller commits.
+    Ready {
+        run_id: String,
+        input_json: String,
+        checkpoint_json: Option<String>,
+        lease_generation: i64,
+        graph_id: wamn_package::canonical_name::CanonicalName,
+        graph_version: i32,
+        workflow: Box<AdmittedWorkflow>,
+    },
+}
+
+/// The workflow and execution identity fixed at admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedWorkflow {
+    pub graph_hash: wamn_digest::Digest,
+    pub execution_principal_id: wamn_identity_protocol::PrincipalId,
+    pub execution_role: String,
+    pub causation: Option<wamn_event::Causation>,
+}
+
+/// The composed outcome of one lease transaction, decided before COMMIT.
+#[derive(Debug)]
+pub enum LeaseTurn {
+    /// The caller can commit and report this result.
+    Leased(LeaseResult),
+    /// The lease grant rolled back to its savepoint.
+    /// The caller must commit the outer transaction to retain the attempt count.
+    GrantRefused(LeaseError),
 }

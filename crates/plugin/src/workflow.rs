@@ -10,6 +10,39 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_workflow_graph::{GraphTrigger, WorkflowGraph};
 
+/// The entry trigger stored with a workflow version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowTrigger {
+    Request,
+    Schedule,
+    DataChange,
+}
+
+impl WorkflowTrigger {
+    pub(crate) const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Schedule => "schedule",
+            Self::DataChange => "data_change",
+        }
+    }
+}
+
+fn decode_trigger(row: &PgRow) -> Result<WorkflowTrigger, sqlx::Error> {
+    let value = row.try_get::<&str, _>("trigger")?;
+    [
+        WorkflowTrigger::Request,
+        WorkflowTrigger::Schedule,
+        WorkflowTrigger::DataChange,
+    ]
+    .into_iter()
+    .find(|trigger| trigger.as_sql() == value)
+    .ok_or_else(|| sqlx::Error::ColumnDecode {
+        index: "trigger".into(),
+        source: format!("unknown workflow trigger {value:?}").into(),
+    })
+}
+
 /// Take the transaction lock used when authoring a new version.
 pub async fn try_author_lock(
     connection: &mut PgConnection,
@@ -54,11 +87,11 @@ pub async fn insert_version(
     let trigger = match entry {
         GraphTrigger::Request { path: request_path } => {
             path = Some(request_path);
-            "request"
+            WorkflowTrigger::Request
         }
         GraphTrigger::Schedule { cron } => {
             schedule = Some(cron);
-            "schedule"
+            WorkflowTrigger::Schedule
         }
         GraphTrigger::DataChange {
             package,
@@ -70,7 +103,7 @@ pub async fn insert_version(
             source_entity = Some(entity.as_str());
             source_ops = Some(ops.iter().map(|op| op.as_str()).collect::<Vec<_>>());
             source_condition = condition.as_deref();
-            "data_change"
+            WorkflowTrigger::DataChange
         }
     };
     let hash = graph.graph_hash();
@@ -88,7 +121,7 @@ pub async fn insert_version(
     .bind(version)
     .bind(sqlx::types::Json(graph))
     .bind(hash.to_string())
-    .bind(trigger)
+    .bind(trigger.as_sql())
     .bind(path)
     .bind(schedule)
     .bind(source_package)
@@ -188,26 +221,27 @@ pub async fn previously_had_consumer(
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM catalog.workflow
                   WHERE env = $1 AND app = $2 AND workflow_id = $3
-                    AND trigger = 'data_change' AND enable_lsn IS NOT NULL)",
+                    AND trigger = $4 AND enable_lsn IS NOT NULL)",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
     .bind(id.as_str())
+    .bind(WorkflowTrigger::DataChange.as_sql())
     .fetch_one(connection)
     .await
 }
 
-/// Enable a version at a fresh WAL boundary and report whether it replaced a data-change version.
+/// Enable a version and return the trigger of any previously enabled version.
 pub async fn enable_version(
     connection: &mut PgConnection,
     app: &AppConfig,
     id: &CanonicalName,
     version: i32,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<WorkflowTrigger>, sqlx::Error> {
     let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
         .fetch_one(&mut *connection)
         .await?;
-    let previous: Option<String> = sqlx::query_scalar(
+    let previous = sqlx::query(
         "UPDATE catalog.workflow SET enabled = false
           WHERE env = $1 AND app = $2 AND workflow_id = $3 AND enabled
           RETURNING trigger",
@@ -215,6 +249,7 @@ pub async fn enable_version(
     .bind(app.env.as_str())
     .bind(app.app.as_str())
     .bind(id.as_str())
+    .try_map(|row| decode_trigger(&row))
     .fetch_optional(&mut *connection)
     .await?;
     sqlx::query(
@@ -228,7 +263,7 @@ pub async fn enable_version(
     .bind(lsn)
     .execute(connection)
     .await?;
-    Ok(previous.as_deref() == Some("data_change"))
+    Ok(previous)
 }
 
 /// Disable the selected version and return its trigger, if the version exists.
@@ -237,8 +272,8 @@ pub async fn disable_version(
     app: &AppConfig,
     id: &CanonicalName,
     version: i32,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<Option<WorkflowTrigger>, sqlx::Error> {
+    sqlx::query(
         "UPDATE catalog.workflow SET enabled = false
           WHERE env = $1 AND app = $2 AND workflow_id = $3 AND version = $4
           RETURNING trigger",
@@ -247,6 +282,7 @@ pub async fn disable_version(
     .bind(app.app.as_str())
     .bind(id.as_str())
     .bind(version)
+    .try_map(|row| decode_trigger(&row))
     .fetch_optional(connection)
     .await
 }
@@ -260,11 +296,12 @@ pub async fn has_enabled_data_change(
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM catalog.workflow
           WHERE env = $1 AND app = $2 AND workflow_id = $3
-            AND enabled AND trigger = 'data_change')",
+            AND enabled AND trigger = $4)",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
     .bind(id.as_str())
+    .bind(WorkflowTrigger::DataChange.as_sql())
     .fetch_one(connection)
     .await
 }
@@ -291,10 +328,11 @@ pub async fn request_workflow_ids(
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT workflow_id FROM catalog.workflow
-          WHERE env = $1 AND app = $2 AND enabled AND trigger = 'request'",
+          WHERE env = $1 AND app = $2 AND enabled AND trigger = $3",
     )
     .bind(app.env.as_str())
     .bind(app.app.as_str())
+    .bind(WorkflowTrigger::Request.as_sql())
     .fetch_all(connection)
     .await
 }
