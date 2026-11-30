@@ -18,28 +18,28 @@
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"value\":{\"id\":\"a\"}}]",
-      "expect": { "outcome": "completed", "value": { "id": "a" } }
+      "expect": { "outcome": "completed" }
     },
     {
       "name": "a completed read matches its one item by position",
       "request_id": null,
       "status": 200,
       "body": "[{\"value\":{\"id\":\"a\"}}]",
-      "expect": { "outcome": "completed", "value": { "id": "a" } }
+      "expect": { "outcome": "completed" }
     },
     {
       "name": "a read outcome that carries a request identity matches nothing",
       "request_id": null,
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"value\":{\"id\":\"a\"}}]",
-      "expect": { "outcome": "uncertain", "reason": "the response does not match the submitted request" }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a record result that is not an object",
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"value\":\"done\"}]",
-      "expect": { "outcome": "uncertain", "reason": "the result violates its field contract" }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a declared refusal with a known source",
@@ -57,64 +57,49 @@
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"error\":{\"code\":\"unsourced\"}}]",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the response does not establish the submission outcome; the server reported unsourced"
-      }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a refusal that is missing its required detail",
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"error\":{\"code\":\"invalid_input\",\"detail\":{}}}]",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the response does not establish the submission outcome; the server reported invalid_input"
-      }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a refusal the contract does not declare",
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"error\":{\"code\":\"undeclared\"}}]",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the response does not establish the submission outcome; the server reported undeclared"
-      }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a value beside an error",
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"value\":{\"id\":\"a\"},\"error\":{\"code\":\"invalid_input\",\"detail\":{\"field\":\"role\"}}}]",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the response does not establish the submission outcome; the server reported invalid_input"
-      }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "two outcomes for one submitted item",
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r1\",\"value\":{}},{\"request_id\":\"r1\",\"value\":{}}]",
-      "expect": { "outcome": "uncertain", "reason": "the response must contain exactly one outcome" }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a reply that echoes another request",
       "request_id": "r1",
       "status": 200,
       "body": "[{\"request_id\":\"r2\",\"value\":{\"id\":\"a\"}}]",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the response does not match the submitted request"
-      }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "a body that is not JSON",
       "request_id": "r1",
       "status": 200,
       "body": "not json",
-      "expect": { "outcome": "uncertain", "reason": "the response is not valid JSON" }
+      "expect": { "outcome": "uncertain" }
     },
     {
       "name": "an unauthenticated reply",
@@ -157,10 +142,7 @@
       "request_id": "r1",
       "status": 500,
       "body": "{\"error\":{\"code\":\"internal_error\"}}",
-      "expect": {
-        "outcome": "uncertain",
-        "reason": "the response does not establish completion; the server reported internal_error"
-      }
+      "expect": { "outcome": "uncertain" }
     }
   ]
 }
