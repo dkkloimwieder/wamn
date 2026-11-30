@@ -28,8 +28,8 @@ use anyhow::Context as _;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 
 use crate::audit_retention::{
-    AUDIT_RETENTION_LOCK_SQL, AUDIT_RETENTION_TARGETS_SQL, WRITE_LOG_RETENTION_SQL,
-    WRITE_LOG_RETENTION_TARGET_SQL,
+    AUDIT_RETENTION_LOCK_KEY, AUDIT_RETENTION_LOCK_SQL, AUDIT_RETENTION_TARGETS_SQL,
+    WRITE_LOG_RETENTION_SQL, WRITE_LOG_RETENTION_TARGET_SQL,
 };
 use wamn_package::record_history::LOG_TRIGGER;
 use wamn_postgres::bind_platform_principal;
@@ -65,6 +65,7 @@ pub async fn prune(
             .await
             .context("set the retention time zone")?;
         sqlx::query(AUDIT_RETENTION_LOCK_SQL)
+            .bind(AUDIT_RETENTION_LOCK_KEY)
             .fetch_one(&mut *transaction)
             .await
             .context("lock the audit retention source")?;
@@ -129,6 +130,7 @@ pub async fn expire_write_log(client: &mut Client) -> anyhow::Result<()> {
             .await
             .context("bind wamn:audit-retention as the actor")?;
         sqlx::query(AUDIT_RETENTION_LOCK_SQL)
+            .bind(AUDIT_RETENTION_LOCK_KEY)
             .fetch_one(&mut *transaction)
             .await
             .context("lock write log retention")?;
