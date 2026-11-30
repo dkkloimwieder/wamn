@@ -243,10 +243,12 @@ Every composed member borrows the same operation transaction.
 
 Developer rule: guest SQL never ends the host transaction. Do not issue `COMMIT`, `END` or `ROLLBACK` from guest SQL.
 The host does not inspect SQL text. SQLx 0.9 keeps the protocol transaction status private.
-The host keeps the xid returned by its identity insert.
-At host commit, the finish statement requires that original xid through `wamn_authority.current_identity()`.
-A missing identity or a replacement transaction fails the invocation, and the host discards the connection.
-An early guest commit has already committed its partial work. Its claim stays open and becomes `outcome-unknown` under R3.
+The host keeps the transaction ID from its identity insert.
+After each successful guest statement, the host reads the current ID with `pg_catalog.pg_current_xact_id()` in a separate statement.
+It compares the IDs before it reports success or accepts another statement for that transaction.
+At host commit, the finish statement requires the original ID through `wamn_authority.current_identity()`.
+If the host cannot confirm the transaction ID or the bound identity, it fails the invocation and discards the connection.
+PostgreSQL can store part of a call before the host detects an early commit. A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
 The old identity does not apply to later transactions. History triggers and row policies refuse statements with no identity.
 
 Each query returns column names, a stream of rows, and a closing result.
@@ -1181,7 +1183,7 @@ The bootstrap invitation writes system membership. The environment lifecycle pro
 A session requires an active `platform."user"` row in the project environment.
 The caller sees `permission-denied`.
 The host reads the user row and active roles when it resolves the session's grants. [Auth memory](execution.md#auth-memory)
-Application SQL cannot replace the host caller. A second identity insert fails, and application logins cannot update or delete identity rows.
+A second identity insert in the host transaction fails. Application logins have only INSERT privileges on the identity table.
 Administrative SQL still controls its own attribution.
 
 A very large `"P<n>D"` day count ends the current pruning pass.

@@ -1,6 +1,9 @@
 //! Stream query results with bounded buffering and a separate completion result.
 
+use std::sync::Arc;
+
 use futures_util::TryStreamExt as _;
+use sqlx::{Row as _, Statement as _};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
@@ -15,17 +18,17 @@ const STREAM_BATCH_ROWS: usize = 500;
 pub(super) async fn open_stream(
     mut connection: ConnectionGuard,
     state: SharedTxnState,
+    xid: Arc<str>,
     execution: InvocationExecution,
     sql: String,
     params: Vec<SqlValue>,
 ) -> Result<SqlRows, SqlError> {
-    use sqlx::Statement as _;
-
     let (opened, started) = oneshot::channel();
     let (rows, mut batches) = mpsc::channel(1);
     let (outcome, finished) = oneshot::channel();
     tokio::spawn(async move {
         let mut opened = Some(opened);
+        let mut outcome_uncertain = false;
         let result = tokio::select! {
             result = execution.run(async {
                 let conn = connection.connection();
@@ -36,8 +39,7 @@ pub(super) async fn open_stream(
                 for (index, param) in params.iter().enumerate() {
                     query = query.bind(PgParam::prepared(param, &prepared, index));
                 }
-                let stream = query.fetch(&mut *conn);
-                futures_util::pin_mut!(stream);
+                let mut stream = query.fetch(&mut *conn);
                 loop {
                     let permit = rows.reserve().await.map_err(|_| SqlError::ConnectionUnavailable)?;
                     let mut batch = Vec::new();
@@ -48,6 +50,18 @@ pub(super) async fn open_stream(
                     if batch.is_empty() { break; }
                     permit.send(batch);
                 }
+                drop(stream);
+                outcome_uncertain = true;
+                // Qualify both names because the guest can change the search path.
+                let row = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text")
+                    .fetch_one(conn)
+                    .await
+                    .map_err(|error| map_pg_error(&error))?;
+                let current_xid: &str = row.try_get(0).map_err(|error| map_pg_error(&error))?;
+                if current_xid != xid.as_ref() {
+                    return Err(SqlError::closed_transaction());
+                }
+                outcome_uncertain = false;
                 Ok::<_, SqlError>(())
             }) => result.unwrap_or_else(|| Err(interrupted_sql_error(&execution))),
             () = rows.closed() => Err(SqlError::ConnectionUnavailable),
@@ -58,6 +72,7 @@ pub(super) async fn open_stream(
         } else {
             if let Ok(mut state) = state.lock() {
                 state.finished = true;
+                state.outcome_uncertain = outcome_uncertain;
             }
             drop(connection);
         }
