@@ -10,12 +10,13 @@ use kube::api::ListParams;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use wamn_platform_install::{
     org::SYSTEM_DATABASE_CA,
     provision_org::{APPLY_SECRET, CONTROL_SECRET},
 };
 
+use super::super::{host::ready, request::until};
 use super::{PLATFORM, PortForward, SYSTEM_DATABASE};
 
 pub(crate) const CONTROL: &str = "control";
@@ -27,26 +28,21 @@ const READY_DEADLINE: Duration = Duration::from_secs(60);
 pub(crate) async fn ready_pooler(pods: &Api<Pod>, family: &str) -> anyhow::Result<String> {
     let name = format!("wamn-pg-{family}");
     let selector = ListParams::default().labels(&format!("cnpg.io/poolerName={name}"));
-    timeout(READY_DEADLINE, async {
-        loop {
-            let ready = pods.list(&selector).await?.items.into_iter().find(|pod| {
-                pod.metadata.deletion_timestamp.is_none()
-                    && pod.status.as_ref().is_some_and(|status| {
-                        status.conditions.as_ref().is_some_and(|conditions| {
-                            conditions
-                                .iter()
-                                .any(|item| item.type_ == "Ready" && item.status == "True")
-                        })
-                    })
-            });
-            if let Some(pod) = ready {
-                return pod.metadata.name.context("ready Pooler pod name");
-            }
-            sleep(Duration::from_secs(1)).await;
-        }
-    })
+    let waiting = format!("find a ready pod for {PLATFORM}/{name}");
+    timeout(
+        READY_DEADLINE,
+        until(READY_DEADLINE, &waiting, || async {
+            pods.list(&selector)
+                .await?
+                .items
+                .into_iter()
+                .find(ready)
+                .map(|pod| pod.metadata.name.context("ready Pooler pod name"))
+                .transpose()
+        }),
+    )
     .await
-    .with_context(|| format!("find a ready pod for {PLATFORM}/{name} within {READY_DEADLINE:?}"))?
+    .with_context(|| format!("{waiting} within {READY_DEADLINE:?}"))?
 }
 
 /// A forward shared by all clients of one Pooler. Keep its socket directory alive with it.

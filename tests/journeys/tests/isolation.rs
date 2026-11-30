@@ -8,14 +8,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::host::{FIXTURE, fixture, ready, ready_host_pod};
-use common::request::{self, OtherEnv, until};
+use common::request::{self, OtherEnv, until, until_with_interval};
 use common::{
-    App, Cluster, Org, PLATFORM, active_project_cluster, exec, identity_pods, identity_port,
-    probe_image, run_job,
+    App, Cluster, Org, PLATFORM, PROBE, active_project_cluster, exec, identity_pods, identity_port,
+    probe_image, probe_template, run_job,
 };
-use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, PodTemplateSpec, Service};
+use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::Api;
 use kube::api::{AttachParams, ListParams};
@@ -35,28 +34,6 @@ const HOST_HTTP: u16 = 9191;
 const HOST_PROBES: u16 = 8081;
 const POSTGRES: u16 = 5432;
 const APP_HTTP: u16 = 80;
-
-const PROBE: &str = r#"
-export LC_ALL=C
-while (( $# )); do
-    host=$1 port=$2
-    shift 2
-    diagnostic=$(timeout 5s bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$host" "$port" 2>&1)
-    status=$?
-    if (( status == 0 )); then
-        result=connected
-    elif (( status == 124 )); then
-        result=timeout
-    elif (( status == 1 )) && [[ $diagnostic == *'Connection refused'* ]]; then
-        result=refused
-    else
-        printf 'probe %s %s exited %s: %s\n' "$host" "$port" "$status" "$diagnostic" >&2
-        exit 1
-    fi
-    printf '%s %s %s\n' "$host" "$port" "$result"
-done
-exit 0
-"#;
 
 const IDENTITY_POST: &str = r#"
 set -o pipefail
@@ -160,24 +137,20 @@ common::journey! {
         .fetch_all(&mut system.connection)
         .await?;
         ensure!(recorded == [socket_bucket], "identity recorded source buckets {recorded:?}");
-        let event = timeout(Duration::from_secs(5), async {
-            loop {
-                let event = sqlx::query_as::<_, (String, String, Option<String>)>(
-                    "SELECT host(ip_address), ip_source, host(peer_ip_address)
-                     FROM identity.authentication_event
-                     WHERE event_type = 'invitation_request' AND outcome = 'request_invalid'
-                       AND org = $1 AND workload = $2",
-                )
-                .bind(org.name.as_str())
-                .bind(name::control_service_account(&org.name))
-                .fetch_optional(&mut system.connection)
-                .await?;
-                if let Some(event) = event {
-                    break anyhow::Ok(event);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }).await.context("identity did not record control's malformed invitation request")??;
+        let deadline = Duration::from_secs(5);
+        let waiting = "identity records the malformed control invitation request";
+        let event = timeout(deadline, until_with_interval(deadline, Duration::from_millis(100), waiting, async || {
+            Ok(sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT host(ip_address), ip_source, host(peer_ip_address)
+                 FROM identity.authentication_event
+                 WHERE event_type = 'invitation_request' AND outcome = 'request_invalid'
+                   AND org = $1 AND workload = $2",
+            )
+            .bind(org.name.as_str())
+            .bind(name::control_service_account(&org.name))
+            .fetch_optional(&mut system.connection)
+            .await?)
+        })).await.context(waiting)??;
         ensure!(event == (control_ip.to_string(), "socket".into(), None),
             "identity recorded unexpected invitation address provenance: {event:?}");
         Ok(())
@@ -236,26 +209,8 @@ async fn check_isolation(cluster: &Cluster, a: &Triple, b: &App) -> anyhow::Resu
         format!("observe the probe source {a} and its targets within {OBSERVE_DEADLINE:?}")
     })??;
 
-    let mut command = vec!["bash".into(), "-c".into(), PROBE.into(), "probe".into()];
-    for address in std::iter::once(control).chain(targets.iter().map(|(_, address)| *address)) {
-        command.extend([address.ip().to_string(), address.port().to_string()]);
-    }
-    let template = PodTemplateSpec {
-        metadata: Some(ObjectMeta {
-            labels: Some(labels),
-            ..ObjectMeta::default()
-        }),
-        spec: Some(PodSpec {
-            automount_service_account_token: Some(false),
-            containers: vec![Container {
-                name: "probe".into(),
-                image: Some(image),
-                command: Some(command),
-                ..Container::default()
-            }],
-            ..PodSpec::default()
-        }),
-    };
+    let addresses = std::iter::once(control).chain(targets.iter().map(|(_, address)| *address));
+    let template = probe_template(image, labels, addresses);
     let (exit, logs) = run_job(client, namespace, template, JOB_DEADLINE).await?;
     ensure!(exit == 0, "{a} probe exited {exit}: {logs}");
     let mut results = logs.lines();
@@ -296,14 +251,7 @@ async fn source_labels(
     let pod = until(
         OBSERVE_DEADLINE,
         &format!("{a} has a Ready host pod"),
-        || async {
-            Ok(pods
-                .list(&selector)
-                .await?
-                .items
-                .into_iter()
-                .find(|pod| pod.metadata.deletion_timestamp.is_none() && ready(pod)))
-        },
+        || async { Ok(pods.list(&selector).await?.items.into_iter().find(ready)) },
     )
     .await?;
     let mut labels = pod.metadata.labels.context("A's host pod has no labels")?;
@@ -357,7 +305,7 @@ async fn live_targets(b: &App) -> anyhow::Result<[(&'static str, SocketAddr); 5]
         .await?
         .items
         .into_iter()
-        .find(|pod| pod.metadata.deletion_timestamp.is_none() && ready(pod))
+        .find(ready)
         .with_context(|| format!("{project} has no Ready primary pod"))?;
     let primary_ip = pod_ip(&primary)?;
     let release = resource_names::app_release_name(

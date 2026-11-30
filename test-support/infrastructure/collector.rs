@@ -1,14 +1,13 @@
 //! Render the collector for interface tests.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
+use crate::containers::{PLATFORM_CHART, render_platform_with};
+
 /// Render the platform collector chart with GCP configuration and test environment values.
-pub fn deployed_collector(repository: &Path) -> anyhow::Result<Vec<Value>> {
-    let chart = repository.join("deploy/charts/platform");
+pub fn deployed_collector() -> anyhow::Result<Vec<Value>> {
+    let chart = Path::new(PLATFORM_CHART);
     let values: Value = serde_yaml::from_slice(&std::fs::read(chart.join("values-gcp.yaml"))?)?;
-    let metadata: Value = serde_yaml::from_slice(&std::fs::read(chart.join("Chart.yaml"))?)?;
-    crate::helm::template(
-        &json!({"chart":chart,"version":metadata["version"],"name":"wamn","namespace":"platform","values":values}),
-    )
+    render_platform_with(&values, &[])
 }

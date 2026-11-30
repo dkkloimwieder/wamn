@@ -12,11 +12,14 @@ use pg_walstream::{
     RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData, StreamingMode,
 };
 use postgres_protocol::escape::escape_identifier;
-use sqlx::{ConnectOptions as _, Connection as _, Row as _};
+use sqlx::{
+    ConnectOptions as _, Connection as _, PgConnection, Row as _, postgres::PgConnectOptions,
+};
 use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
 use wamn_event::{Image, Op, UnavailableColumn};
+use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
 
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
@@ -24,7 +27,8 @@ const FEEDBACK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
-    connection: String,
+    options: PgConnectOptions,
+    replication_url: String,
     name: String,
     last_advance_ms: AtomicI64,
 }
@@ -39,8 +43,8 @@ impl fmt::Debug for ReplicationSource {
 
 impl ReplicationSource {
     /// Wait for the provisioned replication position and prepare its connection.
-    pub async fn prepare(input: &str, name: String) -> anyhow::Result<Self> {
-        let options = wait_for_replication(input, &name).await?;
+    pub async fn prepare(config: &ConnectionConfig, name: String) -> anyhow::Result<Self> {
+        let options = wait_for_replication(config, &name).await?;
         let mut input = options.to_url_lossy();
         // SQLx adds a certificate-file prefix and a statement-cache setting.
         // The replication client expects libpq connection options.
@@ -64,10 +68,15 @@ impl ReplicationSource {
             input.set_query(Some(&query.replace('+', "%20")));
         }
         Ok(Self {
-            connection: input.into(),
+            options,
+            replication_url: input.into(),
             name,
             last_advance_ms: AtomicI64::new(0),
         })
+    }
+
+    async fn connect(&self) -> anyhow::Result<PgConnection> {
+        wamn_postgres::connect(ConnectionInput::Options(Box::new(self.options.clone()))).await
     }
 
     pub fn name(&self) -> &str {
@@ -300,7 +309,7 @@ impl ReplicationInput for ReplicationSession<'_> {
         schema: &str,
         relation_oid: u32,
     ) -> Result<RelationClassification, SessionFailure> {
-        resolve_relation_classification(&self.source.connection, schema, relation_oid)
+        resolve_relation_classification(self.source, schema, relation_oid)
             .await
             .map_err(session_failure)
     }
@@ -309,7 +318,7 @@ impl ReplicationInput for ReplicationSession<'_> {
         // pgoutput marks the replica identity, which can use a different index
         // from the primary key. It does not mark generated identity columns.
         let lookup = async {
-            let mut client = wamn_postgres::connect(&self.source.connection).await?;
+            let mut client = self.source.connect().await?;
             let columns = sqlx::query_scalar(
                 "SELECT attribute.attname::text FROM pg_catalog.pg_attribute AS attribute
                  WHERE attribute.attrelid = $1 AND attribute.attnum > 0 AND NOT attribute.attisdropped
@@ -412,11 +421,12 @@ const UNMAPPED_MANAGED_RELATION_REMEDY: &str =
 /// A missing row or map returns a typed refusal. A connection or query failure
 /// ends the session so Kubernetes can restart the reader.
 async fn resolve_relation_classification(
-    connection: &str,
+    source: &ReplicationSource,
     schema: &str,
     relation_oid: u32,
 ) -> Result<RelationClassification, ReplicationError> {
-    let mut client = wamn_postgres::connect(connection)
+    let mut client = source
+        .connect()
         .await
         .map_err(|e| ReplicationError::TransientConnection(format!("relation-map connect: {e}")))?;
 
@@ -523,13 +533,13 @@ fn row_to_map(
 }
 
 async fn wait_for_replication(
-    input: &str,
+    config: &ConnectionConfig,
     name: &str,
-) -> anyhow::Result<sqlx::postgres::PgConnectOptions> {
+) -> anyhow::Result<PgConnectOptions> {
     let timeout = Duration::from_secs(120);
     let wait = async {
-        let options = wamn_postgres::connect_options(input).await?;
-        let mut client = sqlx::PgConnection::connect_with(&options).await?;
+        let options = wamn_postgres::connect_options(config).await?;
+        let mut client = PgConnection::connect_with(&options).await?;
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
         )
@@ -556,8 +566,8 @@ async fn open_session(
     source: &ReplicationSource,
     token: CancellationToken,
 ) -> Result<ReplicationSession<'_>, ReplicationError> {
-    let url =
-        replication_url(&source.connection).map_err(|e| ReplicationError::Config(e.to_string()))?;
+    let url = replication_url(&source.replication_url)
+        .map_err(|e| ReplicationError::Config(e.to_string()))?;
     let cfg = ReplicationStreamConfig::new(
         source.name.clone(),
         source.name.clone(),
@@ -641,9 +651,7 @@ fn confirmed_lsn_age_seconds(last_lsn_advance_ms: &AtomicI64) -> i64 {
 
 /// Poll WAL retention over a query connection and emit its health and progress.
 async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
-    let mut client = wamn_postgres::connect(source.connection.as_str())
-        .await
-        .context("slot-monitor connect")?;
+    let mut client = source.connect().await.context("slot-monitor connect")?;
 
     let row = sqlx::query(
         "SELECT wal_status::text, safe_wal_size, \

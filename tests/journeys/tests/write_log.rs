@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::host::{FIXTURE, fixture};
-use common::request::{self, until};
+use common::request::{self, until, until_with_interval};
 use common::{App, Observed};
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
 /// How long an observed session state takes to appear. The fixture's `widget.hold`
 /// statement keeps its transaction open for 4 seconds, under the host's 5 second
@@ -32,15 +31,13 @@ async fn observe_until(
     sql: &'static str,
     what: &str,
 ) -> anyhow::Result<()> {
-    let end = Instant::now() + OBSERVE;
-    while !sqlx::query_scalar::<_, bool>(sql)
-        .fetch_one(&mut database.connection)
-        .await?
-    {
-        ensure!(Instant::now() < end, "{what} within {OBSERVE:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
+    until_with_interval(OBSERVE, Duration::from_millis(100), what, async || {
+        Ok(sqlx::query_scalar::<_, bool>(sql)
+            .fetch_one(&mut database.connection)
+            .await?
+            .then_some(()))
+    })
+    .await
 }
 
 /// The result texts of the write log rows of one key.

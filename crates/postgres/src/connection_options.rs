@@ -150,7 +150,7 @@ impl std::fmt::Display for CertificateLayoutError {
 
 impl std::error::Error for CertificateLayoutError {}
 
-/// Resolve verified options from mounted files or explicit operator input.
+/// Resolve verified options from database configuration or explicit operator input.
 pub async fn connect_options<'a>(
     input: impl Into<ConnectionInput<'a>>,
 ) -> anyhow::Result<PgConnectOptions> {
@@ -160,6 +160,9 @@ pub async fn connect_options<'a>(
             return Ok((*options)
                 .username(username.as_str())
                 .ssl_mode(PgSslMode::VerifyFull));
+        }
+        ConnectionInput::Mounted(config) => {
+            return credential_options(config, Path::new(DATABASE_DIR)).await;
         }
         ConnectionInput::Configuration(input) => input,
     };
@@ -198,6 +201,7 @@ pub async fn pool(input: &str, max_connections: u32) -> anyhow::Result<sqlx::PgP
 /// Explicit connection input for component configuration or database administration.
 pub enum ConnectionInput<'a> {
     Configuration(&'a str),
+    Mounted(&'a ConnectionConfig),
     Options(Box<PgConnectOptions>),
 }
 impl<'a> From<&'a str> for ConnectionInput<'a> {
@@ -237,6 +241,11 @@ impl std::fmt::Debug for ConnectionInput<'_> {
 impl<'a> From<&'a String> for ConnectionInput<'a> {
     fn from(value: &'a String) -> Self {
         Self::Configuration(value)
+    }
+}
+impl<'a> From<&'a ConnectionConfig> for ConnectionInput<'a> {
+    fn from(value: &'a ConnectionConfig) -> Self {
+        Self::Mounted(value)
     }
 }
 impl From<PgConnectOptions> for ConnectionInput<'_> {

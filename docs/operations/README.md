@@ -11,5 +11,5 @@ These pages contain current commands and their prerequisites. Start with the dev
 - [gcp.md](gcp.md): the Google Cloud deployment in project `wamn-dev`, step by step.
 - [backup-and-recovery.md](backup-and-recovery.md): cluster backup, point-in-time recovery, and one-table recovery.
 - [observability.md](observability.md): the trace bucket layout and the DuckDB queries of one hour.
-- [edge.md](edge.md): serve the edge box, read its status, and resolve refused samples.
+- Serve the edge device, read its status, and resolve refused samples. [Edge device](edge.md)
 - [queued-automation.md](queued-automation.md): start, park, release, and list queued workflow runs.

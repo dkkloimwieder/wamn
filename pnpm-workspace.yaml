@@ -10,6 +10,10 @@ packages:
   - web/wfe/packages/shell
   - web/wfe/packages/sync
 
+catalog:
+  solid-js: &solid-version 2.0.0-rc.18
+  "@solidjs/web": *solid-version
+
 # esbuild installs the platform binary that Vite uses.
 allowBuilds:
   esbuild: true
@@ -34,6 +38,6 @@ patchedDependencies:
 
 # Keep the Solid 2 runtime and compiler aligned with the wfe pin.
 overrides:
-  "@solidjs/compiler": 2.0.0-rc.18
-  "@solidjs/babel-plugin": 2.0.0-rc.18
-  "@solidjs/signals": 2.0.0-rc.18
+  "@solidjs/compiler": *solid-version
+  "@solidjs/babel-plugin": *solid-version
+  "@solidjs/signals": *solid-version

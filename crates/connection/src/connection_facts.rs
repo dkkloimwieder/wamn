@@ -58,11 +58,6 @@ impl ConnectionAnswer {
 
 /// Access to the host's single project-lifetime cache.
 pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
-    fn bind_app(
-        &self,
-        workload: &str,
-        app: &Arc<wamn_app::app_config::AppConfig>,
-    ) -> anyhow::Result<()>;
     fn get(
         &self,
         project: &wamn_registry::ProjectEnvKey,
@@ -75,19 +70,6 @@ pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
         answer: Arc<ConnectionAnswer>,
     );
     fn invalidate(&self, project: &wamn_registry::ProjectEnvKey, id: &uuid::Uuid);
-    fn integration(
-        self: Arc<Self>,
-        workload: &str,
-        id: &uuid::Uuid,
-    ) -> anyhow::Result<Arc<ConnectionFacts>>;
-    fn project_facts(
-        self: Arc<Self>,
-        project: &wamn_registry::ProjectEnvKey,
-    ) -> anyhow::Result<Arc<ConnectionFacts>>;
-    fn facts(
-        self: Arc<Self>,
-        app: Arc<wamn_app::app_config::AppConfig>,
-    ) -> anyhow::Result<Arc<ConnectionFacts>>;
 }
 
 /// Project-owned connection reader, also used by incoming authentication and file routes.

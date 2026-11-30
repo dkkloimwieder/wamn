@@ -16,7 +16,7 @@ use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION}
 use hyper::service::service_fn;
 use hyper::{Method, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
@@ -538,9 +538,9 @@ fn proxy(ca: &[u8]) -> anyhow::Result<Proxy> {
     let connector =
         http_transport::tls_connector(tls, connector, Schemes::HttpAndHttps, Protocols::Http1);
     Ok(Proxy {
-        client: http_transport::client(Connector::new(connector), |builder| {
-            builder.retry_canceled_requests(false);
-        }),
+        client: Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(Connector::new(connector)),
     })
 }
 
@@ -806,7 +806,8 @@ mod tests {
         );
         let web = Web { store: None };
         let proxy = Proxy {
-            client: http_transport::client(Connector::new(native_connector().unwrap()), |_| {}),
+            client: Client::builder(TokioExecutor::new())
+                .build(Connector::new(native_connector().unwrap())),
         };
         let (front, back) = tokio::io::duplex(4096);
         let mut tasks = tokio::task::JoinSet::new();

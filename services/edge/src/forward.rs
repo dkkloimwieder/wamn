@@ -35,6 +35,7 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use serde_json::{Map, Value, json};
@@ -124,7 +125,7 @@ pub fn start(
         config.url
     );
     let forwarder = Forwarder {
-        client: http_transport::client(connector(config)?, |_| {}),
+        client: Client::builder(TokioExecutor::new()).build(connector(config)?),
         url,
         authorization: format!("Bearer {}", read_token(&config.token_file)?),
         key_field: config.key_field.clone(),

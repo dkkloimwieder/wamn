@@ -55,7 +55,6 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("read reader settings {}", cli.settings.display()))?;
     let settings: Settings = serde_json::from_slice(&bytes).context("decode reader settings")?;
     let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
-    let database = settings.database.to_json()?;
     let token = CancellationToken::new();
     let signalled = token.clone();
     // The process can run as PID 1, which needs a signal handler.
@@ -72,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
     let source = tokio::select! {
         biased;
         () = token.cancelled() => return Ok(()),
-        result = ReplicationSource::prepare(&database, settings.cdc_name) => Arc::new(result?),
+        result = ReplicationSource::prepare(&settings.database, settings.cdc_name) => Arc::new(result?),
     };
     let broker = PlatformNats {
         nats_url: settings.nats_url,

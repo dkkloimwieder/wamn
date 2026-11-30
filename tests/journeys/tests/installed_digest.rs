@@ -10,6 +10,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 use wamn_kubernetes::helm;
 use wamn_test_infrastructure::containers::start_postgres;
@@ -99,7 +101,10 @@ common::journey! {
                 "application/vnd.oci.image.manifest.v1+json",
             )
             .body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
-        let tagged = wamn_http_client::http_client().request(request).await?;
+        let tagged = Client::builder(TokioExecutor::new())
+            .build_http()
+            .request(request)
+            .await?;
         ensure!(
             !tagged.status().is_client_error() && !tagged.status().is_server_error(),
             "package tag request failed with status {}",

@@ -12,7 +12,6 @@ use common::App;
 use common::host::{FIXTURE as APP, FIXTURE_PACKAGE, fixture};
 use common::request;
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
 const LIST: &str = "platform-fixture:widget/list@2.1.3";
 const ISSUE: &str = "platform-fixture:number/issue@2.1.3";
@@ -55,7 +54,7 @@ impl Workflows<'_> {
             .arg("workflow")
             .args(args)
             .args(["--app-url", &self.app.env.app_api_url(APP)?]);
-        request::output(command).await
+        common::run(command).await
     }
 
     fn file(&self, name: &str, value: &Value) -> anyhow::Result<String> {
@@ -197,25 +196,15 @@ common::journey! {
             ])
             .await?;
         let run = run.trim();
-        let end = Instant::now() + RUN_DEADLINE;
-        let (source, status) = loop {
+        let (source, status) = request::until(RUN_DEADLINE, &format!("W3 run {run} ends"), async || {
             let row: Option<(String, String)> = sqlx::query_as(
                 "SELECT trigger_source, status FROM wamn_run.run WHERE run_id::text = $1",
             )
             .bind(run)
             .fetch_optional(&mut database.connection)
             .await?;
-            match row {
-                Some((_, status)) if status == "running" => {}
-                Some(row) => break row,
-                None => {}
-            }
-            ensure!(
-                Instant::now() < end,
-                "W3 run {run} ends within {RUN_DEADLINE:?}"
-            );
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        };
+            Ok(row.filter(|(_, status)| status != "running"))
+        }).await?;
         ensure!(
             source == "manual" && status == "completed",
             "W3 run {run}: {source} {status}"
@@ -233,18 +222,13 @@ common::journey! {
             ("change", "event", RUN_DEADLINE),
             ("minute", "schedule", SCHEDULE_DEADLINE),
         ] {
-            let end = Instant::now() + deadline;
-            while !runs(&mut database, id)
-                .await?
-                .iter()
-                .any(|(found, _)| found == source)
-            {
-                ensure!(
-                    Instant::now() < end,
-                    "{id} admits a {source} run within {deadline:?}"
-                );
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+            request::until(deadline, &format!("{id} admits a {source} run"), async || {
+                Ok(runs(&mut database, id)
+                    .await?
+                    .iter()
+                    .any(|(found, _)| found == source)
+                    .then_some(()))
+            }).await?;
         }
         Ok(())
     }

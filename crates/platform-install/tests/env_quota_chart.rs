@@ -15,10 +15,13 @@ async fn only_kind_supplies_an_initial_env_cpu_request() -> anyhow::Result<()> {
     for (values_file, expected) in [("values-kind.yaml", Some(10)), ("values-gcp.yaml", None)] {
         let values: Value =
             serde_yaml::from_slice(&fs::read(charts.join("platform").join(values_file))?)?;
-        let objects = wamn_test_infrastructure::helm::template(&json!({
-            "chart": chart, "version": metadata["version"],
-            "name": "wamn-infrastructure", "namespace": "platform", "values": values,
-        }))?;
+        let objects = wamn_test_infrastructure::helm::template(
+            &json!({
+                "chart": chart, "version": metadata["version"],
+                "name": "wamn-infrastructure", "namespace": "platform", "values": values,
+            }),
+            &[],
+        )?;
         let config = objects
             .iter()
             .find(|object| {
