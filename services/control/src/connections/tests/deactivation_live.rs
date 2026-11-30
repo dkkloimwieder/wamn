@@ -126,9 +126,9 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     )
     .bind(id)
     .bind(json!({
-        "primary-authority":"api.example.invalid",
+        "primary-authority":"https://api.example.invalid",
         "tls-verification":"verify-authority",
-        "auth":{"client_id":"test-client","authorize_url":"https://api.example.invalid/authorize","token_url":"/token","scopes":[]}
+        "auth":{"client_id":"test-client","authorize_url":"https://api.example.invalid/authorize","token_url":"https://api.example.invalid/token","scopes":[]}
     }))
     .execute(&mut *tx)
     .await?;

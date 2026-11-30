@@ -21,7 +21,7 @@ type Client =
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Credential {
+pub(super) struct Credential {
     client_secret: String,
 }
 impl Drop for Credential {
@@ -60,23 +60,31 @@ fn unavailable() -> ConnectionError {
     ConnectionError::CredentialUnavailable
 }
 
-fn client(id: String, url: String) -> Result<Client, ConnectionError> {
+pub(super) fn token_url(id: &str, url: String) -> Result<TokenUrl, ConnectionError> {
     if id.is_empty() {
         return Err(unavailable());
     }
-    Ok(BasicClient::new(ClientId::new(id))
-        .set_token_uri(TokenUrl::new(url).map_err(|_| unavailable())?))
+    TokenUrl::new(url).map_err(|_| unavailable())
+}
+
+fn client(id: String, url: String) -> Result<Client, ConnectionError> {
+    let url = token_url(&id, url)?;
+    Ok(BasicClient::new(ClientId::new(id)).set_token_uri(url))
+}
+
+pub(super) fn parse_credential(material: &str) -> Result<Credential, ConnectionError> {
+    let secret: Credential = crate::authentication::parse(material)?;
+    if secret.client_secret.is_empty() {
+        return Err(unavailable());
+    }
+    Ok(secret)
 }
 
 fn credential(
     parameters: &OAuthParameters,
     material: Option<&str>,
 ) -> Result<Client, ConnectionError> {
-    let mut secret: Credential =
-        serde_json::from_str(material.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
-    if secret.client_secret.is_empty() {
-        return Err(unavailable());
-    }
+    let mut secret = parse_credential(material.ok_or_else(unavailable)?)?;
     Ok(
         client(parameters.client_id.clone(), parameters.token_url.clone())?
             .set_client_secret(ClientSecret::new(std::mem::take(&mut secret.client_secret))),
