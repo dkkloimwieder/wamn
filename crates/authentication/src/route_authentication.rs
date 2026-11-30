@@ -283,18 +283,19 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
                 }
             }
             // A service receives its roles through `wamn grant-role`.
-            let permissions = self
+            let grants = self
                 .postgres
-                .user_operation_permissions(project, target, &principal.principal)
+                .principal_grants(project, target, &principal.principal)
                 .instrument(tracing::info_span!("wamn.auth.permissions"))
                 .await
                 .map_err(|error| {
                     tracing::warn!(error = %error, "route operation grants unavailable");
                     authentication_unavailable()
                 })?;
-            if std::time::SystemTime::now() >= principal.deadline {
+            if !grants.active || std::time::SystemTime::now() >= principal.deadline {
                 return Err(unauthorized());
             }
+            let permissions = held_grants(&grants);
             let active_role = permissions.pat_role();
             Ok(Some(AuthenticatedCaller::new(
                 attachment_id.clone(),

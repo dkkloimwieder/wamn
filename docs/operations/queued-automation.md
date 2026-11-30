@@ -41,9 +41,11 @@ The host reads the executing role's grants before each node.
 
 ## Move the NetSuite pull to a workflow
 
-Deploy the `netsuite` application with `wamn_integration` and the consumer package.
+Deploy the `netsuite` application with `wamn_integration`.
+Include your consumer package in the release.
 Create the `netsuite-pull` role on the application host. Grant it the consumer's record operation.
 Copy [the pull example](../../apps/netsuite/tests/workflows/netsuite_pull.json) to `netsuite-pull.json`.
+Set the `record` call's sibling and export to your consumer operation.
 Set its call parameters for the environment.
 
 ```bash

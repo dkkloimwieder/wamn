@@ -588,7 +588,7 @@ CREATE TABLE registry.env (
         AND octet_length('wamn-db-' || namespace || '--p--00000000') <= 63),
     readiness_budget_seconds int NOT NULL DEFAULT 600 CHECK (readiness_budget_seconds > 0),
     drain_bound_seconds int NOT NULL DEFAULT 300 CHECK (drain_bound_seconds > 0),
-    revocation_seconds int NOT NULL DEFAULT 60 CHECK (revocation_seconds BETWEEN 0 AND 3600),
+    revocation_seconds int NOT NULL DEFAULT 60 CHECK (revocation_seconds BETWEEN 0 AND 60),
     active boolean NOT NULL DEFAULT true,
     disposable boolean NOT NULL DEFAULT false,
     prod boolean NOT NULL DEFAULT false,

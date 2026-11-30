@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 use sqlx::Statement as _;
+use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_event::Causation;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
@@ -28,6 +29,7 @@ pub(crate) struct Transaction {
     pub(super) finish: Mutex<Option<[String; 3]>>,
     xid: String,
     causation: Option<Causation>,
+    statement_timeout_ms: u32,
 }
 
 impl Transaction {
@@ -36,6 +38,7 @@ impl Transaction {
         destroyed: Arc<AtomicU64>,
         xid: String,
         causation: Option<Causation>,
+        statement_timeout_ms: u32,
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
@@ -46,6 +49,7 @@ impl Transaction {
             finish: Mutex::new(None),
             xid,
             causation,
+            statement_timeout_ms,
         }
     }
 }
@@ -76,11 +80,12 @@ impl Drop for Transaction {
 impl Transaction {
     pub(crate) async fn query(
         &self,
+        execution: InvocationExecution,
         sql: String,
         params: Vec<SqlValue>,
     ) -> Result<SqlRows, SqlError> {
         let connection = ConnectionGuard::new(take_conn(&self.state)?, Arc::clone(&self.destroyed));
-        open_stream(connection, Arc::clone(&self.state), sql, params).await
+        open_stream(connection, Arc::clone(&self.state), execution, sql, params).await
     }
 
     pub(crate) async fn claim(
@@ -165,54 +170,34 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// Returns [`CommitFailure::Uncertain`] when the guest ended the host
-    /// transaction or the host did not read the answer to `COMMIT`.
-    pub(crate) async fn commit(&self) -> Result<(), CommitFailure> {
+    /// Returns [`CommitFailure::Uncertain`] if the host cannot confirm the
+    /// transaction identity or the outcome of `COMMIT`.
+    pub(crate) async fn commit(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), CommitFailure> {
         let state = &self.state;
-        let connection = take_conn(state).map_err(CommitFailure::RolledBack)?;
-        let mut connection = ConnectionGuard::new(connection, Arc::clone(&self.destroyed));
-        let mark_finished = || {
-            if let Ok(mut transaction) = state.lock() {
-                transaction.finished = true;
-            }
-        };
+        let connection = take_conn(state).map_err(CommitFailure::Uncertain)?;
+        let connection = ConnectionGuard::new(connection, Arc::clone(&self.destroyed));
+        if let Ok(mut transaction) = state.lock() {
+            transaction.finished = true;
+        }
+        let execution =
+            execution.ok_or(CommitFailure::Uncertain(SqlError::ConnectionUnavailable))?;
         let finish = self
             .finish
             .lock()
             .expect("request element finish lock poisoned")
             .take();
-        let result = super::write_log::commit_transaction(
-            connection.connection(),
+        super::write_log::commit_transaction(
+            connection,
             &self.xid,
             finish.as_ref(),
             self.causation.as_ref(),
+            self.statement_timeout_ms,
+            &execution,
         )
-        .await;
-        match result {
-            Ok(()) => {
-                mark_finished();
-                connection.repool();
-                Ok(())
-            }
-            Err(failure) => {
-                mark_finished();
-                let error = failure.source;
-                // A missing claim rolls back; a missing caller means the guest
-                // may already have committed the host's work.
-                let ended_early = !failure.identity_checked
-                    && error
-                        .as_database_error()
-                        .is_some_and(|error| error.code().is_some_and(|code| code == "22012"));
-                let answered = error.as_database_error().is_some();
-                drop(connection);
-                let error = map_pg_error(&error);
-                Err(if answered && !ended_early {
-                    CommitFailure::RolledBack(error)
-                } else {
-                    CommitFailure::Uncertain(error)
-                })
-            }
-        }
+        .await
     }
 
     /// Roll the transaction back.
@@ -231,7 +216,16 @@ impl Transaction {
         {
             return Ok(());
         }
-        match finish_statement_txn(&self.state, &self.destroyed, "ROLLBACK").await {
+        let connection = take_conn(&self.state)?;
+        let connection = ConnectionGuard::new(connection, Arc::clone(&self.destroyed));
+        let result =
+            super::identity::rollback_guest_transaction(connection, self.statement_timeout_ms)
+                .await
+                .map_err(|error| map_pg_error(&error));
+        if let Ok(mut transaction) = self.state.lock() {
+            transaction.finished = true;
+        }
+        match result {
             Err(SqlError::ConnectionUnavailable) => Ok(()),
             finished => finished,
         }
@@ -286,29 +280,6 @@ where
                 restore_connection(connection, state);
             }
             Err(mapped)
-        }
-    }
-}
-
-async fn finish_statement_txn(
-    state: &SharedTxnState,
-    destroyed: &Arc<AtomicU64>,
-    verb: &str,
-) -> Result<(), SqlError> {
-    let mut connection = ConnectionGuard::new(take_conn(state)?, Arc::clone(destroyed));
-    match super::identity::finish_transaction(connection.connection(), verb).await {
-        Ok(()) => {
-            if let Ok(mut transaction) = state.lock() {
-                transaction.finished = true;
-            }
-            connection.repool();
-            Ok(())
-        }
-        Err(error) => {
-            if let Ok(mut transaction) = state.lock() {
-                transaction.finished = true;
-            }
-            Err(map_pg_error(&error))
         }
     }
 }

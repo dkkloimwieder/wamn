@@ -7,7 +7,9 @@ use std::rc::Rc;
 use futures::future::{Either, join3, select};
 use wit_bindgen::spawn_local;
 
-use crate::bindings::wamn::workflow::run::{self, DataChange, DataChangeConsumer, LeasedRun};
+use crate::bindings::wamn::workflow::run::{
+    self, DataChange, DataChangeConsumer, LeasedRun, Refusal,
+};
 use crate::bindings::wasi::clocks::{monotonic_clock as clock, system_clock};
 use crate::bindings::workflow::{self, MessageHandle, NatsError};
 use crate::delivery::{self, NANOS_PER_SECOND};
@@ -179,6 +181,13 @@ async fn process_message(workflow_id: &str, handle: &MessageHandle) {
             Ok(leased) => leased,
             Err(error) => {
                 eprintln!("admit data-change workflow event: {error:?}");
+                if matches!(
+                    error,
+                    Refusal::InvalidInput(_) | Refusal::IdempotencyConflict
+                ) && let Err(error) = handle.term().await
+                {
+                    eprintln!("end delivery of refused workflow event: {error:?}");
+                }
                 return;
             }
         };

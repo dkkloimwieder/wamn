@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// The route component's application configuration key.
 pub const APP_CONFIG: &str = "wamn.app";
 
+/// Maximum lifetime of cached environment status, subjects, and PATs in seconds.
+pub const MAX_GRANT_CACHE_SECONDS: u32 = 60;
+
 /// Deploy facts shared by an application's host plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -15,7 +18,7 @@ pub struct AppConfig {
     pub project: wamn_registry::ProjectId,
     pub env: wamn_registry::EnvName,
     pub app: wamn_registry::AppName,
-    /// Lifetime of cached positive project facts, in seconds.
+    /// Lifetime of cached environment status, subjects, and PATs, from 0 to 60 seconds.
     pub grant_cache_seconds: u32,
     pub components: Vec<AppComponent>,
 }

@@ -363,7 +363,7 @@ The NATS plugin sets `workloadConfig: deny`.
 The `workflow` binding limits access to the application's project stream and subjects.
 The NATS HTTP monitor binds to loopback.
 
-The workflow service acknowledges each data change message after admission.
+The workflow service acknowledges admitted data change messages and ends delivery on permanent refusals.
 
 ## Org password login
 

@@ -97,6 +97,7 @@ pub(crate) async fn begin(
         Arc::clone(postgres.destroyed_connections()),
         xid,
         causation,
+        policy.statement_timeout_ms,
     )))
 }
 
