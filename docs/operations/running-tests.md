@@ -348,13 +348,14 @@ cargo xtask journey-cluster --chart <bundle>
 
 ### Kind smoke run
 
-After preflight and cluster setup, run the web, authorization, and cross-org network cases.
+After preflight and cluster setup, run the smoke and cross-org network cases.
 
 ```bash
 cargo test --locked -p wamn-journey-tests --test smoke -- --ignored
 cargo test --locked -p wamn-journey-tests --test isolation envs_in_two_orgs_are_isolated -- --ignored --exact
 ```
 
+The certificate case makes sure that Bundles distribute public roots and that Helm records contain no CA private keys.
 The authorization case reviews access for every service account in the source org and its Helm namespace.
 It requires access to be denied in the other org and its Helm namespace.
 Record each executed case name and the ignored and filtered counts.

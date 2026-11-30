@@ -14,7 +14,7 @@ fn find<'a>(documents: &'a [Value], type_: &str, name: &str) -> &'a Value {
 }
 
 #[test]
-#[ignore = "requires: bin:helm, bin:docker"]
+#[ignore = "requires: docker, bin:helm, bin:docker"]
 fn the_collector_configuration_passes_the_pinned_image_validate() {
     let manifest = wamn_test_infrastructure::collector::deployed_collector().unwrap();
     let pod = &find(&manifest, "Deployment", "otel-collector")["spec"]["template"]["spec"];

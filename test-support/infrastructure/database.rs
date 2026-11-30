@@ -308,7 +308,7 @@ async fn apply_project_chart(
         &connection,
         1,
         json!({"instances": 1, "cpu": "1", "memory": "1Gi", "storage": "1Gi"}),
-        &json!({"image": "postgres"}),
+        &serde_json::from_value(json!({"image": "postgres"}))?,
     )?;
     let documents = render(
         "project",

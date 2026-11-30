@@ -6306,6 +6306,7 @@ dependencies = [
  "wamn-component-policy",
  "wamn-connection-type",
  "wamn-digest",
+ "wamn-engine",
  "wamn-env",
  "wamn-oci",
  "wamn-oci-reference",
@@ -6314,7 +6315,10 @@ dependencies = [
  "wamn-release",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
+ "wasmtime",
  "wat",
+ "wit-component 0.254.2",
+ "wit-parser 0.254.2",
 ]
 
 [[package]]
@@ -6625,7 +6629,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-opentelemetry",
- "url",
  "wamn-app",
  "wamn-component-policy",
  "wamn-digest",
@@ -6956,7 +6959,6 @@ dependencies = [
  "hex",
  "ring",
  "serde",
- "serde_json",
  "subtle",
  "url",
  "uuid",
@@ -7022,11 +7024,9 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "sqlx",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tower-service",
  "url",
  "uuid",
@@ -7127,17 +7127,10 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "wamn-build",
  "wamn-digest",
- "wamn-engine",
  "wamn-gcp-metadata",
  "wamn-oci-reference",
  "wamn-test-infrastructure",
- "wash-runtime",
- "wasmtime",
- "wat",
- "wit-component 0.254.2",
- "wit-parser 0.254.2",
 ]
 
 [[package]]
@@ -8897,6 +8890,7 @@ dependencies = [
  "wamn-registry",
  "wamn-release",
  "wamn-routes",
+ "wamn-test-infrastructure",
  "wash-runtime",
 ]
 

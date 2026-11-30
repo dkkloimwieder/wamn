@@ -6,7 +6,7 @@ use k8s_openapi::api::{
     core::v1::{ConfigMap, Pod, Secret},
 };
 use kube::{Api, api::ListParams};
-use serde::Deserialize as _;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -17,6 +17,33 @@ use wamn_registry::{AppName, Triple, name};
 
 use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
 use crate::{Target, helm};
+
+/// The environment ConfigMap that carries installation settings for PostgreSQL.
+pub const POSTGRES_SETTINGS_CONFIG_MAP: &str = "wamn-platform";
+
+/// The ConfigMap data key for the installation PostgreSQL settings.
+pub const POSTGRES_SETTINGS_KEY: &str = "postgres.json";
+
+/// Installation settings for project databases in an environment.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PostgresSettings {
+    /// The image for the project database Cluster.
+    pub image: String,
+    /// The destination for projects that enable backups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<PostgresBackupSettings>,
+}
+
+/// The object storage destination and Secret reference for project backups.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PostgresBackupSettings {
+    /// The object storage service URL.
+    pub endpoint: String,
+    /// The object storage bucket name.
+    pub bucket: String,
+    /// The name of the credentials Secret in the environment namespace.
+    pub secret: String,
+}
 
 async fn request<T>(
     request: impl Future<Output = Result<T, kube::Error>>,
@@ -155,15 +182,19 @@ impl Target {
         serde_json::to_value(objects).context("encode the pod list")
     }
 
-    pub async fn postgres_settings(&self) -> anyhow::Result<serde_json::Value> {
+    /// Read the installation PostgreSQL settings for the target environment.
+    ///
+    /// # Errors
+    /// Returns an error if Kubernetes cannot read the settings or the settings are invalid.
+    pub async fn postgres_settings(&self) -> anyhow::Result<PostgresSettings> {
         let maps = Api::<ConfigMap>::namespaced(self.client.client(), &self.namespace);
-        let configuration = request(maps.get_opt("wamn-platform"))
+        let configuration = request(maps.get_opt(POSTGRES_SETTINGS_CONFIG_MAP))
             .await?
             .context("installation configuration is absent")?;
         let postgres = configuration
             .data
             .as_ref()
-            .and_then(|data| data.get("postgres.json"))
+            .and_then(|data| data.get(POSTGRES_SETTINGS_KEY))
             .context("installation PostgreSQL settings are absent")?;
         serde_json::from_str(postgres).context("decode installation PostgreSQL settings")
     }

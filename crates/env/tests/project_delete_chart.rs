@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use serde_json::{Value, json};
 use wamn_env::env::{chart_values, lifecycle};
+use wamn_kubernetes::deployment_components::{PostgresBackupSettings, PostgresSettings};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{Triple, name};
 
@@ -25,10 +26,14 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
             "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "10Gi",
             "backup": {"cadence": "0 0 0 * * *", "retention": "1d"},
         }),
-        &json!({
-            "image": "example.invalid/postgres:test",
-            "backup": {"endpoint": "https://storage.example.invalid", "bucket": "backups", "secret": "backup-login"},
-        }),
+        &PostgresSettings {
+            image: "example.invalid/postgres:test".into(),
+            backup: Some(PostgresBackupSettings {
+                endpoint: "https://storage.example.invalid".into(),
+                bucket: "backups".into(),
+                secret: "backup-login".into(),
+            }),
+        },
     )?;
     chart_values::set_operation_values(
         &mut values,

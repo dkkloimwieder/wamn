@@ -35,6 +35,9 @@ use wamn_env::env::document::EnvFile;
 use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
+use wamn_kubernetes::deployment_components::{
+    POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PostgresSettings,
+};
 use wamn_kubernetes::org_resources;
 use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
 use wamn_package::PackageName;
@@ -335,11 +338,14 @@ async fn render(
         tally,
     )
     .await?;
-    let postgres = serde_json::from_str(
-        find(&boundary_chart.objects, "ConfigMap", "wamn-platform")?["data"]["postgres.json"]
-            .as_str()
-            .context("worker PostgreSQL configuration")?,
-    )?;
+    let postgres = find(
+        &boundary_chart.objects,
+        "ConfigMap",
+        POSTGRES_SETTINGS_CONFIG_MAP,
+    )?["data"][POSTGRES_SETTINGS_KEY]
+        .as_str()
+        .context("worker PostgreSQL configuration")?;
+    let postgres: PostgresSettings = serde_json::from_str(postgres)?;
     rendered.push(boundary_chart);
     let mut env_objects = vec![serde_json::to_value(registry_secret(
         &env_namespace,

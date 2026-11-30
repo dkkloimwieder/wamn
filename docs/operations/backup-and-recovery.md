@@ -12,8 +12,10 @@ Each project's ScheduledBackup uses that cadence. Each ObjectStore uses that ret
 Omit `database.backup` to leave backups disabled for the environment.
 
 Set `postgres.backup.endpoint`, `postgres.backup.bucket`, and `postgres.backup.secret` in the installation values before enabling backups.
-These values have no defaults. Epic 10 supplies them during installation.
+These values have no defaults.
+After a platform upgrade that changes these values, rerun `wamn env create --env env.yaml` before you apply the environment.
 The named Secret must be present in the project's environment namespace with keys `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
+Make sure that network policy allows the database Pods to reach the backup endpoint.
 Clusters share the bucket. Each project generation uses its own prefix at `s3://<bucket>/wal/<cluster>`.
 
 ## Restore to a separate Cluster

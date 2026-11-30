@@ -19,7 +19,7 @@ impl EdgeAuthority {
     pub fn bind(&self, component_id: String, component: Arc<AdmittedComponent>) {
         self.bindings
             .write()
-            .expect("edge component bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(component_id, component);
     }
 
@@ -27,7 +27,7 @@ impl EdgeAuthority {
     pub fn clear(&self) {
         self.bindings
             .write()
-            .expect("edge component bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
@@ -44,7 +44,7 @@ impl EdgeAuthority {
         let bindings = self
             .bindings
             .read()
-            .expect("edge component bindings lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let component = bindings
             .get(component_id)
             .context("native invocation component is not admitted")?;

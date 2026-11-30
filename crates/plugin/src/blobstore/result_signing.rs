@@ -26,7 +26,7 @@ impl OperationHost {
     pub fn register_file_routes(&self, workload: &str, app: Arc<AppConfig>) {
         self.file_workloads
             .write()
-            .expect("file workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 workload.to_owned(),
                 Arc::new(WorkloadFiles {
@@ -40,7 +40,7 @@ impl OperationHost {
     pub fn unregister_file_routes(&self, workload: &str) {
         self.file_workloads
             .write()
-            .expect("file workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(workload);
     }
 
@@ -49,7 +49,7 @@ impl OperationHost {
         let state = self
             .file_workloads
             .read()
-            .expect("file workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(workload)
             .map(Arc::clone)
             .context("application file routes are unbound")?;

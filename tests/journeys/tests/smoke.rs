@@ -1,4 +1,4 @@
-//! The web and Kubernetes authorization cases for the kind smoke run.
+//! The web, certificate distribution, and Kubernetes authorization cases for the kind smoke run.
 
 mod common;
 
@@ -17,13 +17,14 @@ use common::{
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use hyper::{Request, body::Bytes, header::AUTHORIZATION};
 use k8s_openapi::api::authorization::v1::{ResourceAttributes, SubjectAccessReview};
-use k8s_openapi::api::core::v1::{Pod, ServiceAccount};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret, ServiceAccount};
 use k8s_openapi::api::rbac::v1::{ClusterRole, PolicyRule, Role};
 use kube::{
     Api, Client,
-    api::{ListParams, PostParams},
+    api::{ApiResource, DynamicObject, GroupVersionKind, ListParams, PostParams},
     discovery::{Discovery, Scope},
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -144,6 +145,144 @@ common::journey! {
         assert_eq!(app.url, format!("https://{prod_host}{mount}"));
         Ok(())
     }
+}
+
+common::journey! {
+    /// Installed Bundles distribute public certificates and Helm records contain no CA keys.
+    async fn public_roots_arrive_with_their_certificates() -> anyhow::Result<()> {
+        let env = Org::create().await?.apply(FIXTURE).await?;
+        env.deploy(&host::fixture(), FIXTURE).await?;
+
+        let org = &env.org;
+        let client = &org.cluster.client;
+        let namespaces = Api::<Namespace>::all(client.clone());
+        let org_label = format!("wamn.dev/org-name={}", org.name);
+        let params = ListParams::default().labels(&org_label);
+        let (hosts, org_namespaces) = tokio::try_join!(namespaces.get("hosts"), namespaces.list(&params))?;
+        let mut destinations = org_namespaces.items;
+        destinations.push(hosts);
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("trust.cert-manager.io", "v1alpha1", "Bundle"),
+            "bundles",
+        );
+        let bundles = Api::<DynamicObject>::all_with(client.clone(), &resource);
+        let sources = Api::<Secret>::namespaced(client.clone(), "platform");
+        let records = latest_trust_release_records(&env).await?;
+        for (release, record) in &records {
+            ensure!(
+                !record.contains("PRIVATE KEY-----"),
+                "{release} contains a PEM private key"
+            );
+        }
+        for bundle in bundles.list(&ListParams::default()).await? {
+            let name = bundle.metadata.name.as_deref().context("Bundle name")?;
+            let spec = &bundle.data["spec"];
+            let selector = spec["target"]["namespaceSelector"]["matchLabels"]
+                .as_object()
+                .context("Bundle namespace selector")?;
+            let key = spec["target"]["configMap"]["key"]
+                .as_str()
+                .context("target PEM key")?;
+            let source = &spec["sources"][0]["secret"];
+            let secret = sources
+                .get(source["name"].as_str().context("source Secret name")?)
+                .await?;
+            let source_data = secret.data.context("source Secret data")?;
+            let private_key =
+                serde_json::to_value(source_data.get("tls.key").context("source signing key")?)?;
+            let encoded_key = private_key.as_str().context("encoded source signing key")?;
+            for (release, record) in &records {
+                ensure!(
+                    !record.contains(encoded_key),
+                    "{release} contains the signing key for Bundle {name}"
+                );
+            }
+            let pem = &source_data
+                .get(source["key"].as_str().context("source PEM key")?)
+                .context("source PEM")?
+                .0;
+            let certificate = CertificateDer::from_pem_slice(pem)?;
+            for namespace in &destinations {
+                if !selector.iter().all(|(key, value)| {
+                    namespace
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|labels| labels.get(key))
+                        .map(String::as_str)
+                        == value.as_str()
+                }) {
+                    continue;
+                }
+                let ns = namespace
+                    .metadata
+                    .name
+                    .as_deref()
+                    .context("namespace name")?;
+                let map = Api::<ConfigMap>::namespaced(client.clone(), ns)
+                    .get(name)
+                    .await?;
+                let data = map.data.context("root bundle data")?;
+                let pem = data.get(key).context("public PEM")?.as_bytes();
+                let certificates =
+                    CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+                ensure!(
+                    certificates.as_slice() == std::slice::from_ref(&certificate)
+                        && !pem.windows(11).any(|bytes| bytes == b"PRIVATE KEY"),
+                    "Bundle {name} in {ns} must contain only the source certificate"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn latest_trust_release_records(env: &common::Env) -> anyhow::Result<Vec<(String, String)>> {
+    let outputs = &env.org.cluster.outputs;
+    let namespace = env.namespace();
+    let org_storage = org_release_namespace(env.org.name.as_str());
+    let env_storage = org_release_namespace(&namespace);
+    let mut releases = Vec::new();
+    for storage in ["platform", org_storage.as_ref(), env_storage.as_ref()] {
+        let deployed = Api::<Secret>::namespaced(env.org.cluster.client.clone(), storage)
+            .list_metadata(&ListParams::default().labels("owner=helm,status=deployed"))
+            .await?;
+        ensure!(
+            !deployed.items.is_empty(),
+            "{storage} has no deployed Helm releases"
+        );
+        for metadata in deployed.items {
+            let release = metadata
+                .metadata
+                .labels
+                .and_then(|mut labels| labels.remove("name"))
+                .context("Helm release name label")?;
+            releases.push((storage, release));
+        }
+    }
+    let mut records = Vec::new();
+    for (namespace, release) in releases {
+        let output = tokio::process::Command::new("helm")
+            .args([
+                "get",
+                "all",
+                &release,
+                "-n",
+                namespace,
+                "--kube-context",
+                &outputs.context,
+            ])
+            .arg("--kubeconfig")
+            .arg(&outputs.kubeconfig)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "read the latest Helm release {namespace}/{release}"
+        );
+        records.push((release, String::from_utf8(output.stdout)?));
+    }
+    Ok(records)
 }
 
 common::journey! {
