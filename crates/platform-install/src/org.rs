@@ -1,18 +1,16 @@
 //! Install an org and invite its first owner.
 
-use std::{net::IpAddr, num::NonZeroU16, path::Path};
+use std::{net::IpAddr, num::NonZeroU16};
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_registry::{OrgId, name};
 
+use crate::org_install::OrgInstaller;
 use crate::provision_org::OAUTH_ENCRYPTION_INPUT;
 use crate::release_chart::{PodRegistry, pod_registry_reference};
-use crate::{org_install::OrgInstaller, platform_registry::docker_configuration};
 use wamn_postgres::database::ConnectionConfig;
-
-pub use crate::platform_registry::registry_configuration;
 
 /// The ConfigMap with the public system database CA in each org and env namespace.
 pub const SYSTEM_DATABASE_CA: &str = "wamn-pg-ca";
@@ -65,12 +63,7 @@ pub struct OrgInputs {
 }
 
 /// Install the org release, provision its logins, wait for kind TLS, then invite its owner.
-pub async fn create(
-    org: &OrgId,
-    owner: &str,
-    installation: &OrgInstaller,
-    registry_auth_file: Option<&Path>,
-) -> anyhow::Result<()> {
+pub async fn create(org: &OrgId, owner: &str, installation: &OrgInstaller) -> anyhow::Result<()> {
     wamn_principal::require_email(owner)?;
     let OrgInputs {
         values: inputs,
@@ -81,21 +74,7 @@ pub async fn create(
     let image = control_image(inputs)?;
     let provider = Provider::from_inputs(inputs)?;
     let values = org_values(inputs, provider, &database, org, &api_server)?;
-    let credentials = if provider == Provider::Kind {
-        Some(docker_configuration(
-            registry_auth_file,
-            field(inputs, "registry")?,
-            field(&values, "registry")?,
-        )?)
-    } else {
-        None
-    };
     installation.install_release(org, &values).await?;
-    if let Some(credentials) = credentials {
-        installation
-            .write_registry_credentials(org, &credentials)
-            .await?;
-    }
     let job_uid = installation.provision_logins(org, image, &database).await?;
     installation.wait_for_trust(org).await?;
     installation.reload_control(org, &job_uid).await?;
@@ -148,6 +127,7 @@ pub fn org_values(
         "networkPolicy": {"apiServer": api_server, "registry": registry_egress},
         "control": {
             "image": image,
+            "registrySecret": if provider == Provider::Kind { name::REGISTRY_PULL } else { "" },
             "configuration": {
                 "org": org,
                 "database": {

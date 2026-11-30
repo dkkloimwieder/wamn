@@ -191,7 +191,7 @@ async fn capture_namespace(cluster: &Cluster, root: &Path, namespace: &str) {
 
     let pods = Api::<Pod>::namespaced(client.clone(), namespace);
     let events = Api::<Event>::namespaced(client.clone(), namespace);
-    let password = &cluster.outputs.observer_password;
+    let password = &cluster.observer_password;
     tokio::join!(
         capture_logs(&pods, &directory, password),
         capture_events(&events, &directory, password),

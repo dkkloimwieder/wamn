@@ -8,6 +8,7 @@ The deployed release stays available after the command exits.
 ## Prepare the platform
 
 Use the [deployment procedure](deployment.md) to install a disposable development platform.
+Prepare the environment namespace and its Secrets. [Deployment](deployment.md#local-platform)
 Provision the environment from its file with `wamn env create --env env.yaml` using the admin kubeconfig.
 Apply its authored `env.yaml` through `wamn env apply`.
 Make the registry and control endpoint reachable from the development machine.

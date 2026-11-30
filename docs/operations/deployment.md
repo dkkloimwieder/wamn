@@ -113,9 +113,24 @@ Helm keeps the database, its certificates and issuers, and the SQL ConfigMap dur
 The installer waits for the trust-manager webhook CA before it installs the platform chart. The webhook admits the platform's trust Bundles.
 The platform chart runs the system SQL Job before it installs the database Poolers, shared identity, edge, NATS, the wasmCloud runtime operator, and the collector.
 The org chart owns control, RBAC, and network policies.
-On kind, create a registry auth file with `{"auths":{"localhost:5001":{}}}`.
-On kind, set `WAMN_REGISTRY_AUTH_FILE` to the path of that file.
-If the platform uses registry token metadata, skip these two steps.
+On kind, create a registry file with `{"auths":{"localhost:5001":{},"wamn-registry.platform.svc.cluster.local:5000":{}}}`.
+If you set `podRegistry`, use that address for the second entry.
+Save the file as `/private/registry-auth.json`.
+On kind, prepare the org namespace and image pull Secret before you create the org.
+Set `org` to the org slug.
+If the namespace is new, give Helm ownership when you create it.
+
+```bash
+kubectl create namespace "$org"
+kubectl label namespace "$org" app.kubernetes.io/managed-by=Helm
+kubectl annotate namespace "$org" meta.helm.sh/release-name=wamn-org \
+  "meta.helm.sh/release-namespace=wamn-helm-$org"
+kubectl -n "$org" create secret generic wamn-registry-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=/private/registry-auth.json
+```
+
+If removing a pending org install deletes the namespace, prepare the namespace and its Secret again.
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
@@ -123,7 +138,6 @@ Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.
 Deactivation refuses new commands and logins for the org. Its workloads keep running.
 Activation restores admission under the existing grants.
-On kind, the command copies the registry entry into the org's `wamn-registry-pull` Secret.
 The org chart creates the control Secret.
 Its platform Job writes the control username and password.
 The command upgrades the org release and waits for control to restart before it runs the invitation Job.
@@ -136,19 +150,46 @@ The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. T
 The platform chart sets one JetStream file store to 16 GiB on a 20 GiB volume. The chart value `global.natsFileStoreBytes` gives NATS and identity the same byte limit.
 The full resolver has a separate volume. [Platform chart](../../deploy/charts/platform/README.md)
 
-On kind, use the same admin kubeconfig and registry auth file.
-Before the first apply, run `wamn env create --env env.yaml`.
+On kind, prepare the environment namespace and its Secrets before you create the environment.
+Set `org` and `env` to the slugs in `env.yaml`.
+If the namespace is new, give Helm ownership when you create it.
+
+```bash
+namespace="$org--$env"
+kubectl create namespace "$namespace"
+kubectl label namespace "$namespace" app.kubernetes.io/managed-by=Helm
+kubectl annotate namespace "$namespace" "meta.helm.sh/release-name=env-boundary-$env" \
+  "meta.helm.sh/release-namespace=wamn-helm-$org"
+kubectl -n "$namespace" create secret generic wamn-registry-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=/private/registry-auth.json
+```
+
+If the platform uses local OAuth encryption and the environment key is missing, create a random 32-byte key.
+Keep this key on retries.
+
+```bash
+(
+  set -e -o pipefail
+  openssl rand 32 | kubectl -n "$namespace" create secret generic wamn-oauth \
+    --from-file=key=/dev/stdin
+)
+```
+
+Set `WAMN_REGISTRY_AUTH_FILE` to the registry file for Helm's chart pull.
 Set `prod: true` in the environment file to mark the environment as prod. An org can have one prod environment or none.
+Before the first apply, run `wamn env create --env env.yaml` with the admin kubeconfig.
 The first commit of the environment fixes this value in `registry.env.prod`.
 The command checks that the names fit and commits the env and quota through a SQL Job in `platform`.
 The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
-The chart creates both environment namespaces and adds `wamn.dev/prod=true` to the prod workload namespace.
+The chart adopts the workload namespace and creates the environment Helm storage namespace.
+It adds `wamn.dev/prod=true` to the prod workload namespace.
 The chart prepares the worker Secret. A second Job creates the login in SQL and publishes its credentials after commit.
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
-The command writes the local registry credentials directly to the environment Secret.
-Local OAuth encryption uses a separate `wamn-oauth` key in each env namespace. Control reads that key for authorize and callback. A retry keeps the key and publishes the worker’s new password.
+Control reads the environment OAuth key for authorize and callback.
+A retry publishes the worker’s new password.
 If provisioning fails, retry with the original `prod` value in the environment file.
 If Helm reports a pending boundary release, make sure that no installer is active.
 Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
@@ -350,7 +391,7 @@ Source builds use [committed PostgreSQL describe evidence](building.md#wamn-buil
 To refresh the evidence during a source deploy, set `DATABASE_URL` and pass `--refresh-describe`.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
-Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry auth file you created for `wamn org create`.
+Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry file from the kind org setup.
 The CLI and host read `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
