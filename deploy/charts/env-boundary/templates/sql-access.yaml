@@ -1,0 +1,20 @@
+{{- $namespace := .Values.namespace }}
+{{- $credentials := .Values.workerSettings.apply_database }}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: {{ .Values.sqlAccount | quote }}, namespace: {{ .Values.platformNamespace | quote }}}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: {{ $credentials.credentials.name | quote }}, namespace: {{ $namespace | quote }}}
+type: kubernetes.io/basic-auth
+data:
+  username: {{ $credentials.username | b64enc | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ .Values.sqlRole | quote }}, namespace: {{ $namespace | quote }}}
+rules:
+  - {apiGroups: [""], resources: [secrets], resourceNames: [{{ $credentials.credentials.name | quote }}], verbs: [get, update, patch]}
+---
+{{ include "wamn-env-boundary.roleBinding" (dict "name" .Values.sqlRole "namespace" $namespace "account" .Values.sqlAccount "accountNamespace" .Values.platformNamespace) }}

@@ -25,33 +25,11 @@ use crate::{Target, job};
 const CREDENTIAL_JOB: &str = "wamn.dev/control-credential-job";
 const REVISION: &str = "deployment.kubernetes.io/revision";
 
-pub async fn ensure_helm_storage_namespace(target: &Target, storage: &str) -> anyhow::Result<()> {
-    apply_namespace(target, storage, &helm_storage_namespace(storage))
-        .await
-        .context("create the org Helm storage namespace")
-}
-
-/// Create or update a Namespace by applying the supplied manifest.
-///
-/// # Errors
-///
-/// Returns an error if the Kubernetes API rejects the apply.
-pub async fn apply_namespace(target: &Target, name: &str, manifest: &Value) -> anyhow::Result<()> {
-    let apply = PatchParams::apply(APPLY_MANAGER);
+/// Return whether Helm release storage can be queried in the namespace.
+pub async fn namespace_exists(target: &Target, name: &str) -> anyhow::Result<bool> {
     let namespaces = Api::<Namespace>::all(target.client.client());
-    namespaces
-        .patch(name, &apply, &Patch::Apply(manifest))
-        .await
-        .with_context(|| format!("apply Namespace/{name}"))?;
-    Ok(())
-}
-
-/// Build the Namespace that holds an org's Helm release records.
-pub fn helm_storage_namespace(storage: &str) -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Namespace",
-        "metadata": {"name": storage, "labels": {"app.kubernetes.io/part-of": "wamn"}},
-    })
+    let namespace = namespaces.get_opt(name).await?;
+    Ok(namespace.is_some())
 }
 
 pub async fn write_registry_credentials(

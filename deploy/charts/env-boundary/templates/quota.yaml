@@ -1,0 +1,30 @@
+{{- $quota := .Values.quota }}
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: wamn-env, namespace: {{ .Values.namespace | quote }}}
+spec:
+  hard:
+    count/pods: {{ $quota.pods | int64 | quote }}
+    count/jobs.batch: {{ $quota.jobs | int64 | quote }}
+    count/persistentvolumeclaims: {{ $quota.persistent_volume_claims | int64 | quote }}
+    count/secrets: {{ $quota.secrets | int64 | quote }}
+    count/configmaps: {{ $quota.config_maps | int64 | quote }}
+    count/services: {{ $quota.services | int64 | quote }}
+    count/clusters.postgresql.cnpg.io: {{ $quota.clusters | int64 | quote }}
+    count/workloaddeployments.runtime.wasmcloud.dev: {{ $quota.workload_deployments | int64 | quote }}
+    requests.storage: {{ $quota.storage_bytes | int64 | quote }}
+    requests.cpu: {{ printf "%dm" (int64 $quota.cpu_millicores) | quote }}
+    requests.memory: {{ $quota.memory_request_bytes | int64 | quote }}
+    limits.memory: {{ $quota.memory_limit_bytes | int64 | quote }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: wamn-env, namespace: {{ .Values.namespace | quote }}}
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: {{ printf "%dm" (int64 $quota.default_cpu_millicores) | quote }}
+        memory: {{ $quota.default_memory_request_bytes | int64 | quote }}
+      default:
+        memory: {{ $quota.default_memory_limit_bytes | int64 | quote }}

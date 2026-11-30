@@ -403,25 +403,23 @@ async fn latest_trust_release_records(env: &common::Env) -> anyhow::Result<Vec<(
     let namespace = env.namespace();
     let org_storage = org_release_namespace(env.org.name.as_str());
     let env_storage = org_release_namespace(&namespace);
-    let mut releases = vec![
-        ("platform", "wamn-infrastructure".to_owned()),
-        ("platform", "wamn".to_owned()),
-        (org_storage.as_ref(), "wamn-org".to_owned()),
-    ];
-    let releases_in_env = Api::<Secret>::namespaced(env.org.cluster.client.clone(), &env_storage)
-        .list_metadata(&ListParams::default().labels("owner=helm,status=deployed"))
-        .await?;
-    ensure!(
-        !releases_in_env.items.is_empty(),
-        "{env_storage} has no deployed Helm releases"
-    );
-    for metadata in releases_in_env.items {
-        let release = metadata
-            .metadata
-            .labels
-            .and_then(|mut labels| labels.remove("name"))
-            .context("Helm release name label")?;
-        releases.push((&env_storage, release));
+    let mut releases = Vec::new();
+    for storage in ["platform", org_storage.as_ref(), env_storage.as_ref()] {
+        let deployed = Api::<Secret>::namespaced(env.org.cluster.client.clone(), storage)
+            .list_metadata(&ListParams::default().labels("owner=helm,status=deployed"))
+            .await?;
+        ensure!(
+            !deployed.items.is_empty(),
+            "{storage} has no deployed Helm releases"
+        );
+        for metadata in deployed.items {
+            let release = metadata
+                .metadata
+                .labels
+                .and_then(|mut labels| labels.remove("name"))
+                .context("Helm release name label")?;
+            releases.push((storage, release));
+        }
     }
     let mut records = Vec::new();
     for (namespace, release) in releases {

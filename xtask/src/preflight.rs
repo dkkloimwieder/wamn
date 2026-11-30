@@ -221,11 +221,6 @@ async fn render(
         "apiServer": api_server,
     });
     let resolved_file = write_json(directory, "platform-resolved.json", &resolved)?;
-    rendered.push(Rendered {
-        label: "platform deploy".into(),
-        namespace: PLATFORM.into(),
-        objects: vec![platform_install::platform_namespace(PLATFORM)],
-    });
     rendered.push(
         template(
             directory,
@@ -282,15 +277,7 @@ async fn render(
     let image = control["worker_image"]
         .as_str()
         .context("org values have no control image")?;
-    let org_objects = org_create_objects(
-        directory,
-        &org,
-        &helm_namespace,
-        image,
-        &database,
-        inputs,
-        &org_values,
-    )?;
+    let org_objects = org_create_objects(directory, &org, image, &database, inputs, &org_values)?;
     rendered.push(org_chart);
     rendered.push(Rendered {
         label: "org create".into(),
@@ -298,7 +285,7 @@ async fn render(
         objects: org_objects,
     });
 
-    // wamn env apply: the environment host and the project release.
+    // wamn env create and apply: the boundary, host and project releases.
     let env_file = directory.join("env.yaml");
     std::fs::write(&env_file, ENV)?;
     let file = EnvFile::compile(&env_file)?;
@@ -327,37 +314,29 @@ async fn render(
             "default_memory_limit_bytes": 1 << 30,
         },
     }))?;
-    let mut env_objects = env_install::manifests(
-        &triple.org,
-        &triple.env,
-        [
-            wamn_platform_install::org::field(inputs, "applyDatabaseHost")?,
-            wamn_platform_install::org::field(inputs, "applyTransactionDatabaseHost")?,
-        ],
-        database.port,
-        api_server,
-        org_values["networkPolicy"]["registry"]
-            .as_array()
-            .context("org has no registry destinations")?,
-        &settings,
-    )?;
     let worker_login = "wamn_apply_env_0000000000000000000000000000000000000000".parse()?;
-    let worker_configuration = env_install::worker_configuration(
-        inputs,
-        provider,
-        &database,
-        &triple.org,
-        &env_namespace,
-        &worker_login,
-        api_server,
-    )?;
+    let mut boundary =
+        env_install::chart_inputs(&triple.org, &triple.env, inputs, &database, api_server)?;
+    env_install::set_chart_settings(&mut boundary, &settings, &worker_login)?;
+    let boundary_file = write_json(directory, "env-boundary-values.json", &boundary)?;
+    let boundary_chart = template(
+        directory,
+        "env boundary",
+        &env_install::boundary_release(&triple.env),
+        &charts.join("env-boundary"),
+        &helm_namespace,
+        &[&boundary_file],
+        false,
+        tally,
+    )
+    .await?;
     let postgres = serde_json::from_str(
-        worker_configuration[1]["data"]["postgres.json"]
+        find(&boundary_chart.objects, "ConfigMap", "wamn-platform")?["data"]["postgres.json"]
             .as_str()
             .context("worker PostgreSQL configuration")?,
     )?;
-    env_objects.extend(worker_configuration);
-    env_objects.extend(env_install::sql_prerequisites(&env_namespace));
+    rendered.push(boundary_chart);
+    let mut env_objects = Vec::new();
     env_objects.extend(
         [
             env_install::EnvSqlStep::Record,
@@ -560,7 +539,6 @@ async fn render(
 fn org_create_objects(
     directory: &Path,
     org: &OrgId,
-    helm_namespace: &str,
     image: &str,
     database: &wamn_postgres::database::ConnectionConfig,
     inputs: &Value,
@@ -569,7 +547,7 @@ fn org_create_objects(
     use wamn_platform_install::org::{field, registry_configuration};
     use wamn_platform_install::provision_org::CONTROL_SECRET;
 
-    let mut objects = vec![org_resources::helm_storage_namespace(helm_namespace)];
+    let mut objects = Vec::new();
     if org_values["control"]["configuration"]["registry_token_metadata"] == false {
         // The registry auth file that docs/operations/deployment.md writes on kind.
         let auth = write_json(
