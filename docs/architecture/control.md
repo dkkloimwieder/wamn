@@ -103,7 +103,9 @@ The platform system schema seeds integration types. Only `wamn platform deploy` 
 Deploy, rollback, status, schema, workflow, and integration administration use authenticated routes.
 They require control credentials and have no direct database fallback.
 Build, dev and eject stay local.
-`wamn platform deploy --only` returns in Epic 10 with the `platform` chart.
+Use `wamn platform deploy <values> --chart <bundle> --only infrastructure` to install or upgrade only infrastructure.
+Use `--only platform` to select the platform chart alone.
+If you omit `--only`, the command installs or upgrades both charts.
 The service selects the worker image.
 Cloud node pool administration belongs to the platform infrastructure tooling.
 

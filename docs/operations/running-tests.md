@@ -340,7 +340,7 @@ Cargo runs the test targets one after another, so the command above runs it alon
 Do not run it beside another journey run.
 
 Before each group of journey targets, recreate `wamn-local` with the same bundle.
-The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next. [T16](../plan/review-restructure.md#t16-before-any-real-customer)
+The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next.
 
 ```bash
 kind delete cluster --name wamn-local
@@ -367,10 +367,6 @@ If a command runs zero cases, the smoke run is incomplete.
 [Deployment](deployment.md#local-platform) gives the `wamn platform deploy` and `wamn env apply` procedure for a local cluster.
 `cargo xtask kind-cluster-create` creates or reuses the `wamn-local` cluster and its registry on port 5001.
 
-### Removed application cluster coverage
-
-The RC runner and the separate identity and session cluster journey are removed.
-No test replaces their combinations of command histories, delivery, materialization and host restart.
 The workflow journey covers a Data change workflow.
 Native application, identity, and session tests run at their own tiers.
 
@@ -437,13 +433,11 @@ Keep credentials in private files and out of shared output.
 
 ### Acceptance runs
 
-Owner ruling 2026-11-05: the non-cluster selection of an acceptance run always runs to completion.
-It does not stop at the first failure. Every step runs.
+Run every non-cluster step in an acceptance run even if one fails.
 Report every failure together in one report, with its log lines.
 Do all the diagnosis that the failures need in the same pass, without further approval.
 This diagnosis includes single-case reruns that keep their artifacts, and builds of the same case at the base commit.
-The result is one run, one complete list of findings and one ruling session.
-A cluster stage still stops at its first failure.
+Stop a cluster stage at its first failure.
 
 ## Application generation and SQLx
 

@@ -1,6 +1,6 @@
 # Google Cloud
 
-GCP deployment support is unfinished. This page preserves external cloud prerequisites and operations for project `wamn-dev`.
+This page describes cloud prerequisites and operations for project `wamn-dev`.
 See [the deployment boundary](#4-platform-deployment-boundary) before deployment.
 
 Set these variables before each command on this page.
@@ -33,7 +33,7 @@ The owner supplies these external cloud inputs.
      --dimensions region=us-central1 --preferred-value 200
    ```
 
-3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. The secret and the Secret Manager API are project resources, so a teardown keeps them, but deployment integration that writes the cluster Secret remains unfinished. The owner enables the API, makes the secret once and grants the agent read access on that one secret. Write the key to a mode 0600 file. Identity refuses whitespace in the key (`Resend configuration refused`), so the third command removes all whitespace:
+3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. A teardown keeps the secret and the Secret Manager API because they belong to the project. The owner enables the API, creates the secret, and grants the agent read access to it. Write the key to a file with mode `0600`. The third command removes whitespace because identity refuses a key that contains it (`Resend configuration refused`).
 
    ```bash
    gcloud services enable secretmanager.googleapis.com --project wamn-dev
@@ -468,8 +468,7 @@ Loopback registries use HTTP.
 
 [Deployment](deployment.md#local-platform) describes prepared chart deployment, status, access, and cleanup on kind.
 Public ingress, web uploads, telemetry, and production policies still need cloud verification.
-The deployment sequence below requires the Epic 10 `platform` chart and the external cloud credentials described above.
-`wamn platform deploy --only` returns with that chart.
+Use the prepared chart bundle and the cloud credentials described above.
 
 Use the existing infrastructure and platform owners in this order.
 
@@ -479,75 +478,13 @@ Use the existing infrastructure and platform owners in this order.
    Their dependencies include the cluster.
    Save the plan and apply it after approval.
    OpenTofu resource targeting includes each target's dependencies. [OpenTofu plan](https://opentofu.org/docs/cli/commands/plan/)
-2. Deploy the platform with the Epic 10 installation path.
-   The platform owner deploys cert-manager and the edge Service.
+2. Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
+   The infrastructure chart installs cert-manager. The platform chart creates the edge Service.
    GKE creates the NEG from the Service annotation.
 3. Run a full `tofu plan` in the same directory and apply the approved saved plan.
    OpenTofu reads the Service-owned NEG and creates the HTTPS load balancer, address, CDN, and Google-managed certificate.
    The DNS owner publishes the certificate authorization CNAME from the OpenTofu outputs.
    The DNS owner points each route host at the global address `wamn-edge`.
-
-### Former GKE verification procedure
-
-The repository no longer contains the `control_operations_gke` test.
-
-Get owner approval for one run and the section 3 teardown before you start.
-Complete the section 1 prerequisites with the dedicated cloud login and kubeconfig.
-Use a fresh disposable platform with no `journey` project.
-Prepare the GCP chart and images with [building](building.md#platform-artifacts).
-Upload its `platformUi` digest with `wamn web upload --platform-ui` as [web upload](web-upload.md#platform-ui) describes.
-
-Build `wamn` and `wamn` beside the test executable in `$CARGO_TARGET_DIR/debug`.
-Install the pinned KCL compiler, gcloud, `gke-gcloud-auth-plugin`, kubectl, Helm, OpenSSL, and `script`.
-Keep Git, Cargo, the `wasm32-wasip2` toolchain, and offline build dependencies available for fixture publication.
-Set these inputs:
-
-- `PATH` with the `debug` directory of `$CARGO_TARGET_DIR`.
-- `CLOUDSDK_CONFIG` and `KUBECONFIG` from this page.
-- `WAMN_RELEASE_CHART` and `WAMN_KCL` as absolute paths to the prepared chart and pinned compiler.
-- `WAMN_TEST_OWNER_PASSWORD` as the enrolled owner's password from your secret store.
-- For a describe refresh or check, set `DATABASE_URL` to a PostgreSQL 18 server with permission to create and drop databases.
-- `WAMN_INGRESS_COMPONENT` as the absolute path to the raw pinned `ingress.wasm`.
-- `WAMN_REGISTRY_AUTH_FILE` as a private credential file with Artifact Registry write access.
-  Its `auths` entry must supply `username` and `password` for `us-central1-docker.pkg.dev`.
-  Refresh this publishing credential before the run.
-
-Grant the section 1 worker permissions for organization `dkk`, project `journey`, and environment `dev` before the run.
-The environment coordinate is `e-dev-` followed by the first 20 hexadecimal SHA-256 digits of `dkk/journey/dev`.
-Use that coordinate for the code and SQL service accounts.
-The test creates those accounts through product provisioning and creates no IAM grants.
-It derives all artifact repository bases from the registry in the GCP values file.
-
-Run these steps in order:
-
-1. Follow the OpenTofu order above with the existing directory and state prefix.
-   Render the project and apply the approved node pool targets first.
-2. Deploy the platform with the Epic 10 installation path.
-   This creates the edge Service and its network endpoint group.
-3. Apply the approved full OpenTofu plan.
-   Publish the certificate authorization CNAME and point the route host at the load balancer address.
-   Wait for the edge and load balancer certificates to become valid.
-4. Enroll the owner through the hosted UI and load its password into `WAMN_TEST_OWNER_PASSWORD`.
-   Record disposable consent with `kubectl annotate namespace platform wamn.dev/disposable=true` in the dedicated kubeconfig.
-5. The former procedure ran `control_operations_gke`.
-
-6. Run section 3 after success or failure.
-   Remove the load balancer and certificate resources before the cluster, while its network endpoint group still exists.
-   Then delete the cluster, retained PVC disks, and any remaining network endpoint group.
-
-The case has a 90-minute bound.
-It reapplies the platform chart and requires readiness.
-It reuses `ControlOperations` for authenticated deploy, rollback, and schema apply through the public HTTPS control route.
-It makes one public HTTPS GET and requires the UI document with certificate validation enabled.
-Send app requests through the TLS port-forward at `/<project>/<app>/`. Use the environment host, or the org apex for prod.
-The GKE body omits the kind-only outsider enrollment from the local mail file.
-
-The case attempts project deactivation and PAT revocation after operation success or failure.
-It removes its temporary publishing checkout and local private files.
-It leaves the platform running for section 3.
-Cluster deletion removes the project row, operation Jobs, and partial resources that product cleanup cannot remove.
-Fixture publication adds package and component images to the configured registry.
-Section 3 keeps that registry, the uploaded UI, buckets, IAM grants, and other project inputs.
 
 ## 5. Operations
 
@@ -562,9 +499,9 @@ Use the infrastructure configuration to scale the pools to zero. The PostgreSQL 
 ### Application operations
 
 Control sends invitations through `user.invite`. If identity uses local mail, it writes the invitation to its local file.
-GCP invitation delivery remains part of unfinished cloud integration.
+For Resend delivery, set `identity.resendSecret` and `identity.resendFrom` in the platform values.
+The named Kubernetes Secret in `platform` must contain the Resend key under `api-key`.
 [Deployment](deployment.md) describes separate application and invitation commands.
-The removed installer no longer creates a local `platform.sh` credential file.
 
 ### Rotate the Resend key
 
@@ -575,8 +512,8 @@ Add it as a Secret Manager version:
 tr -d '[:space:]' < <file> | gcloud secrets versions add identity-resend --project wamn-dev --data-file=-
 ```
 
-Secret Manager updates do not update the running identity service.
-GCP deployment integration for this step remains unfinished.
+Update the Kubernetes Secret that `identity.resendSecret` names.
+Restart the identity pods so that each pod reads the new key at startup.
 Keep the old key active until the replacement serves a successful recovery request.
 
 ### 5.5 Deactivate a project deployment
