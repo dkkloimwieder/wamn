@@ -1199,6 +1199,8 @@ INSERT INTO registry.auth_type (code, credential_schema, parameter_schema) VALUE
      '{"type":"object","properties":{"client_id":{"type":"string"},"authorize_url":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","authorize_url","token_url","scopes"],"additionalProperties":false}'),
     ('aws_sigv4', '{"type":"object","properties":{"access_key_id":{"type":"string"},"secret_access_key":{"type":"string"}},"required":["access_key_id","secret_access_key"]}',
      '{"type":"object","properties":{"region":{"type":"string"},"service":{"type":"string"}},"required":["region","service"],"additionalProperties":false}'),
+    ('s3', '{"type":"object","properties":{"ACCESS_KEY_ID":{"type":"string"},"ACCESS_SECRET_KEY":{"type":"string"}},"required":["ACCESS_KEY_ID","ACCESS_SECRET_KEY"],"additionalProperties":false}',
+     '{"type":"object","properties":{},"additionalProperties":false}'),
     ('custom', '{"type":"object"}',
      '{"type":"object","properties":{},"additionalProperties":false}'),
     ('none', '{"type":"object","properties":{},"additionalProperties":false}',
@@ -1214,7 +1216,7 @@ INSERT INTO registry.integration_type_auth (integration_type, auth_type) VALUES
     ('http', 'aws_sigv4'),
     ('http', 'none'),
     ('gcs', 'custom'),
-    ('s3', 'custom'),
+    ('s3', 's3'),
     ('modbus', 'none');
 
 INSERT INTO registry.target (name, type) VALUES ('cloud', 'cloud');

@@ -17,10 +17,7 @@
 //! * **A refused verb** is `other`, naming the verb and why. It is NOT
 //!   `access-denied`: nothing about this component's access is at issue — WAMN
 //!   does not implement the verb in that shape for anyone.
-//! * **A lost response body** is `other`, saying the object was found and
-//!   telling the guest to re-read. It is NOT `no-such-object`, which says the
-//!   object is gone when the store just found it, and it is NOT
-//!   `timeout`, which names a deadline that never elapsed (`wamn-b2m6.3`).
+//! * **A lost response body** is `other` with a fixed message. The guest can try to read again.
 
 use super::bindings::wasmcloud::blobstore::types::Error as WitError;
 use wamn_blobstore::intake::IntakeError;
@@ -121,9 +118,7 @@ mod tests {
         );
     }
 
-    /// The store found the object and then stopped sending it. The
-    /// guest must be told to read again, and must not be told the object is
-    /// missing.
+    /// The store found the object and then stopped sending it.
     #[test]
     fn a_lost_body_is_other() {
         let error = to_wit(&StoreError::ResponseLost("stream closed".into()));

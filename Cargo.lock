@@ -6258,6 +6258,7 @@ dependencies = [
  "wamn-connection",
  "wamn-connection-type",
  "wamn-digest",
+ "wamn-http",
  "wamn-identity-protocol",
  "wamn-postgres",
  "wamn-registry",

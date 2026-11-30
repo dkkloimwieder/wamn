@@ -127,7 +127,7 @@ impl HttpConnectionDefinition {
 /// The storage provider of a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobstoreProvider {
-    S3 { endpoint: String },
+    S3 { endpoint: url::Url },
     Gcs,
 }
 
@@ -212,6 +212,13 @@ impl BlobstoreDefinition {
                     .ok_or_else(|| {
                         ConnectionDefinitionError::coordinates("s3 requires endpoint")
                     })?;
+                let endpoint =
+                    url::Url::parse(&endpoint).map_err(ConnectionDefinitionError::coordinates)?;
+                if !is_http_origin(&endpoint) {
+                    return Err(ConnectionDefinitionError::coordinates(
+                        "S3 endpoint must be an HTTP origin without a path, query, or credentials",
+                    ));
+                }
                 BlobstoreProvider::S3 { endpoint }
             }
             Provider::Gcs if value.get("endpoint").is_some() => {
@@ -230,14 +237,7 @@ impl BlobstoreDefinition {
                     format!("https://{host}")
                 };
                 let url = url::Url::parse(&origin).map_err(ConnectionDefinitionError::fields)?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host_str().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.path() != "/"
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
+                if !is_http_origin(&url) {
                     return Err(ConnectionDefinitionError::coordinates(
                         "cdn_host must be an HTTP origin without a path, query, or credentials",
                     ));
@@ -261,6 +261,16 @@ impl BlobstoreDefinition {
             cdn_host,
         })
     }
+}
+
+fn is_http_origin(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// Parse an org handle without accepting ambiguous or empty coordinates.
