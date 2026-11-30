@@ -460,7 +460,7 @@ async fn push_package(
                 .values()
                 .find_map(|package| package.images.get(&digest).copied())
         });
-        let known = if known.is_none() && existing.is_some() {
+        let known = if known.is_none() {
             component_image(request.registry, request.component_artifact_base, &digest).await?
         } else {
             known
@@ -539,7 +539,7 @@ fn validate_published(manifest: &PackageManifest) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read an existing stock image pin by its byte tag before publishing a replacement.
+/// Read an existing stock image pin by its byte tag.
 async fn component_image(
     registry: &PackageRegistry,
     artifact_base: &str,

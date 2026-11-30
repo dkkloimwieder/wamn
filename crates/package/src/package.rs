@@ -29,6 +29,13 @@ crate::text_name::text_name!(PackageName, ParsePackageNameError, |value| {
     }
 });
 
+impl PackageName {
+    /// The package name in WIT's kebab-case spelling.
+    pub fn wit_name(&self) -> String {
+        self.as_str().replace('_', "-")
+    }
+}
+
 impl AsRef<str> for PackageName {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -85,8 +92,7 @@ pub fn validate_canonical_operation_for_package(
     package_id: &crate::PackageName,
     package_version: &crate::package_version::PackageVersion,
 ) -> Result<(), PackageIdentityError> {
-    let native_package_id = package_id.as_str().replace('_', "-");
-    let expected_prefix = format!("{native_package_id}:");
+    let expected_prefix = format!("{}:", package_id.wit_name());
     let expected_suffix = format!("@{package_version}");
     if !value.as_str().starts_with(&expected_prefix) || !value.as_str().ends_with(&expected_suffix)
     {

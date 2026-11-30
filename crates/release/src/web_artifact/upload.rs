@@ -75,7 +75,7 @@ pub async fn upload_web_artifact(
         let (package, root, written) =
             upload_web_to_store(registry, digest, sink.prefix, store.as_ref()).await?;
         Ok(UploadedClient {
-            package,
+            package: package.into(),
             location: format!("{}{}/{root}/", sink.scheme.prefix(), sink.bucket),
             written,
         })
@@ -158,7 +158,7 @@ pub async fn upload_platform_ui(
         let (root, written) =
             upload_platform_ui_to_store(registry, digest, sink.prefix, store.as_ref()).await?;
         Ok(UploadedClient {
-            package: "platform-ui".parse().unwrap(),
+            package: "platform-ui".to_owned(),
             location: format!("{}{}/{root}/", sink.scheme.prefix(), sink.bucket),
             written,
         })

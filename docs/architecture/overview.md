@@ -103,7 +103,8 @@ The control service selects the resources for environment status and the registr
 ## Release identity
 
 The compiler writes route policy and component declarations to the `deploy` section of `wamn.json`.
-Publication checks the component bytes, pushes stock wasmCloud images and records their OCI digests.
+Publication checks the component bytes and reuses stock wasmCloud images with matching bytes.
+It pushes missing images and records the OCI digest of each image.
 The top package digest identifies the application content. The package records the exact OCI digest of each base.
 The package carries its SQL migrations and history in a separate tar layer.
 The HTTP route component calls application components through the host.
