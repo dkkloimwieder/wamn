@@ -13,11 +13,9 @@ use wamn_package::manifest::AuthoredManifest;
 use wamn_schema::ir::CatalogIr;
 
 use crate::describe::DescribedStatement;
-use crate::history::RelationColumn;
-use wamn_package::manifest::source_name::SourceName;
 
 const DIRECTORY: &str = ".wamn/describe";
-const FILE: &str = "v2.json";
+const FILE: &str = "v3.json";
 const POSTGRES_MAJOR: u32 = 18;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,7 +26,6 @@ pub(crate) struct Evidence {
     pub catalog: CatalogIr,
     pub statements: BTreeMap<String, DescribedStatement>,
     pub sql: BTreeMap<String, Digest>,
-    pub columns: BTreeMap<SourceName, Vec<RelationColumn>>,
 }
 
 pub(crate) fn inputs(
@@ -144,7 +141,7 @@ pub(crate) fn read(root: &Path) -> Result<Vec<u8>> {
         let entry = entry?;
         ensure!(
             entry.file_name() == FILE && entry.file_type()?.is_file(),
-            "unexpected describe cache entry {}",
+            "unexpected describe cache entry {}; run wamn build --refresh-describe",
             entry.path().display()
         );
     }
