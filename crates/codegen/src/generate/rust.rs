@@ -700,11 +700,16 @@ fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
     )
 }
 
+pub(super) fn argument_count_lint(count: usize, reason: &str) -> Option<TokenStream> {
+    (count > CLIPPY_ARGUMENT_THRESHOLD)
+        .then(|| quote!(#[expect(clippy::too_many_arguments, reason = #reason)]))
+}
+
 fn accessor_header(name: &str, binds: &[AccessorBind], state: &TokenStream) -> TokenStream {
-    // The bind list fixes the number of parameters.
-    let arity = (accessor_argument_count(binds.len()) > CLIPPY_ARGUMENT_THRESHOLD).then(|| {
-        quote!(#[expect(clippy::too_many_arguments, reason = "the parameters are the statement's bind list")])
-    });
+    let arity = argument_count_lint(
+        accessor_argument_count(binds.len()),
+        "the parameters are the statement's bind list",
+    );
     let name = rust_ident(name);
     let parameters = binds.iter().map(|bind| {
         let parameter = rust_ident(&bind.parameter);

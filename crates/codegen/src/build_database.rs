@@ -151,7 +151,7 @@ pub(crate) async fn migrate(
             .await
             .context("create platform references for package verification")?;
         // Platform helpers precede generated SQL in every verification database.
-        create_history_tables(&client, history).await?;
+        install_history_helpers(&client).await?;
         register_verification_principal(&client).await?;
         for (index, directory) in directories.iter().enumerate() {
             let mut migrator = migrator(directory).await?;
@@ -285,7 +285,7 @@ fn migration_records(migrator: Migrator) -> Vec<Migration> {
         .collect()
 }
 
-async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_>]) -> Result<()> {
+async fn install_history_helpers(client: &sqlx::PgPool) -> Result<()> {
     sqlx::raw_sql(
         AssertSqlSafe(format!(
             "DO $application_role$ BEGIN \
@@ -310,6 +310,10 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
         .execute(client)
         .await
         .context("apply record-history-app-grants.sql")?;
+    Ok(())
+}
+
+async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_>]) -> Result<()> {
     for model in history {
         let exists: bool = sqlx::query_scalar(
             "SELECT to_regclass(format('%I.%I', $1::text, $2::text)) IS NOT NULL",

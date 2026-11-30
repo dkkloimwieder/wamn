@@ -8,6 +8,7 @@ use super::{
 };
 use crate::key::KeyType;
 use crate::materialize::validate_authored_path;
+use pg_query::protobuf::KeywordKind;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
@@ -155,16 +156,37 @@ fn validate_model<'a>(
             format!("{}.{}", model.schema, model.table),
         )
     })?;
-    if let Some(column) = table
-        .columns()
-        .iter()
-        .find(|column| rust_identifier(column.name()).is_none())
-    {
-        return Err(GenerateError::for_object(
-            GenerateErrorType::InvalidIdentity,
-            "model column has no lossless Rust 2024 identifier spelling",
-            format!("{}.{}.{}", model.schema, model.table, column.name()),
-        ));
+    for column in table.columns() {
+        let name = column.name();
+        if !wamn_package::is_snake_name(name) || rust_identifier(name).is_none() {
+            return Err(GenerateError::for_object(
+                GenerateErrorType::InvalidIdentity,
+                "model column must use a snake_case name with a lossless Rust 2024 spelling",
+                format!("{}.{}.{name}", model.schema, model.table),
+            ));
+        }
+        let scanned = pg_query::scan(name).map_err(|error| {
+            GenerateError::with_source(
+                GenerateErrorType::InvalidIdentity,
+                format!(
+                    "cannot scan model column {}.{}.{name}",
+                    model.schema, model.table
+                ),
+                error,
+            )
+        })?;
+        if scanned.tokens.iter().any(|token| {
+            matches!(
+                token.keyword_kind(),
+                KeywordKind::ReservedKeyword | KeywordKind::TypeFuncNameKeyword
+            )
+        }) {
+            return Err(GenerateError::for_object(
+                GenerateErrorType::InvalidIdentity,
+                "model column name requires quotes in PostgreSQL",
+                format!("{}.{}.{name}", model.schema, model.table),
+            ));
+        }
     }
     validate_sort_field(
         table,
