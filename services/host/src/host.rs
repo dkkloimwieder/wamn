@@ -533,6 +533,7 @@ pub async fn run(args: HostArgs) -> anyhow::Result<()> {
         Arc::clone(&pools),
         Arc::clone(&authorization),
         Some(Arc::clone(&authorization) as _),
+        host_memory.default_heap_memory,
     ));
     let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
         Arc::clone(&authorization) as _,

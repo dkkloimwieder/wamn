@@ -218,6 +218,7 @@ mod tests {
             Arc::clone(&pools),
             Arc::clone(&authorization),
             None,
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
         ));
         let files = Arc::new(Files::new(
             &postgres,

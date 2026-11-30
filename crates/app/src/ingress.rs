@@ -179,8 +179,19 @@ pub struct RoutePolicy<'a> {
     pub policy: &'a Value,
 }
 
-/// The host's route policies, supplied by workload config or an edge bundle.
+/// The host's route definitions and policies from workload configuration or an edge bundle.
 pub trait RouteProvider: Send + Sync + std::fmt::Debug {
+    fn lookup(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Option<&wamn_routes::http_route_data::RouteDefinition>;
+    /// The HTTP definition bound to this attachment.
+    fn definition(
+        &self,
+        id: &wamn_package::canonical_name::CanonicalName,
+    ) -> Option<&wamn_routes::http_route_data::RouteDefinition>;
+
     fn target(&self) -> &wamn_registry::ProjectEnvKey;
     fn route(&self, id: &wamn_package::canonical_name::CanonicalName) -> Option<RoutePolicy<'_>>;
 }

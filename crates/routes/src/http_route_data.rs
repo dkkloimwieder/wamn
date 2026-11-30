@@ -1,4 +1,4 @@
-//! Release data read by the separate HTTP component through wasi:config.
+//! Release data for host route lookup.
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDefinition {

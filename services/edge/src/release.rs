@@ -40,6 +40,7 @@ pub struct EdgeRelease {
     bodies: Vec<Vec<u8>>,
     grants: Grants,
     ingress: Vec<u8>,
+    http_routes: Vec<wamn_routes::http_route_data::RouteDefinition>,
 }
 
 /// Hand-written so a debug print names the guest by size, not by its bytes.
@@ -55,6 +56,7 @@ impl fmt::Debug for EdgeRelease {
             )
             .field("grants", &self.grants)
             .field("ingress_bytes", &self.ingress.len())
+            .field("http_route_count", &self.http_routes.len())
             .finish()
     }
 }
@@ -79,6 +81,26 @@ impl EdgeRelease {
         let manifest_bytes = read_pinned(directory, RELEASE_MANIFEST_FILE_NAME, &bundle.manifest)?;
         let release = load_canonical_bytes(&manifest_bytes, RELEASE_MANIFEST_FILE_NAME, target)?;
 
+        let mut write_providers = std::collections::HashMap::new();
+        for route in release
+            .manifest()
+            .routes
+            .iter()
+            .filter(|route| !route.type_.is_read())
+        {
+            let operation = crate::store::log_operation(route.operation.as_str());
+            let provider = (&route.package_id, &route.component);
+            let first = write_providers.entry(operation).or_insert(provider);
+            anyhow::ensure!(
+                *first == provider,
+                "write operation {operation} has multiple providers: {}::{} and {}::{}",
+                first.0,
+                first.1,
+                provider.0,
+                provider.1
+            );
+        }
+
         let source = LocalComponentSource::new(directory.to_path_buf());
         let mut bodies = Vec::with_capacity(release.components().len());
         for component in release.components().iter() {
@@ -89,12 +111,20 @@ impl EdgeRelease {
         let grants = Grants::parse(&grants_bytes, release.manifest())?;
         let ingress = read_pinned(directory, INGRESS_FILE_NAME, &bundle.ingress)?;
 
+        let http_routes = wamn_edge_document::http_routes::route_data(
+            release.manifest(),
+            &release.release().manifest_digest,
+            wamn_app::MAX_HOST_CALL_MS,
+        )
+        .context("project ingress routes")?;
+
         Ok(Self {
             bundle_digest: bundle_digest.to_owned(),
             release: Arc::new(release),
             bodies,
             grants,
             ingress,
+            http_routes,
         })
     }
 
@@ -128,6 +158,10 @@ impl EdgeRelease {
     /// The permissions of each role.
     pub fn grants(&self) -> &Grants {
         &self.grants
+    }
+
+    pub(crate) fn http_routes(&self) -> &[wamn_routes::http_route_data::RouteDefinition] {
+        &self.http_routes
     }
 
     /// The bytes of the pinned ingress guest.

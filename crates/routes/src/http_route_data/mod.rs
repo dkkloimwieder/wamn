@@ -3,7 +3,6 @@
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::{AttachmentAuthPolicy, OperationType, parse_attachment_auth_policy};
 
-// The ingress guest compiles the same wire types from this file.
 #[path = "../http_route_data.rs"]
 mod wire;
 

@@ -17,6 +17,7 @@ pub struct OperationHost {
     pub(super) result_signer: std::sync::OnceLock<std::sync::Weak<dyn ResultSigner>>,
     pub(super) authorization: Arc<Authorization>,
     pub(super) connection_cache: Option<Arc<dyn ConnectionCache>>,
+    pub(super) ingress_memory_bytes: usize,
     pub(super) operation_metrics: super::operation::OperationMetrics,
     pub(super) operation_workloads:
         std::sync::RwLock<HashMap<String, Arc<super::operation::OperationWorkload>>>,
@@ -38,11 +39,13 @@ impl OperationHost {
         store: Arc<WamnPostgres>,
         authorization: Arc<Authorization>,
         connection_cache: Option<Arc<dyn ConnectionCache>>,
+        ingress_memory_bytes: u64,
     ) -> Self {
         Self {
             store,
             authorization,
             connection_cache,
+            ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
             result_signer: std::sync::OnceLock::new(),
             operation_metrics: super::operation::OperationMetrics::default(),
             operation_workloads: std::sync::RwLock::default(),

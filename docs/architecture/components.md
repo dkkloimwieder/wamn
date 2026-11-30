@@ -92,10 +92,11 @@ The edge bundle keeps its serving manifest and admitted component descriptors.
 
 The application workload starts the route guest separately from the package components.
 The deploy values use the package closure's compiled routes and admitted exports.
-They supply the route table through `wasi:config`, under `wamn.http.routes`.
+Deploy supplies the route table in the workload configuration under `wamn.http.routes`.
 The table includes paths, methods, accepted credentials, read limits, cache rules and the top package digest.
-The route component matches each method and path exactly.
-It calls `wamn:operation.invoke` with JSON, and the host calls the application's typed `run` export.
+The host binds the table and matches each method and path exactly.
+The route component calls `wamn:operation` with JSON.
+The host calls the application's typed `run` export.
 The two components use separate stores, so the application call does not re-enter the route component.
 Generated typed exports validate input before calling an application override.
 The host retains the WAL position with the read authority.

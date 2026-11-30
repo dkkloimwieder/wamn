@@ -71,15 +71,27 @@ impl WorkloadRoutes {
 }
 
 impl RouteProvider for WorkloadRoutes {
+    fn lookup(&self, method: &str, path: &str) -> Option<&RouteDefinition> {
+        self.routes
+            .iter()
+            .find(|route| route.method == method && route.path == path)
+    }
+
+    fn definition(
+        &self,
+        id: &wamn_package::canonical_name::CanonicalName,
+    ) -> Option<&RouteDefinition> {
+        self.routes
+            .iter()
+            .find(|route| route.attachment_id == id.as_str())
+    }
+
     fn target(&self) -> &wamn_registry::ProjectEnvKey {
         &self.project_env_key
     }
 
     fn route(&self, id: &wamn_package::canonical_name::CanonicalName) -> Option<RoutePolicy<'_>> {
-        let route = self
-            .routes
-            .iter()
-            .find(|route| route.attachment_id == id.as_str())?;
+        let route = self.definition(id)?;
         self.app
             .components
             .iter()

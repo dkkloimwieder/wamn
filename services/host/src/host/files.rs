@@ -1,11 +1,12 @@
 //! Native file handlers and result signing for one resolved application workload.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use wamn_app::app_config::AppConfig;
 use wamn_app::result_signing::{ResultSigner, ResultSigning, ResultSigningError};
 use wamn_authentication::authorization::Authorization;
@@ -119,28 +120,49 @@ impl ResultSigner for Files {
                 .filter(|caller| caller.permits(request.operation.as_str()))
                 .context("signed result has no operation authority")?;
             let routes = self.routes(request.workload).await?;
-            let mut payload: Value = serde_json::from_str(&request.payload)
+            let payload = &request.payload;
+            let mut response_bytes = payload.len();
+            if response_bytes > request.response_bytes {
+                return Err(wamn_engine::operation::logged::response_too_large().into());
+            }
+            let answers: Vec<&RawValue> = serde_json::from_str(payload)
                 .context("decode operation result for file signing")?;
+            let mut replacements = BTreeMap::new();
             for field in &request.reads.fields {
-                let paths = json_paths(&payload, request.reads.class, field)?;
                 let lifetime = Duration::from_secs(field.read.lifetime_seconds()?);
-                for path in paths {
-                    let target = payload
-                        .pointer_mut(&path)
-                        .context("signed result field disappeared")?;
-                    let id = target
-                        .as_str()
+                for file in file_fields(&answers, request.reads.class, field)? {
+                    let file = file.get();
+                    let start = file.as_ptr().addr() - payload.as_ptr().addr();
+                    anyhow::ensure!(
+                        !replacements.contains_key(&start),
+                        "signed result field is repeated"
+                    );
+                    let id = serde_json::from_str::<Cow<'_, str>>(file)
                         .context("signed result field is not a file UUID")?
                         .parse()?;
-                    *target = Value::String(
-                        routes
-                            .files
-                            .signed_url(caller.principal_id(), id, lifetime, deadline)
-                            .await?,
-                    );
+                    let url = routes
+                        .files
+                        .signed_url(caller.principal_id(), id, lifetime, deadline)
+                        .await?;
+                    response_bytes -= file.len();
+                    let remaining = request.response_bytes - response_bytes;
+                    let url = wamn_engine::operation::logged::encode_result(&url, remaining)?;
+                    response_bytes += url.len();
+                    replacements.insert(start, (start + file.len(), url));
                 }
             }
-            serde_json::to_string(&payload).context("encode signed operation result")
+            if replacements.is_empty() {
+                return Ok(request.payload);
+            }
+            let mut signed = String::with_capacity(response_bytes);
+            let mut previous = 0;
+            for (start, (end, url)) in replacements {
+                signed.push_str(&payload[previous..start]);
+                signed.push_str(&url);
+                previous = end;
+            }
+            signed.push_str(&payload[previous..]);
+            Ok(signed)
         };
         let outcome = tokio::time::timeout_at(deadline, result)
             .await
@@ -150,97 +172,81 @@ impl ResultSigner for Files {
             Ok(payload) => Ok(payload),
             Err(error) => {
                 tracing::warn!(%error, operation = %request.operation, "file result signing failed");
-                Err(ResultSigningError {
+                Err(error.downcast().unwrap_or_else(|_| ResultSigningError {
                     code: Some("result_signing_failed".into()),
                     message: "file result signing failed".into(),
-                })
+                }))
             }
         }
     }
 }
 
-fn json_paths(
-    value: &Value,
+fn file_fields<'a>(
+    answers: &[&'a RawValue],
     class: SignedFileResultClass,
     field: &SignedFileField,
-) -> anyhow::Result<Vec<String>> {
-    let mut paths = Vec::new();
-    for (index, element) in value
-        .as_array()
-        .context("operation result is not an outcome list")?
-        .iter()
-        .enumerate()
-    {
-        if let Some(error) = element.get("error") {
+) -> anyhow::Result<Vec<&'a RawValue>> {
+    let mut files = Vec::new();
+    for answer in answers {
+        let answer: HashMap<String, &RawValue> =
+            serde_json::from_str(answer.get()).context("operation result is not an object")?;
+        if let Some(error) = answer.get("error") {
             anyhow::ensure!(
-                error.is_object() && element.get("value").is_none(),
+                error.get().starts_with('{') && !answer.contains_key("value"),
                 "operation result mixes a value with a refusal"
             );
             continue;
         }
-        let row = element
+        let value = *answer
             .get("value")
             .context("operation outcome has no value")?;
-        let base = format!("/{index}/value");
         match class {
             SignedFileResultClass::One => {
-                json_field(row, &base, &field.path, field.nullable, &mut paths)?;
+                file_field(value, &field.path, field.nullable, &mut files)?;
             }
             SignedFileResultClass::OptionalOne => {
-                if !row.is_null() {
-                    json_field(row, &base, &field.path, field.nullable, &mut paths)?;
+                if value.get() != "null" {
+                    file_field(value, &field.path, field.nullable, &mut files)?;
                 }
             }
             SignedFileResultClass::BoundedList | SignedFileResultClass::Page => {
-                for (i, row) in row
-                    .get("rows")
-                    .and_then(Value::as_array)
+                let value: HashMap<String, &RawValue> = serde_json::from_str(value.get())?;
+                let rows = value.get("rows").context("signed result has no rows")?;
+                for row in serde_json::from_str::<Vec<&RawValue>>(rows.get())
                     .context("signed result has no rows")?
-                    .iter()
-                    .enumerate()
                 {
-                    json_field(
-                        row,
-                        &format!("{base}/rows/{i}"),
-                        &field.path,
-                        field.nullable,
-                        &mut paths,
-                    )?;
+                    file_field(row, &field.path, field.nullable, &mut files)?;
                 }
             }
         }
     }
-    Ok(paths)
+    Ok(files)
 }
 
-fn json_field(
-    value: &Value,
-    base: &str,
+fn file_field<'a>(
+    value: &'a RawValue,
     path: &str,
     nullable: bool,
-    paths: &mut Vec<String>,
+    files: &mut Vec<&'a RawValue>,
 ) -> anyhow::Result<()> {
     if path.is_empty() {
-        if !value.is_null() || !nullable {
-            paths.push(base.into());
+        if !nullable || value.get() != "null" {
+            files.push(value);
         }
         return Ok(());
     }
     let (member, rest) = path.split_once('.').unwrap_or((path, ""));
     let name = member.strip_suffix("[]").unwrap_or(member);
-    let value = value.get(name).context("signed result field is missing")?;
-    let base = format!("{base}/{name}");
+    let value: HashMap<String, &RawValue> = serde_json::from_str(value.get())?;
+    let field = *value.get(name).context("signed result field is missing")?;
     if member.ends_with("[]") {
-        for (i, element) in value
-            .as_array()
+        for element in serde_json::from_str::<Vec<&RawValue>>(field.get())
             .context("signed result field is not a list")?
-            .iter()
-            .enumerate()
         {
-            json_field(element, &format!("{base}/{i}"), rest, nullable, paths)?;
+            file_field(element, rest, nullable, files)?;
         }
     } else {
-        json_field(value, &base, rest, nullable, paths)?;
+        file_field(field, rest, nullable, files)?;
     }
     Ok(())
 }

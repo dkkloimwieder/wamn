@@ -16,9 +16,7 @@ struct RequestHead {
     headers: Vec<Header>,
 }
 
-#[path = "../../../../crates/routes/src/http_route_data.rs"]
-mod route_data;
-use route_data::RouteDefinition;
+use wamn_routes::http_route_data::RouteDefinition;
 
 /// Trace context forwarded unchanged to component execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +144,11 @@ trait BodyReader {
 trait Backend {
     type AuthenticatedCaller;
 
-    fn routes(&mut self, method: &str) -> Result<Vec<RouteDefinition>, ProviderError>;
+    async fn lookup(
+        &mut self,
+        method: &str,
+        path: &str,
+    ) -> Result<Option<RouteDefinition>, ProviderError>;
     async fn authenticate(
         &mut self,
         route: &RouteDefinition,
@@ -197,11 +199,11 @@ async fn try_handle(
             read: None,
         });
     }
-    let routes = backend
-        .routes(&method)
-        .map_err(|_| error_response(503, "routing-provider-failed"))?;
-    let mut route =
-        select_route(routes, &method, path).map_err(|code| error_response(404, code))?;
+    let mut route = backend
+        .lookup(&method, path)
+        .await
+        .map_err(|_| error_response(503, "routing-provider-failed"))?
+        .ok_or_else(|| error_response(404, "route-not-found"))?;
     let body_limit = usize::try_from(route.body_limit)
         .unwrap_or(usize::MAX)
         .min(BODY_BYTES);
@@ -289,7 +291,7 @@ fn read_query_request_element(target: &str) -> Result<Value, HttpResponse> {
         return Err(error_response(400, "invalid-target"));
     }
     let query = target.split_once('?').map_or("", |(_, query)| query);
-    let request_element = crate::read_query::decode_read_query(query)
+    let request_element = wamn_routes::read_query::decode_read_query(query)
         .map_err(|_| error_response(400, "invalid-target"))?;
     Ok(Value::Array(vec![Value::Object(request_element)]))
 }
@@ -307,17 +309,6 @@ fn split_target(target: &str) -> Option<(&str, &str)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     path.starts_with('/').then_some((path, query))
 }
-fn select_route(
-    routes: Vec<RouteDefinition>,
-    method: &str,
-    path: &str,
-) -> Result<RouteDefinition, &'static str> {
-    routes
-        .into_iter()
-        .find(|route| route.method == method && route.path == path)
-        .ok_or("route-not-found")
-}
-
 async fn read_bounded(body: &mut impl BodyReader, limit: usize) -> Result<Vec<u8>, HttpResponse> {
     let mut bytes = Vec::new();
     while let Some(chunk) = body
@@ -402,10 +393,6 @@ fn body_too_large_response(limit: usize) -> HttpResponse {
 mod guest;
 
 mod entry_response;
-
-#[expect(dead_code, reason = "the ingress guest only decodes read queries")]
-#[path = "../../../../crates/routes/src/read_query.rs"]
-mod read_query;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

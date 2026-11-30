@@ -47,7 +47,7 @@ enum Fault {
 }
 
 struct FakeBackend {
-    routes: Vec<RouteDefinition>,
+    route: RouteDefinition,
     auth: Result<Option<String>, AuthRejection>,
     response: HttpResponse,
     etag: Option<String>,
@@ -60,7 +60,7 @@ struct FakeBackend {
 impl FakeBackend {
     fn new(route: RouteDefinition) -> Self {
         Self {
-            routes: vec![route],
+            route,
             etag: None,
             auth: Ok(Some(AUTHENTICATED_USER_ID.to_string())),
             response: response(200, r#"{"ok":true}"#),
@@ -75,10 +75,19 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     type AuthenticatedCaller = String;
 
-    fn routes(&mut self, _method: &str) -> Result<Vec<RouteDefinition>, ProviderError> {
-        (self.fault != Fault::Routes)
-            .then(|| self.routes.clone())
-            .ok_or(ProviderError)
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the fixture supplies a route without host I/O"
+    )]
+    async fn lookup(
+        &mut self,
+        method: &str,
+        path: &str,
+    ) -> Result<Option<RouteDefinition>, ProviderError> {
+        if self.fault == Fault::Routes {
+            return Err(ProviderError);
+        }
+        Ok((self.route.method == method && self.route.path == path).then(|| self.route.clone()))
     }
 
     #[expect(
@@ -352,7 +361,7 @@ fn missing_exact_operation_is_a_discoverable_forbidden_refusal() {
     let mut backend = FakeBackend::new(route());
     backend.response = response(
         403,
-        &json!({"error": {"operation": backend.routes[0].sealed_operation_id}}).to_string(),
+        &json!({"error": {"operation": backend.route.sealed_operation_id}}).to_string(),
     );
     backend.etag = Some("W/\"stale\"".into());
 
@@ -362,7 +371,7 @@ fn missing_exact_operation_is_a_discoverable_forbidden_refusal() {
     let body: Value = serde_json::from_slice(&output.body).unwrap();
     assert_eq!(
         body["error"]["operation"].as_str(),
-        Some(backend.routes[0].sealed_operation_id.as_str())
+        Some(backend.route.sealed_operation_id.as_str())
     );
     assert_eq!(backend.invocations.len(), 1);
     assert!(output.read.is_none());
