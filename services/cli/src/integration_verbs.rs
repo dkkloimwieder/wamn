@@ -1,5 +1,6 @@
 //! Integration builds and publication.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use wamn_registry::integration_artifact_base;
@@ -28,7 +29,10 @@ enum IntegrationCommand {
 pub async fn run(args: IntegrationArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     let IntegrationCommand::Build { code, repository } = args.command;
     let registry = artifact_registry(registry_auth_file, integration_artifact_base)?;
-    let digest = wamn_build::integration::build(&repository, &code, &registry).await?;
+    let built = wamn_build::integration::build(&repository, code).await?;
+    let digest = built.digest();
+    let credentials = registry.resolve_credentials()?.map(Cow::into_owned);
+    built.push(&registry, credentials).await?;
     println!("{digest}");
     Ok(())
 }
