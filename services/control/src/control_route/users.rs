@@ -238,7 +238,9 @@ pub(crate) async fn first_owner(
     email: &str,
 ) -> anyhow::Result<hyper::StatusCode> {
     use hyper::StatusCode;
+    use wamn_authentication::administration::AppTarget;
     use wamn_identity::control_admission::ORG_ADMIN_ROLE;
+    use wamn_identity_protocol::PlatformComponent;
 
     let display_name = email.trim().split('@').next().unwrap_or_default();
     let display_name = &display_name[..display_name.floor_char_boundary(200)];
@@ -291,6 +293,33 @@ pub(crate) async fn first_owner(
     }
     tx.commit().await?;
     drop(writer);
+
+    let deployments =
+        crate::control_sql::configured_project_deployments(&handlers.control, org).await?;
+    let provisioner = PlatformComponent::Provisioning;
+    let actor = provisioner.principal_id();
+    let operation = provisioner.principal_name();
+    for (triple, instance) in deployments {
+        let login = handlers.logins.login(&triple, &instance).await?;
+        let mut system = handlers.control.acquire().await?;
+        let mut system =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut system).await?;
+        super::write_app(
+            &mut system,
+            login.into(),
+            AppTarget {
+                org,
+                project: &triple.project,
+                env: &triple.env,
+            },
+            &operation,
+            &actor,
+            &user.principal_id,
+            &handlers.issuer,
+        )
+        .await?;
+        system.commit().await?;
+    }
     if !user.enrolled {
         identity.invite(&user.principal_id).await?;
     }
