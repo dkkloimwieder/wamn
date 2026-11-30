@@ -26,12 +26,13 @@ Each action opens its own form screen and returns to the owning table after subm
 Cancel shares the form action layout and returns to the same table.
 No data entry action opens a modal.
 
-Records supplies wfe pagination for every table, with 25 rows per page and the total returned row count.
-The application selects each page from the returned rows and limits the current page when rows disappear.
-The APIs `project.list`, `user.list`, `env.list`, `member.list`, `control.mine`, and `env.status` return complete arrays without server pagination.
+Records supplies wfe pagination for every table, with 25 rows per page.
+Table reads can request one page from the server or paginate the returned rows in the browser.
+User detail and membership screens read the selected user and access through `user.access`.
+Project access requests one server page at a time through the same route.
+The grant form opened from a user's Memberships screen uses `user.access` to list active projects and their environments.
 Workloads, conditions, and live releases come from `env.status`.
-Membership tables use the same pagination.
-Refresh requests fresh data from each table’s owning API, including `control.mine` for project administrators.
+Refresh requests fresh data from each table’s owning API.
 
 The environment home uses one `env.status` read for Host replicas, Users with a role, Roles, Memberships, and Workloads tiles.
 Host replicas shows the ready and total counts. It warns until the updated, ready, and available counts match the total.

@@ -8,7 +8,7 @@ use crate::connections::{
     },
 };
 use serde_json::{Value, json};
-use sqlx::Connection as _;
+use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use std::sync::Arc;
 use wamn_connection::administration::ConnectionError;
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
@@ -86,19 +86,6 @@ impl ControlRoutes<'_> {
                 field: json!("env"),
             })
         })?;
-        if !attachment.route.type_.is_read() {
-            let held: bool = sqlx::query_scalar(wamn_postgres::ENV_TRANSACTION_LOCK_SQL)
-                .bind(self.org.as_str())
-                .bind(env.as_str())
-                .fetch_one(&mut *authorized)
-                .await
-                .map_err(anyhow::Error::from)?;
-            if !held {
-                return Err(Refusal::from(DeclaredRefusal::DeploymentInProgress {
-                    field: json!("env"),
-                }));
-            }
-        }
         authorized.commit().await.map_err(anyhow::Error::from)?;
         drop(writer);
         let source = if operation == HostOperation::ConnectionCopy {
@@ -131,7 +118,11 @@ impl ControlRoutes<'_> {
                 target.write.lookup(target.name.as_deref()),
             )
             .await;
-            let mut project = client.begin().await.map_err(anyhow::Error::from)?;
+            let mut project = if attachment.route.type_.is_read() {
+                client.begin().await.map_err(anyhow::Error::from)?
+            } else {
+                self.begin_project_write(&mut client, env).await?
+            };
             bind_actor(&mut project, attachment, caller).await?;
             let event_type = match operation {
                 HostOperation::ConnectionActivate => Some(EventType::Activate),
@@ -189,7 +180,7 @@ impl ControlRoutes<'_> {
                 } else {
                     None
                 };
-                let mut project = client.begin().await.map_err(anyhow::Error::from)?;
+                let mut project = self.begin_project_write(&mut client, env).await?;
                 bind_actor(&mut project, attachment, caller).await?;
                 let mut database = Administration::new(&mut project);
                 let outcome = write
@@ -288,7 +279,7 @@ impl ControlRoutes<'_> {
                         .prepare_authorization(envelope, &row, &target.project, env)
                         .await
                         .map_err(|error| Refusal::Failed(error.into()))?;
-                    let mut project = client.begin().await.map_err(anyhow::Error::from)?;
+                    let mut project = self.begin_project_write(&mut client, env).await?;
                     bind_actor(&mut project, attachment, caller).await?;
                     let authorization_url = authorization
                         .store(&mut project, *caller)
@@ -343,12 +334,42 @@ impl ControlRoutes<'_> {
         .await;
         if let (Some(event), Err(error)) = (event, &result) {
             let outcome = match error {
-                Refusal::Declared(_) => EventOutcome::Refused,
+                Refusal::Declared(refusal) => {
+                    if matches!(
+                        refusal.as_ref(),
+                        DeclaredRefusal::DeploymentInProgress { .. }
+                    ) {
+                        return result;
+                    }
+                    EventOutcome::Refused
+                }
                 _ => EventOutcome::Failed,
             };
             record_refusal(&event, &mut client, outcome).await;
         }
         result
+    }
+
+    async fn begin_project_write<'connection>(
+        &self,
+        client: &'connection mut PgConnection,
+        env: &EnvName,
+    ) -> Result<Transaction<'connection, Postgres>, Refusal> {
+        let mut transaction = client.begin().await.map_err(anyhow::Error::from)?;
+        let held: bool = sqlx::query_scalar(wamn_postgres::ENV_TRANSACTION_LOCK_SQL)
+            .bind(self.org.as_str())
+            .bind(env.as_str())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(anyhow::Error::from)?;
+        if !held {
+            let _ = transaction.rollback().await;
+            return Err(DeclaredRefusal::DeploymentInProgress {
+                field: json!("env"),
+            }
+            .into());
+        }
+        Ok(transaction)
     }
 
     pub(super) async fn credential_envelope(

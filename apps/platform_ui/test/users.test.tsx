@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { flush } from "solid-js";
-import { user } from "../src/control-client";
+import { user, type UserAccessResult } from "../src/control-client";
 import { Shell } from "../src/shell";
 // The shell loads its layout lazily. Loading it here keeps module transform
 // time out of the first render that the tests wait for.
@@ -10,16 +10,22 @@ import { userSections } from "../src/users";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 const principalId = "00000000-0000-4000-8000-000000000001";
-const otherId = "00000000-0000-4000-8000-000000000002";
 const invitedUser = {
   principal_id: principalId,
   display_name: "Invited User",
   email: "invite@example.invalid",
   status: "active",
+  principal_status: "active",
   org_admin: false,
 };
 const completed = (value: unknown, requestId?: string) =>
   new Response(JSON.stringify([{ value, ...(requestId ? { request_id: requestId } : {}) }]));
+const userAccess = (
+  current: typeof invitedUser | null,
+  projects: UserAccessResult["projects"] = [],
+  next_cursor: string | null = null,
+  restarted = false,
+) => completed({ user: current, projects, next_cursor, total: null, restarted });
 describe("Users decisions", () => {
   it("requests user pages from the server and reloads from the first cursor", async () => {
     const requests: unknown[] = [];
@@ -140,7 +146,7 @@ describe("Users decisions", () => {
       };
       const fetch: typeof globalThis.fetch = async (url, init) => {
         const path = String(url);
-        if (path.endsWith("/user/list")) return completed({ users: [current] });
+        if (path.includes(user.access.route.template)) return userAccess(current);
         const [request] = JSON.parse(String(init?.body));
         {
           const observed = request.value;
@@ -173,7 +179,7 @@ describe("Users decisions", () => {
   );
   it("keeps refused state and shows the server error", async () => {
     const fetch: typeof globalThis.fetch = async (url, init) => {
-      if (String(url).endsWith("/user/list")) return completed({ users: [invitedUser] });
+      if (String(url).includes(user.access.route.template)) return userAccess(invitedUser);
       const [request] = JSON.parse(String(init?.body));
       return new Response(
         JSON.stringify([
@@ -200,19 +206,36 @@ describe("Users decisions", () => {
 describe("User decisions", () => {
   it.each([true, false])("uses current project grants (org admin at sign-in: %s)", async (orgAdmin) => {
     const writes: unknown[] = [];
+    const reads: string[] = [];
     const project = "widgets";
     const previousProject = "old-project";
     const mine = { org_admin: orgAdmin, projects: [{ project: previousProject, project_admin: true }] };
+    let revoked = false;
     const fetch: typeof globalThis.fetch = async (url, init) => {
-      const path = new URL(String(url), "http://localhost").pathname;
-      if (path.endsWith("/project/list"))
-        return mine.org_admin
-          ? completed({ projects: [{ name: previousProject, state: "active" }], next_cursor: "next" })
-          : new Response(null, { status: 403 });
+      const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
+      if (init?.method === "GET") reads.push(path);
+      if (path.endsWith(user.access.route.template)) {
+        if (revoked) {
+          return new Response(
+            JSON.stringify({ error: { code: "permission-denied", operation: user.access.route.operation } }),
+            { status: 403 },
+          );
+        }
+        return userAccess(
+          invitedUser,
+          [
+            {
+              project: mine.org_admin ? previousProject : project,
+              state: "active",
+              project_admin: false,
+              envs: [{ name: "dev", state: "active", member: writes.length > 0 }],
+            },
+          ],
+          mine.org_admin ? "next" : null,
+          !mine.org_admin && searchParams.has("cursor"),
+        );
+      }
       if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
-      if (path.endsWith("/user/list")) return completed({ users: [invitedUser] });
-      if (path.endsWith("/member/list"))
-        return completed({ members: writes.length ? [{ ...invitedUser, envs: ["dev"], project_admin: false }] : [] });
       const [request] = JSON.parse(String(init?.body));
       writes.push(request.value);
       return completed({ ...request.value, member: true }, request.request_id);
@@ -236,8 +259,11 @@ describe("User decisions", () => {
     expect(access.queryByRole("link", { name: previousProject })).toBeNull();
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Previous page" }).disabled).toBe(true);
     fireEvent.click(screen.getByRole("link", { name: "Memberships" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Grant membership" }));
+    const grant = await screen.findByRole("button", { name: "Grant membership" });
+    const beforeGrant = reads.length;
+    fireEvent.click(grant);
     fireEvent.keyDown(await screen.findByRole("button", { name: "Project" }), { key: "Enter" });
+    expect(reads.slice(beforeGrant)).toEqual([`/api${user.access.route.template}`]);
     fireEvent.keyDown(await screen.findByRole("option", { name: project }), { key: "Enter" });
     flush();
     fireEvent.keyDown(screen.getByRole("button", { name: "Environment" }), { key: "Enter" });
@@ -254,34 +280,42 @@ describe("User decisions", () => {
       expect(observed).toHaveProperty(["0", "project"], project);
       expect(observed).toHaveProperty(["0", "env"], "dev");
     }
+    revoked = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh results" }));
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("table", { name: "Memberships" })).toBeNull();
   });
-  it("views all four access writes to the addressed user and reads each project", async () => {
+  it("reads project access once and views all four writes to the addressed user", async () => {
     const calls: string[] = [];
     const writes: { path: string; value: unknown }[] = [];
     let envs: string[] = [];
     let projectAdmin = false;
     const transportFetch: typeof globalThis.fetch = async (url, init) => {
-      const path = String(url);
+      const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
       calls.push(path);
-      if (path.includes("/user/list"))
-        return completed({
-          users: [invitedUser, { ...invitedUser, principal_id: otherId, display_name: "Other User" }],
-        });
-      if (path.includes("/project/list"))
-        return completed({
-          projects: [
-            { name: "widgets", state: "active" },
-            { name: "gadgets", state: "active" },
-          ],
-        });
-      if (path.includes("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
-      if (path.includes("/member/list"))
-        return completed({
-          members: [
-            { ...invitedUser, envs, project_admin: projectAdmin },
-            { ...invitedUser, principal_id: otherId, envs: ["other-env"], project_admin: true },
-          ],
-        });
+      if (path.endsWith(user.access.route.template)) {
+        expect(searchParams.get("principal_id")).toBe(JSON.stringify(principalId));
+        const projects: UserAccessResult["projects"] = [
+          {
+            project: "gadgets",
+            state: "active",
+            project_admin: false,
+            envs: [{ name: "preview", state: "active", member: true }],
+          },
+          {
+            project: "widgets",
+            state: "active",
+            project_admin: projectAdmin,
+            envs: [{ name: "dev", state: "active", member: envs.includes("dev") }],
+          },
+        ];
+        const project = searchParams.get("project");
+        return userAccess(
+          invitedUser,
+          project === null ? projects : projects.filter((row) => row.project === JSON.parse(project)),
+        );
+      }
+      if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
       const [request] = JSON.parse(String(init?.body));
       writes.push({ path, value: request.value });
       if (path.endsWith("/member/grant")) envs = ["dev"];
@@ -301,17 +335,17 @@ describe("User decisions", () => {
     ).toBe("active");
     expect(screen.getByTitle(principalId)).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
+    const before = calls.length;
     fireEvent.click(screen.getByRole("link", { name: "Project access" }));
     const table = await screen.findByRole("table", { name: "Project access" });
     expect(screen.getAllByRole("table")).toHaveLength(1);
     await within(table).findByRole("link", { name: "widgets" });
-    const row = within(table.querySelector<HTMLElement>('tr[data-row="widgets"]')!);
+    const row = within(table.querySelector<HTMLElement>('tr[data-row="gadgets"]')!);
     expect(row.getByRole("cell", { name: invitedUser.display_name })).toBeTruthy();
     expect(row.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(row.getByTitle(principalId)).toBeTruthy();
     expect(row.getAllByRole("img", { name: "No" })).toHaveLength(2);
-    expect(calls.filter((path) => path.includes("/member/list"))).toHaveLength(2);
-    expect(screen.queryByText("other-env")).toBeNull();
+    expect(calls.slice(before)).toEqual([`/api${user.access.route.template}`]);
     fireEvent.click(within(table).getByRole("link", { name: "widgets" }));
     await screen.findByRole("table", { name: "Memberships" });
     fireEvent.click(screen.getByRole("button", { name: "Grant membership" }));
@@ -355,11 +389,12 @@ describe("User decisions", () => {
       expect(observed).toHaveProperty(["3", "value", "env"], "dev");
     }
   });
-  it("does not offer another user's grants when the addressed user is absent", async () => {
-    renderControl(`users/${principalId}`, userSections, async (url) =>
-      completed(
-        String(url).includes("/user/list") ? { users: [{ ...invitedUser, principal_id: otherId }] } : { projects: [] },
-      ),
+  it("shows the missing page when a grant link names an invalid user", async () => {
+    renderControl(
+      "users/invalid-id/memberships/grant",
+      userSections,
+      async () =>
+        new Response(JSON.stringify([{ error: { code: "invalid_input", detail: { field: "principal_id" } } }])),
     );
     await screen.findByRole("heading", { name: "No page here" });
     expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();

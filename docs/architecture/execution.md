@@ -142,6 +142,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:app/mine@0.10.0` | Lists browser apps the caller can open in every active environment and returns the current eligible default. |
 | `wamn-control:app/default@0.10.0` | Sets or clears the caller's default app. The choice must be in the caller's list. [HTTP contract](control.md) |
 | `wamn-control:user/list@0.10.0` | Each member has `principal_id`, `email`, `display_name`, the org membership `status`, the global `principal_status` and `org_admin`. Org admins and project admins in the org can read it. |
+| `wamn-control:user/access@0.10.0` | Takes `principal_id`. Returns the user and their access in the projects that the caller can administer. |
 | `wamn-control:user/create@0.10.0` | Takes `email` and `display_name`. Creates or reuses a user and activates its org membership without sending mail. Answers `principal_id` and `enrolled`. |
 | `wamn-control:user/invite@0.10.0` | Takes `email`, `display_name` and the optional `org_admin`, `project_admins` and `memberships` (`project`, `env`). Answers `principal_id`, `enrolled` and `invited`. |
 | `wamn-control:user/disable@0.10.0` | Takes `principal_id` and disables the principal. Answers `principal_id` and `status: disabled`. Refuses with `user_in_another_org` if another org has an active membership for the user. |
@@ -187,7 +188,7 @@ The writes are the functions of [`wamn_authentication::administration`](../../cr
 An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
 The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
 Use the `wamn` role commands to manage application roles, user assignments, and permissions.
-The control lists `project.list`, `user.list`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
+The control reads `project.list`, `user.list`, `user.access`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
 Either member starts paging. `limit` accepts integers from 1 through 100 and defaults to 100 in paging mode.
 Explicit nulls refuse. A request with neither member returns every row.
 Each answer adds nullable `next_cursor` and `total` members. `control.mine` repeats `org_admin` on every page.
@@ -196,10 +197,17 @@ Later pages return null totals, even on the last page. No list runs a count quer
 `member.list` also accepts an optional `env` member. With it, the answer keeps only the users with a membership in that environment of the project, and each row's `envs` names only that environment.
 The query applies the filter before the keyset and the limit. An unknown environment returns an empty list. An explicit null or a blank name refuses with `invalid_input`, `detail.field` `env`.
 
+`user.access` reads one user and the projects the caller can administer. The optional `project` restricts the result to one project.
+Each active project includes its environments and the user's effective membership in each one.
+An org admin can see inactive projects with empty environment lists.
+If the user does not belong to the org, the result contains a null user and an empty project list.
+
 A cursor is an opaque token for the next page. Each query resumes after its last key and reads at most `limit + 1` rows.
 Projects sort by project identifier. Environments sort by environment name within the project.
 Users and members sort by email, then principal UUID. SQL comparisons use the same database collation as the order.
 Cursors encode canonical compact JSON as unpadded base64url and bind the operation, authenticated principal, org, applicable project, the `member.list` environment or its absence, and order.
+The `user.access` cursor also binds the addressed user and the caller's org admin status.
+If a valid cursor carries the caller's previous org admin status, `user.access` returns the first page and sets `restarted`.
 Malformed or mismatched cursors return `invalid_input` with `detail.field` set to `cursor`. Bad limits name `limit` in that field.
 Every page repeats authorization. Pages reflect current data, so an email change can move a user between pages.
 The native HTTP contract is version 0.10.0. `env.status` returns the whole result.

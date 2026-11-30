@@ -980,3 +980,66 @@ pub struct UserListResult {
     #[schemars(schema_with = "nullable::<i32>")]
     pub total: Option<i32>,
 }
+
+/// Read one user's access, with optional project scope and paging.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessRequest {
+    #[schemars(with = "String")]
+    pub principal_id: wamn_principal::PrincipalId,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub project: Option<wamn_registry::ProjectId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "i32")]
+    pub limit: Option<i32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub cursor: Option<String>,
+}
+
+/// An environment and the user's effective membership in it.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessEnv {
+    pub name: String,
+    pub state: EnvListResultEnvState,
+    pub member: bool,
+}
+
+/// The user's access in a project the caller can administer.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessProject {
+    pub project: String,
+    pub state: EnvListResultEnvState,
+    pub project_admin: bool,
+    pub envs: Vec<UserAccessEnv>,
+}
+
+/// The addressed user and one page of projects in the caller's scope.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessResult {
+    #[schemars(schema_with = "nullable::<UserListResultUser>")]
+    pub user: Option<UserListResultUser>,
+    pub projects: Vec<UserAccessProject>,
+    #[schemars(schema_with = "nullable::<String>")]
+    pub next_cursor: Option<String>,
+    #[schemars(schema_with = "nullable::<i32>")]
+    pub total: Option<i32>,
+    /// A change in org admin authority resets the project page.
+    pub restarted: bool,
+}
