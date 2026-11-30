@@ -397,10 +397,7 @@ async fn a_sample_is_forwarded_once_across_kills() {
     assert!(entries[0]["captured_at"].is_string(), "{refused}");
     assert!(entries[0]["reason"].is_string());
 
-    assert_eq!(
-        samples_where(&directory, "forwarded_at IS NOT NULL").await,
-        2
-    );
+    assert_eq!(stored_keys(&directory).await, [refused_key.as_str()]);
 
     let command = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let listed = run_refusals(&command(&["list"]), &db).await.unwrap();
@@ -422,6 +419,7 @@ async fn a_sample_is_forwarded_once_across_kills() {
             .unwrap()
             .is_empty()
     );
+    assert!(stored_keys(&directory).await.is_empty());
 }
 
 /// With `credential_bound` 1, the first 401 stops the forward. The device loop
@@ -475,18 +473,28 @@ async fn a_refused_pat_stops_the_forward_at_the_bound() {
         "one request, then the stop"
     );
 
-    assert_eq!(
-        samples_where(&directory, "forwarded_at IS NULL AND refused_at IS NULL").await,
-        2
-    );
+    assert_eq!(samples_where(&directory, "refused_at IS NULL").await, 2);
 }
 
 async fn sample_database(directory: &Path) -> sqlx::SqlitePool {
     sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(directory.join("edge.db")),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.join("edge.db"))
+            .read_only(true),
     )
     .await
     .unwrap()
+}
+
+async fn stored_keys(directory: &Path) -> Vec<String> {
+    let pool = sample_database(directory).await;
+    let keys =
+        sqlx::query_scalar("SELECT sample_key FROM sample UNION SELECT idempotency_key FROM claim")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    keys
 }
 
 async fn samples_where(directory: &Path, condition: &str) -> i64 {

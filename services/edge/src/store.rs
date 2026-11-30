@@ -11,8 +11,9 @@ use sqlx::sqlite::{
     SqliteSynchronous,
 };
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
+use tokio::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE claim (
     id INTEGER PRIMARY KEY,
@@ -27,25 +28,21 @@ CREATE TABLE claim (
 CREATE TABLE sample (
     id INTEGER PRIMARY KEY,
     sample_key TEXT NOT NULL UNIQUE,
-    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id),
+    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id) ON DELETE CASCADE,
     captured_at TEXT NOT NULL,
     body TEXT NOT NULL,
-    forwarded_at INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     refused_at INTEGER,
-    resolved_basis TEXT,
-    resolved_at INTEGER,
-    CHECK (forwarded_at IS NULL OR refused_at IS NULL),
-    CHECK (refused_at IS NULL OR last_error IS NOT NULL),
-    CHECK ((resolved_basis IS NULL) = (resolved_at IS NULL)),
-    CHECK (resolved_at IS NULL OR refused_at IS NOT NULL)
+    CHECK (refused_at IS NULL OR last_error IS NOT NULL)
 ) STRICT;
 ";
 
 #[derive(Debug)]
 struct Writer {
     pool: SqlitePool,
+    revision_id: uuid::Uuid,
+    completed_claims: Mutex<u64>,
     // Keep process ownership even while SQLx replaces a failed connection.
     ownership: Arc<std::fs::File>,
     closed: tokio::sync::watch::Sender<()>,
@@ -164,6 +161,8 @@ impl EdgeStore {
         Ok(Self {
             writer: Arc::new(Writer {
                 pool,
+                revision_id: uuid::Uuid::new_v4(),
+                completed_claims: Mutex::new(0),
                 ownership: Arc::new(ownership),
                 closed: tokio::sync::watch::Sender::new(()),
             }),
@@ -247,8 +246,15 @@ impl EdgeStore {
             sqlx::query("INSERT INTO sample (sample_key, claim_id, captured_at, body) SELECT idempotency_key, id, ?, ? FROM claim WHERE id = ?")
                 .bind(captured_at).bind(serde_json::to_string(body)?).bind(id).execute(&mut *transaction).await?;
         }
-        transaction.commit().await?;
-        Ok(())
+        // Finish the commit and publish its revision even if the caller stops waiting.
+        let writer = Arc::clone(&self.writer);
+        tokio::spawn(async move {
+            let mut completed_claims = writer.completed_claims.lock().await;
+            transaction.commit().await?;
+            *completed_claims += 1;
+            Ok(())
+        })
+        .await?
     }
 
     pub(crate) async fn release(&self, id: i64) -> anyhow::Result<()> {
@@ -261,11 +267,9 @@ impl EdgeStore {
         Ok(())
     }
 
-    pub(crate) async fn revision(&self) -> anyhow::Result<String> {
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM claim WHERE outcome IS NOT NULL")
-            .fetch_one(self.pool())
-            .await?;
-        Ok(count.to_string())
+    pub(crate) async fn revision(&self) -> String {
+        let count = *self.writer.completed_claims.lock().await;
+        format!("{}-{count}", self.writer.revision_id)
     }
 }
 
@@ -293,6 +297,9 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("edge.db");
         let store = EdgeStore::open(&path).await.unwrap();
+        let initial_revision = store.revision().await;
+        let (revision_id, count) = initial_revision.rsplit_once('-').unwrap();
+        assert_eq!(count, "0");
         let closed = store.closed();
         assert!(EdgeStore::open(&path).await.is_err());
         store.pool().acquire().await.unwrap().close().await.unwrap();
@@ -361,15 +368,14 @@ mod tests {
             Claim::New(_)
         ));
         let body = json!({"reading": 12.5});
-        let result = json!({"value": body}).to_string();
         store
-            .complete(id, &result, Some(("capture", &body)))
+            .complete(id, "key", Some(("capture", &body)))
             .await
             .unwrap();
         // A duplicate sample key must undo the second operation's completed outcome.
         assert!(
             store
-                .complete(other_id, &result, Some(("capture", &body)))
+                .complete(other_id, "key", Some(("capture", &body)))
                 .await
                 .is_err()
         );
@@ -387,15 +393,16 @@ mod tests {
         ));
         assert!(
             store
-                .complete(id, &result, Some(("capture", &body)))
+                .complete(id, "key", Some(("capture", &body)))
                 .await
                 .is_err()
         );
+        assert_eq!(store.revision().await, format!("{revision_id}-1"));
         drop(store);
         closed.wait().await.unwrap();
         let reopened = EdgeStore::open(&path).await.unwrap();
         let closed = reopened.closed();
-        let Claim::Finished(result) = reopened
+        let Claim::Finished(key) = reopened
             .claim(
                 &"partition".parse().unwrap(),
                 &"sample:device/read@1".parse().unwrap(),
@@ -407,13 +414,18 @@ mod tests {
         else {
             panic!("durable outcome replays");
         };
-        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["value"]["reading"].as_f64(), Some(12.5));
+        assert_eq!(key, "key");
         let samples = SampleStore::new(reopened.clone());
         let pending = samples.pending(10).await.unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].sample_key, "key");
+        assert_eq!(pending[0].sample_key, key);
         assert_eq!(pending[0].body["reading"].as_f64(), Some(12.5));
+        let revision = reopened.revision().await;
+        let (reopened_id, count) = revision.rsplit_once('-').unwrap();
+        assert_ne!(reopened_id, revision_id);
+        assert_eq!(count, "0");
+        samples.forwarded(&key).await.unwrap();
+        assert_eq!(reopened.revision().await, revision);
         drop(samples);
         drop(reopened);
         closed.wait().await.unwrap();
