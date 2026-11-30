@@ -298,29 +298,7 @@ impl FileRoutes {
     }
 
     /// Stage bytes, commit one row, then promote staging to the live key.
-    pub async fn put(
-        &self,
-        caller: &AuthenticatedCaller,
-        app: &wamn_registry::AppName,
-        binding: &wamn_package::canonical_name::CanonicalName,
-        name: &str,
-        media_type: &str,
-        body: impl AsyncRead + Unpin + Send,
-    ) -> Result<Uuid, FileError> {
-        let (_, attachment) = file_attachment(HostOperation::FilePut);
-        let principal = principal(caller, attachment)?;
-        self.put_file(
-            &principal,
-            attachment,
-            app,
-            binding,
-            UploadMetadata { name, media_type },
-            body,
-        )
-        .await
-    }
-
-    async fn put_file(
+    async fn put(
         &self,
         principal: &PrincipalId,
         attachment: &HostAttachment,
@@ -668,7 +646,7 @@ impl FileRoutes {
                     .ok_or_else(|| refused(FileRefusal::InvalidInput, "media_type"))?
                     .to_owned();
                 let id = self
-                    .put_file(
+                    .put(
                         &principal,
                         attachment,
                         &app,

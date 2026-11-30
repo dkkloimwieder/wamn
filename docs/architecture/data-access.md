@@ -599,7 +599,7 @@ The request names the application, the sequence, the counter, the key, and the v
 The application must be a name in the `apps` map, and the route answers `invalid_input` for another name.
 The value is 1 or more.
 The route runs in one operation transaction under the caller, claims the request id in the write log, and writes through `platform.set_counter` under the row lock.
-A retry of a committed set answers the stored `next_number`.
+A retry of a committed set returns the stored `value`.
 
 Before it commits, the route renders the number that the next call would give.
 It refuses when a record of the application already carries that number.

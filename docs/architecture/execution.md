@@ -131,7 +131,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:permission/revoke@0.10.0` | Takes `role` and `operation`, and removes that permission row. Answers an empty object. |
 | `wamn-control:user-role/grant@0.10.0` | Takes `user_id` of an application user and `role`, and gives the role. Answers `granted`. |
 | `wamn-control:user-role/revoke@0.10.0` | Takes `user_id` and `role`, and takes the role. Direct `admin` grants and revokes refuse. Administration comes from the system project or org role. Answers `revoked`. |
-| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Answers `next_number`. Refusals: `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live` and `idempotency_conflict`. |
+| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Refusals: `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live` and `idempotency_conflict`. |
 | `workflow.author` | Application admin. Takes a format 0.3 `graph` and optional `execution_role`. Stores a disabled immutable version. |
 | `workflow.enable`, `workflow.disable` | Application admin. Take `workflow_id` and `version`. Change which version accepts new runs. |
 | `workflow.list` | Application admin. Lists workflow versions for the application. |

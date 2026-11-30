@@ -1,4 +1,4 @@
-//! Generate real exclusion diagnostics and run the fixture error-mapping test.
+//! Generate PostgreSQL exclusion diagnostics and compare them with the fixture's generated constraints.
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

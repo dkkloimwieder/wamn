@@ -146,12 +146,14 @@ pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
             );
             Ok(())
         });
-    if let Err(error) = formatting {
+    let update = formatting.and_then(|()| {
+        fs::write(source, authored).with_context(|| format!("write {}", source.display()))
+    });
+    if let Err(error) = update {
         fs::remove_file(&destination)
             .with_context(|| format!("{error:#}. Remove {}", destination.display()))?;
         return Err(error);
     }
-    fs::write(source, authored)?;
     Ok(destination)
 }
 

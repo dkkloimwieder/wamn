@@ -75,8 +75,7 @@ impl NativeWorkload {
             .map(|(id, _)| id.as_str())
     }
 
-    /// The native id that runs `fact`: its own component, or the composed
-    /// entry that carries it.
+    /// The native component ID for this admitted fact.
     pub fn component_id(&self, fact: &AdmittedComponent) -> Option<&str> {
         self.facts_by_component_id
             .iter()

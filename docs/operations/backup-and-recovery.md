@@ -13,18 +13,18 @@ Omit `database.backup` to leave backups disabled for the environment.
 
 Set `postgres.backup.endpoint`, `postgres.backup.bucket`, and `postgres.backup.secret` in the installation values before enabling backups.
 These values have no defaults. Epic 10 supplies them during installation.
-The named Secret must be present in the project's org namespace with keys `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
+The named Secret must be present in the project's environment namespace with keys `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
 Clusters share the bucket. Each project generation uses its own prefix at `s3://<bucket>/wal/<cluster>`.
 
 ## Restore to a separate Cluster
 
 CloudNativePG loads a base backup and replays WAL to the time you choose.
 This recovers the project database and PostgreSQL roles in a separate Cluster.
-During a row copy, the live endpoint stays at `<cluster>-rw.<org>.svc.cluster.local:5432`.
+During a row copy, the live endpoint stays at `<cluster>-rw.<org>--<env>.svc.cluster.local:5432`.
 
 Use the project chart version from the live release.
 In this example, the org is `acme` and the environment is `prod`.
-Helm stores the release in `wamn-helm-acme`. The chart puts the resources in `acme`.
+Helm stores the release in `wamn-helm-acme--prod`. The chart puts the resources in `acme--prod`.
 Set `project_release` to the live project release name, which starts with `e-prod-`.
 Read the project database name from `database.name` and the Cluster name from `cluster.name`.
 The Cluster name is `wamn-pg-` followed by the first 32 hex characters of the database name's SHA-256 hash.
@@ -34,7 +34,9 @@ Pass only the source `cluster` values to the recovery release.
 set -euo pipefail
 umask 077
 org=acme
-helm_namespace="wamn-helm-${org}"
+env=prod
+namespace="${org}--${env}"
+helm_namespace="wamn-helm-${namespace}"
 project_release='<live-project-release>'
 helm get values "$project_release" --namespace "$helm_namespace" --output json > project-values.json
 project_database="$(jq -er '.database.name' project-values.json)"
@@ -51,7 +53,7 @@ It also creates `<cluster>-restore-backup` as the ScheduledBackup for the recove
 Make sure that the recovery prefix is empty before you reuse the recovery Cluster name.
 
 The recovery release supplies no NetworkPolicies.
-In an org with default-deny rules, arrange temporary network access for the recovery pods before you install the release.
+In an environment with default-deny rules, arrange temporary network access for the recovery pods before you install the release.
 Allow access to object storage.
 Allow access from the CloudNativePG operator.
 If the recovery Cluster has multiple instances, allow replication between its pods.
@@ -62,9 +64,9 @@ Wait for the recovery Cluster to report Ready.
 
 ```bash
 helm install "$restore_release" deploy/charts/project --namespace "$helm_namespace" --server-side=true \
-  -f restore-values.json --set-string "namespace=$org" \
+  -f restore-values.json --set-string "namespace=$namespace" \
   --set-string recovery.targetTime=2026-11-18T12:00:00Z
-kubectl -n "$org" wait --for=condition=Ready "cluster/$restored_cluster" --timeout=30m
+kubectl -n "$namespace" wait --for=condition=Ready "cluster/$restored_cluster" --timeout=30m
 ```
 
 ## Copy rows back to the live database
@@ -73,17 +75,17 @@ Read the `uri` key from the Secret `<cluster>-restore-superuser`.
 The URI connects as `postgres` through the recovery Cluster's `<cluster>-restore-rw` service. [CloudNativePG connection Secrets](https://cloudnative-pg.io/docs/1.28/applications/)
 
 Use a local port forward to reach that service.
-In a second terminal, set `org` and `restored_cluster` to the same values.
+In a second terminal, set `namespace` and `restored_cluster` to the same values.
 Leave the port forward running while you dump the data.
 
 ```bash
-kubectl -n "$org" port-forward "svc/${restored_cluster}-rw" 15432:5432
+kubectl -n "$namespace" port-forward "svc/${restored_cluster}-rw" 15432:5432
 ```
 
 In your first terminal, use the project database name in the URI.
 
 ```bash
-restored_uri="$(kubectl -n "$org" get secret "${restored_cluster}-superuser" \
+restored_uri="$(kubectl -n "$namespace" get secret "${restored_cluster}-superuser" \
   -o jsonpath='{.data.uri}' | base64 -d)"
 restored_userinfo="${restored_uri#*://}"
 restored_userinfo="${restored_userinfo%@*}"
@@ -121,7 +123,7 @@ The temporary load and the merge run in one transaction. [CloudNativePG local au
 
 ```bash
 cat widget.sql merge-widget.sql |
-  kubectl -n "$org" exec -i "svc/${cluster}-rw" -c postgres -- \
+  kubectl -n "$namespace" exec -i "svc/${cluster}-rw" -c postgres -- \
     psql -X --username=postgres --dbname="$project_database" --set=ON_ERROR_STOP=1 \
     --single-transaction \
     --command='CREATE TEMP TABLE recovery_widget AS SELECT * FROM inventory.widget WITH NO DATA' \
@@ -138,7 +140,7 @@ When you no longer need the kept data, run `wamn env deactivate-project ORG/ENV/
 The command removes the kept resources and lists each one it deletes.
 If you already applied the environment again, `--data` also deletes the new generation.
 
-If the Cluster is already gone, the command cannot find its ObjectStore, so delete it by name with `kubectl -n "$org" delete objectstore.barmancloud.cnpg.io "${cluster}-store" --ignore-not-found`.
+If the Cluster is already gone, delete its ObjectStore by name with `kubectl -n "$namespace" delete objectstore.barmancloud.cnpg.io "${cluster}-store" --ignore-not-found`.
 
 ## Recover after total loss of the live Cluster
 
@@ -179,18 +181,18 @@ If the Cluster is already gone, the command cannot find its ObjectStore, so dele
    trap 'rm -r -- "$new_tls"' EXIT
    (
      umask 077
-     kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.tls\.crt}' | base64 -d > "$new_tls/tls.crt"
-     kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.tls\.key}' | base64 -d > "$new_tls/tls.key"
-     kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.ca\.crt}' | base64 -d > "$new_tls/ca.crt"
+     kubectl -n "$namespace" get secret "$new_login_secret" --output jsonpath='{.data.tls\.crt}' | base64 -d > "$new_tls/tls.crt"
+     kubectl -n "$namespace" get secret "$new_login_secret" --output jsonpath='{.data.tls\.key}' | base64 -d > "$new_tls/tls.key"
+     kubectl -n "$namespace" get secret "$new_login_secret" --output jsonpath='{.data.ca\.crt}' | base64 -d > "$new_tls/ca.crt"
    )
-   new_db_uri="host=${new_cluster}-rw.${org}.svc.cluster.local hostaddr=127.0.0.1 port=15433 dbname=$new_database user=$new_user sslmode=verify-full sslcert='$new_tls/tls.crt' sslkey='$new_tls/tls.key' sslrootcert='$new_tls/ca.crt'"
+   new_db_uri="host=${new_cluster}-rw.${namespace}.svc.cluster.local hostaddr=127.0.0.1 port=15433 dbname=$new_database user=$new_user sslmode=verify-full sslcert='$new_tls/tls.crt' sslkey='$new_tls/tls.key' sslrootcert='$new_tls/ca.crt'"
    ```
 
-   In a second terminal, set `org` and `new_cluster` to the same values.
+   In a second terminal, set `namespace` and `new_cluster` to the same values.
    Leave the port forward running until the load finishes.
 
    ```bash
-   kubectl -n "$org" port-forward "svc/${new_cluster}-rw" 15433:5432
+   kubectl -n "$namespace" port-forward "svc/${new_cluster}-rw" 15433:5432
    ```
 
    Run the load in the first terminal.
