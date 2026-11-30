@@ -1065,8 +1065,7 @@ impl ControlRoutes<'_> {
             Projection::Project(project) => self.project_envs(caller, Some(project)).await?,
             Projection::Env(project, env) => vec![(project.clone(), env.clone())],
         };
-        let mut writer = self.writer.lock().await?;
-        self.write_apps(&mut writer, attachment, caller, principal, &project_envs)
+        self.write_apps(attachment, caller, principal, &project_envs)
             .await
     }
 
@@ -1085,16 +1084,16 @@ impl ControlRoutes<'_> {
     }
 
     /// Project current authority while holding the user's system membership lock.
+    /// This transaction spans project writes so those writes follow membership changes in order.
     async fn write_apps(
         &self,
-        writer: &mut Client,
         attachment: &HostAttachment,
         caller: &PrincipalId,
         principal: &PrincipalId,
         project_envs: &[(wamn_registry::ProjectId, wamn_registry::EnvName)],
     ) -> Result<(), Refusal> {
         let logins = self.logins(project_envs).await?;
-        let mut system = writer.begin().await.map_err(anyhow::Error::from)?;
+        let mut system = self.control.begin().await.map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
             &mut system,
             caller,
