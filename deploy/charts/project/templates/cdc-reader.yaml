@@ -1,6 +1,8 @@
 {{- with and .Values.publication .Values.publication.schemas .Values.cdcReader }}
 {{- $operations := required "operations is required for the CDC reader" $.Values.operations }}
-{{- $database := required "cdcReader.database is required for the CDC reader" .database }}
+{{- $database := deepCopy (required "cdcReader.database is required for the CDC reader" .database) }}
+{{- $databaseRoot := "/etc/wamn/db" }}
+{{- $_ := set $database "credential_root" $databaseRoot }}
 {{- $login := required "Set cdcReader.database.credentials.name" $database.credentials.name }}
 {{- $publication := $.Values.publication }}
 {{- $settings := dict "org" $publication.org "project" $publication.project "env" $publication.env "database" $database "cdc_name" $publication.name "nats_url" (required "cdcReader.natsUrl is required" .natsUrl) "nats_creds" "/etc/wamn/nats/user.creds" | toJson }}
@@ -62,7 +64,7 @@ spec:
           args: [--settings, /etc/wamn/cdc/settings.json]
           volumeMounts:
             - {name: cdc, mountPath: /etc/wamn/cdc, readOnly: true}
-            - {name: database, mountPath: /etc/wamn/db, readOnly: true}
+            - {name: database, mountPath: {{ $databaseRoot | quote }}, readOnly: true}
             - {name: nats, mountPath: /etc/wamn/nats, readOnly: true}
             - {name: nats-ca, mountPath: /etc/wamn/nats-ca, readOnly: true}
       volumes:

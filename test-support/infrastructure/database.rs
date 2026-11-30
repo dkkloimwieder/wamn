@@ -271,6 +271,7 @@ async fn apply_project_chart(
         port: 5432,
         database: database.to_owned(),
         username: owner.parse()?,
+        credential_root: wamn_postgres::database::DATABASE_DIR.into(),
         credentials: wamn_postgres::database::SecretRef {
             namespace: "acme".into(),
             name: wamn_registry::name::project_login_certificate(database, owner),

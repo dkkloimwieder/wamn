@@ -13,6 +13,8 @@ Set `WAMN_RELEASE_CHART` to the prepared bundle directory or its published OCI d
 The command installs or upgrades infrastructure first, then the platform. Helm waits for the system SQL Job before it applies the platform workloads. Identity reports readiness through its `/readyz` probe.
 Use `--only infrastructure` for cert-manager, trust-manager, CloudNativePG, Barman Cloud, the system database, and Traefik when enabled.
 Use `--only platform` for the shared platform workloads on an existing infrastructure install.
+The system SQL Job requires `credential_root` in `database.json` in the `wamn-system-sql` ConfigMap.
+If the field is missing, upgrade infrastructure with `--only infrastructure` from the same bundle before the platform upgrade.
 Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 Use `wamn env apply` to roll out a host image.
 
@@ -1049,7 +1051,8 @@ Component configuration names the database host, port, database, login Secret, a
 Control reads its system database username from the mounted Secret. Other clients get the username from their configuration.
 The login and CA Secrets live in the consumer’s namespace. Shared identity, the platform SQL Job, and the org provisioning Jobs mount them in `platform`. Hosts and CDC readers mount their database credentials in the environment namespace. Control mounts its system login in the org namespace and reads project logins through Kubernetes.
 Operation workers copy the selected Secret keys to a memory-backed volume as the database names become known.
-The database client reads `ca.crt` from `/etc/wamn/db/<login-secret>/` to verify the server.
+The database client uses `ca.crt` from the login directory to validate the server certificate.
+The chart puts the credential mount path in the process settings. Operation workers use `/etc/wamn/db`.
 For a password login, the client reads `username` and `password` from that directory.
 The client makes sure that the mounted username matches the username that it uses to connect.
 For project logins and platform logins on the system database, SQLx reads `tls.crt` and `tls.key` on each new connection. PostgreSQL matches the certificate's common name to the configured login.

@@ -26,15 +26,13 @@ use std::{
 use anyhow::{Context as _, ensure};
 use host_route::{HostRouteDelivery, HostRouteHandlers};
 use serde::Deserialize;
-use serde_json::json;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
 use wamn_identity_client::{TOKEN_PATH, users::UserClient};
-use wamn_identity_protocol::issuer::IDENTITY_CA_PATH;
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
-use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, SecretRef, credential_directory};
+use wamn_postgres::database::{ConnectionConfig, SecretRef, credential_directory};
 use writer::Writer;
 
 const HTTP_PORT: u16 = 8080;
@@ -53,6 +51,7 @@ pub struct Configuration {
     pub apply_database: Option<ConnectionConfig>,
     pub apply_transaction_host: Option<String>,
     pub identity_issuer: String,
+    identity_ca: Option<PathBuf>,
     pub nats_url: String,
     /// The org's package and application component origin.
     pub registry: String,
@@ -76,6 +75,7 @@ struct ControlDatabase {
     host: String,
     port: u16,
     database: String,
+    credential_root: PathBuf,
     credentials: SecretRef,
     server_ca: SecretRef,
 }
@@ -97,10 +97,7 @@ impl Configuration {
     fn worker(&self) -> wamn_kubernetes::job::Worker {
         wamn_kubernetes::job::Worker {
             image: self.worker_image.clone(),
-            configuration: format!(
-                "{}-settings",
-                wamn_registry::name::control_resource(&self.org)
-            ),
+            configuration: wamn_registry::name::control_settings(&self.org),
             service_account: wamn_platform_install::env_install::ENV_ACCOUNT.into(),
         }
     }
@@ -130,11 +127,7 @@ impl Configuration {
             system_database_url: database.to_json()?,
             system_transaction_url: self.apply_transaction_database(database)?,
             database_files: Arc::new(database_files),
-            cluster: Arc::new(wamn_kubernetes::Target::in_cluster(
-                WORKER_KUBECONFIG.into(),
-                "operation",
-                namespace.to_owned(),
-            )?),
+            cluster: Arc::new(wamn_kubernetes::Target::in_cluster(namespace)?),
             chart: self.chart.clone(),
             selected_chart: None,
             pod_registry: self.pod_registry.clone(),
@@ -151,25 +144,6 @@ impl Configuration {
             oauth_encryption: self.oauth_encryption.clone(),
         })
     }
-}
-
-const WORKER_KUBECONFIG: &str = "/work/kubeconfig";
-
-fn write_kubeconfig(path: &Path, namespace: &str) -> anyhow::Result<()> {
-    let host = std::env::var("KUBERNETES_SERVICE_HOST")?;
-    let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
-    let account = "/var/run/secrets/kubernetes.io/serviceaccount";
-    let value = json!({"apiVersion":"v1","kind":"Config","current-context":"operation",
-        "clusters":[{"name":"cluster","cluster":{"server":format!("https://{host}:{port}"),"certificate-authority":format!("{account}/ca.crt")}}],
-        "users":[{"name":"worker","user":{"tokenFile":format!("{account}/token")}}],
-        "contexts":[{"name":"operation","context":{"cluster":"cluster","user":"worker","namespace":namespace}}]});
-    std::fs::write(path, serde_json::to_vec(&value)?)?;
-    Ok(())
 }
 
 async fn wait_for_system_schema(
@@ -211,6 +185,10 @@ async fn wait_for_system_schema(
 
 /// Serve org routes on native HTTP and drain active requests on shutdown.
 pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
+    let identity_ca = config
+        .identity_ca
+        .as_deref()
+        .context("control identity CA path is absent")?;
     let database = config
         .database
         .take()
@@ -219,7 +197,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         database.credentials.namespace == config.org && database.server_ca.namespace == config.org,
         "control database credentials must belong to the org namespace"
     );
-    let directory = credential_directory(Path::new(DATABASE_DIR), &database.credentials.name)?;
+    let directory = credential_directory(&database.credential_root, &database.credentials.name)?;
     let username = tokio::fs::read_to_string(directory.join("username"))
         .await
         .context("read the control database username")?
@@ -230,6 +208,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         port: database.port,
         database: database.database,
         username,
+        credential_root: database.credential_root,
         credentials: database.credentials,
         server_ca: database.server_ca,
     }
@@ -246,6 +225,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
     let verifier = wamn_authentication::access_token::org_access_token_verifier(
         &config.identity_issuer,
         &config.org,
+        identity_ca,
     )?;
     let oauth = config
         .oauth_encryption
@@ -265,11 +245,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
     let handlers = Arc::new(HostRouteDelivery::new(HostRouteHandlers {
         control: pool.clone(),
         writer: Writer::new(database, writer),
-        identity: UserClient::new(
-            &config.identity_issuer,
-            Path::new(IDENTITY_CA_PATH),
-            Path::new(TOKEN_PATH),
-        )?,
+        identity: UserClient::new(&config.identity_issuer, identity_ca, Path::new(TOKEN_PATH))?,
         issuer: config.identity_issuer.clone(),
         logins: Arc::clone(&logins),
         org: config.org.clone(),

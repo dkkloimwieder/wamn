@@ -9,14 +9,11 @@ use sqlx::{
     postgres::{PgConnectOptions, PgSslMode},
 };
 
-use crate::database::{ConnectionConfig, DATABASE_DIR, credential_directory};
+use crate::database::{ConnectionConfig, credential_directory};
 
-/// Open options using the named credential directory below the supplied mount root.
-async fn credential_options(
-    config: &ConnectionConfig,
-    root: &Path,
-) -> anyhow::Result<PgConnectOptions> {
-    let directory = credential_directory(root, &config.credentials.name)?;
+/// Open options using the credential directory in the connection configuration.
+async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConnectOptions> {
+    let directory = credential_directory(&config.credential_root, &config.credentials.name)?;
     let options = PgConnectOptions::new_without_pgpass()
         .host(&config.host)
         .port(config.port)
@@ -162,14 +159,14 @@ pub async fn connect_options<'a>(
                 .ssl_mode(PgSslMode::VerifyFull));
         }
         ConnectionInput::Mounted(config) => {
-            return credential_options(config, Path::new(DATABASE_DIR)).await;
+            return credential_options(config).await;
         }
         ConnectionInput::Configuration(input) => input,
     };
     let input = configuration(input)?;
     let options = if input.trim_start().starts_with('{') {
         let config: ConnectionConfig = serde_json::from_str(&input)?;
-        credential_options(&config, Path::new(DATABASE_DIR)).await?
+        credential_options(&config).await?
     } else {
         let explicit = url::Url::parse(&input)?;
         // SQLx supplies a default login when the URL omits it.
