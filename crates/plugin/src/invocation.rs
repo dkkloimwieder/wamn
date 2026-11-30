@@ -4,12 +4,12 @@ use std::{any::Any, sync::Arc};
 
 use crate::scope_registry::{Authority, validate_context, validate_identity};
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::session_identity::SessionIdentity;
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_engine::invocation_scope::{InvocationScopes, ScopeLifetime};
 use wamn_engine::invocation_trace::InvocationTrace;
 use wamn_event::Causation;
+use wamn_postgres::SessionIdentity;
 
 /// An admitted call retains this owner through commit, replay and result signing.
 #[derive(Debug)]

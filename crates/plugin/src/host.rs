@@ -3,11 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use wamn_app::database::SqlError;
 use wamn_app::result_signing::ResultSigner;
 use wamn_authentication::authorization::Authorization;
 use wamn_connection::connection_facts::ConnectionCache;
-use wamn_postgres::WamnPostgres;
+use wamn_postgres::{SqlError, WamnPostgres};
 
 use crate::PgError;
 

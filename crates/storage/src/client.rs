@@ -1,6 +1,7 @@
 //! S3 and GCS client construction and health checks.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -17,8 +18,18 @@ pub struct StoreClient {
 }
 
 /// Open an S3 bucket with credentials from the connection.
-pub fn s3(endpoint: &str, container: &str, secret: &str) -> anyhow::Result<StoreClient> {
-    let client = build_s3_store(endpoint, container, secret)?;
+///
+/// Use the timeout for requests and for the retry window.
+///
+/// # Errors
+/// Returns an error if the credentials or client configuration are invalid.
+pub fn s3(
+    endpoint: &str,
+    container: &str,
+    secret: &str,
+    timeout: Duration,
+) -> anyhow::Result<StoreClient> {
+    let client = build_s3_store(endpoint, container, secret, timeout)?;
     let store = Arc::clone(&client);
     Ok(StoreClient {
         store: Objects::new(store),
@@ -27,8 +38,13 @@ pub fn s3(endpoint: &str, container: &str, secret: &str) -> anyhow::Result<Store
 }
 
 /// Open a GCS bucket with pod credentials.
-pub fn gcs(container: &str) -> anyhow::Result<StoreClient> {
-    let client = build_gcs_store(container)?;
+///
+/// Use the timeout for requests and for the retry window.
+///
+/// # Errors
+/// Returns an error if the credential providers or client cannot be created.
+pub fn gcs(container: &str, timeout: Duration) -> anyhow::Result<StoreClient> {
+    let client = build_gcs_store(container, timeout)?;
     let store = Arc::clone(&client);
     Ok(StoreClient {
         store: Objects::new(store),
@@ -44,6 +60,7 @@ fn build_s3_store(
     endpoint: &str,
     container: &str,
     secret: &str,
+    timeout: Duration,
 ) -> anyhow::Result<Arc<object_store::aws::AmazonS3>> {
     #[derive(serde::Deserialize)]
     struct Credential {
@@ -63,10 +80,10 @@ fn build_s3_store(
         .with_client_options(
             ClientOptions::new()
                 .with_allow_http(endpoint.starts_with("http://"))
-                .with_timeout(wamn_app::MAX_HOST_CALL_DURATION),
+                .with_timeout(timeout),
         )
         .with_retry(RetryConfig {
-            retry_timeout: wamn_app::MAX_HOST_CALL_DURATION,
+            retry_timeout: timeout,
             ..Default::default()
         })
         .build()?;
@@ -75,37 +92,47 @@ fn build_s3_store(
 
 /// Build Cloud Storage with pod metadata credentials and IAM signing.
 /// Explicit providers prevent fallback to stored ADC keys.
-fn build_gcs_store(container: &str) -> anyhow::Result<Arc<object_store::gcp::GoogleCloudStorage>> {
+fn build_gcs_store(
+    container: &str,
+    timeout: Duration,
+) -> anyhow::Result<Arc<object_store::gcp::GoogleCloudStorage>> {
     let (credentials, signing_credentials) = crate::pod_identity::providers()?;
     let store = GoogleCloudStorageBuilder::new()
         .with_credentials(credentials)
         .with_signing_credentials(signing_credentials)
         .with_bucket_name(container)
-        .with_client_options(ClientOptions::new().with_timeout(wamn_app::MAX_HOST_CALL_DURATION))
+        .with_client_options(ClientOptions::new().with_timeout(timeout))
         .with_retry(RetryConfig {
-            retry_timeout: wamn_app::MAX_HOST_CALL_DURATION,
+            retry_timeout: timeout,
             ..Default::default()
         })
         .build()?;
     Ok(Arc::new(store))
 }
 
-/// List the first object under candidate storage coordinates without writing facts.
+/// Try to list one object at the proposed storage location.
+///
+/// Use the timeout for requests and for the retry window.
+///
+/// # Errors
+/// Returns an error if the connection is invalid or the store cannot list objects.
 pub async fn health(
     integration_type: &wamn_registry::integration_code::IntegrationCode,
     parameters: &serde_json::Value,
     credential: Option<&str>,
+    timeout: Duration,
 ) -> anyhow::Result<()> {
     use object_store::list::{PaginatedListOptions, PaginatedListStore};
 
     let bound = BlobstoreDefinition::parse_for(parameters, integration_type)?;
     let prefix = object_store::path::Path::parse(&bound.prefix)?;
     let store: Arc<dyn PaginatedListStore> = match &bound.provider {
-        BlobstoreProvider::Gcs => build_gcs_store(&bound.container)?,
+        BlobstoreProvider::Gcs => build_gcs_store(&bound.container, timeout)?,
         BlobstoreProvider::S3 { endpoint } => build_s3_store(
             endpoint,
             &bound.container,
             credential.ok_or_else(|| anyhow::anyhow!("storage credential unavailable"))?,
+            timeout,
         )?,
     };
     let prefix = format!("{}/", prefix.as_ref().trim_end_matches('/'));

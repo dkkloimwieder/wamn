@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use futures_util::stream::BoxStream;
 use tracing::Instrument as _;
-use wamn_app::database::{SqlError, SqlRows, SqlValue as DatabaseValue};
+use wamn_postgres::SqlError;
 use wash_runtime::engine::ctx::SharedCtx;
 use wash_runtime::wasmtime::StoreContextMut;
 use wash_runtime::wasmtime::component::{
@@ -14,7 +14,7 @@ use wash_runtime::wasmtime::component::{
     VecBuffer,
 };
 
-use super::operation_sql::Transaction;
+use super::operation_sql::{SqlRows, SqlValue as DatabaseValue, Transaction};
 use super::resources::{PgStatementTransaction, db_span_for_project, plugin_of, record_query_ms};
 use super::scope_registry;
 use super::types::{into_database_value, into_guest_error, into_guest_value};

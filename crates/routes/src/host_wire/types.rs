@@ -259,7 +259,7 @@ pub struct ApiServiceCreateRequest {
     pub name: String,
     pub display_name: String,
     pub roles: Value,
-    pub lifetime_seconds: String,
+    pub lifetime_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -473,6 +473,7 @@ pub struct EnvConfigureRequest {
 pub struct ProjectEnvDeactivateRequest {
     pub project: String,
     pub env: String,
+    #[serde(default)]
     pub data: bool,
 }
 
@@ -708,7 +709,7 @@ pub struct PatIssueRequest {
     pub env: String,
     pub principal_id: String,
     pub label: String,
-    pub lifetime_seconds: String,
+    pub lifetime_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

@@ -12,6 +12,7 @@ use wamn_routes::HOST_ROUTE_BODY_LIMIT;
 use wamn_routes::HostAttachment;
 use wamn_routes::HostHandler;
 use wamn_routes::HostRouteSet;
+use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{AppChoice, ControlMineResult, ControlMineResultProject};
 
 use serde_json::{Value, json};
@@ -22,7 +23,6 @@ use wamn_package::canonical_name::CanonicalName;
 
 use crate::control_route::{ControlRoutes, Refusal, control_page, oauth_authorization, parse};
 use crate::execution::Execution;
-use crate::paging::Order;
 use crate::writer::Writer;
 
 mod landing;
@@ -38,12 +38,19 @@ pub(crate) struct HostRouteHandlers {
     /// time, so a read never runs inside a write.
     pub(crate) writer: Writer,
     /// The identity adapter for user management.
-    pub(crate) identity: Option<UserClient>,
+    pub(crate) identity: UserClient,
     /// The configured identity issuer address used for project user rows.
     pub(crate) issuer: String,
     /// The `wamn_platform` login of each project environment.
     pub(crate) logins: Arc<crate::project_login::ProjectLogins>,
     pub(crate) org: wamn_registry::OrgId,
+    pub(crate) registry_token_metadata: bool,
+    pub(crate) operation_jobs: wamn_kubernetes_client::client::KubernetesApi,
+    pub(crate) worker: wamn_kubernetes::job::Worker,
+    pub(crate) connection_health: crate::connection_health::ConnectionHealth,
+    pub(crate) oauth: Option<Arc<oauth_authorization::Authorization>>,
+    pub(crate) control_authenticator:
+        wamn_authentication::route_authentication::ControlRouteAuthenticator,
 }
 
 impl fmt::Debug for HostRouteHandlers {
@@ -57,15 +64,7 @@ impl fmt::Debug for HostRouteHandlers {
 
 /// Serves the native Control route set.
 pub(crate) struct HostRouteDelivery {
-    registry_token_metadata: bool,
-    operation_jobs: Option<wamn_kubernetes_client::kubernetes_api::KubernetesApi>,
-    worker: Option<wamn_kubernetes::job::Worker>,
-    execution: Option<Execution>,
     handlers: HostRouteHandlers,
-    connection_health: Option<Arc<crate::connection_health::ConnectionHealth>>,
-    oauth: Option<Arc<oauth_authorization::Authorization>>,
-    control_authenticator:
-        Option<Arc<wamn_authentication::route_authentication::ControlRouteAuthenticator>>,
 }
 
 impl fmt::Debug for HostRouteDelivery {
@@ -80,70 +79,7 @@ impl fmt::Debug for HostRouteDelivery {
 impl HostRouteDelivery {
     /// Serve the native Control route set.
     pub(crate) fn new(handlers: HostRouteHandlers) -> Self {
-        Self {
-            handlers,
-            operation_jobs: None,
-            worker: None,
-            execution: None,
-            registry_token_metadata: false,
-            connection_health: None,
-            oauth: None,
-            control_authenticator: None,
-        }
-    }
-
-    /// Authenticate the native control endpoint with its org session authority.
-    pub(crate) fn with_control_authenticator(
-        mut self,
-        authenticator: Arc<wamn_authentication::route_authentication::ControlRouteAuthenticator>,
-    ) -> Self {
-        self.control_authenticator = Some(authenticator);
-        self
-    }
-
-    /// Use the process-owned artifact and transport resources for candidate tests.
-    pub(crate) fn with_connection_health(
-        mut self,
-        health: Arc<crate::connection_health::ConnectionHealth>,
-    ) -> Self {
-        self.connection_health = Some(health);
-        self
-    }
-
-    /// Share the control callback configuration with the administration routes.
-    pub(crate) fn with_oauth(
-        mut self,
-        oauth: Option<Arc<oauth_authorization::Authorization>>,
-    ) -> Self {
-        self.oauth = oauth;
-        self
-    }
-
-    /// Carry the host's registry credential choice into operation Jobs.
-    pub(crate) fn with_registry_token_metadata(mut self, enabled: bool) -> Self {
-        self.registry_token_metadata = enabled;
-        self
-    }
-
-    /// Hand authenticated service operations to their native owner.
-    pub(crate) fn with_control_execution(mut self, execution: Execution) -> Self {
-        self.execution = Some(execution);
-        self
-    }
-
-    /// The installer supplies one pinned worker image and component configuration.
-    pub(crate) fn with_worker(mut self, worker: wamn_kubernetes::job::Worker) -> Self {
-        self.worker = Some(worker);
-        self
-    }
-
-    /// Use the process-owned Kubernetes client for operation Jobs.
-    pub(crate) fn with_operation_jobs(
-        mut self,
-        api: wamn_kubernetes_client::kubernetes_api::KubernetesApi,
-    ) -> Self {
-        self.operation_jobs = Some(api);
-        self
+        Self { handlers }
     }
 
     /// Serve an authenticated Control operation.
@@ -151,7 +87,7 @@ impl HostRouteDelivery {
         &self,
         attachment: &HostAttachment,
         caller: &AuthenticatedCaller,
-        payload: &str,
+        payload: Value,
     ) -> Result<serde_json::Value, Refusal> {
         let principal = caller.principal_id();
         let HostRouteHandlers {
@@ -161,6 +97,7 @@ impl HostRouteDelivery {
             issuer,
             logins,
             org,
+            ..
         } = &self.handlers;
         match attachment.route.handler {
             HostHandler::AppMine => {
@@ -168,7 +105,7 @@ impl HostRouteDelivery {
                 Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
             }
             HostHandler::AppDefault => {
-                let choice: Option<AppChoice> = parse(payload)?;
+                let choice: Option<AppChoice> = parse(&payload.to_string())?;
                 let updated = landing::set_default(
                     writer,
                     org,
@@ -178,10 +115,9 @@ impl HostRouteDelivery {
                 )
                 .await?;
                 if !updated {
-                    return Err(Refusal::Declared {
-                        code: "not_found",
-                        detail: json!({"field": "app"}),
-                    });
+                    return Err(Refusal::from(DeclaredRefusal::NotFound {
+                        field: json!("app"),
+                    }));
                 }
                 Ok(json!({}))
             }
@@ -189,7 +125,7 @@ impl HostRouteDelivery {
                 let mut transaction =
                     wamn_identity::identity::transaction::read_pool(control, principal).await?;
                 let org_admin = is_org_admin(&mut transaction, principal, org).await?;
-                let page = control_page(payload, attachment, principal, org, None, Order::Project)?;
+                let page = control_page(&payload.to_string(), attachment, principal, org, None)?;
                 let projects = control_projects_page(
                     &mut transaction,
                     principal,
@@ -202,35 +138,28 @@ impl HostRouteDelivery {
                     page.read_limit(),
                 )
                 .await?;
-                let mut answer = page.answer("projects", projects, |project| json!([project]));
-                let Value::Array(projects) = answer["projects"].take() else {
-                    unreachable!("page rows are an array")
-                };
+                let (projects, next_cursor, total) =
+                    page.answer(projects, |project| json!([project]));
                 let mut rows = Vec::with_capacity(projects.len());
                 for project in projects {
-                    let Value::String(project) = project else {
-                        unreachable!("project identifiers serialize to strings")
-                    };
                     let project_admin = org_admin
                         || wamn_identity::identity::control::is_project_admin(
                             &mut transaction,
                             principal,
                             org,
-                            &project.parse().map_err(anyhow::Error::from)?,
+                            &project,
                         )
                         .await?;
                     rows.push(ControlMineResultProject {
-                        project,
+                        project: project.to_string(),
                         project_admin,
                     });
                 }
                 let result = ControlMineResult {
                     org_admin,
                     projects: rows,
-                    next_cursor: serde_json::from_value(answer["next_cursor"].take())
-                        .map_err(anyhow::Error::from)?,
-                    total: serde_json::from_value(answer["total"].take())
-                        .map_err(anyhow::Error::from)?,
+                    next_cursor,
+                    total,
                 };
                 transaction.commit().await?;
                 Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
@@ -239,16 +168,15 @@ impl HostRouteDelivery {
                 ControlRoutes {
                     control,
                     writer,
-                    identity: identity.as_ref(),
+                    identity,
                     issuer,
                     logins,
-                    operation_jobs: self.operation_jobs.as_ref(),
-                    worker: self.worker.as_ref(),
-                    execution: self.execution.as_ref(),
-                    registry_token_metadata: self.registry_token_metadata,
+                    execution: Execution {
+                        handlers: &self.handlers,
+                    },
                     org,
-                    connection_health: self.connection_health.as_deref(),
-                    oauth: self.oauth.as_deref(),
+                    connection_health: &self.handlers.connection_health,
+                    oauth: self.handlers.oauth.as_deref(),
                 }
                 .handle(attachment, principal, payload)
                 .await
@@ -261,8 +189,8 @@ impl HostRouteDelivery {
 /// read carries its input as the request element, and a write carries a request id and
 /// its input under `value`, as every generated route takes them. Any other
 /// payload is `None`.
-fn request_element(payload: &str, attachment: &HostAttachment) -> Option<(Option<String>, Value)> {
-    let Ok(Value::Array(request_elements)) = serde_json::from_str::<Value>(payload) else {
+fn request_element(payload: Value, attachment: &HostAttachment) -> Option<(Option<String>, Value)> {
+    let Value::Array(request_elements) = payload else {
         return None;
     };
     let [Value::Object(mut request_element)] = <[Value; 1]>::try_from(request_elements).ok()?
@@ -288,7 +216,7 @@ impl HostRouteDelivery {
     pub(crate) async fn deliver(
         &self,
         id: &CanonicalName,
-        payload: &str,
+        payload: Value,
         caller: Option<AuthenticatedCaller>,
     ) -> Result<DeliveryOutcome, DeliveryError> {
         let attachment = resolve_authorized_host_route(HostRouteSet::Control, id, caller.as_ref())
@@ -307,14 +235,12 @@ impl HostRouteDelivery {
             request_element.insert(member.to_owned(), value);
             Ok(Value::Array(vec![Value::Object(request_element)]).to_string())
         };
-        match self.handle(attachment, &caller, &input.to_string()).await {
+        match self.handle(attachment, &caller, input).await {
             Ok(result) => outcome("value", result),
-            Err(Refusal::Declared { code, detail }) => {
-                let mut error = serde_json::Map::new();
-                error.insert("code".to_owned(), json!(code));
-                error.insert("detail".to_owned(), detail);
-                outcome("error", Value::Object(error))
-            }
+            Err(Refusal::Declared(error)) => outcome(
+                "error",
+                serde_json::to_value(error).map_err(|_| DeliveryError::ExecutionFailed)?,
+            ),
             Err(Refusal::Delivery(error)) => Err(error),
             Err(Refusal::Failed(error)) => {
                 tracing::warn!(
@@ -337,9 +263,7 @@ impl HostRouteDelivery {
         use crate::body::{ReadError, empty_response, json_response, read_limited};
 
         if request.uri().path() == wamn_platform_install::provision_org::FIRST_OWNER_PATH {
-            let status =
-                crate::first_owner::respond(&self.handlers, self.operation_jobs.as_ref(), request)
-                    .await;
+            let status = crate::first_owner::respond(&self.handlers, request).await;
             return empty_response(status);
         }
         let Some((id, attachment)) = HostRouteSet::Control.attachments().find(|(_, attachment)| {
@@ -371,11 +295,12 @@ impl HostRouteDelivery {
                 return json_response(413, &json!({"error":{"code":"body-too-large"}}));
             }
         };
-        let authentication = match &self.control_authenticator {
-            Some(authenticator) => authenticator.authenticate_control(id, &headers).await,
-            None => Err(wamn_app::ingress::authentication_unavailable()),
-        };
-        let caller = match authentication {
+        let caller = match self
+            .handlers
+            .control_authenticator
+            .authenticate_control(id, &headers)
+            .await
+        {
             Ok(caller) => Some(caller),
             Err(error) => {
                 return json_response(error.status, &json!({"error":{"code":error.code}}));
@@ -393,7 +318,7 @@ impl HostRouteDelivery {
                 Err(_) => return json_response(400, &json!({"error":{"code":"malformed-json"}})),
             }
         };
-        match self.deliver(id, &payload.to_string(), caller).await {
+        match self.deliver(id, payload, caller).await {
             Ok(body) => match serde_json::from_str(&body) {
                 Ok(body) => json_response(200, &body),
                 Err(_) => json_response(503, &json!({"error":{"code":"execution-failed"}})),

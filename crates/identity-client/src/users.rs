@@ -13,7 +13,7 @@ use wamn_identity_protocol::wire::{
     IdentityRefusalCode, PrincipalRequest, RefusalBody, UserRequest, UserResponse,
 };
 
-use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
+use super::{IdentityHttp, service_endpoint};
 
 const MAX_USER_RESPONSE_BYTES: usize = 4096;
 
@@ -44,12 +44,8 @@ pub enum DisableOutcome {
 }
 
 impl UserClient {
-    /// Use the projected control service account token and identity server CA.
-    pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
-        Self::with_token_file(endpoint, ca, Path::new(TOKEN_PATH))
-    }
-
-    pub(super) fn with_token_file(endpoint: &str, ca: &Path, token: &Path) -> anyhow::Result<Self> {
+    /// Use the control service account token file and identity server CA.
+    pub fn new(endpoint: &str, ca: &Path, token: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             create: service_endpoint(endpoint, "users")?,
             invite: service_endpoint(endpoint, "invitations")?,

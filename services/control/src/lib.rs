@@ -30,7 +30,7 @@ use serde_json::json;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
-use wamn_identity_client::users::UserClient;
+use wamn_identity_client::{TOKEN_PATH, users::UserClient};
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
 use writer::Writer;
@@ -194,8 +194,9 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
     let writer = wait_for_system_schema(&database).await?;
     // These four SQLx clients share the control transaction Pooler's backends.
     let pool = wamn_postgres::pool(&database, 3).await?;
+    let operation_jobs = wamn_kubernetes_client::client::KubernetesApi::in_cluster()?;
     let logins = Arc::new(project_login::ProjectLogins::new(
-        wamn_kubernetes_client::client::KubernetesApi::in_cluster()?,
+        operation_jobs.clone(),
         pool.clone(),
         config.org.clone(),
     ));
@@ -224,35 +225,24 @@ pub async fn serve(config: Configuration) -> anyhow::Result<()> {
         })
         .transpose()?;
     let transport = Arc::new(wamn_http::transport::HttpTransport::new()?);
-    let worker = config.worker();
-    let handlers = Arc::new(
-        HostRouteDelivery::new(HostRouteHandlers {
-            control: pool.clone(),
-            writer: Writer::new(database, writer),
-            identity: Some(UserClient::new(
-                &config.identity_issuer,
-                Path::new(IDENTITY_CA),
-            )?),
-            issuer: config.identity_issuer.clone(),
-            logins: Arc::clone(&logins),
-            org: config.org.clone(),
-        })
-        .with_control_authenticator(Arc::new(ControlRouteAuthenticator::new(verifier)))
-        .with_control_execution(execution::Execution {
-            org: config.org.clone(),
-            worker: worker.clone(),
-            logins: Arc::clone(&logins),
-            control: pool.clone(),
-            registry_token_metadata: config.registry_token_metadata,
-        })
-        .with_worker(worker)
-        .with_operation_jobs(wamn_kubernetes_client::kubernetes_api::KubernetesApi::in_cluster()?)
-        .with_registry_token_metadata(config.registry_token_metadata)
-        .with_connection_health(Arc::new(connection_health::ConnectionHealth::new(
-            transport,
-        )))
-        .with_oauth(oauth.as_ref().map(Arc::clone)),
-    );
+    let handlers = Arc::new(HostRouteDelivery::new(HostRouteHandlers {
+        control: pool.clone(),
+        writer: Writer::new(database, writer),
+        identity: UserClient::new(
+            &config.identity_issuer,
+            Path::new(IDENTITY_CA),
+            Path::new(TOKEN_PATH),
+        )?,
+        issuer: config.identity_issuer.clone(),
+        logins: Arc::clone(&logins),
+        org: config.org.clone(),
+        control_authenticator: ControlRouteAuthenticator::new(verifier),
+        worker: config.worker(),
+        operation_jobs,
+        registry_token_metadata: config.registry_token_metadata,
+        connection_health: connection_health::ConnectionHealth::new(transport),
+        oauth: oauth.as_ref().map(Arc::clone),
+    }));
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], HTTP_PORT))).await?;
     let mut maintenance = tokio::task::JoinSet::new();

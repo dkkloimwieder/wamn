@@ -1,15 +1,90 @@
 //! Workload identity policy around the runtime's default OCI start.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use wamn_app::workload::{WorkloadAdmission, WorkloadClass, validate_workload_images};
 use wash_runtime::host::{Host, HostApi as _};
 use wash_runtime::washlet::{HostCommandHandler, HostControlDefaults, types::v2};
 
 pub(super) struct Commands {
     pub drain: Arc<WorkloadDrain>,
+}
+
+/// How a workload participates in draining.
+#[derive(Debug, Clone, Copy)]
+enum WorkloadClass {
+    Service,
+    Component,
+}
+
+/// Tracks admission and the operator stops still needed during drain.
+#[derive(Debug, Default)]
+struct WorkloadAdmission {
+    draining: bool,
+    pending_stops: BTreeSet<String>,
+    services: BTreeSet<String>,
+    components: BTreeSet<String>,
+}
+
+impl WorkloadAdmission {
+    /// Record a workload before starting it.
+    ///
+    /// # Errors
+    /// Refuses new starts after draining begins.
+    fn admit(&mut self, workload: &str, class: WorkloadClass) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.draining, "host is draining");
+        self.pending_stops.insert(workload.to_owned());
+        match class {
+            WorkloadClass::Service => &mut self.services,
+            WorkloadClass::Component => &mut self.components,
+        }
+        .insert(workload.to_owned());
+        Ok(())
+    }
+
+    /// Forget a stopped workload or a failed start.
+    fn stopped(&mut self, workload: &str) {
+        self.pending_stops.remove(workload);
+        self.services.remove(workload);
+        self.components.remove(workload);
+    }
+
+    /// Acknowledge the operator stop while deferring component teardown.
+    fn defer_component_stop(&mut self, workload: &str) -> bool {
+        if self.draining && self.components.contains(workload) {
+            self.pending_stops.remove(workload);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refuse subsequent starts.
+    fn begin_drain(&mut self) {
+        self.draining = true;
+    }
+
+    /// Services that must stop before HTTP drains.
+    fn services(&self) -> &BTreeSet<String> {
+        &self.services
+    }
+
+    /// Whether the host has started draining.
+    fn is_draining(&self) -> bool {
+        self.draining
+    }
+
+    /// Whether every workload has received its operator stop.
+    fn operator_stops_complete(&self) -> bool {
+        self.pending_stops.is_empty()
+    }
+
+    /// Components retained until HTTP requests finish.
+    fn components(&self) -> &BTreeSet<String> {
+        &self.components
+    }
 }
 
 /// Keep control alive until the operator requests every workload's stop.
@@ -110,7 +185,9 @@ impl HostCommandHandler for Commands {
             .wit_world
             .as_ref()
             .map_or_default(|world| &world.components[..]);
-        validate_workload_images(components.iter().map(|component| component.image.as_str()))?;
+        for component in components {
+            wamn_oci_reference::validate_component_start_reference(&component.image)?;
+        }
         let workload_id = request.workload_id.clone();
         self.drain.admit(&workload_id, workload.service.is_some())?;
         let mut draining = self.drain.state.subscribe();
