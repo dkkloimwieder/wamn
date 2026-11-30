@@ -13,7 +13,7 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
-    pub const ALL: [RunStatus; 4] = [
+    const ALL: [RunStatus; 4] = [
         RunStatus::Running,
         RunStatus::Completed,
         RunStatus::Failed,

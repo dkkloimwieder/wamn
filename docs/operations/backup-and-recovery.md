@@ -217,6 +217,70 @@ The new generation uses new logins and a new CDC slot.
 The old archive prefix stays in the bucket.
 After you account for the recovered data, remove the old prefix by hand.
 
+## Recover a lost CDC slot
+
+The change data capture (CDC) reader uses a replication slot in the project Cluster.
+The project chart sets `max_slot_wal_keep_size` to 1 GB.
+If a reader falls behind that limit, PostgreSQL can invalidate its slot.
+If the slot is missing or invalidated, the reader logs `CDC_CAPTURE_GAP` and exits.
+After a temporary database outage with a valid slot, the reader resumes at `confirmed_flush_lsn`.
+
+Set `namespace` to `<org>--<env>`.
+Read the project Cluster name from `cluster.name` in the live Helm release values.
+This example uses instance 1. If the primary changed, use the current primary pod name.
+
+```bash
+namespace='<org>--<env>'
+cluster='<project-cluster>'
+kubectl -n "$namespace" exec "${cluster}-1" -c postgres -- psql -U postgres -Atc \
+  "select slot_name, active, wal_status, invalidation_reason from pg_replication_slots"
+```
+
+Start recovery through authenticated control. This example uses the `fixture` project in `env.yaml`.
+
+```bash
+wamn recover-capture-gap --project fixture --env env.yaml
+```
+
+The recovery Job records the gap and stops the reader Deployment before it repairs the slot.
+It creates a failover slot of the same name and records its position.
+If the Job stops before it records that position, run recovery again to finish the same gap.
+The retry keeps an already repaired slot.
+The Job refuses an active slot, a connection or slot for a different database, or a plugin other than `pgoutput`.
+
+The new slot starts at the current WAL position. Changes in the gap produce no events.
+Keep the reader stopped while you resynchronize the affected application data.
+After resynchronization, close the gap to record `resync_at`.
+If the application has no resync procedure, get the owner's approval before you close the gap.
+
+```bash
+wamn close-capture-gap --project fixture --env env.yaml
+```
+
+Control refuses to close a gap without a recorded end position.
+Control restarts the reader only when the project has no open gap in that environment.
+If you close the same gap again, control keeps the original `resync_at`.
+
+The system database stores one `registry.capture_gap` row per gap.
+The key contains the org, project, environment, and recovery time (`created_at`).
+
+| Field | Value |
+| --- | --- |
+| `slot` | Name of the lost slot. |
+| `start_lsn` | The invalidated slot's `confirmed_flush_lsn`. For a missing slot, recovery uses the commit position in the last valid CDC event's `Nats-Msg-Id`. If the stream has no CDC event, this field is null. |
+| `start_at` | Commit time of the last valid CDC event. If the stream has no CDC event, recovery uses the reader registration time. |
+| `reason` | `missing` for a missing slot, or the slot's `invalidation_reason`. If `wal_status` is `lost` and `invalidation_reason` is null, recovery records `wal_status lost`. |
+| `end_lsn` | First position of the new slot. This field stays null until recovery records that position. |
+| `resync_at` | Time that the operator closes the gap. This field stays null while the gap is open. |
+
+Recovery reads the source stream with a NATS JWT from identity. The JWT expires at the Job deadline.
+Recovery checks the envelope against its message ID and skips invalid CDC events.
+The reader can advance its confirmed position past the last commit when it has no unacknowledged changes.
+Use `start_at` as the earliest time for the resync, because it can precede the start of the gap.
+
+The reader loads its publication and slot names from its JSON configuration file.
+It has no system database login. Environment provisioning creates its initial slot.
+
 ## Remove the recovery Cluster
 
 After you confirm the copy, uninstall the recovery release.

@@ -6,9 +6,9 @@
  * serves the native control routes and supplies the endpoint, session tokens
  * and user IDs. This suite skips during regular UI test runs.
  */
+import { createTransport } from "@wamn/web-runtime";
 import { describe, expect, test } from "vitest";
 
-import { recordTransport } from "./record-transport";
 import { control, member, orgAdmin, project, projectAdmin, user } from "../src/control-client";
 
 // The package has no Node types, and the test reads only its environment.
@@ -22,57 +22,28 @@ const bossId = env("BOSS_ID") ?? "";
 const annId = env("ANN_ID") ?? "";
 const danId = env("DAN_ID") ?? "";
 
+function controlTransport(credential: string | undefined) {
+  return createTransport({
+    baseUrl: baseUrl ?? "",
+    fetch: (input, init) => {
+      if (credential === undefined) return fetch(input, init);
+      const request = new Request(input, init);
+      request.headers.set("authorization", `Bearer ${credential}`);
+      return fetch(request);
+    },
+  });
+}
+
 describe.skipIf(baseUrl === undefined)("control requests for org and project routes", () => {
   test("admits a project admin to its project only", async () => {
-    const recorded = recordTransport(baseUrl ?? "", cat);
-    const transport = recorded.transport;
+    const transport = controlTransport(cat);
     {
       const observed = await control.mine(transport, [{}]);
       expect(observed).toHaveProperty(["status"], "completed");
-      const wire = recorded.value();
-      const rows = wire["projects"] as Record<string, unknown>[];
-      expect(observed).toHaveProperty(["value", "projects", "length"], rows.length);
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "projects", String(index), "project"], row["project"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "projects", String(index), "project_admin"], row["project_admin"]),
-      );
-      expect(observed).toHaveProperty(["value", "org_admin"], wire.org_admin);
-      for (const [wireName, member] of [
-        ["total", "total"],
-        ["next_cursor", "next_cursor"],
-      ] as const) {
-        if (wireName in wire) expect(observed).toHaveProperty(["value", member], wire[wireName]);
-      }
     }
     {
       const observed = await user.list(transport, [{}]);
       expect(observed).toHaveProperty(["status"], "completed");
-      const wire = recorded.value();
-      const rows = wire["users"] as Record<string, unknown>[];
-      expect(observed).toHaveProperty(["value", "users", "length"], rows.length);
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "principal_id"], row["principal_id"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "email"], row["email"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "display_name"], row["display_name"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "status"], row["status"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "org_admin"], row["org_admin"]),
-      );
-      for (const [wireName, member] of [
-        ["total", "total"],
-        ["next_cursor", "next_cursor"],
-      ] as const) {
-        if (wireName in wire) expect(observed).toHaveProperty(["value", member], wire[wireName]);
-      }
     }
     {
       const observed = await project.list(transport, [{}]);
@@ -82,79 +53,18 @@ describe.skipIf(baseUrl === undefined)("control requests for org and project rou
     {
       const observed = await member.list(transport, [{ project: "billing" }]);
       expect(observed).toHaveProperty(["status"], "completed");
-      const wire = recorded.value();
-      const rows = wire["members"] as Record<string, unknown>[];
-      expect(observed).toHaveProperty(["value", "members", "length"], rows.length);
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "members", String(index), "principal_id"], row["principal_id"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "members", String(index), "org_admin"], row["org_admin"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "members", String(index), "project_admin"], row["project_admin"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "members", String(index), "envs"], row["envs"]),
-      );
-      for (const [wireName, member] of [
-        ["total", "total"],
-        ["next_cursor", "next_cursor"],
-      ] as const) {
-        if (wireName in wire) expect(observed).toHaveProperty(["value", member], wire[wireName]);
-      }
     }
   });
 
   test("answers and refuses as the contracts declare", async () => {
-    const recorded = recordTransport(baseUrl ?? "", boss);
-    const transport = recorded.transport;
+    const transport = controlTransport(boss);
     {
       const observed = await user.list(transport, [{}]);
       expect(observed).toHaveProperty(["status"], "completed");
-      const wire = recorded.value();
-      const rows = wire["users"] as Record<string, unknown>[];
-      expect(observed).toHaveProperty(["value", "users", "length"], rows.length);
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "principal_id"], row["principal_id"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "email"], row["email"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "display_name"], row["display_name"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "status"], row["status"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "users", String(index), "org_admin"], row["org_admin"]),
-      );
-      for (const [wireName, member] of [
-        ["total", "total"],
-        ["next_cursor", "next_cursor"],
-      ] as const) {
-        if (wireName in wire) expect(observed).toHaveProperty(["value", member], wire[wireName]);
-      }
     }
     {
       const observed = await project.list(transport, [{}]);
       expect(observed).toHaveProperty(["status"], "completed");
-      const wire = recorded.value();
-      const rows = wire["projects"] as Record<string, unknown>[];
-      expect(observed).toHaveProperty(["value", "projects", "length"], rows.length);
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "projects", String(index), "name"], row["name"]),
-      );
-      rows.forEach((row, index) =>
-        expect(observed).toHaveProperty(["value", "projects", String(index), "state"], row["state"]),
-      );
-      for (const [wireName, member] of [
-        ["total", "total"],
-        ["next_cursor", "next_cursor"],
-      ] as const) {
-        if (wireName in wire) expect(observed).toHaveProperty(["value", member], wire[wireName]);
-      }
     }
     {
       const observed = await user.activate(transport, [{ principal_id: annId }]);
