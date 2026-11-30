@@ -377,9 +377,8 @@ impl FilesystemInvalidationSource {
 
     /// Register source directories that the build owns and Git does not ignore.
     ///
-    /// Generated output must remain unwatched, including output below an
-    /// overlapping component root, to prevent rebuilds from their own writes
-    /// (wamn-10yt.55).
+    /// Skip generated output, including output below an overlapping component
+    /// root, so a build's writes cannot start another build.
     async fn add_tree(&mut self, root: &Path) -> Result<(), FilesystemInvalidationError> {
         let mut pending = self.retain_watchable(vec![root.to_owned()]).await?;
         while let Some(directory) = pending.pop() {

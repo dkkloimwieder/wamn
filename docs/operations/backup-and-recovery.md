@@ -114,7 +114,7 @@ If the table has audit triggers, start `merge-widget.sql` with the statement bel
 Use the operator's principal ID from the live `platform."user"` table.
 
 ```sql
-INSERT INTO platform.tx_identity (principal_id, role, application, operation)
+INSERT INTO platform.tx_identity (principal_id, role, app, operation)
 VALUES ('<operator-principal-id>'::uuid, '', '', 'admin:restore');
 ```
 

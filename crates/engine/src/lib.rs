@@ -30,8 +30,7 @@
 //! list is a cost the edge would pay.
 //! wash-runtime itself links `async-nats`, `redis`, `tonic`,
 //! `opentelemetry-otlp`, `hyper-util`, and `hyper-rustls` with every feature
-//! off. The owner accepted that list (finding `wamn-qt1t`), so the dependency
-//! test ignores what is reached only through wash-runtime and pins that list.
+//! off.
 
 pub mod app;
 pub mod engine;

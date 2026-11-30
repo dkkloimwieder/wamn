@@ -238,8 +238,7 @@ impl CustomOperationDeclaration {
         self.component.as_ref()
     }
 
-    /// Whether this operation's export works in the host transaction itself:
-    /// a command with SQL of its own (`docs/history/host-transaction.md` 4.1).
+    /// Whether a command has its own SQL and runs its export in the host transaction.
     pub fn has_host_transaction(&self) -> bool {
         self.type_ == OperationType::Command && !self.statements.is_empty()
     }
@@ -277,7 +276,7 @@ impl CustomOperationDeclaration {
     }
 }
 
-/// Transaction boundary admitted for custom commands in the POC.
+/// Transaction boundary for custom commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandTransaction {
@@ -286,16 +285,14 @@ pub enum CommandTransaction {
 
 /// How one command survives a repeat, in exactly three declared shapes.
 ///
-/// A command declares this. Generation infers none of it, not even for the
-/// composed case, because an inference is what let the pilot command ship with
-/// no idempotence at all.
+/// Every command declares how it handles a repeated request.
 ///
 /// `Claim` claims the idempotency key in the write log, so a repeat answers the stored
 /// result (docs/architecture/data-access.md#the-write-log). `State` creates no identity
 /// and names the row versions that guard it, so a repeat after success sees a version
 /// moved and gets a typed conflict. `Stateless` declares no connection, relation or
 /// statement, so it writes no state that a repeat could change. The engine's per
-/// request element intent is its replay guard (owner ruling, `wamn-hxow`).
+/// request element intent is its replay guard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandIdempotence {
@@ -350,7 +347,6 @@ pub struct CountLimitDeclaration {
     pub description: Option<String>,
 }
 
-/// One typed leaf in an input or result contract.
 /// Whether a field is a revision, and the input whose record it guards.
 ///
 /// A contract spells a revision `"revision": true`, or `"revision": "<path>"`
@@ -392,6 +388,7 @@ impl Revision {
     }
 }
 
+/// One typed leaf in an input or result contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContractFieldDeclaration {
@@ -403,9 +400,7 @@ pub struct ContractFieldDeclaration {
     pub revision: Revision,
     #[serde(default)]
     pub values: Vec<String>,
-    /// Authored screen text. Flattening [`FieldText`] here is not available,
-    /// because serde refuses `flatten` beside `deny_unknown_fields`, and the
-    /// refusal of a misspelled key is the rule this epic keeps.
+    /// Authored screen text. Separate fields let serde reject unknown keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -486,9 +481,8 @@ pub mod row_key {
 
 /// Authored field text for generated screens.
 ///
-/// Display text, never a name: it changes no path, no wire spelling and
-/// no generated identifier. An absent member writes nothing, so a package that
-/// authors none keeps the bytes it has today.
+/// This text is for display. It leaves paths, wire names, and generated
+/// identifiers unchanged. Serialization omits absent fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldText {
@@ -1509,10 +1503,8 @@ const EXPECTED_REVISION_FIELD: &str = "expected_row_version";
 /// A command that says nothing reruns its work on a repeat. It then returns
 /// whatever the rows hold at that moment, not what the original call returned.
 ///
-/// Two shapes follow that rule for a command with SQL, and a command names the
-/// one it has. The third, `stateless`, is for a command with no SQL at all. Nothing
-/// here is inferred from the operation's other declarations. An inference is
-/// what let a pilot command ship with no idempotence and no test.
+/// A command with SQL declares `claim` or `state`. A command with no SQL can
+/// declare `stateless`.
 fn validate_command_idempotence(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
@@ -1559,7 +1551,7 @@ fn validate_command_idempotence(
             }
         }
         CommandIdempotence::State(state) => {
-            refuse_minted_identity(operation_name, operation, "state")?;
+            refuse_inserted_row(operation_name, operation, "state")?;
             validate_state_guards(operation_name, operation, state)?;
         }
     }
@@ -1619,7 +1611,7 @@ fn validate_state_guards(
 ///
 /// A command that is idempotent by state owns no claim in the write log, so a
 /// repeat would insert its row again. It therefore inserts no row of its own.
-fn refuse_minted_identity(
+fn refuse_inserted_row(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
     declared: &str,
@@ -2244,11 +2236,9 @@ fn validate_base_dependencies(manifest: &PackageManifest<impl Sized>) -> Result<
 
 /// Spell one singular snake_case name as a Rust 2024 identifier.
 ///
-/// A keyword takes a trailing underscore, as wit-bindgen spells it: `type_`
-/// for `type` (owner ruling of wamn-ld93). An authored name never ends with an
-/// underscore, so the spelling is lossless. Raw-ineligible path keywords
-/// refuse at manifest or catalog validation instead of producing uncompilable
-/// source.
+/// A keyword takes a trailing underscore, so `type` becomes `type_`.
+/// An authored name never ends with an underscore, so the spelling is lossless.
+/// Manifest and catalog validation reject path keywords that cannot be raw identifiers.
 pub fn rust_identifier(value: &str) -> Option<String> {
     const RAW_INELIGIBLE: [&str; 3] = ["crate", "self", "super"];
     const KEYWORDS: [&str; 49] = [
@@ -2686,8 +2676,7 @@ impl CrudAction {
         }
     }
 
-    /// Whether the action changes records, so the host begins the
-    /// transaction it works in (`docs/history/host-transaction.md` 4.1).
+    /// Whether the action changes records and needs a host transaction.
     pub const fn changes_records(self) -> bool {
         matches!(self, Self::Create | Self::Update | Self::Delete)
     }
@@ -2760,7 +2749,7 @@ pub struct AuthoredSqlVariant {
     pub path: String,
 }
 
-/// Closed result cardinality vocabulary from the POC design.
+/// The allowed result cardinalities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultClass {

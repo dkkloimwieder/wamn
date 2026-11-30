@@ -6,15 +6,11 @@ use sqlx::Row as _;
 use std::fmt::Write as _;
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
-/// Idempotently create the **failover-enabled** logical capture position via
-/// the SQL-function form: `pg_create_logical_replication_slot(<name>,
-/// 'pgoutput', temporary => false, twophase => false, failover => true)`
-/// (PG17+ fifth argument) — a normal connection, no replication-protocol
-/// syntax. The reader reads this exact shape at preflight and refuses a capture position
-/// that differs from it (wamn-0h0g.19.19). The reader never creates a capture position.
-/// Logical slots are DATABASE-BOUND: run connected to the project-env database.
-/// WAL is pinned from creation (capture starts at CDC-enable), bounded by the
-/// cluster's `max_slot_wal_keep_size`.
+/// Create a permanent `pgoutput` slot if it is absent.
+/// Run the SQL function on a connection to the project environment database.
+/// The function enables failover and disables two-phase decoding on the new
+/// slot. Capture retains WAL from slot creation, up to the cluster's
+/// `max_slot_wal_keep_size`.
 pub fn create_failover_capture_sql(name: &str) -> String {
     format!(
         "DO $$ BEGIN \
@@ -83,15 +79,11 @@ pub fn upsert_cdc_exclusion_map_sql(schema: &str) -> String {
     )
 }
 
-/// The decode-time entity map (wamn-l5i9.11, D19 v3 §4): `relation_oid` →
-/// stable package-local entity identity. **OID-keyed** so a reader resolving events is
-/// timeless under catch-up — pg_class OIDs survive `ALTER TABLE RENAME`, so a
-/// session decoding pre-rename backlog still resolves correctly, and a rename
-/// only updates the informational `table_name`. Maintained by `apply-package`
-/// in the same transaction as the DDL;
-/// rows are upsert-only (a dropped entity's row keeps old-WAL decode
-/// resolvable). No RLS: it holds no project data, and the CDC role's decode
-/// stream sees every row of every table anyway.
+/// Map each relation OID to its stable package-local entity identity.
+/// The OID survives a table rename, so the reader can resolve events from
+/// before the rename. `apply-package` updates the map in the same transaction
+/// as the schema change and retains entries for dropped entities so the reader
+/// can decode pending WAL. The map holds metadata and has no row policies.
 /// The schema owner owns the map, including when an administrator creates it.
 /// The host reads the map to admit Data change runs.
 pub fn ensure_entity_map_sql(schema: &str) -> String {

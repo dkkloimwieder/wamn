@@ -1,19 +1,12 @@
--- Run-state storage schema (5.7). The production `run` table persists one row
--- per execution. This is the durable, queryable record behind run history and
--- at-least-once execution. The router is a single-shot in-memory walk; these
--- tables are the facts its host-owned production driver writes.
+-- The host stores one row per workflow execution in `run`. It uses the row
+-- for run history and at-least-once execution.
 --
 -- Project provisioning installs the shared roles before applying this schema.
 -- It also creates the project users in app-schema.sql.
 --
 -- The database isolates the project. FORCE RLS requires a protected caller identity.
 --
--- TARGET (what 5.7 does NOT own, reserved as nullable seams below): the durable
--- run QUEUE + leases (5.14) co-transact with these INSERTs but own
--- their own table; the run-level I/O CAPTURE policy (9.6) is fixed at admission
--- and full capture fills scrubbed `input_json`/`output_json` plus the output
--- size and optional hash; the content-addressed payload BYTE store (5.10) is
--- pointed at by `input_ref`/`output_ref`.
+-- Admission writes the run and its queue entry in the same transaction.
 
 CREATE SCHEMA IF NOT EXISTS wamn_run AUTHORIZATION CURRENT_USER;
 
@@ -63,8 +56,6 @@ END
 $$;
 REVOKE ALL ON FUNCTION wamn_run.guard_run_admission_pins_immutable() FROM PUBLIC;
 
--- Owner ruling wamn-0h0g.20.7 (2026-08-21): the system env policy is projected
--- by `reconcile-run-plane`; publication verifies the projected source identity.
 -- ---------------------------------------------------------------------------
 -- run: one row per workflow execution. `input_json` is the admitted trigger
 -- payload; `result_json` is the last node's output on
@@ -78,9 +69,7 @@ CREATE TABLE wamn_run.run (
     run_id          text NOT NULL DEFAULT uuidv7()::text,
     package_id      text NOT NULL,
     env             text NOT NULL,
-    -- Trusted immutable CDC event ancestry is distinct from retired execution
-    -- lineage. The immediate source lets admission verify the carried root/depth
-    -- under project RLS.
+    -- Admission uses the source run to check the event root and depth.
     event_source_run_id text,
     event_root_run_id text,
     event_depth      int CHECK (event_depth BETWEEN 0 AND 16),
@@ -121,7 +110,7 @@ CREATE TABLE wamn_run.run (
       event_depth IS DISTINCT FROM 0
       OR (event_source_run_id = run_id AND event_root_run_id = run_id)
     ),
-    -- The executor stamps `updated_at` from its own host clock (D2b), while
+    -- The executor stamps `updated_at` from its own host clock, while
     -- `created_at` keeps the server default above. A worker whose clock runs
     -- behind the database would otherwise store a terminal state that looks
     -- older than the admission that created the run. Refuse that write.

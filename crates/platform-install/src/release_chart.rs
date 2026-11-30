@@ -59,9 +59,7 @@ pub struct ImageSet {
     pub workflow: String,
 }
 
-/// The platform version: `version` in the `Chart.yaml` of the release chart
-/// directory `chart`. The chart is its one owner, so a binary does not change
-/// with the version (wamn-6qo7v).
+/// Read the platform version from `Chart.yaml` in the release chart directory.
 pub fn chart_version(chart: &Path) -> anyhow::Result<String> {
     read_platform_version(&chart.join("Chart.yaml"))
 }

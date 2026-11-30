@@ -127,8 +127,7 @@ pub enum HostRouteAuthority {
     ProjectAdmin,
     /// A holder of `admin`, or of an authored role that holds the route's
     /// operation as a stored permission row, as for a package operation.
-    /// `permission.grant` gives it to a role
-    /// (docs/architecture/data-access.md#setting-a-counter, wamn-83eth.3).
+    /// `permission.grant` gives the operation to a role.
     Granted,
 }
 
@@ -1051,7 +1050,7 @@ mod tests {
         assert_eq!(host_route_package(), "wamn_control");
         assert!(is_host_route_operation("wamn-control:role/create"));
         assert!(is_host_route_operation("wamn-control:role/create@0.10.0"));
-        assert!(!is_host_route_operation("wamn-receiving:receipt/get"));
+        assert!(!is_host_route_operation("orders:order/get"));
 
         let users = HostRouteSet::App
             .attachment(&"wamn-control-user-list-http".parse().unwrap())
@@ -1086,9 +1085,7 @@ mod tests {
             "wamn-control:number-counter/set@0.9.0"
         ));
         assert!(!is_granted_host_route_operation("wamn-control:role/create"));
-        assert!(!is_granted_host_route_operation(
-            "wamn-receiving:receipt/get"
-        ));
+        assert!(!is_granted_host_route_operation("orders:order/get"));
     }
 
     #[test]

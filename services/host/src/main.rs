@@ -1,14 +1,8 @@
 //! wamn-host: the production host binary.
 //!
-//! MVP outcome: crash minimum · M0 execution · flow composition.
-//!
 //! `host` runs workloads and serves HTTP.
 //! The runtime-operator controls ClusterHost over NATS. Identity and CDC
 //! remain separate services.
-//!
-//! The one-shot control-plane verbs (provision*, apply-package, publish-release,
-//! enable-cdc-project-env) live in `wamn`
-//! (SR9); this artifact ships none of them.
 //!
 
 use std::str::FromStr as _;
@@ -44,8 +38,8 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // wash-runtime builds its log filter from RUST_LOG, else from the level,
     // and then quiets `async_nats` to error. The more specific directive keeps
-    // the cause of each failed NATS attempt, which async-nats logs at debug
-    // (wamn-gdex). A RUST_LOG the deployment sets wins.
+    // the cause of each failed NATS attempt, which async-nats logs at debug.
+    // A RUST_LOG that the deployment sets takes precedence.
     let log_filter = format!("{},async_nats::connector=debug", cli.log_level);
     // wash-runtime reads residency settings from the process environment.
     // Keep the defaults used by deployed hosts when launching outside Helm, too.

@@ -58,9 +58,7 @@ pub struct HostArgs {
     #[arg(long = "scheduler-nats-tls-ca")]
     pub scheduler_nats_tls_ca: Option<PathBuf>,
 
-    /// NATS URL of the event plane: `wamn:jetstream`, the auth memory and the
-    /// connection memory connect here using its PLATFORM credentials
-    /// (docs/plan/alignment.md R5, R8).
+    /// NATS URL for the `wasmcloud:nats` default binding and the workflow broker.
     #[arg(long = "data-nats-url")]
     pub data_nats_url: String,
 
@@ -71,7 +69,7 @@ pub struct HostArgs {
     pub data_nats_creds: Option<PathBuf>,
 
     /// The host configuration file that the operator chart renders for the
-    /// host group's `plugins` entries (docs/plan/alignment.md R6, R9).
+    /// host group's `plugins` entries.
     #[arg(long, default_value = "/etc/wasmcloud/host-config/config.yaml")]
     pub user_config: PathBuf,
 
@@ -316,17 +314,16 @@ fn host_memory(args: &HostArgs) -> anyhow::Result<HostMemoryBudgets> {
     .map_err(anyhow::Error::msg)
 }
 
-/// The tracing target of the scheduler client's events. The `wasmcloud:nats`
-/// plugin logs the same event words, and only the target and the `client`
-/// field tell the two lines apart (wamn-gdex).
+/// The tracing target of the scheduler client's events. The target and the
+/// `client` field distinguish these events from `wasmcloud:nats` events.
 const SCHEDULER_NATS_TARGET: &str = "wamn_host::scheduler_nats";
 
 /// The commands the scheduler client buffers while it is disconnected; a full
 /// buffer makes the caller wait. The async-nats 0.49 default, stated.
 const SCHEDULER_NATS_BUFFER: usize = 2048;
 
-/// The scheduler client and its `name`. Reconnecting is the client's own retry
-/// (wamn-gdex): it never gives up, and it buffers at most
+/// Connect the scheduler client with the given name. The client retries
+/// indefinitely and buffers at most
 /// `SCHEDULER_NATS_BUFFER` commands while disconnected. The first connect is
 /// one attempt. Only a server that is not reachable yet (an IO, timeout or DNS
 /// error) hands the first connect to the client's own retry, so the host
@@ -604,7 +601,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         let stop_ingress = async move {
             ingress_server.stop().await.context("stop HTTP admission")?;
             // Keep control reachable while operator stops drain workloads.
-            // Component replies report Stopping until HTTP drains (R20).
+            // Component replies report Stopping until HTTP drains.
             // Past the operator wait bound, the host drain goes on.
             if let Err(error) = workload_drain
                 .stop(&native_host, Duration::from_secs(drain_bound_seconds))
@@ -800,10 +797,9 @@ async fn ingress(
 /// the identity connection and the probe tasks, one second each.
 const EXIT_RESERVE: Duration = Duration::from_secs(2);
 
-/// The one budget of the shutdown sequence (R20): the drain bound, less the
-/// auxiliary teardown that follows it, so the process exits before the pod's
-/// `terminationGracePeriodSeconds`, which the release chart renders from the
-/// same drain bound.
+/// Reserve teardown time from the shutdown budget so the process can exit
+/// before the pod's `terminationGracePeriodSeconds` expires. The release chart
+/// sets that value from the drain bound.
 fn shutdown_budget(drain_bound_seconds: u64) -> Duration {
     Duration::from_secs(drain_bound_seconds).saturating_sub(EXIT_RESERVE)
 }
@@ -829,7 +825,7 @@ where
     let result = tokio::select! {
         result = &mut stopped => result,
     };
-    // Set one deadline for ingress shutdown and native cleanup (R20).
+    // Set one deadline for ingress shutdown and native cleanup.
     let deadline = tokio::time::Instant::now() + shutdown_budget;
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     // Mark the host unready and tell the router to stop accepting requests.
@@ -957,7 +953,7 @@ host:
             Some("EVT_7_fixture_4_prod_7_widgets")
         );
         assert!(resolve("foreign", &wash_runtime::wit::Config::new()).is_err());
-        // R6: workloadConfig deny refuses a workload's connection or wider grant.
+        // The workload configuration policy refuses connection overrides and wider grants.
         for (key, value) in [
             ("servers", "nats://foreign.invalid:4222"),
             ("tls-ca", "/foreign/ca.crt"),

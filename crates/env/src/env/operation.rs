@@ -85,7 +85,7 @@ impl Packages {
             let id = manifest.package.id.clone();
             ensure!(
                 !manifests.contains_key(&id),
-                "package closure selects two digests for {id}"
+                "package set selects two digests for {id}"
             );
             pins.insert(id.clone(), digest);
             artifacts.insert(id.clone(), artifact);

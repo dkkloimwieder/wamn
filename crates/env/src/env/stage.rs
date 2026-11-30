@@ -85,8 +85,7 @@ mod tests {
         );
     }
 
-    /// An overlay applies after the base it extends, whatever the manifest
-    /// order (wamn-k8127.5).
+    /// An overlay applies after its base in any manifest order.
     #[test]
     fn an_overlay_applies_after_its_base() {
         let [overlay, base, other, outside] = [

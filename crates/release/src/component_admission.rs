@@ -311,7 +311,7 @@ mod tests {
         }
     }
 
-    /// RULED wamn-362o.40: a palette node is not the package's to declare.
+    /// A platform palette node outside the manifest serves no manifest operations.
     #[test]
     fn palette_node_absent_from_the_manifest_serves_no_manifest_operation() {
         let manifest = overlay_manifest();

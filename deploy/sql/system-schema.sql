@@ -1,23 +1,9 @@
--- The T1 control-plane REGISTRY storage schema (wamn-q3n.3). The tables that
--- PERSIST the identity/placement model defined by crates/registry — orgs,
--- environments, projects, and the provisioned (org, env, project) databases.
+-- The system database stores control-plane state for the platform. The registry
+-- tracks orgs, environments, projects, and provisioned project databases.
+-- Project databases install their catalog from deploy/sql/catalog-schema.sql.
 --
--- This is the schema that fills the EMPTY wamn_system DB the T1 cluster
--- (deploy/gcp/cnpg-cluster.yaml) bootstraps: registry-model → registry
--- tables. Project databases independently install the package/effective-release
--- catalog from deploy/sql/catalog-schema.sql.
---
--- PLATFORM-GLOBAL, NOT PROJECT-OWNED — the sharpest difference from
--- catalog-schema.sql: the system DB is the platform's own single-project
--- control-plane state. There are no per-project RLS base grants,
--- NO NULLIF/CHECK(project_id <> '') pattern here. The top-level key is `org_id`;
--- access is the `wamn_system` owner role (from wamn-q3n.2). The control-plane
--- families get their grants from `stable_surface_sql` in wamn-postgres.
---
--- APPLY AS THE `wamn_system` OWNER (it owns the system DB, so it can CREATE
--- SCHEMA): the registry is then owned by — and usable by — that role, which is
--- what .6 provision-org connects as. A superuser driving the apply `SET ROLE
--- wamn_system` first.
+-- Apply this schema as the `wamn_system` database owner.
+-- If you connect as a superuser, first run `SET ROLE wamn_system`.
 --
 -- RECORD HISTORY: stamped registry and identity relations carry created_at,
 -- created_by, updated_at, and updated_by as NOT NULL columns, and a
@@ -29,35 +15,17 @@
 -- for service writes. Provisioning binds wamn:provisioning. Logged relations
 -- keep unlimited row images with the actor and operation.
 --
--- THE FOUR INVARIANTS for T1, and how this schema
--- encodes / makes each testable:
---   (1) control-plane authority: project workloads cannot connect here.
---       Authorized identity readers perform fresh PAT authentication.
---       The separate identity issuer has explicit key, credential, and throttle grants.
---   (2) no project-database credentials (R8b) — `registry.project_env` stores a Secret
---       *reference* (secret_name + optional secret_namespace) and NO project DB
---       credential column (no url/password/dsn). First-party user login hashes
---       live separately under `identity`. Session signing keys are the explicit
---       authority-only exception: only wamn-identity receives their private part.
---   (3) no project data — the only tables here are the control-plane set below
---       (registry + provisioning + first-party platform identity). No catalogs,
---       run state, payloads, or per-project application users. The live-apply
---       condition asserts the exact table set.
---   (4) dev ≠ prod recovery domain — under D18 this is enforced by the DERIVATION
---       plus crates/registry validate(), not a per-org DB CHECK: two
---       own-domain envs (dev, prod) derive distinct clusters (<org>-dev vs
---       <org>-prod) by construction, so they never collapse; `canary` collapsing
---       onto prod is an INTENTIONAL `recovery-domain: {shared-with: prod}` policy,
---       and `canary` isolated (T4) is `recovery-domain: own` (→ <org>-canary).
+-- Project workloads cannot connect to this database. Project PAT
+-- authentication reads `platform.pat` through the project database login.
+-- The identity issuer has grants for keys, credentials, and throttling.
+-- The identity service alone reads private session signing keys.
 --
 -- Identifier validators refuse invalid coordinates before resource creation.
 -- Stored coordinates also enforce their character and length constraints.
 -- ---------------------------------------------------------------------------
--- Schemas. `registry` = the org/project placement model (wamn-q3n.1);
--- `provisioning` = operations state; `identity` = first-party platform principals,
--- local user credential hashes, project-role assignments (wamn-ctc8.6), and
--- Distinct schemas keep each control-plane subsystem namespaced.
--- Owned by the `wamn_system` role the T1 cluster bootstraps (wamn-q3n.2).
+-- `registry` stores org and project placement. `provisioning` stores operation
+-- state. `identity` stores platform principals, credentials, and role assignments.
+-- `wamn_system` owns the schemas.
 -- ---------------------------------------------------------------------------
 INSERT INTO platform.login_principal(login, principal_id)
 VALUES ('wamn_system', '770df186-ac15-579e-b46b-c297cae2011b')
@@ -107,16 +75,12 @@ CREATE TABLE registry.target (
 -- ---------------------------------------------------------------------------
 -- Platform configuration shared by all orgs.
 --
--- `platform_domain` is the deployment's platform principal email domain: every
--- project's `platform."user"` platform row carries `<component>@<domain>`
--- (wamn-0h0g.9.15). It belongs to the deployment and not to an org, so it sits
--- on this singleton. It starts NULL because static SQL cannot read deployment
--- configuration; the bootstrap that applies this file sets it, and
--- `reconcile-run-plane` refuses to create a project's platform rows while it is
--- unset. The CHECK carries the same shape and the same two length limits that
--- `wamn_registry::platform_domain::PlatformDomain` enforces: dot-separated
--- labels of lowercase letters, digits and inner hyphens, each label at most 63
--- bytes and the whole name at most 253.
+-- `platform_domain` holds the deployment's shared platform principal email
+-- domain. Project platform principals use `<component>@<domain>`. Bootstrap
+-- sets the domain from deployment configuration. The CHECK uses the same format
+-- and limits as `wamn_registry::platform_domain::PlatformDomain`.
+-- Each dot-separated label has at most 63 bytes and uses lowercase letters,
+-- digits and inner hyphens. The whole name has at most 253 bytes.
 -- ---------------------------------------------------------------------------
 CREATE TABLE registry.meta (
     id              boolean PRIMARY KEY DEFAULT true CHECK (id),
@@ -183,8 +147,7 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
 -- ---------------------------------------------------------------------------
--- First-party platform identity (wamn-ctc8.6). This is platform-plane
--- authentication state, distinct from per-project `platform` identities.
+-- Authentication state for first-party platform identities.
 -- Service principals and their PATs live in project databases.
 -- Role slugs are opaque: permission meaning belongs to the management
 -- authorization boundary.
@@ -198,22 +161,9 @@ CREATE TRIGGER wamn_record_history_stamp
 -- The subject pattern refuses a colon on another type. A platform principal
 -- cannot authenticate.
 --
--- `email` is the deliverable address of a user. `reconcile-run-plane` copies
--- it into the `platform."user"` user row of every project the user can write
--- in (wamn-0h0g.9.18). Only a user carries one: `principal_email_check`
--- refuses an email on another type and refuses a user without one. `subject`
--- is email-shaped by its own CHECK, but it is an authentication token, so
--- nothing reads it as an address.
---
--- `UNIQUE (email)` says the rule plainly: an address names one user. It needs
--- no `type`, because `principal_email_check` already forces NULL on every
--- other type, and PostgreSQL treats repeated NULLs as distinct. So the
--- constraint touches no platform row.
---
--- The refusal belongs here, where the address is entered.
--- `platform."user"` is `UNIQUE (project_id, email)`, so without this the two
--- users collide inside a project instead. That failure stops a whole
--- `reconcile-run-plane` run, unrelated schema repair included.
+-- `email` is the unique deliverable address of a user. `principal_email_check`
+-- requires an address for users and requires NULL for platform principals.
+-- `subject` identifies the principal for authentication.
 -- ---------------------------------------------------------------------------
 CREATE TABLE identity.principal (
     id           uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -279,9 +229,8 @@ CREATE TRIGGER wamn_record_history_stamp
 
 -- ---------------------------------------------------------------------------
 
--- A user's membership of one org (docs/plan/platform-ui.md §2.7). The
--- principal stays global, and the membership's active flag is org-local: an
--- inactive member keeps the row and holds no access in the org.
+-- A user's membership of one org. The principal is global. Deactivation
+-- keeps the membership row and removes access to that org.
 CREATE TABLE identity.org_membership (
     principal_id   uuid NOT NULL,
     principal_type text NOT NULL DEFAULT 'user',
@@ -337,7 +286,7 @@ CREATE TRIGGER check_org_membership
     AFTER INSERT OR UPDATE OF principal_id, org, active ON identity.org_membership
     FOR EACH ROW EXECUTE FUNCTION identity.check_org_membership();
 
--- A user's administrative role in one org (docs/plan/platform-ui.md §4.4).
+-- A user's administrative role in one org.
 -- A role needs the user's membership of the org. Membership deactivation
 -- revokes the role explicitly.
 CREATE TABLE identity.org_role (
@@ -359,7 +308,7 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- Password enrollment (wamn-a045.1). Only user principals can enroll.
+-- Password enrollment is for user principals only.
 -- Password credentials keep stamps and row images. Password tokens keep stamps.
 -- The identity library serializes enrollment on the principal row and consumes
 -- all outstanding invitations in the same transaction as password creation.
@@ -552,15 +501,11 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
 -- ---------------------------------------------------------------------------
--- Project-envs — the registry LEAF: one provisioned (org, project, env)
--- database, keyed by the identity triple, with a REFERENCE to its credential
--- Secret. `env` is a validated slug.
+-- `registry.project_env` records each provisioned database by org, project,
+-- and environment. `env` is a validated slug.
 --
--- INVARIANT 2 (no credentials, R8b): `secret_name` (+ optional
--- `secret_namespace`) is a REFERENCE — the actual credential material lives in a
--- K8s Secret resolved by a component holding the matching RBAC. There is NO
--- url/password/dsn column here; compromise of this DB yields the org/placement
--- *list*, never the keys to any org's data.
+-- `secret_name` and `secret_namespace` identify the ConfigMap with connection
+-- details. Separate Kubernetes Secrets hold the credentials for each login.
 --
 -- `instance_suffix` identifies one provisioning of the triple. Physical
 -- names include the suffix so a new provisioning uses new resources.
@@ -571,10 +516,10 @@ CREATE TRIGGER wamn_record_history_stamp
 -- A value of `true` permits schema reset.
 -- Lifecycle state belongs to registry.env. Project database state belongs to its deployment.
 --
--- The active flag controls admission (docs/plan/platform-ui.md §5.4). Identity
--- offers no audience of an inactive environment, and its host serves none of
--- its routes. Identity revokes the recorded NATS user keys for the environment
--- and its projects. An issued StreamAdmin credential expires at its Job deadline.
+-- The active flag controls admission. An inactive environment has no audience
+-- and the host stops serving its routes. Identity revokes the recorded NATS
+-- user keys for the environment and its projects.
+-- An issued StreamAdmin credential expires at its Job deadline.
 -- ---------------------------------------------------------------------------
 -- An environment owns the readiness budget, drain bound, project fact cache lifetime, and lifecycle of its project deployments.
 CREATE TABLE registry.env (
@@ -979,10 +924,9 @@ CREATE TABLE registry.env_app_connection (
         REFERENCES registry.env_integration (org, env, name)
 );
 
--- User project access is an explicit grant to one project-environment
--- (wamn-ctc8.19). Keep the platform-issued principal UUID: platform."user"
--- uses that same UUID for the environment's roles and permissions. Management
--- project roles do not grant membership, and services use their existing
+-- User project access is an explicit grant to one project environment.
+-- `platform."user"` uses the same principal UUID for roles and permissions.
+-- Management project roles do not grant membership, and services use their existing
 -- environment-bound authentication. Deactivation removes the grants so a
 -- later provisioning of the same triple starts without explicit memberships.
 CREATE TABLE identity.project_env_membership (
@@ -1043,13 +987,16 @@ CREATE TABLE registry.event_reader (
 );
 
 -- ---------------------------------------------------------------------------
--- Capture gaps (wamn-59z6, docs/operations/gcp.md#57-cdc-slot-lost): one row
--- per lost slot of a CDC reader registration. `wamn recover-capture-gap`
--- writes it, and `wamn close-capture-gap` sets `resync_at`. The reader
--- exits on a lost slot. Control stops its Deployment before recovery and
--- restarts it after the operator closes the gap. `slot` keeps the lost slot's name. A null `start_lsn`
--- means "from registration": the source stream held no event. `created_at` is
--- the time of the recovery verb.
+-- A capture gap records a lost replication slot for a CDC reader. The reader
+-- exits on a lost slot. Recovery records the gap, and closing it sets `resync_at`.
+-- Control stops the reader Deployment before recovery and restarts it after
+-- the operator closes the gap. `slot` names the lost slot. For a missing slot,
+-- `start_lsn` uses the last valid event's position if available. For an
+-- invalidated slot, it uses the slot's confirmed position if available.
+-- `start_at` gives the earliest time to resync. It uses the last valid event's
+-- commit time or the reader registration time when no valid event exists.
+-- `end_lsn` records the replacement slot's first position.
+-- `created_at` records when recovery began.
 -- ---------------------------------------------------------------------------
 CREATE TABLE registry.capture_gap (
     org        text NOT NULL,

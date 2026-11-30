@@ -109,9 +109,7 @@ pub type RouteContracts = BTreeMap<
     RouteContract,
 >;
 
-/// What a route takes from the generated contract `operation.json` of its
-/// operation: the type, the relations a read reads, and the revision field of
-/// a `get`.
+/// A route's operation type, read relations, revision field, and idempotency key path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteContract {
     pub type_: OperationType,

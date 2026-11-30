@@ -31,8 +31,8 @@ pub fn lock_newest_capture_gap_sql() -> &'static str {
      ORDER BY g.created_at DESC LIMIT 1 FOR UPDATE OF g"
 }
 
-/// Close one capture gap (`wamn-59z6`). Params: `$1` org, `$2` project, `$3`
-/// env, `$4` the row's `created_at`. Returns `resync_at`.
+/// Close one capture gap and return `resync_at`.
+/// The parameters are `$1` org, `$2` project, `$3` env, and `$4` `created_at`.
 pub fn close_capture_gap_sql() -> &'static str {
     "UPDATE registry.capture_gap SET resync_at = now() \
      WHERE org = $1 AND project = $2 AND env = $3 AND created_at = $4 \

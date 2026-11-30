@@ -84,9 +84,8 @@ pub fn build_engine(proposals: &[WasmProposal]) -> anyhow::Result<Engine> {
 
 /// The host-level socket policy every wamn engine installs.
 ///
-/// The host's `--socket-egress` selects the mode. The owner ruling of
-/// 2026-11-11 makes Enforce the default: it blocks refused traffic. WAMN
-/// admission still rejects project components importing `wasi:sockets`.
+/// The host's `--socket-egress` selects the mode. Enforce mode blocks refused
+/// traffic by default. Admission rejects project components that import `wasi:sockets`.
 ///
 /// The address policy keeps private and special ranges outside the allowed
 /// set. Count records these refusals without blocking connections. Enforce
@@ -217,16 +216,10 @@ fn build_engine_inner(
 /// The wash-runtime setting that names its abandoned-call grace, in whole seconds.
 const ABANDONED_CALL_GRACE_ENV: &str = "WASH_ABANDONED_CALL_GRACE_SECS";
 
-/// WAMN's abandoned-call grace: a cancelled call stops at its next epoch yield.
+/// WAMN's grace period before wash-runtime can trap an abandoned store.
 ///
-/// Since wash-runtime 2.10 (#5565) a dispatched call's store runs in a task of
-/// its own, and cancelling the dispatch only signals that task. A guest that
-/// never yields to its host keeps the signal unread, so the store drops only
-/// when the epoch callback traps the abandoned call, after this grace and as
-/// much guest execution again. Upstream's default of 10 seconds holds a
-/// cancelled call's memory and capacity for 20 seconds. A WAMN cancellation
-/// revokes the call's authority, and a store serves one call at a time, so no
-/// other call shares the trap (wamn-i0iy.4).
+/// A service store can serve concurrent calls. For cancellation, the epoch
+/// callback keeps the store running while any registered call is still wanted.
 const ABANDONED_CALL_GRACE_SECS: &str = "0";
 
 /// Configure wash-runtime's abandoned-call grace once, before any store exists.
@@ -242,7 +235,7 @@ fn configure_abandoned_call_grace() {
         // a concurrent C `getenv`, and engine construction starts none.
         #[expect(
             unsafe_code,
-            reason = "std serializes its environment accesses, wash-runtime uses std, and engine construction starts no concurrent C getenv (wamn-i0iy.4)."
+            reason = "std serializes its environment accesses. wash-runtime uses std. Engine construction starts no concurrent C getenv."
         )]
         unsafe { std::env::set_var(ABANDONED_CALL_GRACE_ENV, ABANDONED_CALL_GRACE_SECS) };
     });
@@ -300,13 +293,9 @@ pub(crate) mod tests {
 
     const PAGE: usize = 64 * 1024;
 
-    /// A new compilation cache directory beside the test binary, in Cargo's
-    /// target directory. The tests do not remove it: after a compile, the
-    /// Wasmtime cache worker thread writes a `.stats` file on its own, and
-    /// dropping the engine does not wait for that thread
-    /// (wasmtime-internal-cache 48.0.2, worker.rs:87; its only wait is
-    /// test-only, worker.rs:143). A removal can therefore meet a file that the
-    /// worker creates meanwhile (wamn-jcdc). `cargo clean` removes the cache.
+    /// A new compilation cache directory beside the test binary.
+    /// The Wasmtime cache worker can write a `.stats` file after the engine
+    /// drops. The tests leave the directory in Cargo's target directory.
     fn cache_test_path() -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -381,13 +370,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// wamn-d0w4: the address layer is a default-deny MINIMUM, not a permissive
-    /// pass-through.
-    ///
-    /// Driven through a `*` allowlist, so layer 1 permits every address here
-    /// and every refusal that remains is the minimum's alone. Without that the
-    /// empty production allowlist would refuse all of these as `NotPermitted`
-    /// and the test would pass with no minimum at all.
+    /// A `*` allowlist lets the test observe refusals from the address policy.
     #[test]
     fn the_address_minimum_denies_link_local_metadata_cluster_and_private_ranges() {
         let policy = opted_in(&["*"]);
@@ -410,9 +393,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// wamn-d0w4, the other half: the minimum is a minimum, not a replacement. A
-    /// declared `allowed_hosts` still decides what a guest reaches among the
-    /// addresses the minimum permits, in both directions.
+    /// A declared `allowed_hosts` limits which permitted addresses the guest can reach.
     #[test]
     fn a_declared_allowlist_still_conditions_what_the_address_minimum_permits() {
         let policy = opted_in(&["93.184.216.34:443"]);
@@ -700,9 +681,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// wamn-0h0g.17.3 made the sizing configuration, so the restored guard pins
-    /// the CONFIGURED value: an engine built with a different cap pools at that
-    /// cap, which is what makes the knob more than a field nobody reads.
+    /// The pooling allocator uses the configured memory cap.
     #[test]
     fn a_configured_memory_cap_moves_the_pooling_ceiling() {
         let cap_bytes = 64 << 20;

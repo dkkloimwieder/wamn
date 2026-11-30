@@ -4,8 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// The contract type of one application operation.
 ///
-/// The values are the `type` literals of the generated contract
-/// `operation.json`, which is the only source of this fact.
+/// The serde snake_case literals are the contract for `type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationType {

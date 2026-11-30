@@ -37,8 +37,8 @@ pub fn merge_package_attachment_documents(
 /// Write each route's method from the type of the operation it calls, and
 /// refuse ambiguous routes.
 ///
-/// The release names no route host (R1): a route is its path and method, and
-/// the host configuration and the http workload's `config.host` name the host.
+/// A release route defines its path and method. The HTTP workload's
+/// `config.host` names the host.
 pub fn resolve_owned_route_methods(
     mut resolved: BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
     route_contracts: &RouteContracts,
@@ -156,9 +156,8 @@ pub(super) fn route_method(
         })
 }
 
-/// Admit only package-owned route coordinates. The hostname and the method
-/// are deliberately absent from this schema: no release names a hostname
-/// (R1), and the method follows from the operation type.
+/// Admit only package-owned route coordinates. The HTTP workload's
+/// `config.host` supplies the hostname. The operation type determines the method.
 pub(super) fn validate_authored_attachment_routes(
     authored: &BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
 ) -> Result<(), PublishManifestError> {
