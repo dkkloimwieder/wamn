@@ -134,12 +134,20 @@ pub fn database_admin_url(postgres: &Postgres, database: &str) -> Result<Url> {
 }
 
 /// Render chart templates with `helm template` and return the documents.
-fn render(chart: &str, values: Option<&Value>, templates: &[&str]) -> Result<Vec<Resource>> {
+fn render(
+    chart: &str,
+    release: (&str, &str),
+    values: Option<&Value>,
+    templates: &[&str],
+) -> Result<Vec<Resource>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../deploy/charts")
         .join(chart);
     let mut command = Command::new("helm");
-    command.arg("template").arg("wamn").arg(&path);
+    command
+        .args(["template", release.0])
+        .arg(&path)
+        .args(["--namespace", release.1]);
     let mut values_file = None;
     if let Some(values) = values {
         let mut file = tempfile::NamedTempFile::new()?;
@@ -301,6 +309,7 @@ async fn apply_project_chart(
     )?;
     let documents = render(
         "project",
+        ("wamn", "default"),
         Some(&values),
         &["templates/cluster.yaml", "templates/database.yaml"],
     )?;
@@ -413,12 +422,21 @@ fn system_cluster(documents: &[Resource]) -> Result<&ClusterSpec> {
             Resource::Cluster { spec } => Some(spec),
             _ => None,
         })
-        .context("the platform chart renders no system Cluster")
+        .context("the infrastructure chart renders no system Cluster")
+}
+
+fn render_system_database() -> Result<Vec<Resource>> {
+    render(
+        "infrastructure",
+        ("wamn-infrastructure", "platform"),
+        None,
+        &["templates/system-database.yaml"],
+    )
 }
 
 /// Apply the system database chart and return the administrator URL.
 pub async fn bootstrap_system(postgres: &Postgres) -> Result<Url> {
-    let documents = render("platform", None, &["templates/system-database.yaml"])?;
+    let documents = render_system_database()?;
     cloudnative_pg(postgres, &documents).await?;
     database_admin_url(
         postgres,
@@ -429,15 +447,14 @@ pub async fn bootstrap_system(postgres: &Postgres) -> Result<Url> {
 /// Install the system database the way the platform SQL and org provisioning Jobs do.
 pub async fn system() -> Result<System> {
     let postgres = start_postgres().await?;
-    let documents = render(
+    let documents = render_system_database()?;
+    let platform = render(
         "platform",
+        ("wamn", "platform"),
         None,
-        &[
-            "templates/system-database.yaml",
-            "templates/identity-settings.yaml",
-        ],
+        &["templates/identity-settings.yaml"],
     )?;
-    let identity_settings = documents
+    let identity_settings = platform
         .iter()
         .find_map(|resource| match resource {
             Resource::ConfigMap { data } => data.get("settings.json"),

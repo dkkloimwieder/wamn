@@ -3,13 +3,6 @@
 {{- $orgWorkloads := dict "matchLabels" (dict "wamn.dev/org-workloads" "true") -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: default-deny-ingress, namespace: platform}
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
 metadata: {name: allow-nats-clients, namespace: platform}
 spec:
   podSelector:
@@ -34,35 +27,6 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: wamn-cdc-reader}
       ports: [{port: 4222, protocol: TCP}]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: allow-system-database-clients, namespace: platform}
-spec:
-  podSelector:
-    matchLabels: {cnpg.io/cluster: {{ $system.cluster }}}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels: {app.kubernetes.io/name: wamn-identity}
-        - podSelector:
-            matchLabels: {cnpg.io/cluster: {{ $system.cluster }}}
-        - podSelector:
-            matchExpressions:
-              - key: cnpg.io/poolerName
-                operator: In
-                values: {{ values $poolers.names | sortAlpha | toJson }}
-        - podSelector:
-            matchExpressions:
-              - key: app.kubernetes.io/component
-                operator: In
-                values: [wamn-system-sql, wamn-org-sql, wamn-env-sql]
-      ports: [{port: {{ $system.port }}, protocol: TCP}]
-    - from:
-        - podSelector:
-            matchLabels: {app.kubernetes.io/name: cloudnative-pg}
-      ports: [{port: 8000, protocol: TCP}]
 {{- range $family, $name := $poolers.names }}
 {{- $clientNamespace := ternary (dict "matchLabels" (dict "wamn.dev/org" "true")) $orgWorkloads (eq $family "control") }}
 ---
@@ -94,49 +58,3 @@ spec:
           podSelector:
             matchLabels: {wasmcloud.com/name: hostgroup}
       ports: [{port: 4317, protocol: TCP}]
-{{- if .Values.apiServer }}
-{{- $apiCidrs := list }}
-{{- range .Values.apiServer }}
-{{- $apiCidrs = append $apiCidrs .cidr }}
-{{- end }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: allow-api-server-to-cnpg-webhook, namespace: platform}
-spec:
-  podSelector:
-    matchLabels: {app.kubernetes.io/name: cloudnative-pg}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        {{- range $apiCidrs | uniq }}
-        - ipBlock: {cidr: {{ . | quote }}}
-        {{- end }}
-      ports: [{port: 9443, protocol: TCP}]
-{{- end }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: allow-cnpg-to-barman, namespace: platform}
-spec:
-  podSelector:
-    matchLabels: {app.kubernetes.io/name: plugin-barman-cloud, app.kubernetes.io/instance: wamn}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels: {app.kubernetes.io/name: cloudnative-pg}
-      ports: [{port: 9090, protocol: TCP}]
-{{- if and (eq .Values.provider "kind") ((.Values.traefik | default dict).enabled) }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: allow-traefik-front-door, namespace: platform}
-spec:
-  podSelector:
-    matchLabels: {app.kubernetes.io/name: traefik}
-  policyTypes: [Ingress]
-  ingress:
-    # The public NodePorts can receive traffic from outside the cluster.
-    - ports: [{port: 8000, protocol: TCP}, {port: 8443, protocol: TCP}]
-{{- end }}

@@ -1,4 +1,4 @@
-//! The platform chart supplies the initial CPU request to the env SQL Job.
+//! The infrastructure chart supplies the initial CPU request to the env SQL Job.
 
 use std::{fs, path::Path};
 
@@ -9,13 +9,15 @@ use wamn_platform_install::env_install::read_env_default_cpu_millicores;
 #[tokio::test]
 #[ignore = "requires: bin:helm"]
 async fn only_kind_supplies_an_initial_env_cpu_request() -> anyhow::Result<()> {
-    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/platform");
+    let charts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts");
+    let chart = charts.join("infrastructure");
     let metadata: Value = serde_yaml::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
     for (values_file, expected) in [("values-kind.yaml", Some(10)), ("values-gcp.yaml", None)] {
-        let values: Value = serde_yaml::from_slice(&fs::read(chart.join(values_file))?)?;
+        let values: Value =
+            serde_yaml::from_slice(&fs::read(charts.join("platform").join(values_file))?)?;
         let objects = wamn_test_infrastructure::helm::template(&json!({
             "chart": chart, "version": metadata["version"],
-            "name": "wamn", "namespace": "platform", "values": values,
+            "name": "wamn-infrastructure", "namespace": "platform", "values": values,
         }))?;
         let config = objects
             .iter()

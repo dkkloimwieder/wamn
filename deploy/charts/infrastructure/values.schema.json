@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["provider"],
+  "properties": {
+    "provider": {
+      "type": "string",
+      "enum": [
+        "kind",
+        "gcp"
+      ]
+    },
+    "envDefaultCpuMillicores": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Initial container CPU request in millicores for environment namespaces on kind."
+    },
+    "postgres": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

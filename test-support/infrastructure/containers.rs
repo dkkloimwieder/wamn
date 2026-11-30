@@ -19,6 +19,7 @@ use testcontainers::{
 use url::Url;
 
 const PLATFORM_VALUES: &str = include_str!("../../deploy/charts/platform/values.yaml");
+const POSTGRES_IMAGE: &str = include_str!("../../deploy/charts/infrastructure/postgres-image");
 const POSTGRES_PORT: u16 = 5432;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The name and namespace of the platform release.
@@ -52,14 +53,7 @@ exec postgres -D "$data" -h '*' -k '' \
 #[derive(Deserialize)]
 struct PlatformValues<'a> {
     #[serde(borrow)]
-    postgres: PostgresValues<'a>,
-    #[serde(borrow)]
     nats: NatsValues<'a>,
-}
-
-#[derive(Deserialize)]
-struct PostgresValues<'a> {
-    image: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +123,6 @@ impl fmt::Debug for Postgres {
 
 /// Start a fresh Postgres server and authenticate over verified TLS.
 pub async fn start_postgres() -> Result<Postgres> {
-    let values: PlatformValues<'_> = serde_yaml::from_str(PLATFORM_VALUES)?;
     let password = random_password()?;
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
     let certificate_pem = certificate.cert.pem();
@@ -137,7 +130,7 @@ pub async fn start_postgres() -> Result<Postgres> {
     let cert_path = cert_directory.path().join("server.crt");
     std::fs::write(&cert_path, &certificate_pem).context("write Postgres trust certificate")?;
 
-    let image = pinned_image(values.postgres.image)?
+    let image = pinned_image(POSTGRES_IMAGE.trim())?
         .with_entrypoint("/bin/sh")
         .with_wait_for(WaitFor::message_on_stderr(
             "database system is ready to accept connections",

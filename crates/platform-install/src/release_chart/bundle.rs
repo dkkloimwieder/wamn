@@ -244,15 +244,33 @@ fn copy_package_output(from: &Path, to: &Path) -> anyhow::Result<()> {
     std::fs::create_dir(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
         let destination = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_package_output(&entry.path(), &destination)?;
+        if file_type.is_dir() {
+            copy_package_output(&path, &destination)?;
         } else {
+            // Package the shared chart inputs as files so each chart runs on its own.
+            let shared = [
+                (
+                    "deploy/charts/platform/postgres-image",
+                    "../infrastructure/postgres-image",
+                ),
+                (
+                    "deploy/charts/platform/templates/_system-database.tpl",
+                    "../../infrastructure/templates/_system-database.tpl",
+                ),
+            ];
             ensure!(
-                entry.file_type()?.is_file(),
+                file_type.is_file()
+                    || (file_type.is_symlink()
+                        && shared.iter().any(|(source, target)| {
+                            path.ends_with(source)
+                                && path.read_link().is_ok_and(|link| link == Path::new(target))
+                        })),
                 "package output must contain regular files"
             );
-            std::fs::copy(entry.path(), destination)?;
+            std::fs::copy(path, destination)?;
         }
     }
     Ok(())

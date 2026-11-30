@@ -1,23 +1,12 @@
 apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata:
-  name: wamn-selfsigned
-  namespace: platform
-spec:
-  selfSigned: {}
-{{- $system := include "wamn-platform.systemDatabase" . | fromJson }}
-{{- range list (dict "name" "wamn-identity-ca" "issuer" "wamn-identity-serving")
-                (dict "name" $system.signingCa "issuer" $system.cluster) }}
----
-apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: {{ .name }}
+  name: wamn-identity-ca
   namespace: platform
 spec:
   isCA: true
-  secretName: {{ .name }}
-  commonName: {{ .name }}
+  secretName: wamn-identity-ca
+  commonName: wamn-identity-ca
   duration: 87600h
   renewBefore: 8760h
   privateKey:
@@ -32,12 +21,11 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
-  name: {{ .issuer }}
+  name: wamn-identity-serving
   namespace: platform
 spec:
   ca:
-    secretName: {{ .name }}
-{{- end }}
+    secretName: wamn-identity-ca
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
