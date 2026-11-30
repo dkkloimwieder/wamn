@@ -7427,13 +7427,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wamn-digest",
- "wamn-engine",
  "wamn-http-client",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-registry",
- "wash-runtime",
 ]
 
 [[package]]
