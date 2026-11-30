@@ -162,15 +162,9 @@ fn merge_relation_counts(committed: &mut BTreeMap<String, u64>, pending: BTreeMa
     }
 }
 
-/// Decode a logical-decoding `Message` frame into a causation stamp, or `None`
-/// when it isn't our contract (wamn-l5i9.12). Two conditions: the frame must be
-/// **transactional** (`flags & 1`) — the unforgeable property rides on the
-/// commit, so a rolled-back txn's message never reaches us and a
-/// non-transactional emit is deliberately ignored — and the prefix must be
-/// exactly `wamn.causation` (the plugin's own emit is the only legitimate
-/// writer). A payload that doesn't parse as a `Causation` (malformed, or
-/// smuggling extra fields past `deny_unknown_fields`) is logged and dropped,
-/// never a crash — a bad message must not sever the session.
+/// Read causation from a transactional `Message` frame with the prefix `wamn.causation`.
+/// PostgreSQL delivers transactional messages from committed transactions.
+/// The reader logs and skips payloads that fail to parse as `Causation`.
 fn parse_causation(flags: u8, prefix: &str, content: &[u8]) -> Option<Causation> {
     if flags & 1 == 0 || prefix != "wamn.causation" {
         return None;
@@ -382,10 +376,8 @@ async fn drain_frames<I: ReplicationInput>(
                 unavailable,
             ),
             ReplicationFrame::Truncate { tables } => {
-                // The declared publication omits `truncate`, so a TRUNCATE
-                // frame proves the publication drifted after this session
-                // opened. Count it and alert; the event plane still carries
-                // insert/update/delete only (wamn-0h0g.19.19).
+                // Count and report unexpected TRUNCATE frames. Publish events
+                // only for inserts, updates, and deletes.
                 summary.truncates += 1;
                 tracing::error!(
                     target: "wamn::event_reader",
@@ -705,12 +697,12 @@ struct PublishTally {
     deduped: u64,
 }
 
-/// Where one publish's retry sits relative to the stall threshold (E2).
+/// Publish retry states based on the configured stall threshold.
 #[derive(Debug, PartialEq, Eq)]
 enum StallLevel {
-    /// Under the threshold — an ordinary retry warn.
+    /// Log a retry warning below the threshold.
     Retrying,
-    /// At or past the threshold — emit the distinct `CDC_PUBLISH_STALLED` alert.
+    /// Emit `CDC_PUBLISH_STALLED` at or above the threshold.
     Stalled,
 }
 
@@ -786,7 +778,8 @@ async fn publish_rows<P: EventPublisher>(
                             publish_retries = state.retries,
                             publish_stall_seconds = stall.as_secs(),
                             error = %format_args!("{e:#}"),
-                            "JetStream publish STALLED past threshold — LSN held, WAL retention frozen on the source DB; fix JetStream, do NOT drop the slot (v3 §11)"
+                            "JetStream publish stalled. The reader holds the replication position and PostgreSQL retains WAL. \
+                             Restore JetStream publishing and preserve the slot."
                         );
                     }
                 }

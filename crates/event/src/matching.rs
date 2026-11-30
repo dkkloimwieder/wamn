@@ -32,8 +32,7 @@ struct EventContext<'a> {
 /// The row-level project carried by an event image. [`RowProject::Absent`] means
 /// the package row relies on its separately verified database-residency target:
 ///
-/// - a DELETE under REPLICA IDENTITY DEFAULT — the old image carries the key
-///   column (`id`) ONLY, not `project_id` (the .17 design contract); or
+/// - a DELETE under `REPLICA IDENTITY DEFAULT` where the key omits `project_id`, or
 /// - a package application table with no `project_id` column.
 ///
 /// The caller can accept `Absent` only after the catalog credential confirms
@@ -45,10 +44,8 @@ fn row_project(envelope: &Envelope) -> RowProject {
             Some(image) => image,
             None => return RowProject::Unscopable,
         },
-        // A DELETE's only image is the old key columns; under DEFAULT that is
-        // never project-bearing, but read it anyway — if the entity later runs
-        // REPLICA IDENTITY FULL (l5i9.31) the old image carries project_id and
-        // deletes become scopable with zero change here.
+        // Read the old image for deletes. It can carry `project_id` under
+        // `REPLICA IDENTITY FULL`.
         Op::Delete => match envelope.old.as_ref() {
             Some(image) => image,
             None => return RowProject::Unscopable,

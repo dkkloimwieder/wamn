@@ -37,7 +37,7 @@ impl fmt::Debug for OperationCall<'_> {
     }
 }
 
-/// Call one export under the absolute deadline and return the guest result.
+/// Run the component export for an HTTP route or device call under its absolute deadline.
 pub async fn invoke_operation(
     app: &Arc<NativeApp>,
     call: OperationCall<'_>,

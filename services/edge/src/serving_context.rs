@@ -4,11 +4,7 @@ use std::sync::Arc;
 use wamn_component_policy::{AdmittedComponent, verify_stored_effect_projection};
 use wamn_edge_document::{AdmittedServingManifest, ServingManifest};
 
-/// The project and environment a host serves, from the host configuration.
-///
-/// The serving manifest carries neither of them (R1). The host derives the
-/// project from its `(org, project, environment)` coordinate, and every reader
-/// takes it from here.
+/// The project environment key and environment name from the edge configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseTarget {
     /// The composed `org--env--project` key of the project environment.
@@ -27,7 +23,7 @@ impl ReleaseTarget {
     }
 }
 
-/// Manifest facts retained until their owning readers leave the release document.
+/// The admitted manifest and component facts for one project environment.
 #[derive(Debug)]
 pub struct ServingContext {
     pub(crate) admitted_manifest: AdmittedServingManifest,

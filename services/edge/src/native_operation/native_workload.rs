@@ -45,11 +45,8 @@ pub struct NativeWorkloadSpec {
 /// One native workload per admitted component, and the admitted facts, both
 /// keyed by native component identity.
 ///
-/// An admitted component is one application, composed at build, so a workload
-/// is one application. wash-runtime links one component's export to a
-/// sibling's import inside a workload. With one application per workload no
-/// sibling exists, and nothing links across applications (wamn-2u14). A call
-/// across applications is a workflow call through the host.
+/// Each workload holds one application component composed at build time.
+/// wash-runtime isolates application components in separate workloads.
 pub struct NativeWorkload {
     workloads: BTreeMap<String, ResolvedWorkload>,
     pub facts_by_component_id: BTreeMap<String, AdmittedComponent>,

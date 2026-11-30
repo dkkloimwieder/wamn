@@ -95,7 +95,7 @@ impl PartialOrd for ServingComponent {
     }
 }
 
-/// One component export that a route calls once, with no graph walk.
+/// One component export that a route calls once.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ServingRoute {
