@@ -317,7 +317,7 @@ CREATE TRIGGER wamn_record_history_log
 CREATE TRIGGER wamn_record_history_log
     AFTER INSERT OR UPDATE OR DELETE ON platform.pat
     FOR EACH ROW
-    EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
+    EXECUTE FUNCTION wamn_history.log_row_change('unlimited', 'hash');
 
 -- ---------------------------------------------------------------------------
 -- The write log stores claims and results for idempotent operations that use

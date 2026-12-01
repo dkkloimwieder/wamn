@@ -167,17 +167,16 @@ async fn project_history_covers_platform_and_catalog_writes() {
     let database = wamn_test_infrastructure::identity::project(&postgres, "platform_history").await;
     let platform_login = WorkloadRoleFamily::Platform.login_name();
     let executor = wamn_principal::PlatformComponent::Executor.principal_id();
+    let pat_actor = "11111111-1111-1111-1111-111111111111".parse().unwrap();
     let bind = transaction_identity_sql(
-        &"11111111-1111-1111-1111-111111111111".parse().unwrap(),
+        &pat_actor,
         "",
         "",
         Some("admin:project-history-fixture"),
         None,
     );
-    run(
-        database.as_str(),
-        &format!(
-            r#"
+    let script = format!(
+        r#"
 DO $$
 DECLARE
   source record;
@@ -211,10 +210,12 @@ BEGIN;
 SET LOCAL ROLE wamn_platform;
 {bind};
 INSERT INTO platform."user" (id, issuer, sub, type, email)
-VALUES ('11111111-1111-1111-1111-111111111111', 'wamn', 'fixture', 'service', 'fixture@example.invalid');
+VALUES ('{pat_actor}', 'wamn', 'fixture', 'service', 'fixture@example.invalid');
 INSERT INTO platform.pat (user_id, prefix, hash, label, expires_at)
-VALUES ('11111111-1111-1111-1111-111111111111', '0123456789abcdef',
-        'sha256:' || repeat('0', 64), 'fixture', now() + interval '1 day');
+VALUES ('{pat_actor}', '0123456789abcdef',
+        'sha256:' || repeat('0', 64), 'fixture', now() + interval '1 day')
+RETURNING id;
+UPDATE platform.pat SET hash = 'sha256:' || repeat('1', 64) WHERE prefix = '0123456789abcdef';
 WITH connection AS (
   INSERT INTO platform.connection
     (name, integration_type, auth_type, target_id, active_generation, service_principal_id)
@@ -227,6 +228,8 @@ WITH connection AS (
 )
 INSERT INTO platform.connection_generation (connection_id, generation, credential_id)
 SELECT connection_id, 1, id FROM credential;
+RESET ROLE;
+DELETE FROM platform.pat WHERE prefix = '0123456789abcdef';
 COMMIT;
 
 BEGIN;
@@ -239,11 +242,6 @@ COMMIT;
 
 DO $$ BEGIN
   ASSERT EXISTS (
-    SELECT FROM platform.pat p JOIN platform.pat_history h ON h.row_key = jsonb_build_object('id', p.id)
-    WHERE p.prefix = '0123456789abcdef' AND h.type = 'insert'
-      AND h.changed_by = p.user_id AND h.operation = 'admin:project-history-fixture'
-  );
-  ASSERT EXISTS (
     SELECT FROM platform.credential c
     JOIN platform.credential_history h ON h.row_key = jsonb_build_object('id', c.id)
     WHERE h.type = 'insert' AND h.changed_by = c.created_by
@@ -253,12 +251,37 @@ DO $$ BEGIN
   );
 END $$;
 "#,
-        ),
-    )
-    .await;
+    );
+    let mut connection = wamn_postgres::connect(database.as_str()).await.unwrap();
+    let pat_id: uuid::Uuid = sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+        .fetch_all(&mut connection)
+        .await
+        .unwrap()
+        .pop()
+        .expect("PAT insert returns its ID")
+        .get("id");
     let mut observer = wamn_test_infrastructure::database::observer(&postgres, "platform_history")
         .await
         .unwrap();
+    let pat_history: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT type, changed_by = $1 AND operation = 'admin:project-history-fixture'
+             AND NOT (before ? 'hash' OR after ? 'hash')
+         FROM platform.pat_history
+         WHERE row_key = jsonb_build_object('id', $2::uuid)
+         ORDER BY position",
+    )
+    .bind(uuid::Uuid::from(pat_actor))
+    .bind(pat_id)
+    .fetch_all(&mut observer)
+    .await
+    .unwrap();
+    assert!(
+        pat_history
+            .iter()
+            .map(|(change, matches_expected_entry)| (change.as_str(), *matches_expected_entry))
+            .eq([("insert", true), ("update", true), ("delete", true)]),
+        "{pat_history:?}"
+    );
     let (changed_by, operation): (uuid::Uuid, String) = sqlx::query_as(
         "SELECT changed_by, operation FROM catalog.workflow_history
          WHERE type = 'insert' AND row_key->>'workflow_id' = 'history-probe'",

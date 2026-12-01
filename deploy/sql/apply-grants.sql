@@ -35,23 +35,3 @@ GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wam
 GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text), identity.has_project_access(uuid,text,text,text) TO wamn_apply;
 GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
     identity.project_access_grant(uuid,text,text,text) TO wamn_apply;
-
--- This file also runs when the system schema already exists.
-ALTER FUNCTION wamn_history.log_row_change() SECURITY DEFINER;
-REVOKE USAGE ON SCHEMA wamn_history FROM wamn_apply, wamn_control;
-REVOKE EXECUTE ON FUNCTION wamn_history.row_image(record) FROM wamn_apply, wamn_control;
-
-DO $revoke_history_insert$
-DECLARE history record;
-BEGIN
-    FOR history IN
-        SELECT n.nspname, c.relname
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind IN ('r', 'p') AND c.relname::text ~ '_history$'
-    LOOP
-        EXECUTE format('REVOKE INSERT ON %I.%I FROM wamn_apply, wamn_control',
-                       history.nspname, history.relname);
-    END LOOP;
-END
-$revoke_history_insert$;
