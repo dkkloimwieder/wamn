@@ -132,22 +132,27 @@ pub fn database_admin_url(postgres: &Postgres, database: &str) -> Result<Url> {
 
 /// Open a login that can read stored rows across policies on a private test server.
 pub async fn observer(postgres: &Postgres, database: &str) -> Result<PgConnection> {
-    const LOGIN: &str = "wamn_test_observer";
     let password = random_password()?;
     let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
     let mut admin =
         wamn_postgres::connect(database_admin_url(postgres, database)?.as_str()).await?;
+    let database_id: String =
+        sqlx::query_scalar("SELECT oid::text FROM pg_database WHERE datname = current_database()")
+            .fetch_one(&mut admin)
+            .await?;
+    let login = format!("wamn_test_observer_{database_id}");
     let statement = format!(
-        "CREATE ROLE {LOGIN} LOGIN BYPASSRLS IN ROLE pg_read_all_data PASSWORD {};
-         GRANT CONNECT ON DATABASE {} TO {LOGIN}",
-        escape_literal(&verifier),
-        escape_identifier(database),
+        "CREATE ROLE {role} LOGIN BYPASSRLS IN ROLE pg_read_all_data PASSWORD {verifier};
+         GRANT CONNECT ON DATABASE {database} TO {role}",
+        role = escape_identifier(&login),
+        verifier = escape_literal(&verifier),
+        database = escape_identifier(database),
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
         .execute(&mut admin)
         .await
         .context("create the read-only test login")?;
-    let url = postgres.database_url(database, LOGIN, &password)?;
+    let url = postgres.database_url(database, &login, &password)?;
     wamn_postgres::connect(url.as_str()).await
 }
 
@@ -336,14 +341,7 @@ pub(crate) async fn install_project(
     let (connection, documents) = apply_project_chart(postgres, database).await?;
     let owner_url = postgres.database_url(database, connection.username.as_str(), PASSWORD)?;
     let mut project = wamn_postgres::connect(owner_url.as_str()).await?;
-    execute(
-        &mut project,
-        &wamn_env::project_setup::privilege_sql(database),
-    )
-    .await?;
-    wamn_env::project_setup::install_project(&mut project).await?;
-    let logins = wamn_env::provision_project_env::workload::connections(&connection)?;
-    wamn_env::project_setup::grant(&mut project, &logins).await?;
+    wamn_env::env::database::configure_database(&mut project, &connection, true).await?;
     Ok((project, connection, declared_extensions(documents)))
 }
 

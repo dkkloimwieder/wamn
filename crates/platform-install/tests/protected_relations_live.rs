@@ -56,20 +56,12 @@ async fn app_mutations_require_row_security_in_each_database() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let migration = database::bootstrap_project(&postgres, "project")
+    wamn_test_infrastructure::identity::project(&postgres, "project").await;
+    wamn_test_infrastructure::identity::system(&postgres).await;
+    let mut observer = database::observer(&postgres, wamn_registry::name::SYSTEM_DATABASE)
         .await
         .unwrap();
-    let system = database::bootstrap_system(&postgres).await.unwrap();
-    let mut client = wamn_postgres::connect(system.as_str()).await.unwrap();
-    wamn_platform_install::provision_system::install_control_store(&mut client)
-        .await
-        .unwrap();
-    assert_author_sql_boundaries(&mut client).await;
-    let mut migrator = wamn_postgres::connect(migration.as_str()).await.unwrap();
-    wamn_env::project_setup::install_project(&mut migrator)
-        .await
-        .expect("install canonical project schemas through reconciler");
-    let project = database::database_admin_url(&postgres, "project").unwrap();
-    let mut client = wamn_postgres::connect(project.as_str()).await.unwrap();
-    assert_author_sql_boundaries(&mut client).await;
+    assert_author_sql_boundaries(&mut observer).await;
+    let mut observer = database::observer(&postgres, "project").await.unwrap();
+    assert_author_sql_boundaries(&mut observer).await;
 }

@@ -17,13 +17,8 @@ async fn a_fresh_install_keeps_control_plane_tables_out() {
         .await
         .unwrap();
     database::bootstrap_system(&postgres).await.unwrap();
-    let database = database::bootstrap_project(&postgres, "project")
-        .await
-        .unwrap();
-    let mut client = connect(database.as_str()).await;
-    wamn_env::project_setup::install_project(&mut client)
-        .await
-        .unwrap();
+    wamn_test_infrastructure::identity::project(&postgres, "project").await;
+    let mut client = database::observer(&postgres, "project").await.unwrap();
     let system_relations: Vec<String> = sqlx::query_scalar(
         "SELECT c.oid::regclass::text FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_roles owner ON owner.oid=c.relowner \

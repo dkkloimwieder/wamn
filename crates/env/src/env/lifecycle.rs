@@ -1,13 +1,12 @@
 //! Authenticated environment configuration through installer-owned resources.
-use super::database::DatabaseConnection;
 use super::{
     Platform,
     chart_values::project_values,
+    database::{DatabaseConnection, configure_database},
     document::{Database, EnvDocument, EnvFile},
     ensure as resources,
 };
 use crate::env_sql_effects;
-use crate::provision_project_env::workload;
 use crate::registry::configuration::{self, AppliedProjectSettings};
 use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
@@ -143,8 +142,6 @@ async fn configure_project(
     let capture = capture_configuration(connection.clone())?;
     let publication =
         wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-    let connections = workload::connections(connection)?;
-
     let applied = AppliedProjectSettings {
         database: database.clone(),
         postgres: settings.clone(),
@@ -179,8 +176,7 @@ async fn configure_project(
         },
         triple,
         async |project_lock| {
-            env_sql_effects::initialize_project(project_lock, &connection.database, unconfigured)
-                .await?;
+            configure_database(&mut *project_lock.client().await, connection, unconfigured).await?;
             env_sql_effects::fill(
                 &platform.system_transaction_url,
                 &owner,
@@ -188,7 +184,6 @@ async fn configure_project(
                 &platform.identity_issuer,
             )
             .await?;
-            env_sql_effects::grant_workload(project_lock, &connections).await?;
             if !schemas.is_empty() {
                 platform.prepare_database(&capture).await?;
                 env_sql_effects::prepare_cdc(

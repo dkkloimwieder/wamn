@@ -110,7 +110,7 @@ pub(crate) fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
 use wamn_role::APP_ROLE;
 
 /// Keep database CONNECT privileges on individual logins. Shared ACL roles cannot connect.
-pub fn privilege_sql(database: &str) -> String {
+pub(crate) fn privilege_sql(database: &str) -> String {
     let db = escape_identifier(database);
     format!(
         "REVOKE CONNECT, TEMPORARY ON DATABASE {db} FROM PUBLIC; \
@@ -120,7 +120,7 @@ pub fn privilege_sql(database: &str) -> String {
 }
 
 /// Grant each project login its database surface once CloudNativePG has created it.
-pub async fn grant(
+pub(crate) async fn grant(
     project: &mut sqlx::PgConnection,
     connections: &[(
         WorkloadRoleFamily,
@@ -143,7 +143,7 @@ pub async fn grant(
 }
 
 /// Bootstrap the project schemas in one transaction as the database owner.
-pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<()> {
+pub(crate) async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<()> {
     use sqlx::Connection as _;
 
     let login = wamn_postgres::migration_scope::require_project_login(client).await?;
