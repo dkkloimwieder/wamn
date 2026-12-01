@@ -70,19 +70,12 @@ impl OrgInstaller {
     pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
         let storage = helm::org_release_namespace(org.as_str());
         if org_resources::namespace_exists(&self.target, &storage).await? {
-            helm::recover_pending(&self.target, &storage, ORG_RELEASE, helm::Wait::Provision)
-                .await?;
+            helm::recover_pending(&self.target, &storage, ORG_RELEASE, helm::Wait::None).await?;
         }
-        self.upgrade_release(&storage, values, helm::Wait::Provision)
-            .await
+        self.upgrade_release(&storage, values).await
     }
 
-    async fn upgrade_release(
-        &self,
-        storage: &str,
-        values: &Value,
-        wait: helm::Wait,
-    ) -> anyhow::Result<()> {
+    async fn upgrade_release(&self, storage: &str, values: &Value) -> anyhow::Result<()> {
         let values_file =
             tempfile::NamedTempFile::new().context("create a file for public org values")?;
         serde_json::to_writer(values_file.as_file(), values).context("write public org values")?;
@@ -93,7 +86,7 @@ impl OrgInstaller {
             &self.chart,
             ORG_RELEASE,
             &[values_file.path()],
-            wait,
+            helm::Wait::None,
             helm::Install::CreateNamespace,
         )
         .await
@@ -145,8 +138,7 @@ impl OrgInstaller {
         let mut values = values.clone();
         values["control"]["credentialJobUid"] = sql_job_uid.into();
         let storage = helm::org_release_namespace(org.as_str());
-        self.upgrade_release(&storage, &values, helm::Wait::None)
-            .await?;
+        self.upgrade_release(&storage, &values).await?;
         org_resources::wait_control_rollout(&self.target, org, sql_job_uid, DEADLINE).await
     }
 

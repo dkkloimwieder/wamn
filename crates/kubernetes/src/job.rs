@@ -521,29 +521,23 @@ pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyh
         .and_then(|result| result.map_err(anyhow::Error::from))
     };
     if let Err(error) = started {
-        let suspended_version = match tokio::time::timeout(REQUEST_TIMEOUT, jobs.get(name)).await {
-            Ok(Ok(current)) => {
-                if current.metadata.uid.as_deref() != Some(&uid) {
-                    return Err(error).with_context(|| format!("start Job {name}"));
-                }
-                current
-                    .metadata
-                    .resource_version
-                    .filter(|_| current.spec.and_then(|spec| spec.suspend) == Some(true))
-            }
+        let current = match tokio::time::timeout(REQUEST_TIMEOUT, jobs.get(name)).await {
+            Ok(Ok(current)) if current.metadata.uid.as_deref() == Some(&uid) => Some(current),
             _ => None,
         };
-        if let Some(version) = suspended_version {
+        let confirmed_started = current
+            .as_ref()
+            .is_some_and(|job| job.spec.as_ref().and_then(|spec| spec.suspend) == Some(false));
+        if !confirmed_started {
             let preconditions = Preconditions {
                 uid: Some(uid),
-                resource_version: Some(version),
+                resource_version: current.and_then(|job| job.metadata.resource_version),
             };
-            if delete_operation_job(&jobs, name, Some(preconditions))
-                .await
-                .is_ok()
+            if let Err(delete_error) = delete_operation_job(&jobs, name, Some(preconditions)).await
             {
-                return Err(error).with_context(|| format!("start Job {name}"));
+                tracing::warn!(job = name, %delete_error, "delete Job after start failed");
             }
+            return Err(error).with_context(|| format!("start Job {name}"));
         }
     }
     Ok(json!({"job":name}))

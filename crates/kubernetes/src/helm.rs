@@ -65,23 +65,19 @@ fn target_arguments<'a>(
 
 /// Run Helm and retain its exit status for an inspection caller.
 pub async fn output(arguments: &[&OsStr]) -> anyhow::Result<std::process::Output> {
-    command_output(arguments, Some(Instant::now() + COMMAND_TIMEOUT)).await
+    command_output(arguments, Instant::now() + COMMAND_TIMEOUT).await
 }
 
-async fn command_output(arguments: &[&OsStr], deadline: Option<Instant>) -> anyhow::Result<Output> {
+async fn command_output(arguments: &[&OsStr], deadline: Instant) -> anyhow::Result<Output> {
     let command = tokio::process::Command::new("helm")
         .args(arguments)
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = if let Some(deadline) = deadline {
-        timeout_at(deadline, command)
-            .await
-            .context("Helm process deadline elapsed")?
-    } else {
-        command.await
-    };
-    output.context("start helm")
+    timeout_at(deadline, command)
+        .await
+        .context("Helm process deadline elapsed")?
+        .context("start helm")
 }
 
 /// Pull and unpack a chart at the selected registry reference.
@@ -120,8 +116,6 @@ pub async fn pull_chart(
 pub enum Wait {
     None,
     Watcher,
-    /// Use Helm's default wait strategy for org and environment provisioning.
-    Provision,
     Platform {
         timeout: Duration,
         jobs: bool,
@@ -131,7 +125,7 @@ pub enum Wait {
         deadline: Instant,
         readiness: Duration,
     },
-    /// Poll for each resource to disappear within the operation Job deadline.
+    /// Watch for resources to disappear within the operation Job deadline.
     DeleteUntil(Instant),
 }
 
@@ -154,7 +148,7 @@ fn timeout_seconds(operation: &str, wait: Wait, now: Instant) -> anyhow::Result<
             };
             budget.min(DEFAULT_TIMEOUT_SECONDS)
         }
-        Wait::None | Wait::Watcher | Wait::Provision => DEFAULT_TIMEOUT_SECONDS,
+        Wait::None | Wait::Watcher => DEFAULT_TIMEOUT_SECONDS,
         Wait::Platform { timeout, .. } => timeout.as_secs(),
     };
     ensure!(seconds > 0, "no time left for Helm {operation}");
@@ -168,8 +162,7 @@ fn mutation_arguments<'a>(
     timeout: &'a str,
 ) -> Vec<&'a OsStr> {
     match wait {
-        Wait::None | Wait::Provision => {}
-        Wait::DeleteUntil(_) => args.push(OsStr::new("--wait=legacy")),
+        Wait::None => {}
         _ => args.push(OsStr::new("--wait=watcher")),
     }
     if operation == "upgrade" {
@@ -204,15 +197,18 @@ async fn mutation_output(
     let args = mutation_arguments(args, operation, wait, &timeout);
     let phase = Duration::from_secs(seconds);
     let process_budget = match wait {
-        // Helm owns the timeouts for provisioning outside the environment lifecycle lock.
-        Wait::Provision | Wait::Platform { .. } => None,
+        // The infrastructure chart waits for workloads and four cert-manager hooks.
+        // Helm can wait for old object deletion, readiness, and cleanup for each hook.
+        Wait::Platform { jobs: false, .. } => phase * (1 + 4 * 3),
+        // The platform chart also waits for the system SQL hook before workload readiness.
+        Wait::Platform { jobs: true, .. } => phase * 4,
         Wait::WatcherUntil { .. } if operation == "upgrade" => {
             // Helm gives the rollback its own wait after the upgrade fails.
-            Some(phase * 2)
+            phase * 2
         }
-        _ => Some(phase),
+        _ => phase,
     };
-    let process_deadline = process_budget.map(|budget| start + budget + PROCESS_GRACE);
+    let process_deadline = start + process_budget + PROCESS_GRACE;
     let output = command_output(&args, process_deadline)
         .await
         .with_context(|| format!("run Helm {operation} for {namespace}/{name}"))?;
@@ -459,7 +455,7 @@ async fn release_row(
     Ok(releases.into_iter().find(|release| release["name"] == name))
 }
 
-/// Recover an interrupted release operation under its lifecycle lock.
+/// Recover an interrupted release operation.
 ///
 /// # Errors
 ///
@@ -620,13 +616,13 @@ mod tests {
     }
 
     #[test]
-    fn project_data_uninstall_polls_within_the_job_deadline() -> anyhow::Result<()> {
+    fn project_data_uninstall_uses_the_watcher_within_the_job_deadline() -> anyhow::Result<()> {
         let now = Instant::now();
         let wait = Wait::DeleteUntil(now + Duration::from_secs(90));
         let seconds = timeout_seconds("uninstall", wait, now)?;
         let timeout = format!("{seconds}s");
         let arguments = mutation_arguments(Vec::new(), "uninstall", wait, &timeout);
-        assert!(arguments.contains(&OsStr::new("--wait=legacy")));
+        assert!(arguments.contains(&OsStr::new("--wait=watcher")));
         assert_eq!(seconds, 80);
         Ok(())
     }
