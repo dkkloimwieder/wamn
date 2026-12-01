@@ -3,18 +3,16 @@
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Result<()> {
+    use crate::apply_package::{self, ApplyPackageRequest};
     use wamn_build_output::COMPILED_MANIFEST;
-    use wamn_env::apply_package::{self, ApplyPackageRequest};
     use wamn_release::package_source::PackageRoot;
 
     const INITIAL: &str = "CREATE TABLE fixture_app.item(id int PRIMARY KEY)";
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let migration =
         wamn_test_infrastructure::database::bootstrap_project(&postgres, "project").await?;
-    wamn_env::project_setup::install_project(
-        &mut wamn_postgres::connect(migration.as_str()).await?,
-    )
-    .await?;
+    crate::project_setup::install_project(&mut wamn_postgres::connect(migration.as_str()).await?)
+        .await?;
     let migration_input = String::from(migration);
     let mut database = url::Url::parse(postgres.admin_url())?;
     database.set_path("project");

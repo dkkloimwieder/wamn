@@ -26,3 +26,6 @@ mod roles;
 pub mod schema;
 pub mod sql;
 pub mod status;
+
+#[cfg(test)]
+mod tests;

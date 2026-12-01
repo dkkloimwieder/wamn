@@ -84,7 +84,7 @@ Control starts project maintenance on a 60-second timer and skips missed runs.
 For each active project database, control gives [record history and write log pruning](data-access.md#retention-task) five seconds after authority reconciliation.
 It gives the write log up to two seconds first. It resumes history pruning from the previous pass.
 Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
-The [PostgreSQL test](../../crates/env/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
+The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
 `api_service.create` returns its PAT through the authenticated response.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.

@@ -1,4 +1,4 @@
-//! Environment apply derives CDC schemas from the installed package digest.
+//! Environment apply preserves the deployed publication schemas after a package tag moves.
 
 mod common;
 
@@ -22,7 +22,7 @@ use common::{Env, Org, run};
 
 common::journey! {
     "requires: cluster, docker, bin:helm, bin:cargo",
-    async fn env_apply_uses_the_installed_digest_after_a_tag_moves() -> anyhow::Result<()> {
+    async fn env_apply_preserves_publication_schemas_after_a_package_tag_moves() -> anyhow::Result<()> {
         let org = Org::create().await?;
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")

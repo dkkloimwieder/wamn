@@ -1182,7 +1182,8 @@ Runtime privileges remain the database's responsibility.
 
 Change data capture (CDC) uses the model schemas in package manifests.
 When WAMN applies package SQL, it uses the selected manifests and the installed manifests for packages outside that selection.
-Environment apply uses the installed package manifests.
+During environment apply, `configure_project` reads publication schemas from `applied.schemas` in the registry when the saved instance matches the project database instance.
+It uses an empty list if no saved settings match.
 These rules include model schemas with no event registrations.
 
 ## Model versions
