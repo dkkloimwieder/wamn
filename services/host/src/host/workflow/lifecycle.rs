@@ -18,7 +18,8 @@ use wamn_routes::HostAttachment;
 use wamn_routes::HostOperation;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunResult,
+    DeclaredRefusal, WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest,
+    WorkflowRunResult,
 };
 use wamn_workflow_graph::{GraphTrigger, WorkflowGraph};
 
@@ -32,7 +33,7 @@ impl Workflow {
         attachment: &HostAttachment,
         caller: &AuthenticatedCaller,
         payload: &Value,
-    ) -> Result<Value, Refusal<Value>> {
+    ) -> Result<Value, Refusal> {
         let state = self
             .workload(workload)
             .map_err(|error| entry_refusal(&error))?;
@@ -50,8 +51,8 @@ impl Workflow {
                 })
                 .await
                 .map_err(|error| entry_refusal(&error))?
-                .ok_or_else(|| {
-                    Refusal::declared("workflow_not_enabled", json!({"field": "workflow_id"}))
+                .ok_or_else(|| DeclaredRefusal::WorkflowNotEnabled {
+                    field: "workflow_id".into(),
                 })?;
             return Ok(routes::WORKFLOW_RUN
                 .answer(WorkflowRunResult { run_id: id })
@@ -121,11 +122,11 @@ impl Workflow {
     }
 }
 
-fn require_lock(held: bool) -> Result<(), Refusal<Value>> {
+fn require_lock(held: bool) -> Result<(), Refusal> {
     if held {
         Ok(())
     } else {
-        Err(Refusal::declared("apply_in_progress", json!({})))
+        Err(DeclaredRefusal::ApplyInProgress {}.into())
     }
 }
 
@@ -137,7 +138,7 @@ async fn change(
     operation: &CanonicalName,
     handler: HostOperation,
     version: WorkflowDisableRequest,
-) -> Result<Value, Refusal<Value>> {
+) -> Result<Value, Refusal> {
     let app = &workload.app;
     let (mut session, identity) =
         prepare_administration(pools, &app.project, principal, operation).await?;
@@ -180,7 +181,7 @@ async fn author(
     app: &AppConfig,
     caller: &AuthenticatedCaller,
     request: WorkflowAuthorRequest,
-) -> Result<Value, Refusal<Value>> {
+) -> Result<Value, Refusal> {
     let graph = WorkflowGraph::parse(&request.graph).map_err(invalid_graph)?;
     let version = i32::try_from(graph.version).map_err(invalid_graph)?;
     let role = request.execution_role.as_deref();
@@ -200,7 +201,7 @@ async fn author(
     .await
     .map_err(anyhow::Error::from)?
     else {
-        return Err(Refusal::declared("workflow_version_exists", json!({})));
+        return Err(DeclaredRefusal::WorkflowVersionExists {}.into());
     };
     Ok(json!({"workflow_id": graph.graph_id, "version": version, "graph_hash": hash}))
 }
@@ -210,15 +211,12 @@ async fn check_path(
     app: &AppConfig,
     id: &CanonicalName,
     path: &str,
-) -> Result<(), Refusal<Value>> {
+) -> Result<(), Refusal> {
     if workflow::path_taken(connection, app, id, path)
         .await
         .map_err(anyhow::Error::from)?
     {
-        Err(Refusal::declared(
-            "workflow_path_taken",
-            json!({"path": path}),
-        ))
+        Err(DeclaredRefusal::WorkflowPathTaken { path: path.into() }.into())
     } else {
         Ok(())
     }
@@ -244,7 +242,7 @@ async fn enable(
     broker: &Broker,
     workload: &Workload,
     version: &WorkflowDisableRequest,
-) -> anyhow::Result<Result<(), Refusal<Value>>> {
+) -> anyhow::Result<Result<(), Refusal>> {
     let app = &workload.app;
     let change = match run_administration_transaction(connection, identity, async |connection| {
         prepare_enable(connection, app, version).await
@@ -331,7 +329,7 @@ async fn prepare_enable(
     connection: &mut PgConnection,
     app: &AppConfig,
     version: &WorkflowDisableRequest,
-) -> Result<EnableChange, Refusal<Value>> {
+) -> Result<EnableChange, Refusal> {
     let row = workflow::load_version(connection, app, &version.workflow_id, version.version)
         .await
         .map_err(anyhow::Error::from)?
@@ -395,7 +393,7 @@ async fn disable(
     broker: &Broker,
     workload: &Workload,
     version: &WorkflowDisableRequest,
-) -> anyhow::Result<Result<(), Refusal<Value>>> {
+) -> anyhow::Result<Result<(), Refusal>> {
     let app = &workload.app;
     let remove = match run_administration_transaction(connection, identity, async |connection| {
         let trigger =
@@ -444,7 +442,7 @@ async fn delete_consumer(
     broker: &Broker,
     workload: &Workload,
     workflow_id: &CanonicalName,
-) -> Result<(), Refusal<Value>> {
+) -> Result<(), Refusal> {
     broker
         .consumer(workload, workflow_id)
         .await?
@@ -457,26 +455,34 @@ fn version_result(version: WorkflowDisableRequest) -> Value {
     json!({"workflow_id": String::from(version.workflow_id), "version": version.version})
 }
 
-fn invalid_graph(error: impl std::fmt::Display) -> Refusal<Value> {
-    Refusal::declared(
-        "invalid_input",
-        json!({"field": "graph", "message": error.to_string()}),
-    )
+fn invalid_graph(error: impl std::fmt::Display) -> Refusal {
+    DeclaredRefusal::InvalidInput {
+        field: "graph".into(),
+        message: Some(error.to_string()),
+    }
+    .into()
 }
 
-fn unknown_version() -> Refusal<Value> {
-    Refusal::declared("workflow_version_not_found", json!({}))
+fn unknown_version() -> Refusal {
+    DeclaredRefusal::WorkflowVersionNotFound {}.into()
 }
 
-fn entry_refusal(error: &super::Refusal) -> Refusal<Value> {
+fn entry_refusal(error: &super::Refusal) -> Refusal {
     use super::Refusal as Entry;
-    let (code, field) = match error {
-        Entry::InvalidInput(_) => ("invalid_input", "run_as"),
-        Entry::ActiveRoleRequired => ("active_role_required", "run_as"),
-        Entry::IdempotencyConflict => ("idempotency_conflict", "idempotency_key"),
+    let refusal = match error {
+        Entry::InvalidInput(_) => DeclaredRefusal::InvalidInput {
+            field: "run_as".into(),
+            message: None,
+        },
+        Entry::ActiveRoleRequired => DeclaredRefusal::ActiveRoleRequired {
+            field: "run_as".into(),
+        },
+        Entry::IdempotencyConflict => DeclaredRefusal::IdempotencyConflict {
+            field: "idempotency_key".into(),
+        },
         _ => return Refusal::Delivery(DeliveryError::ExecutionFailed),
     };
-    Refusal::declared(code, json!({"field": field}))
+    refusal.into()
 }
 
 /// Return the grant references of the enabled Request workflows of this application.

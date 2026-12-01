@@ -936,7 +936,7 @@ mod tests {
             request["version"] = version;
             let error = parse(&request).unwrap_err();
             assert!(matches!(error, Refusal::Declared(refusal) if matches!(
-                refusal.as_ref(), wamn_routes::host_wire::DeclaredRefusal::InvalidInput { field }
+                refusal.as_ref(), wamn_routes::host_wire::DeclaredRefusal::InvalidInput { field, .. }
                     if field == "version"
             )));
         }
