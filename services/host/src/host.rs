@@ -37,7 +37,6 @@ use wamn_engine::engine::{
 use wamn_engine::expected_router::{ExpectedHostRouter, expected_host_router};
 use wamn_engine::ingress::IngressRouting;
 use wamn_identity_client::nats::host_user_credentials;
-use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
 use wamn_plugin::OperationHost;
 use wamn_postgres::WamnPostgres;
 use wamn_registry::configuration::HOST_HTTP_PORT;
@@ -120,7 +119,6 @@ pub struct HostArgs {
     ///
     /// Named to match what the chart renders (`hostGroups[].ociCaPaths` →
     /// `--oci-ca-path`, charts/runtime-operator/templates/runtime/deployment.yaml).
-    /// If you omit this flag, the host reads `WAMN_OCI_CA_PATHS`.
     #[arg(long = "oci-ca-path", value_name = "PATH")]
     oci_ca_paths: Vec<PathBuf>,
 
@@ -466,11 +464,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     // workload pulls consult, and it is the call that validates the bundles, so
     // a host pointed at an unreadable or unusable CA refuses here instead of
     // starting and rejecting every pull from the registry it was given.
-    let oci_ca_paths = if args.oci_ca_paths.is_empty() {
-        parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref())
-    } else {
-        std::mem::take(&mut args.oci_ca_paths)
-    };
+    let oci_ca_paths = std::mem::take(&mut args.oci_ca_paths);
     if !oci_ca_paths.is_empty() {
         wash_runtime::oci::set_extra_ca_certificates(&oci_ca_paths)
             .context("trust the configured OCI CA bundles")?;
