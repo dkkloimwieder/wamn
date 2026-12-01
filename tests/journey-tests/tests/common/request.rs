@@ -53,7 +53,7 @@ pub fn fixture(package: &str) -> std::path::PathBuf {
         .join(package)
 }
 
-/// One more environment of an org. Runs `wamn env deactivate-project` after failure capture, if enabled.
+/// One more environment of an org. Schedules `wamn env deactivate-project` when dropped.
 pub struct OtherEnv<'a> {
     org: &'a Org,
     pub triple: Triple,
