@@ -6,7 +6,7 @@ use wamn_routes::HostAttachment;
 use wamn_routes::HostOperation;
 use wamn_routes::HostRouteSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{Refusal, parse_route};
@@ -14,7 +14,7 @@ use wamn_authentication::authorization::Authorization;
 use wamn_plugin::OperationHost;
 use wamn_plugin::blobstore::file_route::{FileRefusal, FileRoutes};
 use wamn_routes::host_operations as routes;
-use wamn_routes::host_wire::PermissionMineResult;
+use wamn_routes::host_wire::{DeclaredRefusal, PermissionMineResult};
 
 use super::app_route::AppRoutes;
 use super::workflow::{self, Workflow};
@@ -50,7 +50,7 @@ impl HostRouteDelivery {
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
         payload: Value,
-    ) -> Result<Value, Refusal<Value>> {
+    ) -> Result<Value, Refusal> {
         let app = self.files.app_config();
         match attachment.route.operation {
             HostOperation::PermissionMine => {
@@ -101,16 +101,33 @@ impl HostRouteDelivery {
                 .files
                 .handle(attachment, &caller, &payload)
                 .await
-                .map_err(|error| match error.refusal {
-                    Some(refusal) => Refusal::declared(
-                        refusal.code(),
-                        if refusal == FileRefusal::PermissionDenied {
-                            json!({ "operation": attachment.reference })
-                        } else {
-                            json!({ "field": error.field })
+                .map_err(|error| {
+                    let refusal = match error.refusal {
+                        Some(FileRefusal::InvalidInput) => DeclaredRefusal::InvalidInput {
+                            field: error.field.into(),
+                            message: None,
                         },
-                    ),
-                    None => Refusal::Failed(error.into()),
+                        Some(FileRefusal::PermissionDenied) => DeclaredRefusal::PermissionDenied {
+                            operation: attachment.reference.as_str().into(),
+                        },
+                        Some(FileRefusal::NotFound) => DeclaredRefusal::FileNotFound {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::Private) => DeclaredRefusal::FilePrivate {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::BindingRefused) => DeclaredRefusal::BindingRefused {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::Referenced) => DeclaredRefusal::FileReferenced {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::CdnHostRequired) => DeclaredRefusal::CdnHostRequired {
+                            field: error.field.into(),
+                        },
+                        None => return Refusal::Failed(error.into()),
+                    };
+                    refusal.into()
                 }),
             HostOperation::AppUserList
             | HostOperation::RoleList

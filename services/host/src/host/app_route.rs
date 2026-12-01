@@ -21,13 +21,13 @@ use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    AppUserListResult, AppUserListResultUser, NumberCounterSetRequest, NumberCounterSetResult,
-    PermissionGrantResult, PermissionListResult, PermissionListResultOperation,
-    PermissionRevokeResult, RoleActivateResult, RoleCreateResult, RoleDeactivateResult,
-    RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
+    AppUserListResult, AppUserListResultUser, DeclaredRefusal, NumberCounterSetRequest,
+    NumberCounterSetResult, PermissionGrantResult, PermissionListResult,
+    PermissionListResultOperation, PermissionRevokeResult, RoleActivateResult, RoleCreateResult,
+    RoleDeactivateResult, RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::PgConnection as Client;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
@@ -50,7 +50,7 @@ pub(crate) struct AppRoutes<'a> {
     pub(crate) project_env_key: &'a wamn_registry::ProjectEnvKey,
 }
 
-fn administration_refusal(error: AdministrationError) -> Refusal<Value> {
+fn administration_refusal(error: AdministrationError) -> Refusal {
     match error {
         AdministrationError::Refused(refusal) => declared(&refusal),
         AdministrationError::Failed(error) => Refusal::Failed(error.into()),
@@ -59,32 +59,58 @@ fn administration_refusal(error: AdministrationError) -> Refusal<Value> {
 
 /// The code and detail that the contract of the route declares for one
 /// refusal. `field` names the input member the refusal is about.
-fn declared(refusal: &AdministrationRefusal) -> Refusal<Value> {
-    let (code, field) = match refusal {
+fn declared(refusal: &AdministrationRefusal) -> Refusal {
+    let refusal = match refusal {
         AdministrationRefusal::AdminTakesNoPermission
         | AdministrationRefusal::AdminCreated
-        | AdministrationRefusal::AdminStatusFixed => ("admin_fixed", "role"),
-        AdministrationRefusal::NotProjectRole { .. } => ("invalid_input", "role"),
-        AdministrationRefusal::RoleNotFound { .. } => ("role_not_found", "role"),
-        AdministrationRefusal::NotGrantable { .. } => ("operation_not_grantable", "operation"),
-        AdministrationRefusal::NotHeld { .. } => ("permission_not_held", "operation"),
-        AdministrationRefusal::UserNotFound { .. } => ("user_not_found", "user_id"),
-        AdministrationRefusal::AdminCovered { .. } => ("admin_covered", "user_id"),
+        | AdministrationRefusal::AdminStatusFixed => DeclaredRefusal::AdminFixed {
+            field: "role".into(),
+        },
+        AdministrationRefusal::NotProjectRole { .. } => DeclaredRefusal::InvalidInput {
+            field: "role".into(),
+            message: None,
+        },
+        AdministrationRefusal::RoleNotFound { .. } => DeclaredRefusal::RoleNotFound {
+            field: "role".into(),
+        },
+        AdministrationRefusal::NotGrantable { .. } => DeclaredRefusal::OperationNotGrantable {
+            field: "operation".into(),
+        },
+        AdministrationRefusal::NotHeld { .. } => DeclaredRefusal::PermissionNotHeld {
+            field: "operation".into(),
+        },
+        AdministrationRefusal::UserNotFound { .. } => DeclaredRefusal::UserNotFound {
+            field: "user_id".into(),
+        },
+        AdministrationRefusal::AdminCovered { .. } => DeclaredRefusal::AdminCovered {
+            field: "user_id".into(),
+        },
     };
-    Refusal::declared(code, json!({ "field": field }))
+    refusal.into()
 }
 
 /// The code and detail that the contract of `number_counter.set` declares
 /// for one refused set.
-fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal<Value> {
-    let (code, field) = match refusal {
-        CounterSetRefusal::InvalidInput { field } => ("invalid_input", *field),
-        CounterSetRefusal::SequenceNotFound => ("sequence_not_found", "sequence"),
-        CounterSetRefusal::CounterNotFound => ("counter_not_found", "counter"),
-        CounterSetRefusal::AssignedPerKey => ("counter_assigned_per_key", "counter"),
-        CounterSetRefusal::IdempotencyConflict => ("idempotency_conflict", "request_id"),
+fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal {
+    let refusal = match refusal {
+        CounterSetRefusal::InvalidInput { field } => DeclaredRefusal::InvalidInput {
+            field: (*field).into(),
+            message: None,
+        },
+        CounterSetRefusal::SequenceNotFound => DeclaredRefusal::SequenceNotFound {
+            field: "sequence".into(),
+        },
+        CounterSetRefusal::CounterNotFound => DeclaredRefusal::CounterNotFound {
+            field: "counter".into(),
+        },
+        CounterSetRefusal::AssignedPerKey => DeclaredRefusal::CounterAssignedPerKey {
+            field: "counter".into(),
+        },
+        CounterSetRefusal::IdempotencyConflict => DeclaredRefusal::IdempotencyConflict {
+            field: "request_id".into(),
+        },
     };
-    Refusal::declared(code, json!({ "field": field }))
+    refusal.into()
 }
 
 impl AppRoutes<'_> {
@@ -96,7 +122,7 @@ impl AppRoutes<'_> {
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
         payload: &Value,
-    ) -> Result<Value, Refusal<Value>> {
+    ) -> Result<Value, Refusal> {
         if attachment.route.operation == HostOperation::NumberCounterSet {
             let request = parse_route(&routes::NUMBER_COUNTER_SET, payload)?;
             return self
@@ -114,7 +140,7 @@ impl AppRoutes<'_> {
         principal: &PrincipalId,
         payload: &Value,
         project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> Result<Value, Refusal<Value>> {
+    ) -> Result<Value, Refusal> {
         match attachment.route.operation {
             HostOperation::AppUserList => {
                 parse_route(&routes::APP_USER_LIST, payload)?;
@@ -309,7 +335,7 @@ impl AppRoutes<'_> {
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
         request: NumberCounterSetRequest,
-    ) -> Result<Value, Refusal<Value>> {
+    ) -> Result<Value, Refusal> {
         require_counter_app(&self.config.app, &request.app)
             .map_err(|refusal| counter_set_refusal(&refusal))?;
         let set = CounterSet {
@@ -345,8 +371,8 @@ impl AppRoutes<'_> {
         attachment: &HostAttachment,
         principal: &PrincipalId,
         lock: bool,
-        work: impl AsyncFnOnce(&mut Client) -> Result<Value, Refusal<Value>>,
-    ) -> Result<Value, Refusal<Value>> {
+        work: impl AsyncFnOnce(&mut Client) -> Result<Value, Refusal>,
+    ) -> Result<Value, Refusal> {
         let project_env_key = self.project_env_key;
         administration_transaction(
             self.pools,
