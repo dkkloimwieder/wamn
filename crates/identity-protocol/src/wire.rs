@@ -70,7 +70,7 @@ pub enum IdentityRefusalCode {
     UserNotFound,
     #[serde(rename = "user_in_another_org")]
     UserInAnotherOrg,
-    #[serde(rename = "NATS environment limits conflict with usage or store capacity")]
+    #[serde(rename = "nats_limits_conflict")]
     NatsLimitsConflict,
 }
 

@@ -77,7 +77,7 @@ function mount(path: string, orgAdmin = true, projects = ["widgets", "gadgets"])
       return new Response(JSON.stringify([{ value }]));
     }
     const value = route.endsWith("/project/list")
-      ? { projects: projects.map((name) => ({ name, state: "active" })) }
+      ? { projects: projects.map((name) => ({ name, active: true })) }
       : route.endsWith("/env/list")
         ? {
             envs: [

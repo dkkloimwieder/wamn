@@ -66,6 +66,7 @@ async fn password_exchange_requires_current_org_membership() {
     use wamn_identity::identity::{create_or_reuse_user, password, session_keys};
     use wamn_identity::password::{Password, password_work};
     use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure};
+    use wamn_identity::session_token;
     use wamn_test_infrastructure::identity as fixture;
 
     let system = wamn_test_infrastructure::database::system().await.unwrap();
@@ -127,7 +128,7 @@ async fn password_exchange_requires_current_org_membership() {
     let exchange = || Exchange {
         issuer,
         audience: &audience,
-        started_at: session_exchange::unix_seconds().unwrap(),
+        started_at: session_token::unix_seconds().unwrap(),
         envelope: &envelope,
     };
 

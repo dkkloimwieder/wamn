@@ -41,11 +41,10 @@ const INSERT_USER_IF_ABSENT_SQL: &str = "INSERT INTO identity.principal \
 const SELECT_USER_BY_EMAIL_SQL: &str = "SELECT p.id, p.active, EXISTS (\
     SELECT 1 FROM identity.password_credential c WHERE c.principal_id = p.id) \
     FROM identity.principal p WHERE p.type = 'user' AND p.email = $1";
-const SELECT_PRINCIPAL_BY_ID_SQL: &str = "SELECT id, type FROM identity.principal WHERE id = $1";
+const SELECT_PRINCIPAL_BY_ID_SQL: &str = "SELECT id FROM identity.principal WHERE id = $1";
 const DISABLE_PRINCIPAL_SQL: &str = "UPDATE identity.principal \
     SET active = false \
-    WHERE id = $1 \
-    RETURNING id, type";
+    WHERE id = $1";
 const ASSIGN_PROJECT_ROLE_SQL: &str = "INSERT INTO identity.project_role \
     (principal_id, org, project, role) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
@@ -125,16 +124,19 @@ pub(crate) async fn resolve_principal(
 pub(crate) async fn disable_principal(
     client: &mut sqlx::PgConnection,
     id: &PrincipalId,
-) -> Result<Principal, IdentityError> {
-    let row = sqlx::query(DISABLE_PRINCIPAL_SQL)
+) -> Result<(), IdentityError> {
+    let result = sqlx::query(DISABLE_PRINCIPAL_SQL)
         .bind(Uuid::from(*id))
-        .fetch_optional(&mut *client)
+        .execute(&mut *client)
         .await
-        .map_err(|error| database_error(&error))?
-        .ok_or_else(|| {
-            IdentityError::new(IdentityErrorType::NotFound, "principal does not exist")
-        })?;
-    decode_principal(&row)
+        .map_err(|error| database_error(&error))?;
+    if result.rows_affected() == 0 {
+        return Err(IdentityError::new(
+            IdentityErrorType::NotFound,
+            "principal does not exist",
+        ));
+    }
+    Ok(())
 }
 
 async fn write_project_role(
@@ -204,12 +206,9 @@ pub(crate) async fn revoke_project_env_membership(
 }
 
 fn decode_principal(row: &Row) -> Result<Principal, IdentityError> {
-    let id = PrincipalId::from(
-        row.try_get::<Uuid, _>(0)
-            .map_err(|error| database_error(&error))?,
-    );
-    let type_: String = row.try_get(1).map_err(|error| database_error(&error))?;
-    Principal::from_storage(id, &type_)
+    row.try_get::<Uuid, _>(0)
+        .map(|id| Principal(PrincipalId::from(id)))
+        .map_err(|error| database_error(&error))
 }
 
 #[cfg(test)]

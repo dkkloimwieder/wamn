@@ -6819,7 +6819,6 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-key",
- "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",
  "wamn-plugin",
@@ -6960,7 +6959,6 @@ dependencies = [
  "ring",
  "serde",
  "subtle",
- "url",
  "uuid",
  "wamn-digest",
  "wamn-principal",
@@ -7002,6 +7000,7 @@ dependencies = [
  "wamn-kubernetes-client",
  "wamn-postgres",
  "wamn-registry",
+ "wamn-role",
  "wamn-test-infrastructure",
  "zeroize",
 ]
