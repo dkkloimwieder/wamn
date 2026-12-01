@@ -3,7 +3,7 @@
 mod file;
 pub(super) mod plan;
 
-pub use file::{EnvFile, Project, schema_json};
+pub use file::{Database, EnvFile, Project, schema_json};
 
 use crate::env_sql_effects;
 use crate::registry::{
@@ -45,6 +45,7 @@ impl EnvDocument {
             readiness_budget_seconds: self.readiness_budget_seconds,
             drain_bound_seconds: self.drain_bound_seconds,
             revocation_seconds: self.revocation_seconds,
+            applied: None,
             apps: self
                 .apps
                 .iter()

@@ -847,6 +847,7 @@ CREATE TABLE registry.project_env (
     instance_suffix  text NOT NULL,
     active boolean NOT NULL DEFAULT true,
     schema_mode text CHECK (schema_mode IN ('reset', 'migrate')),
+    applied jsonb,
     created_at timestamptz NOT NULL,
     created_by uuid NOT NULL,
     updated_at timestamptz NOT NULL,

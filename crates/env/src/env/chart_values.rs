@@ -4,7 +4,60 @@ use crate::app_chart::plan::{release_name, workload_name};
 use serde_json::{Value, json};
 use wamn_event::reader::CDC_PUBLISH;
 use wamn_platform_install::{org::SYSTEM_DATABASE_CA, provision_org::APPLY_SECRET};
-use wamn_registry::{Triple, name};
+use wamn_postgres::database::{ConnectionConfig, capture_configuration};
+use wamn_registry::{AppName, Triple, instance_suffix::InstanceSuffix, name};
+
+use anyhow::Context as _;
+
+use super::{Platform, lifecycle::reader_values};
+use crate::{
+    platform_env::database_values, provision_project_env::workload,
+    registry::configuration::AppliedProjectSettings,
+};
+
+pub(super) fn project_values<'a>(
+    platform: &Platform,
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    connection: &ConnectionConfig,
+    applied: Option<&AppliedProjectSettings>,
+    apps: impl Iterator<Item = &'a AppName>,
+) -> anyhow::Result<Value> {
+    let mut values = if let Some(applied) = applied {
+        database_values(
+            connection,
+            1,
+            serde_json::to_value(&applied.database)?,
+            &applied.postgres,
+        )?
+    } else {
+        json!({"namespace": connection.credentials.namespace})
+    };
+    let cluster = name::project_cluster(&connection.database);
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    set_operation_values(&mut values, triple, &cluster, &connection.database, apps)?;
+    let schemas = applied.map_or(&[][..], |settings| settings.schemas.as_slice());
+    values["publication"] =
+        publication_values(triple, instance, &cluster, &publication, schemas)["publication"].take();
+    values["databaseConfig"] =
+        workload::configuration_values(triple, instance, &workload::connections(connection)?)?;
+    let image = platform
+        .selected_chart
+        .as_ref()
+        .context("release chart is not selected")?
+        .image("host")?;
+    values["cdcReader"] = reader_values(
+        triple,
+        &capture_configuration(connection.clone())?,
+        image,
+        &platform.nats_url,
+        platform.packages.registry_token_metadata,
+    );
+    if let Some(applied) = applied {
+        values["cdcReader"]["natsPublicKey"] = json!(applied.nats_public_key);
+    }
+    Ok(values)
+}
 
 /// Set worker and control login values on the project release.
 ///

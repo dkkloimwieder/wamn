@@ -194,6 +194,9 @@ pub(super) async fn app(
         document.apps.contains_key(name),
         "application {name} is not declared"
     );
+    if matches!(operation, App::Deploy { .. } | App::Apply(_)) {
+        env_sql_effects::require_project_applied(system, triple).await?;
+    }
     let connection = env_sql_effects::connection(system, triple).await?;
     platform.prepare_database(&connection).await?;
     let owner = connection.to_json()?;
@@ -391,9 +394,19 @@ async fn apply_sql(
         })
         .await?;
     }
-    let wait_for_reader = update_publication(platform, system, triple, &schemas).await?;
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
+    super::release::update_capture(
+        platform,
+        system,
+        triple,
+        &instance,
+        connection,
+        Some(&schemas),
+        paused,
+    )
+    .await?;
     if !schemas.is_empty() {
-        let instance = env_sql_effects::instance(system, triple).await?;
         let publication = wamn_registry::name::cdc_object_name(
             &triple.org,
             &triple.project,
@@ -410,32 +423,11 @@ async fn apply_sql(
             &schemas,
         )
         .await?;
-    }
-    if wait_for_reader {
-        platform.cluster.wait_reader_ready(triple).await?;
+        if !paused {
+            platform.cluster.wait_reader_ready(triple).await?;
+        }
     }
     Ok(())
-}
-
-async fn update_publication(
-    platform: &Platform,
-    system: &LifecycleLock,
-    triple: &Triple,
-    schemas: &[wamn_package::canonical_name::CanonicalName],
-) -> anyhow::Result<bool> {
-    let instance = env_sql_effects::instance(system, triple).await?;
-    let connection = env_sql_effects::connection(system, triple).await?;
-    let cluster = wamn_registry::name::project_cluster(&connection.database);
-    let publication =
-        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
-    let mut values =
-        super::chart_values::publication_values(triple, &instance, &cluster, &publication, schemas);
-    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
-    values["cdcReader"] = json!({"pause":paused});
-    let coord =
-        wamn_registry::name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    super::release::update_project(&platform.cluster, &platform.chart, &coord, values).await?;
-    Ok(!schemas.is_empty() && !paused)
 }
 
 async fn publication_schemas(
@@ -476,6 +468,7 @@ pub(super) async fn reset(
     // Reset uses the installed package digests for the entire database.
     let disposable = env_sql_effects::disposable(system, triple).await?;
     ensure!(disposable, "environment is not recorded as disposable");
+    env_sql_effects::require_project_applied(system, triple).await?;
     let connection = env_sql_effects::connection(system, triple).await?;
     platform.prepare_database(&connection).await?;
     let owner = connection.to_json()?;

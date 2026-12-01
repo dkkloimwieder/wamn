@@ -77,7 +77,7 @@ pub async fn create(org: &OrgId, owner: &str, installation: &OrgInstaller) -> an
     installation.install_release(org, &values).await?;
     let job_uid = installation.provision_logins(org, image, &database).await?;
     installation.wait_for_trust(org).await?;
-    installation.reload_control(org, &job_uid).await?;
+    installation.reload_control(org, &values, &job_uid).await?;
     if provider == Provider::Kind {
         installation.wait_for_public_certificate(org).await?;
     }

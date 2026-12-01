@@ -18,19 +18,7 @@ pub fn database_values(
     let roles = crate::roles::project(database, replicas)?;
     let max_connections = roles.iter().map(|role| role.connection_limit).sum::<u32>() + 10;
     if let Some(backup) = sizing.get_mut("backup") {
-        let destination = settings
-            .backup
-            .as_ref()
-            .context("installation PostgreSQL backup endpoint is absent")?;
-        for (key, value) in [
-            ("endpoint", destination.endpoint.as_str()),
-            ("bucket", destination.bucket.as_str()),
-            ("secret", destination.secret.as_str()),
-        ] {
-            ensure!(
-                !value.is_empty(),
-                "installation PostgreSQL backup {key} is absent"
-            );
+        for (key, value) in backup_fields(settings)? {
             backup[key] = value.into();
         }
     }
@@ -48,4 +36,25 @@ pub fn database_values(
             "name":database,"cluster":cluster,"owner":connection.username,"extensions":extensions
         }
     }))
+}
+
+pub(crate) fn backup_fields(
+    settings: &PostgresSettings,
+) -> anyhow::Result<[(&'static str, &str); 3]> {
+    let destination = settings
+        .backup
+        .as_ref()
+        .context("installation PostgreSQL backup endpoint is absent")?;
+    let fields = [
+        ("endpoint", destination.endpoint.as_str()),
+        ("bucket", destination.bucket.as_str()),
+        ("secret", destination.secret.as_str()),
+    ];
+    for (key, value) in fields {
+        ensure!(
+            !value.is_empty(),
+            "installation PostgreSQL backup {key} is absent"
+        );
+    }
+    Ok(fields)
 }

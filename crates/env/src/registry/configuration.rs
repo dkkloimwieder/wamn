@@ -4,9 +4,13 @@ use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection as _, Row as _};
+use wamn_kubernetes::deployment_components::PostgresSettings;
+use wamn_registry::instance_suffix::InstanceSuffix;
 use wamn_registry::{
     AppName, EnvName, OrgId, ProjectId, Triple, configuration::Client, name::valid_connection_name,
 };
+
+use crate::env::document::Database;
 
 /// Settings shared by applied configuration and deploy input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +35,18 @@ pub struct EnvConfiguration {
     pub readiness_budget_seconds: i32,
     pub drain_bound_seconds: i32,
     pub revocation_seconds: u32,
+    pub applied: Option<AppliedProjectSettings>,
     pub apps: BTreeMap<AppName, AppConfiguration>,
+}
+
+/// Chart settings recorded before a project upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedProjectSettings {
+    pub database: Database,
+    pub postgres: PostgresSettings,
+    pub nats_public_key: String,
+    pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
 }
 
 /// Configuration shared by all releases of an application.
@@ -138,9 +153,10 @@ pub async fn read(
 ) -> Result<Option<EnvConfiguration>, sqlx::Error> {
     // One statement gives every child the same snapshot, including concurrent client writes.
     let rows = sqlx::query(
-        "SELECT t.name AS target, e.readiness_budget_seconds, e.drain_bound_seconds, e.revocation_seconds, p.schema_mode, c.* \
+        "SELECT t.name AS target, e.readiness_budget_seconds, e.drain_bound_seconds, e.revocation_seconds, p.schema_mode, \
+           CASE WHEN c.record_type=0 THEN p.applied END AS applied, c.* \
          FROM registry.project_env p JOIN registry.env e USING (org,env) \
-         JOIN registry.target t ON t.id=e.target_id LEFT JOIN LATERAL ( \
+         JOIN registry.target t ON t.id=e.target_id JOIN LATERAL ( \
            SELECT 1 AS record_type, app AS name, NULL::text AS value, \
              client_package, client_web, NULL::text AS alias, NULL::integer AS version \
            FROM registry.env_app WHERE org=p.org AND env=p.env AND project=p.project AND active \
@@ -149,6 +165,7 @@ pub async fn read(
            WHERE ac.org=p.org AND ac.env=p.env AND ac.project=p.project AND a.active \
            UNION ALL SELECT 3, name, NULL, NULL, NULL, NULL, version \
            FROM registry.env_integration WHERE org=p.org AND env=p.env \
+           UNION ALL SELECT 0, NULL, NULL, NULL, NULL, NULL, NULL \
          ) c ON true WHERE p.org=$1 AND p.env=$2 AND p.project=$3 AND p.active AND p.schema_mode IS NOT NULL \
          ORDER BY c.record_type",
     )
@@ -187,6 +204,9 @@ pub async fn read(
                 source: Box::new(source),
             }
         })?,
+        applied: row
+            .try_get::<Option<sqlx::types::Json<AppliedProjectSettings>>, _>("applied")?
+            .map(|value| value.0),
         apps: BTreeMap::new(),
     };
     for row in rows {
@@ -244,6 +264,44 @@ pub async fn read(
         }
     }
     Ok(Some(configuration))
+}
+
+/// Read applied chart settings for the recorded instance, including inactive projects.
+pub(crate) async fn read_applied(
+    connection: &mut sqlx::PgConnection,
+    triple: &Triple,
+) -> Result<Option<(InstanceSuffix, AppliedProjectSettings)>, sqlx::Error> {
+    let settings = sqlx::query_as::<_, (String, sqlx::types::Json<AppliedProjectSettings>)>(
+        "SELECT instance_suffix, applied FROM registry.project_env
+         WHERE org=$1 AND env=$2 AND project=$3 AND applied IS NOT NULL",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.env.as_str())
+    .bind(triple.project.as_str())
+    .fetch_optional(connection)
+    .await?;
+    settings
+        .map(|(instance, settings)| Ok((wamn_postgres::decode_text(instance, 0)?, settings.0)))
+        .transpose()
+}
+
+/// Set the chart settings for the active database instance.
+pub(crate) async fn write_applied(
+    connection: &mut sqlx::PgConnection,
+    triple: &Triple,
+    applied: Option<&AppliedProjectSettings>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query_scalar::<_, i32>(
+        "UPDATE registry.project_env SET applied=$4
+         WHERE org=$1 AND env=$2 AND project=$3 AND active RETURNING 1",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.env.as_str())
+    .bind(triple.project.as_str())
+    .bind(applied.map(sqlx::types::Json))
+    .fetch_one(connection)
+    .await?;
+    Ok(())
 }
 
 /// Replace a deployment's settings and pins, and deactivate omitted apps in one transaction.
@@ -380,14 +438,14 @@ pub async fn retain_integrations(
 
 #[cfg(test)]
 mod tests {
-    use super::{read, write, write_env};
+    use super::{AppliedProjectSettings, read, read_applied, write, write_applied, write_env};
     use crate::env::document::EnvDocument;
     use wamn_platform_install::provision_org::create_env_worker_login;
     use wamn_postgres::provisioning_transaction::provisioning_transaction;
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
-    async fn project_configuration_keeps_applied_env_timings() -> anyhow::Result<()> {
+    async fn project_configuration_keeps_applied_chart_and_env_settings() -> anyhow::Result<()> {
         let system = wamn_test_infrastructure::database::system().await?;
         let document = EnvDocument::from_json(
             br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
@@ -395,6 +453,18 @@ mod tests {
                  "apps":{}}"#,
         )?;
         let triple = document.triple();
+        let settings: AppliedProjectSettings = serde_json::from_str(
+            r#"{
+                "database":{"instances":2,"storage":"20Gi","cpu":"1","memory":"2Gi",
+                            "backup":{"cadence":"0 0 0 * * *","retention":"1w"}},
+                "postgres":{"image":"example.invalid/postgres:test",
+                            "backup":{"endpoint":"https://storage.example.invalid",
+                                      "bucket":"backups","secret":"backup-login"}},
+                "nats_public_key":"fixture-public-key",
+                "schemas":["receiving"]
+            }"#,
+        )?;
+        let instance = "abcd1234".parse()?;
         let worker = create_env_worker_login(
             &mut system.admin().await?,
             &triple.org,
@@ -405,17 +475,25 @@ mod tests {
         .await?;
         let url = system.login_url(worker.login.as_str(), &worker.password)?;
         let mut client = wamn_postgres::connect(url.as_str()).await?;
+        let mut observer =
+            wamn_test_infrastructure::database::observer(&system.postgres, &system.database)
+                .await?;
         let mut transaction = provisioning_transaction(&mut client).await?;
         crate::env_registry::record_project_env(
             &mut transaction,
             &triple,
             &document.settings.target,
             "fixture-secret",
-            &"abcd1234".parse()?,
+            &instance,
             false,
             false,
         )
         .await?;
+        transaction.commit().await?;
+        let mut transaction = provisioning_transaction(&mut client).await?;
+        write_applied(&mut transaction, &triple, Some(&settings)).await?;
+        transaction.commit().await?;
+        let mut transaction = provisioning_transaction(&mut client).await?;
         let stored = (321, 432, 30);
         write_env(
             &mut transaction,
@@ -427,7 +505,8 @@ mod tests {
         )
         .await?;
         assert!(write(&mut transaction, &document.configuration()).await?);
-        let applied = read(&mut transaction, &triple)
+        transaction.commit().await?;
+        let applied = read(&mut observer, &triple)
             .await?
             .expect("the project was configured");
         assert_eq!(
@@ -438,7 +517,27 @@ mod tests {
             ),
             stored
         );
+        assert_eq!(applied.applied.as_ref(), Some(&settings));
+        let mut transaction = provisioning_transaction(&mut client).await?;
+        crate::registry::deployment::deactivate(&mut transaction, &triple).await?;
         transaction.commit().await?;
+        assert_eq!(
+            read_applied(&mut observer, &triple).await?,
+            Some((instance, settings))
+        );
+        let mut transaction = provisioning_transaction(&mut client).await?;
+        crate::env_registry::record_project_env(
+            &mut transaction,
+            &triple,
+            &document.settings.target,
+            "fixture-secret",
+            &"wxyz5678".parse()?,
+            false,
+            false,
+        )
+        .await?;
+        transaction.commit().await?;
+        assert!(read_applied(&mut observer, &triple).await?.is_none());
         Ok(())
     }
 }
