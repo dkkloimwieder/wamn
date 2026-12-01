@@ -4,21 +4,21 @@ use crate::env_sql_effects;
 use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 pub use recovery::{ClosedCaptureGap, RecoveredCaptureGap};
-use serde_json::json;
-use wamn_registry::Triple;
+use wamn_postgres::database::connection_for;
+use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
 
 mod recovery;
 
-async fn set_paused(platform: &Platform, triple: &Triple, paused: bool) -> anyhow::Result<()> {
-    let name =
-        wamn_registry::name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    super::release::update_project(
-        &platform.cluster,
-        &platform.chart,
-        &name,
-        json!({"cdcReader":{"pause":paused}}),
-    )
-    .await?;
+async fn set_paused(
+    platform: &Platform,
+    system: &LifecycleLock,
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    paused: bool,
+) -> anyhow::Result<()> {
+    let owner = connection_for(triple, instance, &platform.cluster.namespace);
+    super::release::update_capture(platform, system, triple, instance, &owner, None, paused)
+        .await?;
     if !paused && platform.cluster.reader_exists(triple).await? {
         platform.cluster.wait_reader_ready(triple).await?;
     }
@@ -31,6 +31,7 @@ pub(super) async fn recover(
     system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<RecoveredCaptureGap> {
+    env_sql_effects::require_project_applied(system, triple).await?;
     let instance = env_sql_effects::capture_instance(system, triple).await?;
     let owner =
         wamn_postgres::database::connection_for(triple, &instance, &platform.cluster.namespace);
@@ -54,8 +55,10 @@ pub(super) async fn close(
     system: &LifecycleLock,
     triple: &Triple,
 ) -> anyhow::Result<ClosedCaptureGap> {
+    env_sql_effects::require_project_applied(system, triple).await?;
     let closed = env_sql_effects::close_capture_gap(system, triple).await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
-    set_paused(platform, triple, paused).await?;
+    let instance = env_sql_effects::capture_instance(system, triple).await?;
+    set_paused(platform, system, triple, &instance, paused).await?;
     Ok(closed)
 }

@@ -2,15 +2,18 @@
 use super::database::DatabaseConnection;
 use super::{
     Platform,
-    document::{EnvDocument, EnvFile},
+    chart_values::project_values,
+    document::{Database, EnvDocument, EnvFile},
     ensure as resources,
 };
 use crate::env_sql_effects;
 use crate::provision_project_env::workload;
-use crate::registry::configuration;
+use crate::registry::configuration::{self, AppliedProjectSettings};
 use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
+use wamn_kubernetes::deployment_components::PostgresSettings;
+use wamn_kubernetes::helm::{self, Wait};
 use wamn_postgres::database::{ConnectionConfig, capture_configuration, connection_for};
 use wamn_registry::{Triple, name};
 
@@ -28,7 +31,7 @@ pub async fn configure(
     .await?;
     let result = lock
         .protect(async {
-            let sizing = serde_json::to_value(&document.database)?;
+            let database = document.database.clone();
             let readiness_budget_seconds = document.readiness_budget_seconds;
             let drain_bound_seconds = document.drain_bound_seconds;
             let revocation_seconds = document.revocation_seconds;
@@ -56,23 +59,12 @@ pub async fn configure(
             let mut host_values =
                 resources::read_host_values(platform, &lock, org, env, &project_names, None, None)
                     .await?;
+            if database.backup.is_some() {
+                crate::platform_env::backup_fields(&settings)?;
+            }
             for (project, instance) in projects.iter().zip(reserved) {
-                let connection =
-                    connection_for(&project.triple(), &instance, &platform.cluster.namespace);
-                let database = crate::platform_env::database_values(
-                    &connection,
-                    1,
-                    sizing.clone(),
-                    &settings,
-                )?;
                 configure_project(
-                    platform,
-                    project,
-                    app,
-                    &instance,
-                    &connection,
-                    database,
-                    &lock,
+                    platform, project, app, &instance, &database, &settings, &lock,
                 )
                 .await
                 .with_context(|| {
@@ -123,16 +115,16 @@ async fn configure_project(
     document: &EnvDocument,
     app: Option<&wamn_registry::AppName>,
     instance: &wamn_registry::instance_suffix::InstanceSuffix,
-    connection: &ConnectionConfig,
-    mut values: Value,
+    database: &Database,
+    settings: &PostgresSettings,
     lock: &LifecycleLock,
 ) -> anyhow::Result<()> {
     let triple = &document.triple();
+    let connection = &connection_for(triple, instance, &platform.cluster.namespace);
     let unconfigured = env_sql_effects::read_locked_configuration(lock, triple)
         .await?
         .is_none();
     let owner = connection.to_json()?;
-    let cluster = name::project_cluster(&connection.database);
     let schemas = if unconfigured {
         Vec::new()
     } else {
@@ -152,39 +144,36 @@ async fn configure_project(
         wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
     let connections = workload::connections(connection)?;
 
-    let cdc_key = super::broker::configure_project(platform, triple).await?;
-
-    super::chart_values::set_operation_values(
-        &mut values,
+    let applied = AppliedProjectSettings {
+        database: database.clone(),
+        postgres: settings.clone(),
+        nats_public_key: super::broker::configure_project(platform, triple).await?,
+        schemas,
+    };
+    let mut values = project_values(
+        platform,
         triple,
-        &cluster,
-        &connection.database,
+        instance,
+        connection,
+        Some(&applied),
         document.apps.keys(),
     )?;
-    values["publication"] =
-        super::chart_values::publication_values(triple, instance, &cluster, &publication, &schemas)
-            ["publication"]
-            .take();
-    values["databaseConfig"] = workload::configuration_values(triple, instance, &connections)?;
-    let image = platform
-        .selected_chart
-        .as_ref()
-        .context("release chart is not selected")?
-        .image("host")?;
-    values["cdcReader"] = reader_values(
-        triple,
-        &capture,
-        image,
-        &platform.nats_url,
-        platform.packages.registry_token_metadata,
-    );
-    values["cdcReader"]["natsPublicKey"] = cdc_key.into();
+    let schemas = &applied.schemas;
     let paused = env_sql_effects::capture_gap_open(lock, triple).await?;
     values["cdcReader"]["pause"] = paused.into();
-    // Wait for the database first because the reader needs the slot created below.
-    wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
     let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    super::release::apply_project(&platform.cluster, &platform.chart, &release, &values).await?;
+    let namespace = helm::org_release_namespace(&platform.cluster.namespace);
+    helm::recover_pending(&platform.cluster, &namespace, &release, Wait::None).await?;
+    env_sql_effects::save_project_applied(lock, triple, &applied).await?;
+    super::release::submit_project(
+        &platform.cluster,
+        &platform.chart,
+        &namespace,
+        &release,
+        &values,
+    )
+    .await?;
+    // Wait for the database before preparing the replication slot.
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
     if unconfigured {
         platform.prepare_database(connection).await?;
@@ -207,7 +196,7 @@ async fn configure_project(
                     &capture.to_json()?,
                     &connection.database,
                     &publication,
-                    &schemas,
+                    schemas,
                 )
                 .await?;
             }

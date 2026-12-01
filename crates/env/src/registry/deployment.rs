@@ -128,6 +128,7 @@ pub async fn record(
         .fetch_one(&mut **transaction)
         .await?;
     if reactivated {
+        super::configuration::write_applied(transaction, r.triple, None).await?;
         // The gap rows reference the registration. History preserves their old images.
         sqlx::query("DELETE FROM registry.capture_gap WHERE org=$1 AND project=$2 AND env=$3")
             .bind(r.triple.org.as_str())

@@ -11,7 +11,10 @@ use crate::env_sql::{
     close_capture_gap_sql, insert_capture_gap_sql, lock_newest_capture_gap_sql,
     select_event_reader_origin_sql, upsert_event_reader_sql,
 };
-use crate::registry::{configuration::EnvConfiguration, lifecycle_lock::LifecycleLock};
+use crate::registry::{
+    configuration::{AppliedProjectSettings, EnvConfiguration},
+    lifecycle_lock::LifecycleLock,
+};
 use anyhow::{Context as _, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -1141,6 +1144,38 @@ pub(crate) async fn read_locked_configuration(
     triple: &Triple,
 ) -> anyhow::Result<Option<EnvConfiguration>> {
     Ok(read_configuration(&mut *system.client().await, triple).await?)
+}
+
+pub(crate) async fn read_project_applied(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<Option<(InstanceSuffix, AppliedProjectSettings)>> {
+    let mut client = system.client().await;
+    Ok(crate::registry::configuration::read_applied(&mut client, triple).await?)
+}
+
+pub(crate) async fn require_project_applied(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<AppliedProjectSettings> {
+    read_project_applied(system, triple)
+        .await?
+        .map(|(_, applied)| applied)
+        .with_context(|| format!("project {triple} has no applied chart settings. Run env apply."))
+}
+
+pub(crate) async fn save_project_applied(
+    system: &LifecycleLock,
+    triple: &Triple,
+    applied: &AppliedProjectSettings,
+) -> anyhow::Result<()> {
+    let mut client = system.client().await;
+    let mut transaction = provision_project_env::provisioning_transaction(&mut client).await?;
+    crate::registry::configuration::write_applied(&mut transaction, triple, Some(applied))
+        .await
+        .with_context(|| format!("save the applied chart settings for {triple}"))?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 pub(crate) async fn fill(

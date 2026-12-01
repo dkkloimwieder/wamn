@@ -25,7 +25,7 @@ pub const POSTGRES_SETTINGS_CONFIG_MAP: &str = "wamn-platform";
 pub const POSTGRES_SETTINGS_KEY: &str = "postgres.json";
 
 /// Installation settings for project databases in an environment.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PostgresSettings {
     /// The image for the project database Cluster.
     pub image: String,
@@ -35,7 +35,7 @@ pub struct PostgresSettings {
 }
 
 /// The object storage destination and Secret reference for project backups.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PostgresBackupSettings {
     /// The object storage service URL.
     pub endpoint: String,

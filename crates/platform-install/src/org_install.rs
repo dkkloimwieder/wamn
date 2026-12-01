@@ -68,22 +68,32 @@ impl OrgInstaller {
     }
 
     pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
-        let target = &self.target;
+        let storage = helm::org_release_namespace(org.as_str());
+        if org_resources::namespace_exists(&self.target, &storage).await? {
+            helm::recover_pending(&self.target, &storage, ORG_RELEASE, helm::Wait::Provision)
+                .await?;
+        }
+        self.upgrade_release(&storage, values, helm::Wait::Provision)
+            .await
+    }
+
+    async fn upgrade_release(
+        &self,
+        storage: &str,
+        values: &Value,
+        wait: helm::Wait,
+    ) -> anyhow::Result<()> {
         let values_file =
             tempfile::NamedTempFile::new().context("create a file for public org values")?;
         serde_json::to_writer(values_file.as_file(), values).context("write public org values")?;
 
-        let storage = helm::org_release_namespace(org.as_str());
-        if org_resources::namespace_exists(target, &storage).await? {
-            helm::recover_pending(target, &storage, ORG_RELEASE, helm::Wait::Provision).await?;
-        }
         helm::upgrade(
-            target,
-            &storage,
+            &self.target,
+            storage,
             &self.chart,
             ORG_RELEASE,
             &[values_file.path()],
-            helm::Wait::Provision,
+            wait,
             helm::Install::CreateNamespace,
         )
         .await
@@ -128,24 +138,15 @@ impl OrgInstaller {
     pub(crate) async fn reload_control(
         &self,
         org: &OrgId,
+        values: &Value,
         sql_job_uid: &str,
     ) -> anyhow::Result<()> {
         // Control reads the mounted login at startup.
-        let values = tempfile::NamedTempFile::new().context("create a file for the SQL Job UID")?;
-        serde_json::to_writer(
-            values.as_file(),
-            &json!({"control": {"credentialJobUid": sql_job_uid}}),
-        )
-        .context("write the SQL Job UID")?;
+        let mut values = values.clone();
+        values["control"]["credentialJobUid"] = sql_job_uid.into();
         let storage = helm::org_release_namespace(org.as_str());
-        helm::update_values(
-            &self.target,
-            &storage,
-            &self.chart,
-            ORG_RELEASE,
-            values.path(),
-        )
-        .await?;
+        self.upgrade_release(&storage, &values, helm::Wait::None)
+            .await?;
         org_resources::wait_control_rollout(&self.target, org, sql_job_uid, DEADLINE).await
     }
 

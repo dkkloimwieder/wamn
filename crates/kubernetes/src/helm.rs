@@ -228,34 +228,6 @@ pub enum Install {
     SkipCrds,
 }
 
-/// Change explicit values on an existing release without reading them back into the caller.
-pub async fn update_values(
-    target: &Target,
-    namespace: &str,
-    chart: &std::path::Path,
-    name: &str,
-    values: &std::path::Path,
-) -> anyhow::Result<()> {
-    let (output, _) = mutation_output(
-        target,
-        namespace,
-        name,
-        "upgrade",
-        &[
-            chart.as_os_str(),
-            "--reuse-values".as_ref(),
-            "--server-side=true".as_ref(),
-            "-f".as_ref(),
-            values.as_os_str(),
-            "--history-max".as_ref(),
-            "50".as_ref(),
-        ],
-        Wait::None,
-    )
-    .await?;
-    stdout(output, "helm").map(drop)
-}
-
 /// An application upgrade failed and Helm restored its previous release.
 #[derive(Debug)]
 pub struct UpgradeRolledBack {
