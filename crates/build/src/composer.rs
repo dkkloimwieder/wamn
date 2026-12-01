@@ -30,7 +30,7 @@ struct Member {
 }
 
 /// Composes the overlay and the bases it calls into one component.
-pub fn compose(overlay: Vec<u8>, bases: Vec<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn compose(overlay: Vec<u8>, bases: Vec<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
     let overlay_imports = names(&overlay, "overlay", false)?;
     // Each base export the overlay imports, and the base that exports it.
     let mut plugs = BTreeMap::<String, usize>::new();
@@ -215,6 +215,9 @@ fn instantiate(graph: &mut CompositionGraph, name: &str, bytes: Vec<u8>) -> anyh
     let instance = graph.instantiate(package);
     Ok(Member { package, instance })
 }
+
+#[cfg(test)]
+mod app_composition;
 
 #[cfg(test)]
 mod tests {

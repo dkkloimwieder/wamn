@@ -1,3 +1,5 @@
+use super::compose;
+
 fn component(resolve: &wit_parser::Resolve, world: wit_parser::WorldId) -> Vec<u8> {
     let mut module =
         wit_component::dummy_module(resolve, world, wit_parser::ManglingAndAbi::Standard32);
@@ -43,8 +45,8 @@ fn composition_preserves_overlay_exports_that_use_base_types() {
     let world = resolve
         .select_world(&[overlay_package], None)
         .expect("resolve overlay");
-    let composed = wamn_build::composer::compose(component(&resolve, world), vec![base])
-        .expect("compose the typed overlay");
+    let composed =
+        compose(component(&resolve, world), vec![base]).expect("compose the typed overlay");
     let engine = wamn_engine::build_engine(&[]).expect("build inspection engine");
     wasmtime::component::Component::new(engine.inner(), composed)
         .expect("the typed application wrapper compiles");

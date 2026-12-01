@@ -89,7 +89,7 @@ pub async fn upload_web_artifact(
 }
 
 /// Copy a verified web archive and write its completion index last.
-pub async fn upload_web_to_store(
+pub(crate) async fn upload_web_to_store(
     registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
     prefix: &str,
@@ -175,7 +175,7 @@ pub async fn upload_platform_ui(
 ///
 /// # Errors
 /// Refuses invalid artifacts before writing, or conflicting existing objects.
-pub async fn upload_platform_ui_to_store(
+pub(crate) async fn upload_platform_ui_to_store(
     registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
     prefix: &str,
@@ -218,3 +218,6 @@ pub async fn upload_platform_ui_to_store(
     .await?;
     Ok((root, true))
 }
+
+#[cfg(test)]
+mod tests;
