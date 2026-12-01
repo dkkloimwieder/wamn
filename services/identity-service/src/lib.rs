@@ -1,5 +1,12 @@
 //! The identity authority serves public keys, user login, and operator user management.
 
+macro_rules! unavailable {
+    ($($fields:tt)+) => {{
+        tracing::warn!($($fields)+);
+        $crate::unavailable()
+    }};
+}
+
 use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
 mod authentication_event;
@@ -13,9 +20,10 @@ mod workload;
 
 use std::convert::Infallible;
 use std::fmt;
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -37,6 +45,7 @@ use wamn_identity::identity::session_keys::{
 };
 use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
 use wamn_identity_protocol::issuer::JWKS_PATH;
+use wamn_identity_protocol::nats::REFRESH_ACCOUNT_PATH;
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_role::IDENTITY_ISSUER_LOGIN;
@@ -292,6 +301,36 @@ impl IdentityService {
         peer: IpAddr,
         listener: Listener,
     ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let started = Instant::now();
+        let method = [
+            "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "CONNECT", "PATCH", "TRACE",
+        ]
+        .into_iter()
+        .find(|method| *method == request.method().as_str())
+        .unwrap_or("unknown");
+        let path = request.uri().path();
+        let probe = matches!(path, "/readyz" | "/healthz");
+        let route = (matches!(path, "/readyz" | JWKS_PATH | "/users" | "/users/disable")
+            || path == REFRESH_ACCOUNT_PATH
+            || authentication_event::workload_event(path).is_some()
+            || authentication_event::password_event(path).is_some())
+        .then(|| path.to_owned());
+        let reply = self.handle(request, peer, listener).await?;
+        if !probe || reply.status() != StatusCode::OK {
+            let route = route.as_deref().unwrap_or("unknown");
+            let status = reply.status().as_u16();
+            let elapsed_ms = started.elapsed().as_millis();
+            tracing::info!(method, route, status, elapsed_ms, "identity request");
+        }
+        Ok(reply)
+    }
+
+    async fn handle(
+        &self,
+        request: Request<Incoming>,
+        peer: IpAddr,
+        listener: Listener,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
         let post = request.method() == Method::POST && request.uri().query().is_none();
         let event_type = (listener == Listener::Password && post)
             .then(|| authentication_event::password_event(request.uri().path()))
@@ -340,24 +379,27 @@ impl IdentityService {
         {
             response(StatusCode::NOT_FOUND, "text/plain", b"not found\n".to_vec())
         } else {
+            let open_failed = |error: IdentityServiceError| tracing::warn!(%error);
+            let read_failed = |error| tracing::warn!(%error, "read public signing keys failed");
             match request.uri().path() {
                 "/readyz" => match tokio::time::timeout(IO_TIMEOUT, async {
-                    let mut database = self.inner.database().await.map_err(|_| ())?;
+                    let mut database = self.inner.database().await.map_err(open_failed)?;
                     session_jwks(&mut database.client, &self.inner.issuer)
                         .await
-                        .map_err(|_| ())
+                        .map_err(read_failed)
                 })
                 .await
                 {
                     Ok(Ok(_)) => response(StatusCode::OK, "text/plain", b"ok\n".to_vec()),
-                    _ => unavailable(),
+                    Ok(Err(())) => unavailable(),
+                    Err(_) => unavailable!(limit = ?IO_TIMEOUT, "readiness timed out"),
                 },
                 JWKS_PATH => {
                     match tokio::time::timeout(IO_TIMEOUT, async {
-                        let mut database = self.inner.database().await.map_err(|_| ())?;
+                        let mut database = self.inner.database().await.map_err(open_failed)?;
                         session_jwks(&mut database.client, &self.inner.issuer)
                             .await
-                            .map_err(|_| ())
+                            .map_err(read_failed)
                     })
                     .await
                     {
@@ -379,9 +421,10 @@ impl IdentityService {
                                     .insert("age", "0".parse().expect("constant origin age"));
                                 response
                             }
-                            Err(_) => unavailable(),
+                            Err(error) => unavailable!(%error, "encode JWKS failed"),
                         },
-                        Ok(Err(())) | Err(_) => unavailable(),
+                        Ok(Err(())) => unavailable(),
+                        Err(_) => unavailable!(limit = ?IO_TIMEOUT, "read JWKS timed out"),
                     }
                 }
                 _ => response(StatusCode::NOT_FOUND, "text/plain", b"not found\n".to_vec()),
@@ -423,7 +466,7 @@ fn unavailable() -> Response<Full<Bytes>> {
 
 fn refusal_response(status: StatusCode, error: impl serde::Serialize) -> Response<Full<Bytes>> {
     serde_json::to_vec(&wamn_identity_protocol::wire::RefusalBody { error }).map_or_else(
-        |_| unavailable(),
+        |_| unavailable!("encode identity refusal failed"),
         |body| response(status, "application/json", body),
     )
 }
@@ -484,19 +527,37 @@ pub async fn serve(
                 }
             } => {
                 let (tcp, peer) = accepted.map_err(|_| IdentityServiceError::new("identity HTTPS accept failed"))?;
-                let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else { drop(tcp); continue; };
+                let permit = Arc::clone(&slots).try_acquire_owned().inspect_err(|error| {
+                    tracing::warn!(%error, "identity HTTPS connection limit reached");
+                });
+                let Ok(slot) = permit else { continue; };
                 let acceptor = acceptor.clone();
                 let service = Arc::clone(&service.inner);
                 connections.spawn(async move {
                     let _slot = slot;
-                    let Ok(Ok(tls)) = tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)).await else { return; };
+                    let tls = match tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)).await {
+                        Ok(Ok(tls)) => tls,
+                        Ok(Err(error)) => {
+                            if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) {
+                                tracing::debug!(%error, "identity TLS accept failed");
+                            } else {
+                                tracing::warn!(%error, "identity TLS accept failed");
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, limit = ?IO_TIMEOUT, "identity TLS accept timed out");
+                            return;
+                        }
+                    };
                     let handler = service_fn(move |request| {
                         let service = IdentityService { inner: Arc::clone(&service) };
                         async move { service.respond(request, peer.ip(), listener).await }
                     });
                     let _ = http1::Builder::new().timer(TokioTimer::new())
                         .header_read_timeout(IO_TIMEOUT)
-                        .serve_connection(TokioIo::new(tls), handler).await;
+                        .serve_connection(TokioIo::new(tls), handler).await
+                        .inspect_err(|error| tracing::warn!(%error, "serve identity HTTPS connection failed"));
                 });
             }
             completed = connections.join_next(), if !connections.is_empty() => {

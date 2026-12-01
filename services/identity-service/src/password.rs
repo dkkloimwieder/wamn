@@ -93,7 +93,9 @@ pub(super) async fn respond(
             throttled()
         }
         Ok(_permit) => {
-            if let Ok(started_at) = session_token::unix_seconds() {
+            if let Ok(started_at) = session_token::unix_seconds()
+                .inspect_err(|error| tracing::warn!(%error, "read session clock failed"))
+            {
                 if let Ok(reply) = tokio::time::timeout(
                     REQUEST_TIMEOUT,
                     handle(inner, state, request, started_at, &mut event),
@@ -105,7 +107,7 @@ pub(super) async fn respond(
                     if event.outcome.is_some() {
                         event.outcome = Some(Outcome::TimedOut);
                     }
-                    unavailable()
+                    unavailable!(limit = ?REQUEST_TIMEOUT, "identity password request timed out")
                 }
             } else {
                 unavailable()
@@ -124,8 +126,13 @@ async fn handle(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     // SQLx flushes pending transaction rollbacks before returning a session to the pool.
-    let Ok(mut database) = inner.pool.acquire().await else {
-        return unavailable();
+    let mut database = match inner.pool.acquire().await {
+        Ok(database) => database,
+        Err(sqlx::Error::PoolTimedOut) => {
+            let limit = inner.pool.options().get_acquire_timeout();
+            return unavailable!(?limit, "acquire password database connection timed out");
+        }
+        Err(_) => return unavailable!("acquire password database connection failed"),
     };
     if let Some(reply) = admission_reply(
         &password_requests::admit(
@@ -352,7 +359,7 @@ async fn handle(
 fn exchange_failure(error: &ExchangeFailure, event: &mut Event) -> Response<Full<Bytes>> {
     match error {
         ExchangeFailure::Unauthorized => session::unauthorized(),
-        ExchangeFailure::Unavailable => unavailable(),
+        ExchangeFailure::Unavailable => unavailable!("identity session exchange failed"),
         ExchangeFailure::Password(error) => {
             if event.outcome == Some(Outcome::Unavailable) {
                 event.outcome = Some(Outcome::password(error));
@@ -368,7 +375,7 @@ fn delivery_failure(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     match error {
-        DeliveryFailure::Unavailable => unavailable(),
+        DeliveryFailure::Unavailable => unavailable!("read recovery recipient failed"),
         DeliveryFailure::UnknownPrincipal => {
             tracing::info!(email = %email, cause = %RefusalCause::NoSuchAccount, "password request refused");
             invalid()
@@ -390,7 +397,7 @@ fn renewable_response(Session { token, renewal }: &Session) -> Response<Full<Byt
         login_expires_at: renewal.login.expires_at,
     }) {
         Ok(bytes) => response(StatusCode::OK, "application/json", bytes),
-        Err(_) => unavailable(),
+        Err(error) => unavailable!(%error, "encode session response failed"),
     }
 }
 
@@ -452,6 +459,7 @@ pub(super) fn admission_reply(
             Some(throttled())
         }
         Err(_) => {
+            tracing::warn!("check identity request admission failed");
             if let Some(event) = event {
                 event.outcome = Some(Outcome::Unavailable);
             }
@@ -476,7 +484,7 @@ fn capture_lossy_email(bytes: &[u8], event: &mut Event) {
 fn password_failure(error: &PasswordError) -> Response<Full<Bytes>> {
     match error.error_type() {
         PasswordErrorType::Busy => throttled(),
-        PasswordErrorType::Infrastructure => unavailable(),
+        PasswordErrorType::Infrastructure => unavailable!(%error, "password operation failed"),
         PasswordErrorType::Policy | PasswordErrorType::Refused => invalid(),
     }
 }

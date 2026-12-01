@@ -202,7 +202,7 @@ pub(super) async fn ensure_account(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     let Some(state) = &inner.nats else {
-        return unavailable();
+        return unavailable!("identity NATS signer is unavailable");
     };
     let Ok(request) = serde_json::from_slice::<EnsureAccount>(body) else {
         event.outcome = Some(Outcome::RequestInvalid);
@@ -245,7 +245,7 @@ pub(super) async fn ensure_account(
         Ok(None) if count == 0 => json(&Account {
             public_key: String::new(),
         }),
-        Ok(None) => unavailable(),
+        Ok(None) => unavailable!("NATS environment account is absent"),
         Err(error) if error.is_scope_refused() => scope_refused(event),
         Err(error) if error.is_limit_refused() => {
             tracing::warn!(error = ?error, "NATS environment limits refused");
@@ -274,7 +274,7 @@ pub(super) async fn refresh_account(
     } else {
         match key_store::account_needs_refresh(client, &inner.issuer, org, &request.env).await {
             Ok(false) => (),
-            Ok(true) => return unavailable(),
+            Ok(true) => return unavailable!("refresh NATS account without a signer failed"),
             Err(error) => return signing_error(&error),
         }
     }
@@ -371,7 +371,7 @@ pub(super) async fn sign_user(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     if inner.nats.is_none() {
-        return unavailable();
+        return unavailable!("identity NATS signer is unavailable");
     }
     let Ok(request) = serde_json::from_slice::<SignUser>(body) else {
         event.outcome = Some(Outcome::RequestInvalid);
@@ -458,7 +458,7 @@ pub(super) fn sign_host_user(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     let Some(state) = &inner.nats else {
-        return unavailable();
+        return unavailable!("identity NATS signer is unavailable");
     };
     let Ok(request) = serde_json::from_slice::<SignHostUser>(body) else {
         event.outcome = Some(Outcome::RequestInvalid);
@@ -521,7 +521,7 @@ fn invalid() -> Response<Full<Bytes>> {
 
 fn json(body: &impl Serialize) -> Response<Full<Bytes>> {
     serde_json::to_vec(body).map_or_else(
-        |_| unavailable(),
+        |_| unavailable!("encode identity NATS response failed"),
         |body| response(StatusCode::OK, "application/json", body),
     )
 }

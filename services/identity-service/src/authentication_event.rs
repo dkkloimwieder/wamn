@@ -59,6 +59,7 @@ pub(super) async fn append(
     }
     tracing::warn!(
         event_type = event.event_type.code(),
+        limit_ms = result.is_err().then_some(APPEND_TIMEOUT.as_millis()),
         "authentication event append failed"
     );
     false
@@ -87,6 +88,7 @@ pub(super) async fn finish_delivery(
         }
     })
     .await
+    .inspect_err(|_| tracing::warn!("authentication delivery task failed"))
     .unwrap_or(false)
 }
 

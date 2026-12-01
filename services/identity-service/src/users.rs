@@ -32,6 +32,8 @@ use crate::{
     refusal_response, response, unavailable, workload,
 };
 
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(super) async fn respond(
     inner: &Arc<Inner>,
     request: Request<Incoming>,
@@ -45,11 +47,9 @@ pub(super) async fn respond(
             throttled()
         }
         Ok(permit) => {
-            if let Ok(reply) = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                handle(inner, request, &mut event, permit),
-            )
-            .await
+            if let Ok(reply) =
+                tokio::time::timeout(REQUEST_TIMEOUT, handle(inner, request, &mut event, permit))
+                    .await
             {
                 reply
             } else {
@@ -58,7 +58,7 @@ pub(super) async fn respond(
                 {
                     event.outcome = Some(Outcome::TimedOut);
                 }
-                unavailable()
+                unavailable!(limit = ?REQUEST_TIMEOUT, "identity workload timed out")
             }
         }
     };
@@ -86,6 +86,7 @@ async fn handle(
         return forbidden();
     };
     let Some(api) = &inner.kubernetes else {
+        tracing::warn!("identity Kubernetes client is unavailable");
         return unavailable();
     };
     let route = parts.uri.path();
@@ -115,8 +116,9 @@ async fn handle(
             event.outcome = Some(Outcome::RequestInvalid);
             return invalid();
         };
-        let Ok(mut db) = connect_database(&inner.connection).await else {
-            return unavailable();
+        let mut db = match connect_database(&inner.connection).await {
+            Ok(db) => db,
+            Err(error) => return unavailable!(%error),
         };
         db.workload_slot = Some(permit);
         let mapping = match workload_identity::mapped_env(&mut db.client, &account.namespace).await
@@ -162,8 +164,9 @@ async fn handle(
             event.org = Some(org.clone());
         }
     }
-    let Ok(mut db) = connect_database(&inner.connection).await else {
-        return unavailable();
+    let mut db = match connect_database(&inner.connection).await {
+        Ok(db) => db,
+        Err(error) => return unavailable!(%error),
     };
     db.workload_slot = Some(permit);
     match Issuer(&mut db.client).org_activity(&org).await {
@@ -176,7 +179,7 @@ async fn handle(
             set_outcome(event, Outcome::OrgUnknown);
             return forbidden();
         }
-        Err(_) => return unavailable(),
+        Err(_) => return unavailable!("read identity org activity failed"),
     }
     if route != REFRESH_ACCOUNT_PATH
         && let Some(reply) = admission_reply(
@@ -267,6 +270,7 @@ async fn disable(
     principal: &PrincipalId,
 ) -> Response<Full<Bytes>> {
     let Ok(mut tx) = begin_user_write(client).await else {
+        tracing::warn!("begin user disable failed");
         return unavailable();
     };
     if let Err(error) = wamn_identity::identity::org::disable_user(&mut tx, principal, org).await {
@@ -277,10 +281,11 @@ async fn disable(
             Some(IdentityRefusal::UserInAnotherOrg) => {
                 refusal_response(StatusCode::CONFLICT, IdentityRefusalCode::UserInAnotherOrg)
             }
-            _ => unavailable(),
+            _ => unavailable!("disable identity user failed"),
         };
     }
     if tx.commit().await.is_err() {
+        tracing::warn!("commit user disable failed");
         return unavailable();
     }
     response(StatusCode::NO_CONTENT, "application/json", Vec::new())
@@ -310,7 +315,7 @@ async fn invite(
             event.outcome = Some(Outcome::password(&error));
             return refusal(&error, &email);
         }
-        Err(DeliveryFailure::Unavailable) => return unavailable(),
+        Err(DeliveryFailure::Unavailable) => return unavailable!("read invite recipient failed"),
     };
     let accepted = mail
         .invite(
@@ -320,6 +325,7 @@ async fn invite(
             invitation.token.expires_at(),
         )
         .await
+        .inspect_err(|error| tracing::warn!(%error, "send identity invitation failed"))
         .is_ok();
     if authentication_event::finish_delivery(database, invitation.token, accepted, event).await {
         response(
@@ -336,6 +342,7 @@ async fn invite(
 /// with the principal and whether it has a password credential.
 async fn create_user(client: &mut Client, request: &UserRequest) -> Response<Full<Bytes>> {
     let Ok(mut tx) = begin_user_write(client).await else {
+        tracing::warn!("begin user creation failed");
         return unavailable();
     };
     let account = match create_or_reuse_user(&mut tx, &request.email, &request.display_name).await {
@@ -344,12 +351,13 @@ async fn create_user(client: &mut Client, request: &UserRequest) -> Response<Ful
             let status = match error.error_type() {
                 IdentityErrorType::InvalidInput => StatusCode::BAD_REQUEST,
                 IdentityErrorType::Conflict => StatusCode::CONFLICT,
-                _ => return unavailable(),
+                _ => return unavailable!("create identity user failed"),
             };
             return refusal_response(status, error.to_string());
         }
     };
     if tx.commit().await.is_err() {
+        tracing::warn!("commit user creation failed");
         return unavailable();
     }
     let body = UserResponse {
