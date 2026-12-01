@@ -1,13 +1,16 @@
 //! S3 and GCS client construction and health checks.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use object_store::aws::AmazonS3Builder;
-use object_store::client::{ClientConfigKey, DnsFuture, DnsResolver, HttpClient, HttpConnector};
+use object_store::client::{ClientConfigKey, HttpClient, HttpConnector};
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::{ClientOptions, RetryConfig};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::HeaderValue;
 use url::{Host, Url};
 use wamn_connection_type::{BlobstoreDefinition, BlobstoreProvider};
 
@@ -34,8 +37,11 @@ pub fn s3(
     timeout: Duration,
     permits_address: fn(IpAddr) -> bool,
 ) -> anyhow::Result<StoreClient> {
-    let client =
-        Arc::new(s3_builder(endpoint, container, secret, timeout, permits_address)?.build()?);
+    let connector = S3Connector {
+        dns: S3Dns { permits_address },
+        resolved: None,
+    };
+    let client = Arc::new(s3_builder(endpoint, container, secret, timeout, connector)?.build()?);
     let store = Arc::clone(&client);
     Ok(StoreClient {
         store: Objects::new(store),
@@ -64,7 +70,7 @@ fn s3_builder(
     container: &str,
     secret: &str,
     timeout: Duration,
-    permits_address: fn(IpAddr) -> bool,
+    connector: S3Connector,
 ) -> anyhow::Result<AmazonS3Builder> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -75,10 +81,11 @@ fn s3_builder(
         secret_key: String,
     }
 
+    // The HTTP client does not resolve IP literals through S3Dns.
     match endpoint.host() {
         Some(Host::Domain(_)) => {}
-        Some(Host::Ipv4(address)) if permits_address(address.into()) => {}
-        Some(Host::Ipv6(address)) if permits_address(address.into()) => {}
+        Some(Host::Ipv4(address)) if (connector.dns.permits_address)(address.into()) => {}
+        Some(Host::Ipv6(address)) if (connector.dns.permits_address)(address.into()) => {}
         _ => anyhow::bail!("S3 endpoint address refused"),
     }
     let credential: Credential = serde_json::from_str(secret).map_err(|_| {
@@ -94,58 +101,90 @@ fn s3_builder(
         .with_client_options(
             ClientOptions::new()
                 .with_allow_http(endpoint.scheme() == "http")
-                .with_dns_resolver(Arc::new(S3Dns { permits_address }))
+                .with_user_agent(HeaderValue::from_static(concat!(
+                    env!("CARGO_PKG_NAME"),
+                    "/",
+                    env!("CARGO_PKG_VERSION")
+                )))
                 .with_timeout(timeout),
         )
+        .with_http_connector(connector)
         .with_retry(RetryConfig {
             retry_timeout: timeout,
             ..Default::default()
         }))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct S3Dns {
     permits_address: fn(IpAddr) -> bool,
 }
 
-impl DnsResolver for S3Dns {
-    fn resolve(&self, host: &str) -> DnsFuture {
-        let host = host.to_owned();
-        let permits_address = self.permits_address;
+impl S3Dns {
+    async fn lookup(self, host: &str) -> io::Result<Vec<SocketAddr>> {
+        let addresses: Vec<_> = tokio::net::lookup_host((host, 0)).await?.collect();
+        if addresses.is_empty() {
+            return Err(io::Error::other("S3 endpoint has no address"));
+        }
+        if !addresses
+            .iter()
+            .all(|address| (self.permits_address)(address.ip()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "S3 endpoint address refused",
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+impl Resolve for S3Dns {
+    fn resolve(&self, host: Name) -> Resolving {
+        let dns = *self;
         Box::pin(async move {
-            let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .map(|address| address.ip())
-                .filter(|address| permits_address(*address))
-                .collect();
-            if addresses.is_empty() {
-                return Err("S3 endpoint has no allowed address".into());
-            }
-            Ok(addresses)
+            let addresses = dns.lookup(host.as_str()).await?;
+            Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
 }
 
 #[derive(Debug)]
-struct ProbeConnector {
-    resolution: Option<(String, Vec<SocketAddr>)>,
+struct S3Connector {
+    dns: S3Dns,
+    resolved: Option<(String, Vec<SocketAddr>)>,
 }
 
-impl HttpConnector for ProbeConnector {
+impl HttpConnector for S3Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let user_agent = options.get_config_value(&ClientConfigKey::UserAgent);
+        let user_agent = options
+            .get_config_value(&ClientConfigKey::UserAgent)
+            .expect("S3 client options include a User-Agent");
         let mut client = reqwest::Client::builder()
-            .https_only(true)
+            .https_only(
+                options
+                    .get_config_value(&ClientConfigKey::AllowHttp)
+                    .as_deref()
+                    != Some("true"),
+            )
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            // object_store keeps the default User-Agent private.
-            .user_agent(user_agent.as_deref().unwrap_or("object_store/0.14.2"));
+            // Object metadata uses the stored byte length.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .dns_resolver(self.dns)
+            .user_agent(user_agent);
+        if let Some((host, addresses)) = &self.resolved {
+            client = client.resolve_to_addrs(host, addresses);
+        }
         if let Some(timeout) = options.get_config_value(&ClientConfigKey::ConnectTimeout) {
-            let timeout = humantime::parse_duration(&timeout).map_err(probe_error)?;
+            let timeout = humantime::parse_duration(&timeout).map_err(s3_http_error)?;
             client = client.connect_timeout(timeout);
         }
         if let Some(timeout) = options.get_config_value(&ClientConfigKey::Timeout) {
-            client = client.timeout(humantime::parse_duration(&timeout).map_err(probe_error)?);
+            client = client.timeout(humantime::parse_duration(&timeout).map_err(s3_http_error)?);
         }
         if options
             .get_config_value(&ClientConfigKey::Http1Only)
@@ -153,14 +192,11 @@ impl HttpConnector for ProbeConnector {
         {
             client = client.http1_only();
         }
-        if let Some((host, addresses)) = &self.resolution {
-            client = client.resolve_to_addrs(host, addresses);
-        }
-        Ok(HttpClient::new(client.build().map_err(probe_error)?))
+        Ok(HttpClient::new(client.build().map_err(s3_http_error)?))
     }
 }
 
-fn probe_error(source: impl std::error::Error + Send + Sync + 'static) -> object_store::Error {
+fn s3_http_error(source: impl std::error::Error + Send + Sync + 'static) -> object_store::Error {
     object_store::Error::Generic {
         store: "S3",
         source: Box::new(source),
@@ -211,25 +247,13 @@ pub async fn health(
             let credential =
                 credential.ok_or_else(|| anyhow::anyhow!("storage credential unavailable"))?;
             anyhow::ensure!(endpoint.scheme() == "https", "S3 probes require HTTPS");
-            let resolution = match endpoint.host() {
-                Some(Host::Domain(host)) => {
-                    let port = endpoint.port().unwrap_or(443);
-                    let addresses: Vec<_> =
-                        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
-                            .await??
-                            .collect();
-                    anyhow::ensure!(!addresses.is_empty(), "S3 probe endpoint has no address");
-                    anyhow::ensure!(
-                        addresses
-                            .iter()
-                            .all(|address| permits_address(address.ip())),
-                        "S3 probe address refused"
-                    );
-                    Some((host.to_owned(), addresses))
-                }
-                Some(Host::Ipv4(address)) if permits_address(address.into()) => None,
-                Some(Host::Ipv6(address)) if permits_address(address.into()) => None,
-                _ => anyhow::bail!("S3 probe address refused"),
+            let dns = S3Dns { permits_address };
+            // Resolve once so a refusal ends the probe before the HTTP client can retry.
+            let resolved = if let Some(Host::Domain(host)) = endpoint.host() {
+                let addresses = tokio::time::timeout(timeout, dns.lookup(host)).await??;
+                Some((host.to_owned(), addresses))
+            } else {
+                None
             };
             Arc::new(
                 s3_builder(
@@ -237,9 +261,8 @@ pub async fn health(
                     &bound.container,
                     credential,
                     timeout,
-                    permits_address,
+                    S3Connector { dns, resolved },
                 )?
-                .with_http_connector(ProbeConnector { resolution })
                 .build()?,
             )
         }
@@ -255,4 +278,59 @@ pub async fn health(
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::store::ObjectPath;
+
+    #[tokio::test]
+    async fn s3_refuses_a_blocked_ip_and_does_not_follow_redirects() {
+        let permits_address = |address| address == IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let timeout = Duration::from_secs(2);
+        let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let blocked = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+            .await
+            .unwrap();
+        let origin = Url::parse(&format!("http://{}", endpoint.local_addr().unwrap())).unwrap();
+        let target = Url::parse(&format!("http://{}", blocked.local_addr().unwrap())).unwrap();
+        let credentials = serde_json::json!({"ACCESS_KEY_ID": "", "ACCESS_SECRET_KEY": ""});
+        let credentials = credentials.to_string();
+        assert!(s3(&target, "bucket", &credentials, timeout, permits_address).is_err());
+        let client = s3(&origin, "bucket", &credentials, timeout, permits_address).unwrap();
+
+        let serve_redirect = async {
+            let (stream, _) = endpoint.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .get_mut()
+                .write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let path = ObjectPath::new("item");
+        let read = client.store.head(&path);
+        tokio::select! {
+            biased;
+            _ = blocked.accept() => panic!("S3 connected to the redirect destination"),
+            outcome = tokio::time::timeout(timeout, async { tokio::join!(serve_redirect, read) }) => {
+                let ((), result) = outcome.expect("redirect request must finish");
+                assert!(result.is_err());
+            }
+        }
+    }
 }

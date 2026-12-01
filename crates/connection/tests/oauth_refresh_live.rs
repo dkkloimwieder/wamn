@@ -163,9 +163,7 @@ async fn oauth_refresh_records_attempts_and_serializes_hosts() -> anyhow::Result
         .await?;
     tx.commit().await?;
 
-    let (second_connection, _) = second_db
-        .checkout_platform(second.project(), AuthorityClass::Platform)
-        .await?;
+    let (second_connection, _) = second_db.checkout_platform(second.project()).await?;
 
     let provider = OAuthProvider::default();
     let (entered, waiting) = tokio::sync::oneshot::channel();
@@ -179,7 +177,7 @@ async fn oauth_refresh_records_attempts_and_serializes_hosts() -> anyhow::Result
         // The provider can use the only pool connection during a refresh.
         let (mut pool_connection, _) = tokio::time::timeout(
             Duration::from_secs(1),
-            first_db.checkout_platform(first.project(), AuthorityClass::Platform),
+            first_db.checkout_platform(first.project()),
         )
         .await??;
         sqlx::query("SELECT id FROM platform.connection WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
@@ -200,9 +198,7 @@ async fn oauth_refresh_records_attempts_and_serializes_hosts() -> anyhow::Result
         ));
         let connection_returned = async {
             drop(second_connection);
-            second_db
-                .checkout_platform(second.project(), AuthorityClass::Platform)
-                .await
+            second_db.checkout_platform(second.project()).await
         };
         // Queue the refresh first while the test holds the only connection.
         // The pool grants checkouts in order, so the test waits for the lease read.
