@@ -211,8 +211,7 @@ Bind the provisioning actor in the same transaction so that PostgreSQL can recor
 BEGIN;
 SET LOCAL ROLE wamn_system;
 INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-SELECT id, '', '', 'wamn:provisioning'
-FROM identity.principal WHERE type = 'platform' AND subject = 'wamn:provisioning';
+VALUES (wamn_authority.platform_principal('wamn:provisioning'), '', '', 'wamn:provisioning');
 UPDATE registry.env SET nats_connections = 96 WHERE org = 'acme' AND env = 'dev';
 COMMIT;
 ```

@@ -79,6 +79,7 @@ struct Authority {
     version: u32,
     hash: wamn_digest::Digest,
     principal: PrincipalId,
+    is_workflow_user: bool,
     role: String,
     generation: Option<i64>,
     request_deadline: Option<Instant>,

@@ -694,9 +694,8 @@ pub(crate) mod tests {
     ) -> (crate::Database, url::Url, Vec<PrincipalId>) {
         let url = database_admin_url(&system.postgres, &system.database).unwrap();
         let mut admin = connect_database(url.as_str()).await.unwrap();
-        let actor = PlatformComponent::Provisioning.principal_id();
-        sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,$1) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id")
-            .bind(sqlx::types::Uuid::from(actor)).execute(&mut admin.client).await.unwrap();
+        sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,wamn_authority.platform_principal($1)) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id")
+            .bind(PlatformComponent::Provisioning.principal_name()).execute(&mut admin.client).await.unwrap();
         let mut members = Vec::new();
         for (subject, email, display_name) in users {
             let id = sqlx::query_scalar::<_, sqlx::types::Uuid>(
@@ -874,15 +873,19 @@ pub(crate) mod tests {
         .fetch_one(&mut admin.client)
         .await
         .unwrap();
+        let actor = wamn_test_infrastructure::identity::platform_principal_id(
+            &mut admin.client,
+            &PlatformComponent::IdentityService.principal_name(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (0..4).map(|index| row.get(index)).collect::<Vec<String>>(),
             [
                 "carol@example.invalid",
                 "carol@example.invalid",
                 "Carol",
-                &PlatformComponent::IdentityService
-                    .principal_id()
-                    .to_string()
+                &actor.to_string()
             ]
         );
         sqlx::query("UPDATE identity.principal SET active = false WHERE id = $1")

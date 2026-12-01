@@ -13,7 +13,8 @@ use crate::RunStatus;
 pub(super) fn select_production_lease_sql() -> &'static str {
     "SELECT q.run_id, r.input_json::text, r.graph_id, r.graph_version, \
             r.graph_hash, r.execution_principal_id, r.execution_role, \
-            r.state_json::text, r.event_root_run_id, r.event_depth \
+            r.state_json::text, r.event_root_run_id, r.event_depth, \
+            r.execution_principal_id = wamn_authority.platform_principal($3) \
        FROM run_queue AS q JOIN run AS r USING (run_id) \
       WHERE r.package_id = $1 AND r.env = $2 \
         AND q.lease_expires_at <= clock_timestamp() AND q.attempts < q.max_attempts \

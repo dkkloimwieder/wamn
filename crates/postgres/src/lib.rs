@@ -15,7 +15,9 @@ pub mod platform_identity;
 pub mod provisioning_transaction;
 
 pub use acl_roles::{ensure_acl_roles_sql, role_bootstrap_lock_sql};
-pub use platform_identity::{bind_platform_principal, bind_platform_principal_sql};
+pub use platform_identity::{
+    bind_platform_identity, bind_platform_principal, bind_platform_principal_sql,
+};
 
 pub use connection_guard::ConnectionGuard;
 pub use connection_options::{

@@ -265,7 +265,7 @@ pub(crate) async fn first_owner(
         return Ok(StatusCode::FORBIDDEN);
     }
     crate::control_sql::lock_first_owner(&mut tx, org).await?;
-    let (has_owner, same_owner) = crate::control_sql::org_role_holders(
+    let (has_owner, same_owner, actor) = crate::control_sql::org_role_holders(
         &mut tx,
         org,
         ORG_ADMIN_ROLE,
@@ -292,14 +292,13 @@ pub(crate) async fn first_owner(
             return Ok(StatusCode::BAD_REQUEST);
         }
     }
+    let operation = PlatformComponent::Provisioning.principal_name();
+    let actor = PrincipalId::from(actor);
     tx.commit().await?;
     drop(writer);
 
     let deployments =
         crate::control_sql::configured_project_deployments(&handlers.control, org).await?;
-    let provisioner = PlatformComponent::Provisioning;
-    let actor = provisioner.principal_id();
-    let operation = provisioner.principal_name();
     for (triple, instance) in deployments {
         let login = handlers.logins.login(&triple, &instance).await?;
         let authority = {
