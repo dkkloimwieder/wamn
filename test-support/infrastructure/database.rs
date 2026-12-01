@@ -12,6 +12,7 @@ use sqlx::PgConnection;
 use url::Url;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
+use wamn_postgres::database::{ConnectionConfig, capture_configuration};
 
 use crate::containers::{
     Postgres, random_password, render_platform_with, start_postgres, validate_database_name,
@@ -287,9 +288,9 @@ impl Project {
 async fn apply_project_chart(
     postgres: &Postgres,
     database: &str,
-) -> Result<(wamn_postgres::database::ConnectionConfig, Vec<Resource>)> {
+) -> Result<(ConnectionConfig, Vec<Resource>)> {
     let owner = WorkloadRoleFamily::Migration.login_name();
-    let connection = wamn_postgres::database::ConnectionConfig {
+    let connection = ConnectionConfig {
         host: "127.0.0.1".into(),
         port: 5432,
         database: database.to_owned(),
@@ -330,7 +331,7 @@ pub async fn bootstrap_project(postgres: &Postgres, database: &str) -> Result<Ur
 pub(crate) async fn install_project(
     postgres: &Postgres,
     database: &str,
-) -> Result<(PgConnection, Vec<String>)> {
+) -> Result<(PgConnection, ConnectionConfig, Vec<String>)> {
     let (connection, documents) = apply_project_chart(postgres, database).await?;
     let owner_url = postgres.database_url(database, connection.username.as_str(), PASSWORD)?;
     let mut project = wamn_postgres::connect(owner_url.as_str()).await?;
@@ -342,28 +343,37 @@ pub(crate) async fn install_project(
     wamn_env::project_setup::install_project(&mut project).await?;
     let logins = wamn_env::provision_project_env::workload::connections(&connection)?;
     wamn_env::project_setup::grant(&mut project, &logins).await?;
-    Ok((project, declared_extensions(documents)))
+    Ok((project, connection, declared_extensions(documents)))
 }
 
 /// Install a project database the way an environment apply does.
 pub async fn project() -> Result<Project> {
     let postgres = start_postgres().await?;
-    let database = wamn_registry::name::project_env_database_name(
-        &"acme".parse()?,
-        &"billing".parse()?,
-        &"dev".parse()?,
-        &"a1b2c3d4".parse()?,
+    let (org, project_id, env, instance) = (
+        "acme".parse()?,
+        "billing".parse()?,
+        "dev".parse()?,
+        "a1b2c3d4".parse()?,
     );
-    let (mut project, extensions) = install_project(&postgres, &database).await?;
-    // A package migration creates each model schema, then the environment grants its capture.
+    let database =
+        wamn_registry::name::project_env_database_name(&org, &project_id, &env, &instance);
+    let (mut project, connection, extensions) = install_project(&postgres, &database).await?;
+    // A package migration creates the model schema before the environment sets up capture.
     execute(
         &mut project,
         &format!("CREATE SCHEMA {}", escape_identifier(MODEL_SCHEMA)),
     )
     .await?;
-    execute(
-        &mut project,
-        &wamn_env::capture_sql::cdc_schema_sql_bundle(&[MODEL_SCHEMA.parse()?], &database),
+    let owner_url = postgres.database_url(&database, connection.username.as_str(), PASSWORD)?;
+    let capture = capture_configuration(connection)?;
+    let capture_url = postgres.database_url(&database, capture.username.as_str(), PASSWORD)?;
+    let cdc_name = wamn_registry::name::cdc_object_name(&org, &project_id, &env, &instance);
+    wamn_env::capture_sql::apply_cdc_sql(
+        owner_url.as_str(),
+        capture_url.as_str(),
+        &[MODEL_SCHEMA.parse()?],
+        &cdc_name,
+        &database,
     )
     .await?;
     Ok(Project {
@@ -432,7 +442,7 @@ fn render_system_database() -> Result<Vec<Resource>> {
     render(
         "infrastructure",
         ("wamn-infrastructure", "platform"),
-        &json!({}),
+        &wamn_platform_install::platform_install::infrastructure_values(&[], true),
         &["templates/system-database.yaml"],
     )
 }

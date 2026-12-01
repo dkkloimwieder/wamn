@@ -275,8 +275,8 @@ AS $timestamptz_image$
 $timestamptz_image$;
 REVOKE ALL ON FUNCTION wamn_history.timestamptz_image(timestamptz) FROM PUBLIC;
 
--- The log trigger function. The trigger argument carries the retention, and
--- the function ignores it. The entry keys the row by its primary key columns.
+-- The first log trigger argument sets retention. Later arguments name columns
+-- to omit from history. The entry keys the row by its primary key columns.
 -- A relation with no primary key raises SQLSTATE 55000 with the message
 -- history-key-required. wamn_history.row_image renders both images.
 CREATE OR REPLACE FUNCTION wamn_history.log_row_change()
@@ -291,6 +291,7 @@ DECLARE
     history text := format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME || '_history');
     old_row jsonb := COALESCE(wamn_history.row_image(OLD), '{}');
     new_row jsonb := COALESCE(wamn_history.row_image(NEW), '{}');
+    excluded_columns text[] := TG_ARGV[1:];
     key_columns text[];
     old_key jsonb;
     new_key jsonb;
@@ -313,9 +314,14 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'history-key-required';
     END IF;
 
-    -- A true no-op writes no entry.
+    -- Compare the full rows so a change to an excluded column still logs an entry.
     IF old_row::text = new_row::text THEN
         RETURN NULL;
+    END IF;
+
+    IF TG_NARGS > 1 THEN
+        old_row := old_row - excluded_columns;
+        new_row := new_row - excluded_columns;
     END IF;
 
     old_key := (SELECT jsonb_object_agg(k, old_row -> k) FROM unnest(key_columns) AS k);
@@ -333,12 +339,12 @@ BEGIN
           INTO changed_before, changed_after
           FROM jsonb_each(old_row) AS o
          WHERE o.value::text IS DISTINCT FROM (new_row -> o.key)::text;
-        EXECUTE write_entry USING new_key, 'update'::text,
-            operation, actor, changed_before, changed_after;
+        EXECUTE write_entry USING new_key, 'update'::text, operation, actor,
+            COALESCE(changed_before, '{}'::jsonb), COALESCE(changed_after, '{}'::jsonb);
         RETURN NULL;
     END IF;
 
-    -- An insert and a delete record the full row. A primary key change records
+    -- An insert and a delete record the included columns. A primary key change records
     -- a delete under the old key and an insert under the new key.
     IF TG_OP <> 'INSERT' THEN
         EXECUTE write_entry USING old_key, 'delete'::text,

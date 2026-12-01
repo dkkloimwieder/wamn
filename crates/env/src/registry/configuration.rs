@@ -419,7 +419,7 @@ pub(crate) async fn write_env(
 }
 
 /// Remove stale pins after all project binding writes for the environment succeed.
-pub async fn retain_integrations(
+pub(crate) async fn retain_integrations(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     env: &wamn_registry::EnvName,

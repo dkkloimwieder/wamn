@@ -21,7 +21,7 @@ use super::cluster_support::{
 
 pub(crate) mod pooler;
 
-const COMMAND_DEADLINE: Duration = Duration::from_mins(20);
+pub(crate) const COMMAND_DEADLINE: Duration = Duration::from_mins(20);
 pub(super) const EXEC_DEADLINE: Duration = Duration::from_mins(2);
 
 /// The installed kind platform and a Kubernetes client on its recorded context.

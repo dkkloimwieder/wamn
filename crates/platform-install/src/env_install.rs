@@ -102,6 +102,7 @@ pub async fn create(
         serde_json::to_writer(values_file.as_file(), &values).context("write env chart values")?;
         let storage = helm::org_release_namespace(org.as_str());
         let release = boundary_release(env);
+        helm::recover_pending(&target, &storage, &release, helm::Wait::None).await?;
         // Helm records a pending release before it changes the boundary.
         helm::upgrade(
             &target,
@@ -109,7 +110,7 @@ pub async fn create(
             &chart,
             &release,
             &[values_file.path()],
-            helm::Wait::Provision,
+            helm::Wait::None,
             helm::Install::ExistingNamespace,
         )
         .await?;

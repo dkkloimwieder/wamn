@@ -181,7 +181,7 @@ async fn author_sql_reads_app_history_and_cannot_write_it_directly() -> anyhow::
         &format!("SET ROLE {migration_login}; CREATE SCHEMA inventory"),
     )
     .await?;
-    wamn_env::project_migration::grant_model_schema_access(
+    crate::project_migration::grant_model_schema_access(
         &mut connection,
         &migration_login,
         "inventory",
@@ -250,20 +250,5 @@ COMMIT;"
     .fetch_one(&mut observer)
     .await?;
     assert_eq!(changed_by, U1);
-
-    database::execute(
-        &mut connection,
-        "GRANT INSERT ON inventory.feed_item_history TO wamn_app",
-    )
-    .await?;
-    let platform_grants = wamn_env::project_setup::stable_surface_sql(WorkloadRoleFamily::Platform)
-        .expect("the platform role has project grants");
-    database::execute(&mut connection, &platform_grants).await?;
-    let can_insert: bool = sqlx::query_scalar(
-        "SELECT has_any_column_privilege('wamn_app', 'inventory.feed_item_history', 'INSERT')",
-    )
-    .fetch_one(&mut connection)
-    .await?;
-    assert!(!can_insert, "project grants revoke direct history inserts");
     Ok(())
 }

@@ -3,5 +3,5 @@
 {{- end -}}
 
 {{- define "org.controlLoginSecret" -}}
-wamn-control-db
+{{- required "Set controlLoginSecret." .Values.controlLoginSecret -}}
 {{- end -}}

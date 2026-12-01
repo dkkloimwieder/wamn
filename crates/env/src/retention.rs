@@ -1,7 +1,7 @@
 //! SQL for record history and write log retention.
 //!
 //! A relation keeps its log entries for n whole days when its
-//! `wamn_record_history_log` trigger argument is `P<n>D`. `pg_trigger` is the one
+//! first `wamn_record_history_log` trigger argument is `P<n>D`. `pg_trigger` is the one
 //! retention source. Pruning reads it to find the history tables to prune.
 //! The maintenance loop also expires write log claims after 30 days.
 
@@ -28,11 +28,11 @@ pub const WRITE_LOG_RETENTION_TARGET_SQL: &str = "SELECT 'platform'::text AS sch
 /// The next relation whose log keeps its entries for n days.
 ///
 /// The query reads every `wamn_record_history_log` trigger that runs a
-/// `wamn_history` function with the one argument `P<n>D` on a relation that
+/// `wamn_history` function with `P<n>D` as its first argument on a relation that
 /// has its history table. A platform relation runs the shared
 /// `wamn_history.log_row_change`. A package relation runs its generated log
 /// function. The query uses byte order for the schema and relation names.
-/// An `unlimited` argument returns no row. The query reads catalogs only, so it
+/// An `unlimited` policy returns no row. The query reads catalogs only, so it
 /// runs in a database that has no `wamn_history` schema.
 pub const RECORD_HISTORY_RETENTION_TARGET_SQL: &str = r#"
 SELECT log.schema_name, log.relation_name, log.history_name, log.days
@@ -42,7 +42,7 @@ SELECT log.schema_name, log.relation_name, log.history_name, log.days
                relation.relnamespace,
                relation.relname::text || '_history' AS history_name,
                substring(pg_catalog.encode(trigger.tgargs, 'escape')
-                         FROM '^P([1-9][0-9]*)D\\000$') AS days
+                         FROM '^P([1-9][0-9]*)D\\000') AS days
           FROM pg_catalog.pg_trigger AS trigger
           JOIN pg_catalog.pg_class AS relation ON relation.oid = trigger.tgrelid
           JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
@@ -51,7 +51,7 @@ SELECT log.schema_name, log.relation_name, log.history_name, log.days
             ON routine_namespace.oid = routine.pronamespace
          WHERE NOT trigger.tgisinternal
            AND trigger.tgname = $1
-           AND trigger.tgnargs = 1
+           AND trigger.tgnargs >= 1
            AND routine_namespace.nspname = 'wamn_history'
        ) AS log
  WHERE log.days IS NOT NULL

@@ -24,8 +24,9 @@ The ignored run leaves out `wamn-journey-tests`, because all of its test targets
 `cargo xtask prepare-tests` builds the test inputs once, before the run.
 It builds every application under `apps/` that has a `wamn.k` file.
 It builds each base before its overlays, with the committed SQL describe evidence and no database.
-For the rollback variants, set `DATABASE_URL` to a PostgreSQL 18 superuser URL. The package build creates a temporary verification database and generates SQL describe evidence and history migrations in the staged variants.
-The output of each application goes to `apps/target/wamn/<package>`.
+Set `DATABASE_URL` to a PostgreSQL 18 superuser URL for the rollback and installed-digest variants.
+The package build creates a temporary database and generates SQL describe evidence and history migrations for these variants.
+The regular application builds write to `apps/target/wamn/<package>`.
 It also builds the workflow service from `apps/guests/workflow-service`.
 
 The command then prints one `export` line for each prepared input.
@@ -37,6 +38,8 @@ The command then prints one `export` line for each prepared input.
 | `WAMN_ROLLBACK_FIXTURE_V1_SOURCE` | The original platform fixture source |
 | `WAMN_ROLLBACK_FIXTURE_V2_SOURCE` | The next healthy release of the platform fixture |
 | `WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE` | The platform fixture release that cannot link on the host |
+| `WAMN_INSTALLED_DIGEST_A_SOURCE` | The platform fixture with the installed-digest version |
+| `WAMN_INSTALLED_DIGEST_B_SOURCE` | The same package and version with an added schema |
 
 A test whose prepared input is missing fails. It does not skip.
 After a source change to an application or to the workflow service, run `prepare-tests` again.
@@ -116,7 +119,7 @@ The NATS reference comes from `deploy/charts/platform/values.yaml`.
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
 
-The tests call `render_platform_with` with the chart defaults. This function runs `helm template`.
+The tests call `render_platform_with` with the chart defaults. This function supplies the fixed Rust values and runs `helm template`.
 `start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.
 The operator Secret holds `operator_include`, the file that identity bootstrap returns.
 Each Certificate Secret holds a new self-signed certificate.
@@ -207,7 +210,6 @@ Each test logs in as the real login.
 The project logins are `wamn_migration`, `wamn_app_login`, `wamn_platform_login` and `wamn_cdc`.
 The system logins are `wamn_identity_issuer_login` and `wamn_pooler_auth`.
 The org login is `wamn_control_<digest>`. The environment worker login is `wamn_apply_env_<digest>`.
-Isolated SQL fixtures also use the org-wide `wamn_apply_<digest>` login.
 CloudNativePG gives these logins a client certificate. The test gives each one a password, because a grant depends on the role and not on the login method.
 
 The tests make sure of these facts for each login:
@@ -272,10 +274,11 @@ No automated test runs the saved-edit case.
 
 The journey tests in `wamn-journey-tests` run on a local kind cluster through product commands.
 The `smoke` and `waits` targets deploy the platform fixture.
-Every journey requires the cluster and Helm. The `installed_digest` target also requires Docker and Cargo.
-Read stored results through a read-only login and a port-forward.
-The `control_logins` target uses that login to observe the deployment worker's environment lock.
+Every journey requires the cluster and Helm.
 The `control_logins` target needs a kind node that reaches `https://example.com/`.
+Load the `prepare-tests` exports before running `installed_digest`.
+You can reuse an existing registry if the installed-digest tag is unused or still points to variant A.
+Read stored results through a read-only login and a port-forward.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.
 

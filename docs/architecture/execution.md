@@ -771,7 +771,8 @@ The host resolves metadata without creating a connection and rolls back its read
 
 An HTTP probe opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
-An S3 probe uses HTTPS and tries only the addresses that it checked. It refuses endpoints whose DNS answers include a blocked address.
+An S3 probe uses HTTPS and applies the same address and redirect rules as the runtime client.
+The probe resolves the host once. It uses those addresses for any retries.
 Wasm and native health use the digest cache and a fresh store with candidate values.
 The route returns no credential and writes no generation or credential row.
 

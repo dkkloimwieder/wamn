@@ -1,17 +1,15 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use object_store::ObjectStore;
 use uuid::Uuid;
 use wamn_connection::connection_credentials::ConnectionCredentials;
 use wamn_connection::connection_facts::ConnectionFacts;
 use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
 use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, WamnPostgres};
 use wamn_registry::Triple;
-use wamn_storage::store::Objects;
 use wamn_test_infrastructure::database::{self, Project};
 
-use super::{BoundContainer, ConnectionAuthority};
+use super::{BoundContainer, ConnectionAuthority, ContainerObjects};
 
 pub(crate) struct ActiveConnection {
     facts: Arc<ConnectionFacts>,
@@ -82,21 +80,14 @@ impl ActiveConnection {
         })
     }
 
-    pub(crate) fn bind(
-        &self,
-        store: Arc<dyn ObjectStore>,
-        container: &str,
-        prefix: &str,
-    ) -> BoundContainer {
-        BoundContainer::new(
-            Objects::new(store),
-            container,
-            prefix,
-            ConnectionAuthority::Live {
+    pub(crate) fn bind(&self, objects: ContainerObjects) -> BoundContainer {
+        BoundContainer {
+            objects,
+            authority: ConnectionAuthority {
                 facts: Arc::clone(&self.facts),
                 id: self.id,
                 generation: self.generation,
             },
-        )
+        }
     }
 }

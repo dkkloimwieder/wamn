@@ -168,7 +168,7 @@ spec:
         matchExpressions:
           - key: app.kubernetes.io/component
             operator: In
-            values: [{{ $system.sqlName }}, wamn-org-sql, wamn-env-sql]
+            values: {{ include "wamn-platform.sqlComponents" . }}
     - name: system-sql
       selector:
         matchLabels:

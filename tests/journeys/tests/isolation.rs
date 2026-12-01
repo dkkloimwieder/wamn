@@ -22,12 +22,12 @@ use serde_json::json;
 use tokio::time::timeout;
 use wamn_env::app_chart::plan::workload_name;
 use wamn_http_client::HttpClient;
+use wamn_registry::configuration::HOST_HTTP_PORT;
 use wamn_registry::{Triple, name, resource_names};
 
 const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
 const JOB_DEADLINE: Duration = Duration::from_mins(2);
 const HOST_NAME_LABEL: &str = "wasmcloud.com/name";
-const HOST_HTTP: u16 = 9191;
 const HOST_PROBES: u16 = 8081;
 const POSTGRES: u16 = 5432;
 const APP_HTTP: u16 = 80;
@@ -221,7 +221,7 @@ async fn live_targets(b: &App) -> anyhow::Result<[(&'static str, SocketAddr); 5]
         &FIXTURE.parse()?,
     );
     let http = workload_name(&release);
-    let host_http = SocketAddr::new(host_ip, HOST_HTTP);
+    let host_http = SocketAddr::new(host_ip, HOST_HTTP_PORT);
     let primary_postgres = SocketAddr::new(primary_ip, POSTGRES);
     let (rw_address, http_address) = tokio::try_join!(
         ready_service(client, namespace, &rw, POSTGRES, primary_postgres),

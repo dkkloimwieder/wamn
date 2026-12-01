@@ -50,7 +50,7 @@ async fn prepare_package(
 }
 
 /// Apply an absent package or advance its installed SQL with append-only migrations.
-pub async fn apply_package(request: ApplyPackageRequest) -> anyhow::Result<()> {
+pub(crate) async fn apply_package(request: ApplyPackageRequest) -> anyhow::Result<()> {
     let directory = wamn_release::package_source::read_package_root(&request.package)?;
     let migration_root = wamn_release::package_source::migration_root(&request.package.path);
     let package = prepare_package(directory, &migration_root).await?;
@@ -240,7 +240,7 @@ async fn ensure_model_schemas(
 
 /// Inputs of one exact package application.
 #[derive(Debug)]
-pub struct ApplyPackageRequest {
+pub(crate) struct ApplyPackageRequest {
     /// Package root containing strict wamn.json and migrations/, with the
     /// digest of the verified artifact it was opened from.
     pub package: PackageRoot,

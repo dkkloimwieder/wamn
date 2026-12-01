@@ -196,12 +196,7 @@ Control reads the environment OAuth key for authorize and callback.
 If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
 If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
 If Helm reports a pending boundary release, make sure that no installer is active.
-Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
-If the first install stopped, use `helm uninstall` on that release.
-If an upgrade stopped, run `helm history env-boundary-<env> --namespace wamn-helm-<org>`.
-Find the highest revision number with status `deployed`.
-Pass that number to `helm rollback env-boundary-<env> <revision> --namespace wamn-helm-<org>`.
-Retry the environment command with the original `prod` value in the environment file.
+On retry, the command uninstalls a pending first install or rolls back a pending upgrade.
 If the quota changes in the system database, run the command again to apply it.
 
 The system database stores each environment's NATS limits in `registry.env`.
@@ -476,7 +471,8 @@ Project upgrades omit the Helm wait flag. Each project Cluster has a CA that sig
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).
-Environment apply reads the schemas for that publication from the package digests recorded in the project database.
+During environment apply, `configure_project` reads publication schemas from `applied.schemas` in the registry when the saved instance matches the project database instance.
+It uses an empty list if no saved settings match.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
 CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
 The CDC reader waits up to 120 seconds for its slot before it starts replication.

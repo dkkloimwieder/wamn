@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use common::cluster::SYSTEM_DATABASE;
-use common::cluster::pooler::{APPLY, APPLY_TRANSACTION, CONTROL, Pooler, ready_pooler};
+use common::cluster::pooler::{APPLY_TRANSACTION, CONTROL, Pooler, pooler_hosts, ready_pooler};
 use common::request::until;
 use common::{Env, Org, PLATFORM, PortForward, exec};
 use k8s_openapi::api::core::v1::Pod;
@@ -19,6 +19,7 @@ use sqlx::{ConnectOptions as _, Connection as _, PgConnection};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use wamn_http_client::HttpClient;
+use wamn_platform_install::provision_org::{APPLY_SECRET, CONTROL_SECRET};
 
 const METRICS_PORT: u16 = 9127;
 /// Time for a Pooler pod to report Ready or for all held sessions to open.
@@ -36,21 +37,23 @@ common::journey! {
         let holder = provision().await?;
         let waiter = provision().await?;
         let pods = platform_pods(&holder.org);
-        let pod = ready_pooler(&pods, APPLY_TRANSACTION).await?;
+        let hosts = pooler_hosts(&holder.org.cluster.client).await?;
+        let host = hosts.get(APPLY_TRANSACTION).context("transaction Pooler host")?;
+        let pod = ready_pooler(&pods, host).await?;
         let limit = backend_limit(&pods, &pod).await?;
-        assert_queue(&holder, &waiter, &pods, &pod, limit).await
+        assert_queue(&holder, &waiter, &pods, &pod, host, limit).await
     }
 }
 
 common::journey! {
-    /// C8. Each Pooler admits the matching provisioned control or env login through its auth query.
+    /// Each Pooler admits the matching provisioned control or env login through its auth query.
     async fn each_pooler_admits_its_provisioned_login() -> anyhow::Result<()> {
         let env = provision().await?;
         let org = &env.org;
         let pods = platform_pods(org);
-        for family in [CONTROL, APPLY, APPLY_TRANSACTION] {
-            let pod = ready_pooler(&pods, family).await?;
-            let login = pooler_login(&env, &pods, &pod, family).await?;
+        for (host_field, host) in pooler_hosts(&org.cluster.client).await? {
+            let pod = ready_pooler(&pods, &host).await?;
+            let login = pooler_login(&env, &pods, &pod, &host, &host_field).await?;
             let probe = async {
                 let connection = login
                     .options
@@ -62,9 +65,9 @@ common::journey! {
             timeout(REQUEST_DEADLINE, probe)
                 .await
                 .with_context(|| {
-                    format!("{family} login probe through {pod} exceeded {REQUEST_DEADLINE:?}")
+                    format!("{host} login probe through {pod} exceeded {REQUEST_DEADLINE:?}")
                 })?
-                .with_context(|| format!("{family} login answers SELECT 1 through {pod}"))?;
+                .with_context(|| format!("{host} login answers SELECT 1 through {pod}"))?;
         }
         Ok(())
     }
@@ -126,17 +129,20 @@ async fn pooler_login(
     env: &Env,
     pods: &Api<Pod>,
     pod: &str,
-    family: &'static str,
+    host: &str,
+    host_field: &str,
 ) -> anyhow::Result<PoolerLogin> {
-    let namespace = if family == CONTROL {
-        env.org.name.to_string()
+    let (namespace, secret) = if host_field == CONTROL {
+        (env.org.name.to_string(), CONTROL_SECRET)
     } else {
-        env.namespace()
+        (env.namespace(), APPLY_SECRET)
     };
     let scratch = tempfile::tempdir()?;
     timeout(REQUEST_DEADLINE, async {
-        let pooler = Pooler::start(pods.clone(), pod, family, scratch.path()).await?;
-        let options = pooler.login(&env.org.cluster.client, &namespace).await?;
+        let pooler = Pooler::start(pods.clone(), pod, scratch.path()).await?;
+        let options = pooler
+            .login(&env.org.cluster.client, &namespace, secret, host)
+            .await?;
         Ok(PoolerLogin {
             options,
             _pooler: pooler,
@@ -144,7 +150,7 @@ async fn pooler_login(
         })
     })
     .await
-    .with_context(|| format!("read the {family} login in {namespace} and forward to {pod}"))?
+    .with_context(|| format!("read the {host} login in {namespace} and forward to {pod}"))?
 }
 
 async fn assert_queue(
@@ -152,10 +158,11 @@ async fn assert_queue(
     waiter: &Env,
     pods: &Api<Pod>,
     pod: &str,
+    host: &str,
     limit: usize,
 ) -> anyhow::Result<()> {
-    let holder = pooler_login(holder, pods, pod, APPLY_TRANSACTION).await?;
-    let waiter = pooler_login(waiter, pods, pod, APPLY_TRANSACTION).await?;
+    let holder = pooler_login(holder, pods, pod, host, APPLY_TRANSACTION).await?;
+    let waiter = pooler_login(waiter, pods, pod, host, APPLY_TRANSACTION).await?;
     let metrics = timeout(
         REQUEST_DEADLINE,
         PortForward::start(pods.clone(), pod, METRICS_PORT),

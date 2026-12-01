@@ -7,6 +7,7 @@ The org chart deploys the `control` image.
 
 Start the service with `wamn-control platform`. Control reads `/etc/wamn/control/settings.json`.
 The org chart renders the control settings and mounts the org control login and system database CA.
+Control reads the mounted identity CA from `/etc/identity-ca/ca.crt`.
 Environment provisioning prepares the worker settings and the environment apply login.
 The control database settings take the username from the mounted Secret.
 The worker database settings use `wamn-postgres::ConnectionConfig`.
@@ -20,7 +21,6 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | `database`, `apply_database` | Public connection objects for control SQL and worker lifecycle locks |
 | `apply_transaction_host` | Worker endpoint for SQL that needs no session state. It uses the port, login, and TLS settings from `apply_database`. |
 | `identity_issuer` | Shared identity endpoint for token verification and user administration |
-| `identity_ca` | Mounted CA file for the control service |
 | `nats_url` | Shared in-cluster NATS endpoint |
 | `worker_image` | Pinned control image for operation Jobs |
 | `chart` | Installed immutable chart reference |
@@ -85,7 +85,7 @@ Control starts project maintenance on a 60-second timer and skips missed runs.
 For each active project database, control gives [record history and write log pruning](data-access.md#retention-task) five seconds after authority reconciliation.
 It gives the write log up to two seconds first. It resumes history pruning from the previous pass.
 Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
-The [PostgreSQL test](../../crates/env/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
+The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
 `api_service.create` returns its PAT through the authenticated response.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.

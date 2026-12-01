@@ -1,4 +1,4 @@
-use wamn_env::registry::deployment::{self, Registration};
+use crate::registry::deployment::{self, Registration};
 use wamn_platform_install::provision_org::create_env_worker_login;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::Triple;
@@ -42,7 +42,7 @@ async fn system_schema_enforces_project_roots_and_app_slugs() -> anyhow::Result<
     let triple = Triple::new("acme".parse()?, "dev".parse()?, "inventory".parse()?);
     provision_fixture_env(&mut client, &triple).await?;
     let mut transaction = provisioning_transaction(&mut client).await?;
-    wamn_env::env_registry::record_project_env(
+    crate::env_registry::record_project_env(
         &mut transaction,
         &triple,
         "cloud",
@@ -126,7 +126,7 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
     let triple = Triple::new("acme".parse()?, "dev".parse()?, "inventory".parse()?);
     let mut transaction = provisioning_transaction(&mut admin).await?;
     assert!(
-        wamn_env::env_registry::record_project_env(
+        crate::env_registry::record_project_env(
             &mut transaction,
             &triple,
             "cloud",
@@ -152,7 +152,7 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
     let mut worker = connect_env_worker(&system, &triple).await?;
     let mut transaction = provisioning_transaction(&mut worker).await?;
     let candidate = "abcd1234".parse()?;
-    let reserved = wamn_env::env_registry::record_project_env(
+    let reserved = crate::env_registry::record_project_env(
         &mut transaction,
         &triple,
         "cloud",
@@ -170,7 +170,7 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Result<()> {
-    use wamn_env::{env::document::EnvDocument, registry::configuration};
+    use crate::{env::document::EnvDocument, registry::configuration};
     use wamn_identity::identity::{create_or_reuse_user, org};
     use wamn_identity_protocol::records::MemberGrants;
     let system = wamn_test_infrastructure::database::system().await?;
@@ -223,7 +223,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     tx.commit().await?;
 
     let reader = || {
-        sqlx::query(wamn_env::env_sql::select_event_reader_origin_sql())
+        sqlx::query(crate::env_sql::select_event_reader_origin_sql())
             .bind(org.as_str())
             .bind(project.as_str())
             .bind(env.as_str())
@@ -281,7 +281,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn env_apply_deactivates_and_reactivates_an_app() -> anyhow::Result<()> {
-    use wamn_env::{env::document::EnvFile, registry::configuration};
+    use crate::{env::document::EnvFile, registry::configuration};
     use wamn_test_infrastructure::database;
 
     let scratch = tempfile::tempdir()?;
@@ -309,7 +309,7 @@ projects:
     let system = database::system().await?;
     let mut client = connect_env_worker(&system, &triple).await?;
     let mut transaction = provisioning_transaction(&mut client).await?;
-    wamn_env::env_registry::record_project_env(
+    crate::env_registry::record_project_env(
         &mut transaction,
         &triple,
         "cloud",

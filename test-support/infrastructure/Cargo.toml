@@ -34,7 +34,7 @@ testcontainers = { workspace = true }
 wamn-build-output.workspace = true
 wamn-component-policy = { workspace = true }
 oci-client = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
 url = { workspace = true }
 
 [lints]

@@ -745,9 +745,9 @@ The function refuses a write that it cannot log:
 
 Entry contents:
 
-- An insert records the complete resulting row, including defaults, in `after`, and its `before` is `{}`. That row is the starting state for reconstruction.
-- An update records the prior and resulting values of the changed columns, including changes to the stamps and the revision column.
-- A delete records the full row in `before`, and its `after` is `{}`.
+- An insert records the resulting values of included columns in `after`, with `{}` in `before`. The insert image is the starting state for reconstruction.
+- An update records the prior and resulting values of included columns that changed. This includes changes to stamps and the revision column.
+- A delete records the prior values of included columns in `before`, with `{}` in `after`.
 - An update that changes a primary key column writes a delete entry under the old key and an insert entry under the new key. The shared transaction id links the two entries.
 - On a shared relation, the trigger reads `OLD` and `NEW`, which hold the effective base and overlay row. An overlay change therefore captures the complete row without a change to the public input or result of the operation.
 - An overlay change to a base relation writes to the history table of that relation, and the overlay declares nothing.
@@ -759,7 +759,9 @@ The event envelope `txid` holds the low 32 bits of the entry transaction id.
 The join from an event to its entries is therefore exact within one transaction id epoch.
 Causation stays on the event, and the entry does not record it.
 
-`wamn_history.row_image(record)` renders full row images for entries and [history reads](#history-read).
+`wamn_history.row_image(record)` renders full rows for entries and [history reads](#history-read).
+The first argument of the shared log trigger sets retention. Each later argument names a column to omit from stored images.
+An update to an omitted column still records the actor and operation.
 Generated log functions use `wamn_history.timestamptz_image` for timestamp values in update images and keys.
 Both functions render finite `timestamptz` values as UTC RFC 3339 with exactly six fractional digits and a `Z`.
 Every other value keeps the `to_jsonb` spelling.
@@ -840,7 +842,7 @@ If the first table fails, the next pass starts after that table.
 Control keeps the position in memory and clears it at the end of the list.
 
 The task reuses the project connection as `wamn_platform_login`, which inherits the `wamn_platform` role.
-The task reads the retention of each relation from the `wamn_record_history_log` trigger argument in `pg_trigger`.
+The task reads retention from the first `wamn_record_history_log` trigger argument in `pg_trigger`.
 It skips an `unlimited` relation.
 Each transaction prunes one batch of entries and binds `wamn:audit-retention` as the actor and the operation.
 The transaction takes the audit retention advisory lock before it reads `pg_trigger`.
@@ -947,9 +949,7 @@ Role commands use the application host's `wamn_platform` grants of `SELECT`, `IN
 Identity password login reads active org membership in the system database and needs no project role reader.
 The retention task skips these history tables because their retention is `unlimited`.
 Foreign keys refuse deletion of a referenced user or role. Explicit grant revocations record the actor and operation in history.
-For `platform.pat`, inserts and deletes record the full row, including `prefix` and `hash`.
-Updates that keep the same primary key record only the changed columns.
-A column that is secret at rest does not belong in a stamped relation.
+The `platform.pat` history includes the prefix and omits the hash.
 Project initialization installs the shared history helpers and the app history grants before `app-schema.sql`.
 `platform.write_log` and `platform.user_authority_version` have no history stamps or triggers.
 The rows that the work writes carry the actor. [The write log](#the-write-log)
@@ -1094,6 +1094,7 @@ Foreign keys restrict parent deletion where the product has no row-delete path.
 Password login expiry can delete renewal credentials by cascade.
 Project reactivation explicitly deletes capture gaps before deleting the old reader registration. The foreign key from a gap to its reader allows a cascade.
 The system logs changes to the identity authority relations listed above and to `identity.password_credential`.
+The password credential history omits the password hash.
 History keeps the actor, operation, and row changes. A control route binds its sealed operation id.
 
 Platform installation installs the record history schema and its transaction identity grants before the system schema. [Platform installation](../../crates/platform-install/src/lib.rs), [System schema](../../deploy/sql/system-schema.sql)
@@ -1184,7 +1185,8 @@ Runtime privileges remain the database's responsibility.
 
 Change data capture (CDC) uses the model schemas in package manifests.
 When WAMN applies package SQL, it uses the selected manifests and the installed manifests for packages outside that selection.
-Environment apply uses the installed package manifests.
+During environment apply, `configure_project` reads publication schemas from `applied.schemas` in the registry when the saved instance matches the project database instance.
+It uses an empty list if no saved settings match.
 These rules include model schemas with no event registrations.
 
 ## Model versions

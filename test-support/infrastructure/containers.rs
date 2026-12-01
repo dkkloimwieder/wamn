@@ -212,16 +212,15 @@ pub fn render_platform_with(values: &Value, show_only: &[&str]) -> Result<Vec<Va
     let metadata: Value = serde_yaml::from_slice(
         &std::fs::read(chart.join("Chart.yaml")).context("read the platform chart metadata")?,
     )?;
-    crate::helm::template(
-        &json!({
-            "chart": chart,
-            "version": metadata["version"],
-            "name": "wamn",
-            "namespace": "platform",
-            "values": values,
-        }),
-        show_only,
-    )
+    let mut entry = json!({
+        "chart": chart,
+        "version": metadata["version"],
+        "name": "wamn",
+        "namespace": "platform",
+        "values": values,
+    });
+    wamn_platform_install::platform_install::set_platform_values(&mut entry["values"]);
+    crate::helm::template(&entry, show_only)
 }
 
 /// A private NATS server with the rendered platform configuration, removed on drop.
