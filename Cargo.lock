@@ -7287,7 +7287,6 @@ dependencies = [
  "wamn-build-output",
  "wamn-component-policy",
  "wamn-digest",
- "wamn-edge-document",
  "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",

@@ -15,38 +15,11 @@ use crate::nats::{CA_FILE, InitialConnect};
 /// Bound connection setup and stream requests under the environment lock.
 const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Stream placement and duplicate detection policy.
-#[derive(Debug, Clone)]
-pub struct EventBroker {
-    pub stream_replicas: usize,
-    pub dup_window_secs: u64,
-}
-
-impl Default for EventBroker {
-    fn default() -> Self {
-        Self {
-            stream_replicas: 1,
-            dup_window_secs: 120,
-        }
-    }
-}
-
-/// Provision the project's source stream with the given policy.
-pub async fn provision(
-    url: &str,
-    credentials: &str,
-    triple: &Triple,
-    policy: &EventBroker,
-) -> anyhow::Result<()> {
+/// Provision the project's source stream.
+pub async fn provision(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<()> {
     timeout(DEPLOYMENT_TIMEOUT, async {
         let broker = admin(url, credentials).await?;
-        crate::streams::provision(
-            &broker,
-            triple,
-            policy.stream_replicas,
-            Duration::from_secs(policy.dup_window_secs),
-        )
-        .await
+        crate::streams::provision(&broker, triple).await
     })
     .await
     .with_context(|| format!("NATS deadline elapsed provisioning the source stream for {triple}"))?

@@ -213,11 +213,5 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    wamn_broker::deployment::provision(
-        &platform.nats_url,
-        &broker,
-        triple,
-        &wamn_broker::deployment::EventBroker::default(),
-    )
-    .await
+    wamn_broker::deployment::provision(&platform.nats_url, &broker, triple).await
 }
