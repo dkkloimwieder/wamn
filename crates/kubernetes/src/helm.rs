@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     Target,
+    deployment_components::check_app_replica_sets,
     job::JOB_RESULT_TIME,
     web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION, WEB_RELEASE_LABEL},
 };
@@ -416,20 +417,6 @@ async fn release_history(
     ))
     .await?;
     serde_json::from_slice(&output).context("decode Helm history")
-}
-
-async fn check_app_replica_sets(
-    target: &Target,
-    release: &str,
-    manifest: &[u8],
-    deadline: Instant,
-) -> anyhow::Result<()> {
-    timeout_at(
-        deadline,
-        crate::deployment_components::check_app_replica_sets(target, manifest),
-    )
-    .await
-    .with_context(|| format!("timed out checking current replica sets for release {release}"))?
 }
 
 async fn release_row(

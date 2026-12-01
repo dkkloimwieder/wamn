@@ -5,7 +5,10 @@ use k8s_openapi::api::{
     apps::v1::Deployment,
     core::v1::{ConfigMap, Pod, Secret},
 };
-use kube::{Api, api::ListParams};
+use kube::{
+    Api,
+    api::{DynamicObject, ListParams},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
@@ -65,7 +68,12 @@ fn kept_by_release(object: &kube::api::DynamicObject, release: &str) -> bool {
         })
 }
 
-pub(crate) async fn check_app_replica_sets(target: &Target, manifest: &[u8]) -> anyhow::Result<()> {
+pub(crate) async fn check_app_replica_sets(
+    target: &Target,
+    release: &str,
+    manifest: &[u8],
+    deadline: Instant,
+) -> anyhow::Result<()> {
     let expected = app_workloads(target, manifest)?;
     let deployments = workloads(target.client.client(), &target.namespace);
     let replica_sets = resource(
@@ -76,37 +84,95 @@ pub(crate) async fn check_app_replica_sets(target: &Target, manifest: &[u8]) -> 
         "WorkloadReplicaSet",
         "workloadreplicasets",
     );
-    for workload in expected {
-        let name = workload["metadata"]["name"]
+    let mut pending = String::new();
+    timeout_at(deadline, async {
+        'retry: loop {
+            for workload in &expected {
+                if let Some(reason) =
+                    app_replica_set_pending(&deployments, &replica_sets, workload).await?
+                {
+                    pending = reason;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue 'retry;
+                }
+            }
+            return Ok(());
+        }
+    })
+    .await
+    .with_context(|| {
+        if pending.is_empty() {
+            format!("timed out waiting for release {release}")
+        } else {
+            format!("timed out waiting for release {release}: {pending}")
+        }
+    })?
+}
+
+async fn app_replica_set_pending(
+    deployments: &Api<DynamicObject>,
+    replica_sets: &Api<DynamicObject>,
+    workload: &Value,
+) -> anyhow::Result<Option<String>> {
+    let name = workload["metadata"]["name"]
+        .as_str()
+        .context("Helm workload has no name")?;
+    let Some(deployment) = deployments
+        .get_opt(name)
+        .await
+        .with_context(|| format!("read Helm workload {name}"))?
+    else {
+        return Ok(Some(format!("workload {name} is absent")));
+    };
+    let Some(current) = deployment.data["status"]["currentReplicaSet"]["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(Some(format!("workload {name} has no current replica set")));
+    };
+    let Some(replica_set) = replica_sets
+        .get_opt(current)
+        .await
+        .with_context(|| format!("read current replica set {current} for workload {name}"))?
+    else {
+        return Ok(Some(format!(
+            "current replica set {current} for workload {name} is absent"
+        )));
+    };
+    for key in [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION] {
+        let expected = workload["metadata"]["annotations"][key]
             .as_str()
-            .context("Helm workload has no name")?;
-        let deployment = deployments
-            .get(name)
-            .await
-            .with_context(|| format!("read Helm workload {name}"))?;
-        let current = deployment.data["status"]["currentReplicaSet"]["name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .with_context(|| format!("workload {name} has no current replica set"))?;
-        let replica_set = replica_sets
-            .get(current)
-            .await
-            .with_context(|| format!("read current replica set {current} for workload {name}"))?;
-        let annotations = replica_set.metadata.annotations.as_ref();
-        for key in [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION] {
-            let expected = workload["metadata"]["annotations"][key]
-                .as_str()
-                .with_context(|| format!("Helm workload {name} has no {key} annotation"))?;
-            ensure!(
-                annotations
-                    .and_then(|values| values.get(key))
-                    .map(String::as_str)
-                    == Some(expected),
+            .with_context(|| format!("Helm workload {name} has no {key} annotation"))?;
+        let actual = replica_set
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|values| values.get(key))
+            .map(String::as_str);
+        if actual != Some(expected) {
+            return Ok(Some(format!(
                 "current replica set {current} for workload {name} has an unexpected {key} annotation"
-            );
+            )));
         }
     }
-    Ok(())
+    let generation = replica_set
+        .metadata
+        .generation
+        .filter(|generation| *generation > 0);
+    let ready = generation.is_some_and(|generation| {
+        replica_set.data["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|condition| {
+                condition["type"] == "Ready"
+                    && condition["status"] == "True"
+                    && condition["observedGeneration"].as_i64() == Some(generation)
+            })
+    });
+    Ok((!ready).then(|| {
+        format!("current replica set {current} for workload {name} is not Ready for its generation")
+    }))
 }
 
 fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>> {

@@ -420,7 +420,7 @@ The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` val
 An application connection alias names a connection from the shared `connections` map.
 Set `revocation_seconds` to an integer from 0 to 60 for the environment.
 Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
-The optional `readiness_budget_seconds` field caps the replica set annotation check after Helm returns. The check uses the time left in the Helm phase.
+The optional `readiness_budget_seconds` field caps the wait for current replica sets after Helm returns. The wait uses the time left in the Helm phase.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
@@ -545,8 +545,8 @@ If the lifecycle lock session fails, the operation stops and returns an error.
 ### Recover after a failed deploy
 
 If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
-If Helm reports success, the worker checks each current replica set for the selected package digest and content revision.
-If an annotation differs, the worker reports a deployment failure.
+If Helm reports success, the worker waits for each current replica set to carry the selected package digest and content revision.
+Each replica set must report Ready for its own generation.
 Committed migrations remain installed.
 If the restored code cannot use the migrated schema, publish and deploy a corrective migration. [Application schema changes](../application-schema-changes.md)
 
@@ -1057,8 +1057,8 @@ Without `--revision`, the worker selects the revision before the latest one in H
 If that revision is absent, the command fails.
 The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
 It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
-Before reporting success, the worker checks the current replica set annotations against the saved manifest.
-The annotation check uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
+The worker waits for each current replica set to match the saved manifest annotations and report Ready for its own generation.
+The wait uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.
 Choose a revision that works with the installed schema.
 
