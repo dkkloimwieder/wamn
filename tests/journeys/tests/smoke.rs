@@ -262,7 +262,8 @@ async fn latest_trust_release_records(env: &common::Env) -> anyhow::Result<Vec<(
     }
     let mut records = Vec::new();
     for (namespace, release) in releases {
-        let output = tokio::process::Command::new("helm")
+        let mut command = tokio::process::Command::new("helm");
+        command
             .args([
                 "get",
                 "all",
@@ -274,8 +275,10 @@ async fn latest_trust_release_records(env: &common::Env) -> anyhow::Result<Vec<(
             ])
             .arg("--kubeconfig")
             .arg(&outputs.kubeconfig)
-            .output()
-            .await?;
+            .kill_on_drop(true);
+        let output = timeout(common::cluster::COMMAND_DEADLINE, command.output())
+            .await
+            .with_context(|| format!("timed out reading Helm release {namespace}/{release}"))??;
         ensure!(
             output.status.success(),
             "read the latest Helm release {namespace}/{release}"

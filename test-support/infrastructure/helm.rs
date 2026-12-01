@@ -1,19 +1,37 @@
 //! Render local Helm charts for tests.
 
-use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use serde::Deserialize as _;
 use serde_json::Value;
+use tokio::{io::AsyncWriteExt as _, process::Command, time::timeout};
+
+const COMMAND_DEADLINE: Duration = Duration::from_mins(2);
 
 /// Render a local chart at the version in `entry` and return its objects.
 ///
 /// # Errors
 ///
-/// Returns an error if the input is invalid, Helm fails, or the output is invalid YAML.
+/// Returns an error if the input is invalid, Helm fails or times out, or the YAML is invalid.
 pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>> {
+    // Callers use this function with and without a Tokio runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(render(entry, show_only))
+            })
+            .join()
+            .expect("Helm render thread panicked")
+    })
+}
+
+async fn render(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>> {
     let chart = entry
         .get("render_chart")
         .unwrap_or(&entry["chart"])
@@ -23,10 +41,11 @@ pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>>
         Path::new(chart).exists(),
         "local chart {chart} is missing; rendering cannot fetch a chart"
     );
-    let shown = Command::new("helm")
-        .args(["show", "chart", chart])
-        .output()
-        .context("read local Helm chart")?;
+    let mut show = Command::new("helm");
+    show.args(["show", "chart", chart]);
+    let shown = output(&mut show, None)
+        .await
+        .with_context(|| format!("read local Helm chart {chart}"))?;
     ensure!(shown.status.success(), "read local chart {chart}");
     let metadata: Value = serde_yaml::from_slice(&shown.stdout)?;
     ensure!(
@@ -50,18 +69,10 @@ pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>>
     for template in show_only {
         command.args(["--show-only", template]);
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("start local helm template")?;
-    child
-        .stdin
-        .take()
-        .context("helm stdin")?
-        .write_all(&serde_json::to_vec(&entry["values"])?)?;
-    let output = child.wait_with_output()?;
+    let values = serde_json::to_vec(&entry["values"])?;
+    let output = output(&mut command, Some(&values))
+        .await
+        .with_context(|| format!("render local Helm chart {chart}"))?;
     ensure!(
         output.status.success(),
         "helm template {chart}: {}",
@@ -74,4 +85,29 @@ pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>>
             value => Some(value.map_err(Into::into)),
         })
         .collect()
+}
+
+async fn output(command: &mut Command, input: Option<&[u8]>) -> anyhow::Result<Output> {
+    timeout(COMMAND_DEADLINE, async {
+        let mut child = command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().context("Helm stdin")?;
+            let write = async move { stdin.write_all(input).await };
+            let ((), output) = tokio::try_join!(write, child.wait_with_output())?;
+            Ok(output)
+        } else {
+            Ok(child.wait_with_output().await?)
+        }
+    })
+    .await
+    .context("Helm process deadline elapsed")?
 }

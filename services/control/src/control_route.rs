@@ -46,7 +46,7 @@ use wamn_routes::host_wire::{
 };
 use wamn_routes::{HostAttachment, HostRouteContract};
 mod connection_test;
-mod integration;
+pub(crate) mod integration;
 pub(crate) mod oauth_authorization;
 mod oauth_authorization_store;
 pub(crate) mod oauth_callback;

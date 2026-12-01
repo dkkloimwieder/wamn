@@ -442,7 +442,7 @@ fn render_system_database() -> Result<Vec<Resource>> {
     render(
         "infrastructure",
         ("wamn-infrastructure", "platform"),
-        &json!({}),
+        &wamn_platform_install::platform_install::infrastructure_values(&[], true),
         &["templates/system-database.yaml"],
     )
 }

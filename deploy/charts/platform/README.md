@@ -10,8 +10,8 @@ Set `registryEgress` to a list of `cidr` and `port` pairs for registry access fr
 If the list is empty, `wamn platform deploy` derives one entry from `registryEndpoint` using `/32` for IPv4 or `/128` for IPv6.
 The command requires one of these inputs. The chart writes `registryEgress` as JSON in `wamn-org-inputs`.
 
-The platform chart supplies the fixed workload HTTP port and IPv4 exclusions through `workloadNetwork`.
-The values schema rejects overrides that change either value.
+`wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
+The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.
 
 The chart defaults to a 16 GiB JetStream file store on a 20 GiB volume. `global.natsFileStoreBytes` sets both the NATS store size and identity's total budget for environment accounts.
 The full resolver has a separate 1 GiB volume. The NATS init container waits for identity to publish the operator JWT.
@@ -31,6 +31,9 @@ Both identity replicas share a wrapping key. With local encryption, each environ
 The infrastructure chart denies ingress in `platform` by default. The platform chart allows traffic to its shared services.
 `wamn platform deploy` discovers Kubernetes API destinations and sets `apiServer` in both charts. The infrastructure chart uses them for the CloudNativePG webhook. The platform chart uses them for kind edge egress.
 For an offline render, supply representative `cidr` and `port` pairs.
+For the platform chart, supply `workloadNetwork` from `set_platform_values` in `wamn-platform-install`.
+Set `systemSqlName` and `orgSqlAccount` in both charts from `SYSTEM_SQL_CONFIG` and `SQL_ACCOUNT` in `wamn-platform-install`.
+Set `envSqlComponent` in the infrastructure chart from `ENV_SQL_COMPONENT` in the same crate.
 On kind, the edge can reach org and env host groups, org control, identity, DNS and the Kubernetes API. GCP leaves edge egress open for the web bucket.
 
 For local encryption, supply the existing `identity.oauthSecret` with a 32-byte `key`. For Cloud KMS, supply the matching project and region under `identity.oauthEncryption` and configure the pod identity. Identity stores signing keys in encrypted form.
