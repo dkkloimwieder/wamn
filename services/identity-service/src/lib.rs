@@ -36,9 +36,10 @@ use wamn_identity::identity::session_keys::{
     active_session_key_exists, initialize_session_key, session_jwks,
 };
 use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
-use wamn_identity_protocol::issuer::{JWKS_PATH, identity_issuer_login};
+use wamn_identity_protocol::issuer::JWKS_PATH;
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::name::SYSTEM_DATABASE;
+use wamn_role::IDENTITY_ISSUER_LOGIN;
 
 // Match the public-key client's total fetch bound. No retry or stale response
 // is introduced when TLS, request headers, or the authoritative read stalls.
@@ -86,11 +87,19 @@ impl IdentityConfig {
     pub fn new(issuer: &str, database_url: &str) -> Result<Self, IdentityServiceError> {
         let (username, database) = wamn_postgres::identity(database_url)
             .map_err(|_| IdentityServiceError::new("identity database configuration refused"))?;
-        if username
-            != identity_issuer_login(issuer)
-                .map_err(|_| IdentityServiceError::new("invalid issuer"))?
-            || database != SYSTEM_DATABASE
+        let parsed =
+            url::Url::parse(issuer).map_err(|_| IdentityServiceError::new("invalid issuer"))?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || issuer.chars().any(char::is_whitespace)
         {
+            return Err(IdentityServiceError::new("invalid issuer"));
+        }
+        if username.as_str() != IDENTITY_ISSUER_LOGIN || database != SYSTEM_DATABASE {
             return Err(IdentityServiceError::new(
                 "identity database authority refused",
             ));
@@ -229,7 +238,7 @@ impl fmt::Debug for IdentityConfig {
 }
 
 impl IdentityService {
-    /// Connect using already validated issuer-targeted authority.
+    /// Connect with the configured issuer database login.
     pub async fn connect(
         config: IdentityConfig,
         envelope: wamn_envelope::encryption::Envelope,

@@ -19,6 +19,7 @@ export const controlFields = {
   env: resultFields(paths["/wamn_control/env/list"]).envs.items.properties,
   member: resultFields(paths["/wamn_control/member/list"]).members.items.properties,
   operation: resultFields(paths["/wamn_control/operation/status"]),
+  project: resultFields(paths["/wamn_control/project/list"]).projects.items.properties,
   user: resultFields(paths["/wamn_control/user/list"]).users.items.properties,
   status: resultFields(paths["/wamn_control/env/status"]),
 };

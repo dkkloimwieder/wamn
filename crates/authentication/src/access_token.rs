@@ -292,26 +292,13 @@ pub fn org_access_token_verifier(
     org: &OrgId,
     ca_path: &Path,
 ) -> Result<AccessTokenVerifier, AccessTokenError> {
-    access_token_verifier(
+    AccessTokenVerifier::new(
         issuer,
         &format!("{}{JWKS_PATH}", issuer.trim_end_matches('/')),
         &org_audience(org),
         &["EdDSA".into()],
-        ca_path,
+        |endpoint| HttpsKeySource::new(endpoint, ca_path),
     )
-}
-
-/// Bind access token verification to a configured HTTPS endpoint and CA bundle.
-pub fn access_token_verifier(
-    issuer: &str,
-    jwks_url: &str,
-    audience: &str,
-    algorithms: &[String],
-    ca_path: &Path,
-) -> Result<AccessTokenVerifier, AccessTokenError> {
-    AccessTokenVerifier::new(issuer, jwks_url, audience, algorithms, |endpoint| {
-        HttpsKeySource::new(endpoint, ca_path)
-    })
 }
 
 #[derive(Debug)]

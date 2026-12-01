@@ -75,6 +75,7 @@ async fn rotate(client: &mut Client, user: &PrincipalId, secret: &str) -> Option
 async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     use crate::identity::{issuer::Issuer, org, session_keys};
     use crate::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction};
+    use crate::session_token;
     use std::io::Write as _;
 
     let system = wamn_test_infrastructure::database::system().await.unwrap();
@@ -111,7 +112,7 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     let exchange = || Exchange {
         issuer: ISSUER,
         audience: AUDIENCE,
-        started_at: session_exchange::unix_seconds().unwrap(),
+        started_at: session_token::unix_seconds().unwrap(),
         envelope: &envelope,
     };
     let org_renewal_event = || {

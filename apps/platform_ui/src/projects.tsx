@@ -26,7 +26,11 @@ import { envSegment } from "./address";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 type ProjectRow = Pick<ProjectListResultProjects, "name"> &
-  Partial<Pick<ProjectListResultProjects, "state"> & Pick<ControlMineResult["projects"][number], "project_admin">>;
+  Partial<Pick<ProjectListResultProjects, "active"> & Pick<ControlMineResult["projects"][number], "project_admin">>;
+
+function projectState(active: boolean) {
+  return active ? "active" : "inactive";
+}
 
 function Projects(props: ScreenProps): JSX.Element {
   const page = createServerPage<ProjectRow>(async (input) => {
@@ -75,7 +79,14 @@ function Projects(props: ScreenProps): JSX.Element {
         columns={[
           { id: "project", header: controlFields.current.projects.items.properties.project.title },
           ...(props.holds(project.list.route.operation)
-            ? [{ id: "state", header: controlFields.env.state.title, accessorKey: "state" as const }]
+            ? [
+                {
+                  id: "state",
+                  header: controlFields.project.active.title,
+                  accessorFn: (entry: ProjectRow) =>
+                    entry.active === undefined ? undefined : projectState(entry.active),
+                },
+              ]
             : []),
           {
             id: "project_admin",
@@ -148,7 +159,7 @@ function memberScope(project: string, env?: string) {
 function createProjectLoad(props: ScreenProps, load: (current: () => boolean) => Promise<boolean>, reset?: () => void) {
   const loading = createLoad();
   const { active, setTrouble, run } = loading;
-  const [state, setState] = createSignal<ProjectListResultProjects["state"]>();
+  const [state, setState] = createSignal<ReturnType<typeof projectState>>();
   const [missing, setMissing] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
   let generation = 0;
@@ -163,8 +174,8 @@ function createProjectLoad(props: ScreenProps, load: (current: () => boolean) =>
       if (!current()) return;
       setMissing(!found);
       if (!found) return;
-      setState(found.state);
-      if (found.state === "inactive") {
+      setState(projectState(found.active));
+      if (!found.active) {
         setLoaded(true);
         return;
       }
@@ -242,7 +253,7 @@ function ProjectPage(props: ScreenProps): JSX.Element {
       >
         <Show when={state()}>
           <p>
-            {controlFields.env.state.title}: {state()}
+            {controlFields.project.active.title}: {state()}
           </p>
         </Show>
       </Page>

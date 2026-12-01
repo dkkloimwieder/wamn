@@ -24,13 +24,14 @@ use wamn_identity::identity::password::issue_invitation;
 use wamn_identity::identity::session_keys::{initialize_session_key, session_jwks};
 use wamn_identity::password::{Password, password_work};
 use wamn_identity::session_exchange::{self, Exchange};
+use wamn_identity::session_token;
 use wamn_identity_protocol::{PlatformComponent, PrincipalId};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{OrgId, name};
 use wamn_test_infrastructure::containers::Postgres;
 use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url};
 
-use wamn_identity_client::{TOKEN_PATH, users::UserClient};
+use wamn_identity_client::users::UserClient;
 
 use crate::project_login::ProjectLogins;
 
@@ -579,7 +580,7 @@ async fn control_sessions(
             Exchange {
                 issuer: identity_issuer,
                 audience: &audience,
-                started_at: session_exchange::unix_seconds().context("current Unix time")?,
+                started_at: session_token::unix_seconds().context("current Unix time")?,
                 envelope: &envelope,
             },
             &work,
@@ -727,11 +728,7 @@ fn unused_identity_client(database: &str, issuer: &str) -> anyhow::Result<UserCl
         .query_pairs()
         .find_map(|(name, value)| (name == "sslrootcert").then_some(value))
         .context("test database trust certificate")?;
-    UserClient::new(
-        issuer,
-        Path::new(certificate.as_ref()),
-        Path::new(TOKEN_PATH),
-    )
+    UserClient::new(issuer, Path::new(certificate.as_ref()))
 }
 
 #[tokio::test]

@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
-use wamn_identity_client::{IDENTITY_CA, TOKEN_PATH, users::UserClient};
+use wamn_identity_client::{IDENTITY_CA, users::UserClient};
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
 use wamn_postgres::database::{ConnectionConfig, SecretRef, credential_directory};
@@ -246,7 +246,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
     let handlers = Arc::new(HostRouteDelivery::new(HostRouteHandlers {
         control: pool.clone(),
         writer: Writer::new(database, writer),
-        identity: UserClient::new(&config.identity_issuer, identity_ca, Path::new(TOKEN_PATH))?,
+        identity: UserClient::new(&config.identity_issuer, identity_ca)?,
         issuer: config.identity_issuer.clone(),
         logins: Arc::clone(&logins),
         org: config.org.clone(),

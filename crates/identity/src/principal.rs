@@ -1,7 +1,5 @@
 //! First-party principal records and input validation.
 
-use std::fmt;
-
 use wamn_identity_protocol::PrincipalId;
 
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
@@ -12,63 +10,14 @@ pub const MAX_SUBJECT_LEN: usize = 254;
 /// Maximum accepted display-name length.
 pub const MAX_DISPLAY_NAME_LEN: usize = 200;
 
-/// The type of first-party platform principal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrincipalType {
-    /// A user of the first-party identity service.
-    User,
-    /// A platform component that writes in the system database. It cannot
-    /// authenticate.
-    Platform,
-}
-
-impl PrincipalType {
-    /// Return the stable database literal.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Platform => "platform",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self, IdentityError> {
-        match value {
-            "user" => Ok(Self::User),
-            "platform" => Ok(Self::Platform),
-            other => Err(IdentityError::new(
-                IdentityErrorType::CorruptData,
-                format!("unknown stored principal type {other:?}"),
-            )),
-        }
-    }
-}
-
-impl fmt::Display for PrincipalType {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// A stored first-party principal. This identity record does not authenticate
-/// the current caller as that principal.
+/// The ID of a stored first-party principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Principal {
-    id: PrincipalId,
-    type_: PrincipalType,
-}
+pub struct Principal(pub(super) PrincipalId);
 
 impl Principal {
-    /// Decode a stored principal ID and type.
-    pub fn from_storage(id: PrincipalId, type_: &str) -> Result<Self, IdentityError> {
-        Ok(Self {
-            id,
-            type_: PrincipalType::parse(type_)?,
-        })
-    }
-
     /// Return the opaque principal ID.
     pub fn id(&self) -> &PrincipalId {
-        &self.id
+        &self.0
     }
 }
 
@@ -149,17 +98,6 @@ pub fn require_user_contact(email: &str, display_name: &str) -> Result<(), Ident
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn principal_types_round_trip_and_refuse_unknown_values() {
-        for type_ in [PrincipalType::User, PrincipalType::Platform] {
-            assert_eq!(PrincipalType::parse(type_.as_str()).unwrap(), type_);
-        }
-        assert_eq!(
-            PrincipalType::parse("robot").unwrap_err().error_type(),
-            IdentityErrorType::CorruptData
-        );
-    }
 
     #[test]
     fn subjects_are_canonical_and_refuse_invalid_values() {
