@@ -15,7 +15,6 @@ pub struct OperationHost {
     pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
     pub(super) file_storage: Arc<ObjectStorage>,
     pub(super) authorization: Arc<Authorization>,
-    pub(super) connection_cache: Option<Arc<Authorization>>,
     pub(super) ingress_memory_bytes: usize,
     pub(super) operation_metrics: super::operation::OperationMetrics,
     pub(super) operation_workloads:
@@ -33,18 +32,16 @@ impl std::fmt::Debug for OperationHost {
 }
 
 impl OperationHost {
-    /// Use the host's operation and authorization stores and its application connection cache.
+    /// Use the host's operation, authorization, and file stores.
     pub fn new(
         store: Arc<WamnPostgres>,
         authorization: Arc<Authorization>,
-        connection_cache: Option<Arc<Authorization>>,
         ingress_memory_bytes: u64,
         file_storage: Arc<ObjectStorage>,
     ) -> Self {
         Self {
             store,
             authorization,
-            connection_cache,
             ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
             file_storage,
             file_workloads: RwLock::default(),

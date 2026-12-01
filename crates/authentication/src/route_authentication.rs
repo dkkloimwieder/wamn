@@ -30,36 +30,22 @@ use wamn_connection::connection_memory::ConnectionStatus;
 #[derive(Debug)]
 pub struct PlatformRouteAuthenticator {
     postgres: Arc<Authorization>,
-    connection_cache: Option<Arc<Authorization>>,
     verifier: Option<AccessTokenVerifier>,
 }
 
 impl PlatformRouteAuthenticator {
     /// Bind a host to its authorization store and configured issuer.
     pub fn new(postgres: Arc<Authorization>, verifier: Option<AccessTokenVerifier>) -> Self {
-        Self {
-            postgres,
-            connection_cache: None,
-            verifier,
-        }
-    }
-
-    pub fn with_connection_cache(mut self, cache: Arc<Authorization>) -> Self {
-        self.connection_cache = Some(cache);
-        self
+        Self { postgres, verifier }
     }
 
     fn connection_facts(
         &self,
         project: &wamn_registry::ProjectEnvKey,
     ) -> Result<Arc<ConnectionFacts>, AuthRejection> {
-        Arc::clone(
-            self.connection_cache
-                .as_ref()
-                .ok_or_else(authentication_unavailable)?,
-        )
-        .project_facts(project)
-        .map_err(|_| authentication_unavailable())
+        Arc::clone(&self.postgres)
+            .project_facts(project)
+            .map_err(|_| authentication_unavailable())
     }
 
     async fn authenticate_signature(

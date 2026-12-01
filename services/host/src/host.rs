@@ -680,7 +680,6 @@ async fn plugins(
     let postgres = Arc::new(OperationHost::new(
         Arc::clone(&pools),
         Arc::clone(&authorization),
-        Some(Arc::clone(&authorization)),
         host_memory.default_heap_memory,
         Arc::clone(&storage),
     ));
@@ -712,10 +711,7 @@ async fn plugins(
             )
         })
         .transpose()?;
-    let authentication = Arc::new(
-        PlatformRouteAuthenticator::new(Arc::clone(&authorization), verifier)
-            .with_connection_cache(authorization),
-    );
+    let authentication = Arc::new(PlatformRouteAuthenticator::new(authorization, verifier));
     let ingress_routing = IngressRouting::new(Arc::clone(&postgres.scopes))
         .with_authenticator(authentication as Arc<_>);
     let ingress_routing = Arc::new(ingress_routing);
