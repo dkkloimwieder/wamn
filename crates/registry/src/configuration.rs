@@ -1,6 +1,9 @@
-//! Artifact pins shared by deployments and web routing.
+//! Configuration shared by deployments and services.
 
 use serde::{Deserialize, Serialize};
+
+/// The fixed workload HTTP port used by the host and its cluster routes.
+pub const HOST_HTTP_PORT: u16 = 9191;
 
 /// A package and its immutable web artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

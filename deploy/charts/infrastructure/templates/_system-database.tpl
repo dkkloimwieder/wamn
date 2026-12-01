@@ -4,7 +4,14 @@
 {{- $name := "wamn_system" -}}
 {{- /* Use the same name as wamn_role::IDENTITY_ISSUER_LOGIN. */ -}}
 {{- $identityRole := dict "name" "wamn_identity_issuer_login" "login" true "inherit" true "inRoles" (list "wamn_identity_issuer") "disablePassword" true -}}
-{{- dict "namespace" $namespace "sqlName" "wamn-system-sql" "cluster" $cluster "name" $name "host" (printf "%s-rw.%s.svc.cluster.local" $cluster $namespace) "port" 5432 "credentialRoot" "/etc/wamn/db" "signingCa" (printf "%s-signing-ca" $cluster) "serverTls" (printf "%s-server-tls" $cluster) "adminTlsSecret" (printf "%s-postgres-tls" $cluster) "identityTlsSecret" "wamn-identity-db-tls" "identityRole" $identityRole | toJson -}}
+{{- $sqlName := required "Set systemSqlName." .Values.systemSqlName -}}
+{{- dict "namespace" $namespace "sqlName" $sqlName "cluster" $cluster "name" $name "host" (printf "%s-rw.%s.svc.cluster.local" $cluster $namespace) "port" 5432 "credentialRoot" "/etc/wamn/db" "signingCa" (printf "%s-signing-ca" $cluster) "serverTls" (printf "%s-server-tls" $cluster) "adminTlsSecret" (printf "%s-postgres-tls" $cluster) "identityTlsSecret" "wamn-identity-db-tls" "identityRole" $identityRole | toJson -}}
+{{- end -}}
+
+{{- define "wamn-platform.sqlComponents" -}}
+{{- $org := required "Set orgSqlAccount." .Values.orgSqlAccount -}}
+{{- $env := required "Set envSqlComponent." .Values.envSqlComponent -}}
+{{- printf "[%s, %s, %s]" .Values.systemSqlName $org $env -}}
 {{- end -}}
 
 {{- define "wamn-platform.systemDatabasePoolers" -}}

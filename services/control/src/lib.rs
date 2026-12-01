@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
-use wamn_identity_client::{TOKEN_PATH, users::UserClient};
+use wamn_identity_client::{IDENTITY_CA, TOKEN_PATH, users::UserClient};
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
 use wamn_postgres::database::{ConnectionConfig, SecretRef, credential_directory};
@@ -56,7 +56,6 @@ pub struct Configuration {
     pub apply_database: Option<ConnectionConfig>,
     pub apply_transaction_host: Option<String>,
     pub identity_issuer: String,
-    identity_ca: Option<PathBuf>,
     pub nats_url: String,
     /// The org's package and application component origin.
     pub registry: String,
@@ -190,10 +189,7 @@ async fn wait_for_system_schema(
 
 /// Serve org routes on native HTTP and drain active requests on shutdown.
 pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
-    let identity_ca = config
-        .identity_ca
-        .as_deref()
-        .context("control identity CA path is absent")?;
+    let identity_ca = Path::new(IDENTITY_CA);
     let database = config
         .database
         .take()

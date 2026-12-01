@@ -28,7 +28,7 @@ pub async fn install(
             "registryEgress": registry_egress,
             "apiServer": api_server,
         });
-        install_platform(installer, charts, values, &overrides).await?;
+        install_platform(installer, charts, values, overrides).await?;
     }
     Ok(())
 }
