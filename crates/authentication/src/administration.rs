@@ -3,8 +3,8 @@
 mod sql;
 
 pub use sql::{
-    ProjectAuthority, app_users, project_administration, read_project_authority,
-    require_platform_rows, role_names, write_env_status,
+    ProjectAuthority, VersionedProjectAuthority, app_users, project_administration,
+    read_project_authority, require_platform_rows, role_names, write_env_status,
 };
 
 use std::fmt;

@@ -2,10 +2,10 @@
 
 use wamn_authentication::administration::{
     AdministrationRefusal, AppTarget, GrantAuthority, GrantChange, app_users, create_role,
-    mutate_grant, write_env_status,
+    mutate_grant, read_project_authority, write_env_status,
 };
 use wamn_env::env_fill::fill;
-use wamn_identity::identity::{create_or_reuse_user, org};
+use wamn_identity::identity::{app::write_project_authority, create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
 
 use wamn_test_infrastructure::identity as common;
@@ -92,6 +92,100 @@ async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     .fetch_one(&mut client)
     .await?;
     assert_eq!(state, (true, admin_id));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn stale_fill_cannot_restore_revoked_authority() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = common::system(&postgres).await;
+    let mut system = wamn_postgres::connect(system.as_str()).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(seed_org_project_env_sql()))
+        .execute(&mut system)
+        .await?;
+    let target = AppTarget {
+        org: &"fill".parse()?,
+        project: &"fixture".parse()?,
+        env: &"dev".parse()?,
+    };
+    let issuer = "https://identity.example.invalid";
+    let actor = wamn_principal::PlatformComponent::Provisioning.principal_id();
+    let mut tx = common::transaction(&mut system, &actor, "admin:invite").await?;
+    let admin = create_or_reuse_user(&mut tx, "admin@example.invalid", "Admin")
+        .await?
+        .principal_id;
+    let grants = MemberGrants {
+        org_admin: true,
+        ..MemberGrants::default()
+    };
+    org::invite_member(&mut tx, &admin, target.org, &grants).await?;
+    tx.commit().await?;
+
+    let project = common::project(&postgres, "stale_fill").await;
+    let mut project = wamn_postgres::connect(project.as_str()).await?;
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&postgres, "stale_fill").await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+    let mut tx = common::transaction(&mut system, &actor, "admin:invite").await?;
+    let pending = create_or_reuse_user(&mut tx, "pending@example.invalid", "Pending")
+        .await?
+        .principal_id;
+    org::invite_member(&mut tx, &pending, target.org, &grants).await?;
+    tx.commit().await?;
+
+    // Finish the fill's system read before it starts the project write.
+    let mut tx = common::transaction(&mut system, &actor, "admin:env-fill").await?;
+    let mut stale = Vec::new();
+    for principal in [admin, pending] {
+        org::lock_membership(&mut tx, &principal, target.org).await?;
+        stale.push((
+            principal,
+            read_project_authority(&mut tx, target, &principal).await?,
+        ));
+    }
+    tx.commit().await?;
+
+    let mut tx = common::transaction(&mut system, &actor, "admin:revoke").await?;
+    org::revoke_org_admin(&mut tx, &admin, target.org).await?;
+    org::revoke_org_admin(&mut tx, &pending, target.org).await?;
+    tx.commit().await?;
+
+    // The route projects the pending user's revoke before their first insert.
+    let mut tx = common::transaction(&mut system, &actor, "admin:project-revoke").await?;
+    org::lock_membership(&mut tx, &pending, target.org).await?;
+    let revoked = read_project_authority(&mut tx, target, &pending).await?;
+    tx.commit().await?;
+    let mut tx = common::transaction(&mut project, &actor, "admin:project-revoke").await?;
+    write_project_authority(&mut tx, &pending, issuer, &revoked).await?;
+    tx.commit().await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+
+    let mut tx = common::transaction(&mut project, &actor, "admin:env-fill").await?;
+    for (principal, authority) in stale {
+        write_project_authority(&mut tx, &principal, issuer, &authority).await?;
+    }
+    tx.commit().await?;
+    let rows: Vec<(sqlx::types::Uuid, bool, bool)> = sqlx::query_as(
+        r#"SELECT id, active, EXISTS(SELECT FROM platform.user_role WHERE user_id = u.id)
+           FROM platform."user" u WHERE id IN ($1, $2)"#,
+    )
+    .bind(sqlx::types::Uuid::from(admin))
+    .bind(sqlx::types::Uuid::from(pending))
+    .fetch_all(&mut observer)
+    .await?;
+    assert_eq!(rows, [(sqlx::types::Uuid::from(admin), false, false)]);
+
+    let mut tx = common::transaction(&mut system, &actor, "admin:restore").await?;
+    org::grant_org_admin(&mut tx, &admin, target.org).await?;
+    tx.commit().await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+    assert!(
+        app_users(&mut observer)
+            .await?
+            .iter()
+            .any(|user| user.id == admin && user.roles.iter().any(|role| role == "admin"))
+    );
     Ok(())
 }
 

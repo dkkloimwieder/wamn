@@ -7,6 +7,8 @@ use std::{
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
+use wamn_build_output::AUTHORED_MANIFEST;
+
 /// Compile package authorship in place so relative imports keep their owner.
 pub(crate) fn compile_package(
     directory: &Path,
@@ -14,7 +16,7 @@ pub(crate) fn compile_package(
     source: &str,
 ) -> Result<Vec<u8>> {
     let module = SchemaModule::write("manifest", declaration, source)?;
-    run_kcl(&module, directory, Path::new("wamn.k"))
+    run_kcl(&module, directory, Path::new(AUTHORED_MANIFEST))
 }
 /// Run `kcl` on one file in `directory` against one schema module.
 fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u8>> {

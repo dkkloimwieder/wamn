@@ -10,7 +10,7 @@ use wamn_build::{
     BuildMode, BuildRequest, DescribeMode, GuestTarget, default_output_root, package_output,
 };
 
-const ROLLBACK_FIXTURE: &str = "platform_fixture";
+const PLATFORM_FIXTURE: &str = "platform_fixture";
 
 /// The application roots: each directory under `apps/` with a `wamn.k`.
 pub(super) fn apps(root: &Path) -> Result<Vec<PathBuf>> {
@@ -24,7 +24,7 @@ pub(super) fn apps(root: &Path) -> Result<Vec<PathBuf>> {
 
 pub(super) async fn run(root: &Path) -> Result<()> {
     let database_url = std::env::var("DATABASE_URL")
-        .context("set DATABASE_URL to build the rollback fixtures with PostgreSQL")?;
+        .context("set DATABASE_URL to build the platform fixture variants with PostgreSQL")?;
     let describe = DescribeMode::from_options(Some(&database_url), true, false)?;
     let mut pending = VecDeque::new();
     for path in apps(root)? {
@@ -34,7 +34,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     }
     let fixture_version = pending
         .iter()
-        .find(|source| source.package().id.as_str() == ROLLBACK_FIXTURE)
+        .find(|source| source.package().id.as_str() == PLATFORM_FIXTURE)
         .context("missing platform fixture source")?
         .package()
         .version
@@ -72,27 +72,69 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         built.insert(id);
     }
 
-    let fixture = root.join("apps").join(ROLLBACK_FIXTURE);
-    let healthy_rollout = rollback_variant(
+    let fixture = root.join("apps").join(PLATFORM_FIXTURE);
+    let patch = fixture_version
+        .patch
+        .checked_add(1)
+        .context("platform fixture patch version overflow")?;
+    let next_version = Version {
+        patch,
+        pre: Prerelease::EMPTY,
+        ..fixture_version.clone()
+    };
+    let failed_version = Version {
+        pre: Prerelease::new("failed-rollout")?,
+        ..next_version.clone()
+    };
+    let healthy_rollout = fixture_variant(
         &root.join("target"),
         root,
         &fixture,
         &fixture_version,
-        Prerelease::EMPTY,
+        &next_version,
         describe,
+        |staged| rollback_edits(staged, false),
     )
     .await
     .context("prepare the second rollback fixture build")?;
-    let failed_rollout = rollback_variant(
+    let failed_rollout = fixture_variant(
         &root.join("evidence"),
         root,
         &fixture,
         &fixture_version,
-        Prerelease::new("failed-rollout")?,
+        &failed_version,
         describe,
+        |staged| rollback_edits(staged, true),
     )
     .await
-    .context("prepare the failed rollout fixture build")?;
+    .context("prepare the failed rollback fixture build")?;
+
+    let digest_version = Version {
+        pre: Prerelease::new("installed-digest")?,
+        ..fixture_version.clone()
+    };
+    let digest_a = fixture_variant(
+        &root.join(".installed-digest-a"),
+        root,
+        &fixture,
+        &fixture_version,
+        &digest_version,
+        describe,
+        |_| Ok(()),
+    )
+    .await
+    .context("prepare the first installed-digest fixture build")?;
+    let digest_b = fixture_variant(
+        &root.join(".installed-digest-b"),
+        root,
+        &fixture,
+        &fixture_version,
+        &digest_version,
+        describe,
+        |staged| installed_digest_edits(root, staged),
+    )
+    .await
+    .context("prepare the second installed-digest fixture build")?;
     let workflow = wamn_build::build_guest(
         root,
         &root.join("apps/Cargo.toml"),
@@ -111,6 +153,8 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         ("WAMN_ROLLBACK_FIXTURE_V1_SOURCE", fixture),
         ("WAMN_ROLLBACK_FIXTURE_V2_SOURCE", healthy_rollout),
         ("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE", failed_rollout),
+        ("WAMN_INSTALLED_DIGEST_A_SOURCE", digest_a),
+        ("WAMN_INSTALLED_DIGEST_B_SOURCE", digest_b),
     ];
     let mut lines = Vec::new();
     for (name, path) in exports {
@@ -123,13 +167,14 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn rollback_variant(
+async fn fixture_variant(
     workspace: &Path,
     root: &Path,
     fixture: &Path,
     base: &Version,
-    prerelease: Prerelease,
+    version: &Version,
     describe: DescribeMode<'_>,
+    edit: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     // Each workspace gives the same package ID its own build directory.
     fs::create_dir_all(workspace).with_context(|| format!("create {}", workspace.display()))?;
@@ -138,7 +183,7 @@ async fn rollback_variant(
         tokio::task::spawn_blocking(move || wamn_build_output::fingerprint::lock(&lock_root))
             .await??;
     let staging = tempfile::tempdir_in(workspace)?;
-    let staged = staging.path().join(ROLLBACK_FIXTURE);
+    let staged = staging.path().join(PLATFORM_FIXTURE);
     let status = Command::new("cp")
         .arg("-R")
         .arg(fixture)
@@ -160,22 +205,69 @@ async fn rollback_variant(
         "expected one declaration of {original} in {}",
         authored.display()
     );
-    let patch = base
-        .patch
-        .checked_add(1)
-        .context("platform fixture patch version overflow")?;
-    let failed = !prerelease.is_empty();
-    let version = Version {
-        patch,
-        pre: prerelease,
-        ..base.clone()
-    }
-    .to_string();
     fs::write(
         &authored,
         source.replace(&original, &format!("version = \"{version}\"")),
     )?;
 
+    edit(&staged)?;
+
+    let apps = root.join("apps");
+    let mut manifest: toml::Table = fs::read_to_string(apps.join("Cargo.toml"))?.parse()?;
+    let component: toml::Table =
+        fs::read_to_string(staged.join("component/Cargo.toml"))?.parse()?;
+    let settings = manifest
+        .get_mut("workspace")
+        .and_then(toml::Value::as_table_mut)
+        .context("read guest workspace settings")?;
+    settings.insert(
+        "members".to_owned(),
+        toml::Value::Array(vec![toml::Value::String(format!(
+            "{PLATFORM_FIXTURE}/component"
+        ))]),
+    );
+    for section in ["dependencies", "package"] {
+        settings
+            .get_mut(section)
+            .and_then(toml::Value::as_table_mut)
+            .with_context(|| format!("read guest workspace {section}"))?
+            .retain(|name, _| {
+                component
+                    .get(section)
+                    .and_then(|table| table.get(name))
+                    .and_then(|value| value.get("workspace"))
+                    .and_then(toml::Value::as_bool)
+                    == Some(true)
+            });
+    }
+    settings
+        .get_mut("dependencies")
+        .and_then(|dependencies| dependencies.get_mut("wamn-guest"))
+        .context("read platform fixture guest dependency")?["path"] =
+        toml::Value::String("../apps/crates/guest".to_owned());
+    fs::write(workspace.join("Cargo.toml"), toml::to_string(&manifest)?)?;
+    fs::copy(apps.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
+
+    let variant = workspace.join(PLATFORM_FIXTURE);
+    if variant.is_dir() {
+        fs::remove_dir_all(&variant)?;
+    }
+    fs::rename(&staged, &variant)?;
+    let output = default_output_root(&variant);
+    let request = BuildRequest::new(&variant, &output, describe);
+    let built = wamn_build::build_package(&request).await?;
+    let version = version.to_string();
+    ensure!(
+        built.package.version.as_str() == version,
+        "expected platform fixture version {version}, found {}",
+        built.package.version
+    );
+    let output = package_output(&output, &built.package.id);
+    eprintln!("Prepared platform fixture variant at {}", output.display());
+    Ok(variant)
+}
+
+fn rollback_edits(staged: &Path, failed: bool) -> Result<()> {
     let handler = staged.join("component/src/widget.rs");
     let source = fs::read_to_string(&handler)?;
     let row = "|row| operation::row!(row, contract::ListRow)";
@@ -233,57 +325,36 @@ async fn rollback_variant(
         staged.join("migrations/0100_rollout_fixture.sql"),
         include_bytes!("../../tests/journeys/fixtures/rollback/0100_rollout_fixture.sql"),
     )?;
+    Ok(())
+}
 
-    let apps = root.join("apps");
-    let mut manifest: toml::Table = fs::read_to_string(apps.join("Cargo.toml"))?.parse()?;
-    let component: toml::Table =
-        fs::read_to_string(staged.join("component/Cargo.toml"))?.parse()?;
-    let settings = manifest
-        .get_mut("workspace")
-        .and_then(toml::Value::as_table_mut)
-        .context("read guest workspace settings")?;
-    settings.insert(
-        "members".to_owned(),
-        toml::Value::Array(vec![toml::Value::String(format!(
-            "{ROLLBACK_FIXTURE}/component"
-        ))]),
-    );
-    for section in ["dependencies", "package"] {
-        settings
-            .get_mut(section)
-            .and_then(toml::Value::as_table_mut)
-            .with_context(|| format!("read guest workspace {section}"))?
-            .retain(|name, _| {
-                component
-                    .get(section)
-                    .and_then(|table| table.get(name))
-                    .and_then(|value| value.get("workspace"))
-                    .and_then(toml::Value::as_bool)
-                    == Some(true)
-            });
+fn installed_digest_edits(root: &Path, staged: &Path) -> Result<()> {
+    let fixtures = root.join("tests/journeys/fixtures/installed_digest");
+    let mut copied_migration = false;
+    for entry in fs::read_dir(&fixtures)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "sql") {
+            let filename = path
+                .file_name()
+                .context("installed-digest migration name")?;
+            fs::copy(&path, staged.join("migrations").join(filename))
+                .with_context(|| format!("copy {}", path.display()))?;
+            copied_migration = true;
+        }
     }
-    settings
-        .get_mut("dependencies")
-        .and_then(|dependencies| dependencies.get_mut("wamn-guest"))
-        .context("read rollback fixture guest dependency")?["path"] =
-        toml::Value::String("../apps/crates/guest".to_owned());
-    fs::write(workspace.join("Cargo.toml"), toml::to_string(&manifest)?)?;
-    fs::copy(apps.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
-
-    let variant = workspace.join(ROLLBACK_FIXTURE);
-    if variant.is_dir() {
-        fs::remove_dir_all(&variant)?;
-    }
-    fs::rename(&staged, &variant)?;
-    let output = default_output_root(&variant);
-    let request = BuildRequest::new(&variant, &output, describe);
-    let built = wamn_build::build_package(&request).await?;
     ensure!(
-        built.package.version.as_str() == version,
-        "expected rollback fixture version {version}, found {}",
-        built.package.version
+        copied_migration,
+        "missing installed-digest migrations in {}",
+        fixtures.display()
     );
-    let output = package_output(&output, &built.package.id);
-    eprintln!("Prepared rollback variant at {}", output.display());
-    Ok(variant)
+    let model = fs::read_to_string(fixtures.join("model.k"))?;
+    let manifest = staged.join("wamn.k");
+    let authored = fs::read_to_string(&manifest)?;
+    let models = "    models = {\n";
+    ensure!(authored.contains(models), "fixture has no models block");
+    fs::write(
+        &manifest,
+        authored.replacen(models, &format!("{models}{model}"), 1),
+    )?;
+    Ok(())
 }

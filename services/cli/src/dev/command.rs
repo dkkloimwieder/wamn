@@ -33,7 +33,7 @@ pub struct DevCommandArgs {
 pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL").ok();
     let build = SourceBuilder {
-        describe: Ok(args.describe.mode(database_url.as_deref(), false)?),
+        describe: args.describe.mode(database_url.as_deref(), false)?,
     };
     let host = crate::operation_verbs::ControlHost::from_env(None)?;
     let first = development::prepare(&args.env, &args.overlay_root).await?;

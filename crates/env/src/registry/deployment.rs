@@ -1,8 +1,9 @@
+use wamn_identity::identity::org::lock_org_memberships;
 use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
 
 /// Values recorded when provisioning a project deployment.
 #[derive(Debug)]
-pub struct Registration<'a> {
+pub(crate) struct Registration<'a> {
     pub triple: &'a Triple,
     pub secret_name: &'a str,
     pub secret_namespace: Option<&'a str>,
@@ -81,7 +82,7 @@ pub async fn exists(
 }
 
 /// Record a project and return whether it was inserted.
-pub async fn record_project(
+pub(crate) async fn record_project(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
@@ -110,7 +111,7 @@ pub async fn target_id(
 
 /// Reserve a deployment in a provisioned env, retaining the suffix on an active retry.
 /// Re-add starts a new generation with no applied schema or capture registration.
-pub async fn record(
+pub(crate) async fn record(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     registration: &Registration<'_>,
 ) -> Result<InstanceSuffix, sqlx::Error> {
@@ -150,7 +151,8 @@ pub async fn record(
 pub async fn deactivate(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     triple: &Triple,
-) -> Result<(), sqlx::Error> {
+) -> anyhow::Result<()> {
+    lock_org_memberships(transaction, &triple.org).await?;
     let updated = sqlx::query(
         "UPDATE registry.project_env SET active=false WHERE org=$1 AND project=$2 AND env=$3 AND active",
     )

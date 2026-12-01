@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint};
 use wamn_component_policy::PackageManifest;
+#[cfg(target_os = "linux")]
 use wamn_env::env::document::EnvDocument;
 use wamn_oci::package_artifact::PackageRegistry;
 use wamn_package::PackageName;
@@ -25,11 +26,9 @@ pub async fn publish_from_env(
     publisher: &RegistryPackagePublisher<'_>,
     registry: &PackageRegistry,
     component_artifact_base: &str,
-    document: &EnvDocument,
     root: &Path,
-) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
-    let app = selected_app(document)?.clone();
-    let digest = build_and_publish(
+) -> anyhow::Result<wamn_digest::Digest> {
+    build_and_publish(
         build,
         publisher,
         registry,
@@ -37,8 +36,7 @@ pub async fn publish_from_env(
         sources(root).await?,
         BuildMode::Published,
     )
-    .await?;
-    Ok((app, digest))
+    .await
 }
 
 /// Build and publish the source documents already compiled for this dev pass.
@@ -130,6 +128,7 @@ pub(crate) async fn sources(root: &Path) -> anyhow::Result<Vec<SourceInputs>> {
     .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn selected_app(document: &EnvDocument) -> anyhow::Result<&wamn_registry::AppName> {
     ensure!(
         document.apps.len() == 1,

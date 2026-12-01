@@ -1,8 +1,8 @@
 //! Installed role constraints and the built-in administrator write.
 
+use crate::apply_package::{ApplyPackageRequest, apply_package};
 use sqlx::Connection as _;
 use wamn_build_output::COMPILED_MANIFEST;
-use wamn_env::apply_package::{ApplyPackageRequest, apply_package};
 use wamn_postgres::bind_platform_principal_sql;
 use wamn_principal::PlatformComponent;
 use wamn_release::package_source::PackageRoot;

@@ -2,19 +2,20 @@
 
 use super::{ControlRoutes, Refusal};
 use crate::connections::{
-    administration::{self, ConnectionDetails, Outcome},
+    administration::{self, ConnectionDetails, Outcome, WriteFields},
     project::{
-        Administration, ConnectionRow, configure_integration_type, copy_source, record_refusal,
+        Administration, ConnectionRow, CopySource, configure_integration_type, copy_source,
+        record_refusal,
     },
 };
 use serde_json::{Value, json};
-use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 use std::sync::Arc;
 use wamn_connection::administration::ConnectionError;
 use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventType};
 use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{EnvName, ProjectId};
+use wamn_registry::{EnvName, OrgId, ProjectId};
 use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{
     ConnectionAuthorizeResult, ConnectionEvent as WireEvent, ConnectionEventsResult,
@@ -108,106 +109,19 @@ impl ControlRoutes<'_> {
         let mut client = wamn_postgres::connect(login).await?;
         let mut event = None;
         let result = async {
-            let facts = administration::read_system_facts(
-                self.control,
-                &mut client,
-                *caller,
-                self.org,
+            let outcome = ProjectOperation {
+                attachment,
+                caller,
+                org: self.org,
                 env,
-                operation,
-                target.write.lookup(target.name.as_deref()),
-            )
-            .await;
-            let mut project = if attachment.route.type_.is_read() {
-                client.begin().await.map_err(anyhow::Error::from)?
-            } else {
-                self.begin_project_write(&mut client, env).await?
-            };
-            bind_actor(&mut project, attachment, caller).await?;
-            let event_type = match operation {
-                HostOperation::ConnectionActivate => Some(EventType::Activate),
-                HostOperation::ConnectionDeactivate => Some(EventType::Deactivate),
-                HostOperation::ConnectionSetCredential => Some(EventType::CredentialChange),
-                HostOperation::ConnectionWrite if target.write.credential.is_some() => {
-                    Some(EventType::CredentialChange)
-                }
-                HostOperation::ConnectionAuthorize => Some(EventType::OAuthAuthorize),
-                _ => None,
-            };
-            if let Some(event_type) = event_type {
-                let row = sqlx::query_as(
-                    "SELECT id, active_generation FROM platform.connection
-                     WHERE name=$1 FOR NO KEY UPDATE",
-                )
-                .bind(target.name.as_deref())
-                .fetch_optional(&mut *project)
-                .await
-                .map_err(anyhow::Error::from)?;
-                event = row.map(|(connection, generation)| ConnectionEvent {
-                    connection,
-                    generation,
-                    event_type,
-                    principal: Some(*caller),
-                });
+                name: target.name,
+                before: target.before,
+                write: target.write,
             }
-            let mut facts = facts.map_err(connection_refusal)?;
-            let mut database = Administration::new(&mut project);
-            let outcome = if matches!(
-                operation,
-                HostOperation::ConnectionWrite
-                    | HostOperation::ConnectionCopy
-                    | HostOperation::ConnectionSetCredential
-                    | HostOperation::ConnectionActivate
-            ) {
-                let has_credential = target.write.credential.is_some();
-                let mut write = administration::prepare_write(
-                    &mut database,
-                    operation,
-                    target.name.expect("connection writes name a connection"),
-                    target.write,
-                    &mut facts,
-                    source,
-                )
-                .await
-                .map_err(connection_refusal)?;
-                project.rollback().await.map_err(anyhow::Error::from)?;
-
-                let encrypted = if has_credential {
-                    write
-                        .encrypt_credential(self.credential_envelope(env).await?.as_ref())
-                        .await
-                        .map_err(connection_refusal)?
-                } else {
-                    None
-                };
-                let mut project = self.begin_project_write(&mut client, env).await?;
-                bind_actor(&mut project, attachment, caller).await?;
-                let mut database = Administration::new(&mut project);
-                let outcome = write
-                    .publish(&mut database, env, &mut facts, encrypted.as_ref())
-                    .await
-                    .map_err(connection_refusal)?;
-                event = None;
-                project.commit().await.map_err(anyhow::Error::from)?;
-                outcome
-            } else {
-                let outcome = administration::configure(
-                    &mut database,
-                    &facts,
-                    operation,
-                    target.name.as_deref(),
-                    target.before.as_deref(),
-                )
-                .await
-                .map_err(connection_refusal)?;
-                if matches!(outcome, Outcome::Authorize(_)) {
-                    project.rollback().await.map_err(anyhow::Error::from)?;
-                } else {
-                    event = None;
-                    project.commit().await.map_err(anyhow::Error::from)?;
-                }
-                outcome
-            };
+            .execute(&mut client, self.control, source, &mut event, async || {
+                self.credential_envelope(env).await
+            })
+            .await?;
 
             let value = match outcome {
                 Outcome::Events {
@@ -279,7 +193,7 @@ impl ControlRoutes<'_> {
                         .prepare_authorization(envelope, &row, &target.project, env)
                         .await
                         .map_err(|error| Refusal::Failed(error.into()))?;
-                    let mut project = self.begin_project_write(&mut client, env).await?;
+                    let mut project = begin_project_write(&mut client, self.org, env).await?;
                     bind_actor(&mut project, attachment, caller).await?;
                     let authorization_url = authorization
                         .store(&mut project, *caller)
@@ -350,28 +264,6 @@ impl ControlRoutes<'_> {
         result
     }
 
-    async fn begin_project_write<'connection>(
-        &self,
-        client: &'connection mut PgConnection,
-        env: &EnvName,
-    ) -> Result<Transaction<'connection, Postgres>, Refusal> {
-        let mut transaction = client.begin().await.map_err(anyhow::Error::from)?;
-        let held: bool = sqlx::query_scalar(wamn_postgres::ENV_TRANSACTION_LOCK_SQL)
-            .bind(self.org.as_str())
-            .bind(env.as_str())
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(anyhow::Error::from)?;
-        if !held {
-            let _ = transaction.rollback().await;
-            return Err(DeclaredRefusal::DeploymentInProgress {
-                field: json!("env"),
-            }
-            .into());
-        }
-        Ok(transaction)
-    }
-
     pub(super) async fn credential_envelope(
         &self,
         env: &EnvName,
@@ -400,6 +292,166 @@ impl ControlRoutes<'_> {
         self.oauth
             .ok_or_else(|| Refusal::Failed(anyhow::anyhow!("OAuth authorization unavailable")))
     }
+}
+
+/// An authorized connection operation against an open project connection.
+pub(crate) struct ProjectOperation<'a> {
+    pub(crate) attachment: &'a HostAttachment,
+    pub(crate) caller: &'a PrincipalId,
+    pub(crate) org: &'a OrgId,
+    pub(crate) env: &'a EnvName,
+    pub(crate) name: Option<String>,
+    pub(crate) before: Option<String>,
+    pub(crate) write: WriteFields,
+}
+
+impl ProjectOperation<'_> {
+    pub(crate) async fn execute<'connection>(
+        self,
+        client: &mut PgConnection,
+        system: impl Acquire<'connection, Database = Postgres> + Send,
+        source: Option<CopySource>,
+        event: &mut Option<ConnectionEvent>,
+        envelope: impl AsyncFnOnce() -> Result<Arc<Envelope>, Refusal>,
+    ) -> Result<Outcome, Refusal> {
+        let Self {
+            attachment,
+            caller,
+            org,
+            env,
+            name,
+            before,
+            write,
+        } = self;
+        let operation = attachment.route.operation;
+        let facts = administration::read_system_facts(
+            system,
+            client,
+            *caller,
+            org,
+            env,
+            operation,
+            write.lookup(name.as_deref()),
+        )
+        .await;
+        let mut project = if attachment.route.type_.is_read() {
+            sqlx::Connection::begin(client)
+                .await
+                .map_err(anyhow::Error::from)?
+        } else {
+            begin_project_write(client, org, env).await?
+        };
+        bind_actor(&mut project, attachment, caller).await?;
+        let event_type = match operation {
+            HostOperation::ConnectionActivate => Some(EventType::Activate),
+            HostOperation::ConnectionDeactivate => Some(EventType::Deactivate),
+            HostOperation::ConnectionSetCredential => Some(EventType::CredentialChange),
+            HostOperation::ConnectionWrite if write.credential.is_some() => {
+                Some(EventType::CredentialChange)
+            }
+            HostOperation::ConnectionAuthorize => Some(EventType::OAuthAuthorize),
+            _ => None,
+        };
+        if let Some(event_type) = event_type {
+            let row = sqlx::query_as(
+                "SELECT id, active_generation FROM platform.connection
+                 WHERE name=$1 FOR NO KEY UPDATE",
+            )
+            .bind(name.as_deref())
+            .fetch_optional(&mut *project)
+            .await
+            .map_err(anyhow::Error::from)?;
+            *event = row.map(|(connection, generation)| ConnectionEvent {
+                connection,
+                generation,
+                event_type,
+                principal: Some(*caller),
+            });
+        }
+        let mut facts = facts.map_err(connection_refusal)?;
+        let mut database = Administration::new(&mut project);
+        if matches!(
+            operation,
+            HostOperation::ConnectionWrite
+                | HostOperation::ConnectionCopy
+                | HostOperation::ConnectionSetCredential
+                | HostOperation::ConnectionActivate
+        ) {
+            let has_credential = write.credential.is_some();
+            let mut write = administration::prepare_write(
+                &mut database,
+                operation,
+                name.expect("connection writes name a connection"),
+                write,
+                &mut facts,
+                source,
+            )
+            .await
+            .map_err(connection_refusal)?;
+            project.rollback().await.map_err(anyhow::Error::from)?;
+
+            let encrypted = if has_credential {
+                write
+                    .encrypt_credential(envelope().await?.as_ref())
+                    .await
+                    .map_err(connection_refusal)?
+            } else {
+                None
+            };
+            let mut project = begin_project_write(client, org, env).await?;
+            bind_actor(&mut project, attachment, caller).await?;
+            let mut database = Administration::new(&mut project);
+            let outcome = write
+                .publish(&mut database, env, &mut facts, encrypted.as_ref())
+                .await
+                .map_err(connection_refusal)?;
+            *event = None;
+            project.commit().await.map_err(anyhow::Error::from)?;
+            Ok(outcome)
+        } else {
+            let outcome = administration::configure(
+                &mut database,
+                &facts,
+                operation,
+                name.as_deref(),
+                before.as_deref(),
+            )
+            .await
+            .map_err(connection_refusal)?;
+            if matches!(outcome, Outcome::Authorize(_)) {
+                project.rollback().await.map_err(anyhow::Error::from)?;
+            } else {
+                *event = None;
+                project.commit().await.map_err(anyhow::Error::from)?;
+            }
+            Ok(outcome)
+        }
+    }
+}
+
+/// Begin a project write unless a deployment holds the environment lock.
+async fn begin_project_write<'connection>(
+    client: &'connection mut PgConnection,
+    org: &OrgId,
+    env: &EnvName,
+) -> Result<Transaction<'connection, Postgres>, Refusal> {
+    let mut transaction = sqlx::Connection::begin(client)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let held: bool = sqlx::query_scalar(wamn_postgres::ENV_TRANSACTION_LOCK_SQL)
+        .bind(org.as_str())
+        .bind(env.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(anyhow::Error::from)?;
+    if !held {
+        let _ = transaction.rollback().await;
+        return Err(DeclaredRefusal::DeploymentInProgress {
+            field: json!("env"),
+        }
+        .into());
+    }
+    Ok(transaction)
 }
 
 async fn bind_actor(

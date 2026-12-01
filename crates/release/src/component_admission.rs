@@ -52,10 +52,6 @@ impl ComponentProjectionError {
         }
     }
 
-    pub const fn error_type(&self) -> ComponentProjectionErrorType {
-        self.type_
-    }
-
     pub fn detail(&self) -> &str {
         &self.detail
     }
@@ -198,7 +194,7 @@ mod tests {
             .expect_err("a private export assigned to another component was accepted");
 
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentProjectionErrorType::StatementComponentMismatch
         );
     }
@@ -352,7 +348,7 @@ mod tests {
         .expect_err("a stranger registering a manifest operation was admitted");
 
         assert_eq!(
-            error.error_type(),
+            error.type_,
             ComponentProjectionErrorType::StatementComponentMismatch
         );
     }

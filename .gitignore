@@ -19,6 +19,8 @@ __pycache__/
 
 # Temporary acceptance output
 /evidence/
+/.installed-digest-a/
+/.installed-digest-b/
 
 # Client workspace artifacts
 /node_modules/

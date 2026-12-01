@@ -125,9 +125,7 @@ async fn configure_project(
         .await?
         .is_none();
     let owner = connection.to_json()?;
-    let schemas = if unconfigured {
-        Vec::new()
-    } else {
+    if !unconfigured {
         platform.prepare_database(connection).await?;
         let unfinished =
             env_sql_effects::unfinished_in_database(&owner, &connection.database, &triple.env, app)
@@ -137,8 +135,11 @@ async fn configure_project(
             "{}",
             super::drain::describe(&unfinished)
         );
-        resources::publication_schemas(platform, lock, document).await?
-    };
+    }
+    let schemas = env_sql_effects::read_project_applied(lock, triple)
+        .await?
+        .filter(|(recorded, _)| recorded == instance)
+        .map_or_default(|(_, applied)| applied.schemas);
     let capture = capture_configuration(connection.clone())?;
     let publication =
         wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
@@ -187,7 +188,13 @@ async fn configure_project(
         async |project_lock| {
             env_sql_effects::initialize_project(project_lock, &connection.database, unconfigured)
                 .await?;
-            env_sql_effects::fill(lock, &owner, triple, &platform.identity_issuer).await?;
+            env_sql_effects::fill(
+                &platform.system_transaction_url,
+                &owner,
+                triple,
+                &platform.identity_issuer,
+            )
+            .await?;
             env_sql_effects::grant_workload(project_lock, &connections).await?;
             if !schemas.is_empty() {
                 platform.prepare_database(&capture).await?;

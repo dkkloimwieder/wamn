@@ -26,7 +26,6 @@ wamn-kubernetes.workspace = true
 wamn-platform-install.workspace = true
 wamn-authentication.workspace = true
 tempfile.workspace = true
-wamn-test-infrastructure.workspace = true
 hyper = { workspace = true }
 hyper-rustls.workspace = true
 hyper-util.workspace = true

@@ -36,8 +36,9 @@ Control authenticates native JSON requests before it reads their bodies. It allo
 The registry provides the environment namespace for Job submission.
 
 Control commits grant changes before it copies authority to project databases.
-Route projection holds the system membership row lock across project writes. This keeps those writes in order with grant changes.
-Periodic reconciliation commits its system reads before it starts the project transaction.
+Route projection and periodic reconciliation read the authority version under the system membership lock.
+They commit the system read before they start a project transaction.
+The project transaction skips versions older than the one it already applied.
 
 Control admits integration administration based on current system grants and project status.
 An active project can accept these requests in an inactive environment.
@@ -84,7 +85,7 @@ Control starts project maintenance on a 60-second timer and skips missed runs.
 For each active project database, control gives [record history and write log pruning](data-access.md#retention-task) five seconds after authority reconciliation.
 It gives the write log up to two seconds first. It resumes history pruning from the previous pass.
 Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
-The [PostgreSQL test](../../crates/env/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
+The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
 `api_service.create` returns its PAT through the authenticated response.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.

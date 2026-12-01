@@ -2,8 +2,8 @@
 
 use std::fmt::Write as _;
 
+use crate::project_setup::ensure_project_roles_sql;
 use sqlx::Row as _;
-use wamn_env::project_setup::ensure_project_roles_sql;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::{record_history_sql, transaction_identity_sql};
 use wamn_test_infrastructure::identity::{self, transaction};
@@ -191,7 +191,7 @@ BEGIN
     relation := to_regclass(format('%I.%I', source.schemaname, source.tablename));
     logs_rows := source.schemaname = 'catalog' OR (source.tablename NOT IN (
       'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter', 'write_log',
-      'tx_identity', 'login_principal', 'connection_event'
+      'tx_identity', 'login_principal', 'connection_event', 'user_authority_version'
     ) AND NOT EXISTS (
       SELECT FROM pg_constraint c
       JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
@@ -491,8 +491,8 @@ const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 
 async fn install_history_probe(url: &str) {
     let mut script = ensure_project_roles_sql().to_owned();
-    script.push_str(wamn_env::project_setup::catalog_schema_sql());
-    script.push_str(wamn_env::project_setup::APP_SCHEMA_SQL);
+    script.push_str(crate::project_setup::catalog_schema_sql());
+    script.push_str(crate::project_setup::APP_SCHEMA_SQL);
     write!(
         script,
         r#"
@@ -839,11 +839,11 @@ DO $$ BEGIN
 END $$;
 COMMIT;
 ",
-        wamn_env::project_setup::ensure_project_roles_sql(),
-        wamn_env::project_setup::catalog_schema_sql(),
-        wamn_env::project_setup::APP_SCHEMA_SQL,
-        include_str!("../../../deploy/sql/run-state.sql"),
-        include_str!("../../../deploy/sql/run-queue.sql"),
+        crate::project_setup::ensure_project_roles_sql(),
+        crate::project_setup::catalog_schema_sql(),
+        crate::project_setup::APP_SCHEMA_SQL,
+        include_str!("../../../../deploy/sql/run-state.sql"),
+        include_str!("../../../../deploy/sql/run-queue.sql"),
         wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),
         wamn_principal::PlatformComponent::Provisioning.principal_id(),
         workflow = wamn_identity_protocol::workflow_user_id(),

@@ -3,10 +3,10 @@
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use crate::apply_package::{self, ApplyPackageRequest};
 use wamn_build_output::COMPILED_MANIFEST;
-use wamn_env::apply_package::{self, ApplyPackageRequest};
 use wamn_release::package_source::PackageRoot;
 
 const SCHEMA: &str = "record_retention";
@@ -30,7 +30,7 @@ async fn connect(url: &str) -> Client {
 /// Install the catalog and the application minimum on a clean database.
 async fn provision(admin: &mut Client) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(
-        (wamn_env::project_setup::ensure_project_roles_sql()).to_string(),
+        (crate::project_setup::ensure_project_roles_sql()).to_string(),
     ))
     .execute(&mut *admin)
     .await
@@ -60,10 +60,6 @@ async fn drop_fixture_schemas(admin: &mut Client) {
     .await
     .map(drop)
     .expect("drop the fixture schemas");
-}
-
-fn fixture_root(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()))
 }
 
 /// Write the fixture package: three logged relations, one migration.
@@ -112,7 +108,6 @@ fn write_package(root: &Path) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let _ = std::fs::remove_dir_all(root);
     std::fs::create_dir_all(root.join("migrations")).expect("create the fixture package");
     std::fs::create_dir_all(root.join("generated")).expect("create the generated package output");
     std::fs::write(
@@ -249,7 +244,7 @@ async fn history_table_creation_waits_for_a_running_prune() {
     let migration = wamn_test_infrastructure::database::bootstrap_project(&postgres, "project")
         .await
         .unwrap();
-    wamn_env::project_setup::install_project(&mut connect(migration.as_str()).await)
+    crate::project_setup::install_project(&mut connect(migration.as_str()).await)
         .await
         .unwrap();
     let mut database = url::Url::parse(postgres.admin_url()).unwrap();
@@ -257,9 +252,9 @@ async fn history_table_creation_waits_for_a_running_prune() {
     let url = database.to_string();
     let mut admin = connect(&url).await;
     provision(&mut admin).await;
-    let package = fixture_root("prune-record-history-lock");
-    write_package(&package);
-    apply(&url, migration.as_str(), &package)
+    let package = tempfile::tempdir().expect("create a temporary package directory");
+    write_package(package.path());
+    apply(&url, migration.as_str(), package.path())
         .await
         .expect("apply the fixture package");
     let expired = seed(
@@ -297,9 +292,10 @@ async fn history_table_creation_waits_for_a_running_prune() {
         .await
         .map(drop)
         .unwrap();
-    let prune = tokio::spawn(async move {
-        wamn_env::prune_record_history::prune(&mut pruning, &mut None).await
-    });
+    let prune =
+        tokio::spawn(
+            async move { crate::prune_record_history::prune(&mut pruning, &mut None).await },
+        );
     wait_for_blocker(&mut admin, prune_session, holder_pid).await;
 
     let mut applying_url = database;
@@ -309,7 +305,7 @@ async fn history_table_creation_waits_for_a_running_prune() {
             .query_pairs_mut()
             .append_pair("application_name", "history_lock_apply");
     }
-    let applying_package = package.clone();
+    let applying_package = package.path().to_owned();
     let applying = tokio::spawn(async move {
         apply(
             applying_url.as_str(),
@@ -349,5 +345,4 @@ async fn history_table_creation_waits_for_a_running_prune() {
     assert!(positions(&mut admin).await["parcel"].is_empty());
 
     drop_fixture_schemas(&mut admin).await;
-    std::fs::remove_dir_all(package).expect("remove the fixture package");
 }

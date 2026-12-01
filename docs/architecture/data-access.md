@@ -951,7 +951,7 @@ The retention task skips these history tables because their retention is `unlimi
 Foreign keys refuse deletion of a referenced user or role. Explicit grant revocations record the actor and operation in history.
 The `platform.pat` history includes the prefix and omits the hash.
 Project initialization installs the shared history helpers and the app history grants before `app-schema.sql`.
-`platform.write_log` is the one exception: it has no stamps and no trigger.
+`platform.write_log` and `platform.user_authority_version` have no history stamps or triggers.
 The rows that the work writes carry the actor. [The write log](#the-write-log)
 
 The run plane stamps `run_queue`.
@@ -1059,6 +1059,7 @@ Control's serialized writer, the worker's environment mapping read, its final se
 Within its project database transaction, a connection write tries the env lock shared with deploy and deactivation and returns `deployment_in_progress` if busy.
 
 The worker takes the lifecycle lock in `lifecycle.rs::configure`, `delete.rs::deactivate`, and `worker.rs::execute`. The project operation Job uses the locked session for its lifecycle SQL. It holds the lock until it records the outcome.
+Environment fill reads system authority through the transaction Pooler so the lifecycle lock session can send its heartbeat.
 
 The vendored CloudNativePG chart 0.29.2 exposes the Pooler mode and PgBouncer parameters. Its operator 1.30.2 defaults to PgBouncer 1.26.1. The transaction endpoints track named prepared statements so SQLx 0.9.0 can use them across server connections (`sqlx-postgres/src/connection/executor.rs`). [CloudNativePG Pooler options](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/docs/src/connection_pooling.md), [operator image defaults](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/pkg/versions/versions.go), [PgBouncer 1.26.1 parameters](https://github.com/pgbouncer/pgbouncer/blob/pgbouncer_1_26_1/doc/config.md)
 
@@ -1158,6 +1159,8 @@ It creates the `platform.number_sequence` row of each sequence that the packages
 It writes or reactivates a user row for each eligible user with project environment membership or inherited administration.
 When the user loses access to that project environment, projection disables the retained row and removes its role assignments.
 `write_project_authority` uses the system admin grant to set or remove the user's `admin` assignment in `platform.user_role`.
+The system keeps the authority version for each principal and org after grants are removed.
+The project database records the applied version even when the user has no project row.
 The identity owner creates that user in `identity.principal`.
 One email address names one principal for the whole platform.
 A user who works in two organizations holds one principal and two memberships.
@@ -1182,7 +1185,8 @@ Runtime privileges remain the database's responsibility.
 
 Change data capture (CDC) uses the model schemas in package manifests.
 When WAMN applies package SQL, it uses the selected manifests and the installed manifests for packages outside that selection.
-Environment apply uses the installed package manifests.
+During environment apply, `configure_project` reads publication schemas from `applied.schemas` in the registry when the saved instance matches the project database instance.
+It uses an empty list if no saved settings match.
 These rules include model schemas with no event registrations.
 
 ## Model versions

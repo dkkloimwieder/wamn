@@ -1,12 +1,10 @@
-//! Environment apply derives CDC schemas from the installed package digest.
+//! Environment apply preserves the deployed publication schemas after a package tag moves.
 
 mod common;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs;
-use std::path::Path;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -14,60 +12,20 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 use wamn_kubernetes::helm;
-use wamn_test_infrastructure::containers::start_postgres;
 
-use common::cluster::OUTPUTS;
 use common::host::{FIXTURE as APP, FIXTURE_PACKAGE as PACKAGE};
 use common::{Env, Org, run};
 
 common::journey! {
-    "requires: cluster, docker, bin:helm, bin:cargo",
-    async fn env_apply_uses_the_installed_digest_after_a_tag_moves() -> anyhow::Result<()> {
-        let org = Org::create().await?;
-        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()?;
-        let scratch = tempfile::tempdir_in(repository.join(OUTPUTS))?;
-        // Match the repository layout so the fixture can use its relative WIT paths.
-        let workspace = scratch.path().join("apps");
-        fs::create_dir(&workspace)?;
-        fs::copy(
-            repository.join("rust-toolchain.toml"),
-            scratch.path().join("rust-toolchain.toml"),
-        )?;
-        let source = workspace.join(PACKAGE);
-        let mut copy = std::process::Command::new("cp");
-        copy.arg("-R")
-            .arg(common::request::fixture(PACKAGE))
-            .arg(&source);
-        run(copy).await?;
-        prepare_guest_workspace(&repository, &workspace).await?;
-
-        let manifest = source.join("wamn.k");
-        let authored = fs::read_to_string(&manifest)?;
-        let declaration = authored
-            .lines()
-            .find(|line| line.trim_start().starts_with("package = {"))
-            .context("fixture has no package declaration")?;
-        let (_, version) = declaration
-            .split_once("version = \"")
-            .context("fixture version")?;
-        let (version, _) = version
-            .split_once('"')
-            .context("fixture version terminator")?;
-        // This tag belongs to the test even on a reused registry.
-        let version = format!("{version}-cdc.{}", org.name);
-        let authored = authored.replacen(
-            declaration,
-            &format!("    package = {{id = \"{PACKAGE}\", version = \"{version}\"}}"),
-            1,
-        );
-        fs::write(&manifest, &authored)?;
-
-        let env = org.apply(APP).await?;
-        let describe = start_postgres().await?;
-        let a = publish(&env, &source, describe.admin_url()).await?;
-        let schemas_a = schemas(&env, &a).await?;
+    "requires: cluster, bin:helm, env:WAMN_INSTALLED_DIGEST_A_SOURCE, env:WAMN_INSTALLED_DIGEST_B_SOURCE",
+    async fn env_apply_preserves_publication_schemas_after_a_package_tag_moves() -> anyhow::Result<()> {
+        let output_a = prepared_output("WAMN_INSTALLED_DIGEST_A_SOURCE")?;
+        let output_b = prepared_output("WAMN_INSTALLED_DIGEST_B_SOURCE")?;
+        let env = Org::create().await?.apply(APP).await?;
+        let a = publish(&env, &output_a).await?;
+        let manifest_a = inspect(&env, &a).await?;
+        let version = manifest_a["package"]["version"].as_str().context("fixture version")?;
+        let schemas_a = schemas(&manifest_a)?;
         assert!(!schemas_a.is_empty(), "A must declare a publication schema");
 
         let mut deploy = env.org.command();
@@ -76,26 +34,10 @@ common::journey! {
             .arg(&env.file);
         run(deploy).await?;
 
-        fs::write(
-            source.join("migrations/0003_digest_schema.sql"),
-            include_str!("../fixtures/installed_digest/0003_digest_schema.sql"),
-        )?;
-        let models = "    models = {\n";
-        ensure!(authored.contains(models), "fixture has no models block");
-        fs::write(
-            &manifest,
-            authored.replacen(
-                models,
-                &format!(
-                    "{models}{}",
-                    include_str!("../fixtures/installed_digest/model.k")
-                ),
-                1,
-            ),
-        )?;
-        let b = publish(&env, &source, describe.admin_url()).await?;
-        drop(describe);
-        let schemas_b = schemas(&env, &b).await?;
+        let b = publish(&env, &output_b).await?;
+        let manifest_b = inspect(&env, &b).await?;
+        assert_eq!(manifest_b["package"], manifest_a["package"]);
+        let schemas_b = schemas(&manifest_b)?;
         assert!(
             schemas_a.is_subset(&schemas_b) && schemas_a != schemas_b,
             "B must add a publication schema"
@@ -189,94 +131,31 @@ common::journey! {
     }
 }
 
-async fn prepare_guest_workspace(repository: &Path, workspace: &Path) -> anyhow::Result<()> {
-    let apps = repository.join("apps");
-    // The guest builder requires regular input files under the copied repository.
-    let wit = workspace
-        .parent()
-        .context("guest workspace parent")?
-        .join("wit");
-    fs::create_dir(&wit)?;
-    let mut copy = std::process::Command::new("cp");
-    copy.arg("-R")
-        .args(["wamn-node", "wamn-postgres"].map(|name| repository.join("wit").join(name)))
-        .arg(&wit);
-    run(copy).await?;
-
-    let crates = workspace.join("crates");
-    fs::create_dir(&crates)?;
-    let mut copy = std::process::Command::new("cp");
-    copy.arg("-R")
-        .arg(apps.join("crates/guest"))
-        .args(
-            ["digest", "number-pattern", "scalar"].map(|name| repository.join("crates").join(name)),
-        )
-        .arg(&crates);
-    run(copy).await?;
-
-    let settings = fs::read_to_string(apps.join("Cargo.toml"))?;
-    let (_, inherited) = settings
-        .split_once("[workspace.lints.rust]")
-        .context("app workspace settings")?;
-    // The guest builder resolves every declared path, including unused dependencies.
-    let inherited = inherited
-        .split_inclusive('\n')
-        .filter(|line| !line.starts_with("wamn-routes =") && !line.starts_with("wamn-jsonata ="))
-        .collect::<String>()
-        .replace("path = \"../crates/", "path = \"crates/");
-    let root_settings = fs::read_to_string(repository.join("Cargo.toml"))?;
-    let sha2 = root_settings
-        .lines()
-        .find(|line| line.starts_with("sha2 = "))
-        .context("the digest crate inherits sha2 from the root workspace")?;
-    let inherited = inherited.replacen(
-        "[workspace.dependencies]",
-        &format!("[workspace.dependencies]\n{sha2}"),
-        1,
-    );
-    let manifest = workspace.join("Cargo.toml");
-    fs::write(
-        &manifest,
-        format!(
-            "[workspace]\nresolver = \"2\"\nmembers = [\"{PACKAGE}/component\"]\n\n[workspace.lints.rust]{inherited}"
-        ),
-    )?;
-    fs::copy(apps.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
-    // Cargo narrows the copied lockfile to the test workspace before wamn builds it.
-    let mut cargo = std::process::Command::new("cargo");
-    cargo
-        .args([
-            "metadata",
-            "--offline",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(manifest)
-        .stdout(Stdio::null());
-    run(cargo).await?;
-    Ok(())
+fn prepared_output(export: &str) -> anyhow::Result<PathBuf> {
+    let source = std::env::var_os(export)
+        .map(PathBuf::from)
+        .with_context(|| {
+            format!("{export} is missing; use the exports from cargo xtask prepare-tests")
+        })?;
+    let output = wamn_build_output::output_root(&source);
+    wamn_build_output::fingerprint::read(&output)
+        .with_context(|| format!("read the prepared build for {export}"))?;
+    Ok(output)
 }
 
-async fn publish(env: &Env, source: &Path, describe_url: &str) -> anyhow::Result<String> {
-    let mut build = env.org.command();
-    build
-        .args(["build", "--refresh-describe"])
-        .arg(source)
-        .env("DATABASE_URL", describe_url);
-    run(build).await?;
+async fn publish(env: &Env, output: &Path) -> anyhow::Result<String> {
     let mut publish = env.org.command();
-    let workspace = source.parent().context("fixture workspace")?;
-    publish
-        .arg("publish")
-        .arg(workspace.join("target/wamn").join(PACKAGE));
+    publish.arg("publish").arg(output);
     Ok(run(publish).await?.trim().to_owned())
 }
 
-async fn schemas(env: &Env, digest: &str) -> anyhow::Result<BTreeSet<String>> {
+async fn inspect(env: &Env, digest: &str) -> anyhow::Result<Value> {
     let mut inspect = env.org.command();
     inspect.args(["inspect", digest]);
-    let manifest: Value = serde_json::from_str(&run(inspect).await?)?;
+    Ok(serde_json::from_str(&run(inspect).await?)?)
+}
+
+fn schemas(manifest: &Value) -> anyhow::Result<BTreeSet<String>> {
     manifest["models"]
         .as_object()
         .context("package models")?
