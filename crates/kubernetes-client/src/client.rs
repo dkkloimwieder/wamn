@@ -1,6 +1,6 @@
 //! Kubernetes client configuration and shared resource access.
 
-use crate::{Error, ErrorType, failure};
+use crate::{Error, failure};
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -202,9 +202,11 @@ impl KubernetesApi {
 
 fn cluster_config() -> Result<Config, Error> {
     if std::env::var_os("KUBERNETES_SERVICE_HOST").is_none() {
-        let mut error = failure("read endpoint", "k8s", std::env::VarError::NotPresent);
-        error.type_ = Some(ErrorType::NoCluster);
-        return Err(error);
+        return Err(failure(
+            "read endpoint",
+            "k8s",
+            std::env::VarError::NotPresent,
+        ));
     }
     Config::incluster().map_err(|error| failure("load ServiceAccount configuration", "k8s", error))
 }
@@ -335,8 +337,6 @@ pub fn ready(object: &DynamicObject) -> bool {
                 .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
         })
 }
-
-pub const APPLY_MANAGER: &str = "wamn";
 
 /// Borrow a decoded entry from a Kubernetes Secret.
 pub fn secret_entry<'a>(secret: &'a Secret, key: &str) -> anyhow::Result<&'a [u8]> {

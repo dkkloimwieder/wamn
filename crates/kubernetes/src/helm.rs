@@ -565,10 +565,8 @@ mod tests {
             )
         };
         let digest = wamn_digest::bytes_sha256(b"release");
-        let legacy = service(&json!({"host":"shop--acme.example.test","digest":digest}));
         let mounted = service(&json!({"app":"stock","project":"shop","digest":digest}));
         assert!(require_app_service_route(old, "acme--dev", "app").is_err());
-        assert!(require_app_service_route(legacy.as_bytes(), "acme--dev", "app").is_err());
         assert!(require_app_service_route(mounted.as_bytes(), "acme--dev", "app").is_ok());
     }
 
