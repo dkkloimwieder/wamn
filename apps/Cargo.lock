@@ -635,7 +635,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wamn-guest",
- "wamn-jsonata",
  "wit-bindgen",
 ]
 
@@ -779,9 +778,9 @@ name = "rest-connector"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "jsonata-core",
  "serde_json",
  "wamn-guest",
+ "wamn-jsonata",
  "wit-bindgen",
 ]
 

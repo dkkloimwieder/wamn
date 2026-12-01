@@ -38,21 +38,3 @@ The run records the graph hash, executing principal and role, and invoker.
 The same invocation, key and input return the first run ID. Reusing the key with another input refuses.
 For a Request graph, the result records the Response.
 The host reads the executing role's grants before each node.
-
-## Move the NetSuite pull to a workflow
-
-Deploy the `netsuite` application with `wamn_integration`.
-Include your consumer package in the release.
-Create the `netsuite-pull` role on the application host. Grant it the consumer's record operation.
-Copy [the pull example](../../apps/netsuite/tests/workflows/netsuite_pull.json) to `netsuite-pull.json`.
-Set the `record` call's sibling and export to your consumer operation.
-Set its call parameters for the environment.
-
-```bash
-wamn workflow author --app-url "$APPLICATION_URL" --document netsuite-pull.json \
-  --execution-role netsuite-pull
-wamn workflow enable --app-url "$APPLICATION_URL" --workflow-id netsuite_pull --version 1
-```
-
-The example runs each UTC minute as the `workflow` user.
-Its checkpoint is in `wamn_integration.setting`.

@@ -38,11 +38,6 @@ impl EvaluationError {
     }
 }
 
-/// Evaluate `expression` on `input` and return the result as JSON text.
-pub fn evaluate(expression: &str, input: &serde_json::Value) -> Result<String, EvaluationError> {
-    evaluate_with_parameters(expression, input, &serde_json::Value::Null)
-}
-
 /// Evaluate with the node's optional parameters bound to `$parameters`.
 pub fn evaluate_with_parameters(
     expression: &str,
@@ -74,7 +69,11 @@ pub fn evaluate_with_parameters(
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{EvaluationErrorType, evaluate, evaluate_with_parameters};
+    use super::{EvaluationError, EvaluationErrorType, evaluate_with_parameters};
+
+    fn evaluate(expression: &str, input: &Value) -> Result<String, EvaluationError> {
+        evaluate_with_parameters(expression, input, &Value::Null)
+    }
 
     #[test]
     fn parameters_are_bound_without_changing_the_input() {
