@@ -109,7 +109,7 @@ pub(super) async fn recover_capture_gap(
     };
 
     // Stop the reader before repair can provide a new position.
-    super::set_paused(platform, triple, true).await?;
+    super::set_paused(platform, system, triple, instance, true).await?;
     platform.cluster.wait_reader_stopped(triple).await?;
 
     let end_lsn = match repaired_position {

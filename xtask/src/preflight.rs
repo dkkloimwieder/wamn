@@ -518,7 +518,7 @@ async fn render(
         .await?,
     );
 
-    // After deploy, the project release gains the publication schemas (operation.rs, --reuse-values).
+    // Deployment renders the project values with the publication schemas.
     project_values["publication"] = wamn_env::env::chart_values::publication_values(
         &triple,
         &instance,

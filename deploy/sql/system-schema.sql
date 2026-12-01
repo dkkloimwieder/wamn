@@ -847,6 +847,7 @@ CREATE TABLE registry.project_env (
     instance_suffix  text NOT NULL,
     active boolean NOT NULL DEFAULT true,
     schema_mode text CHECK (schema_mode IN ('reset', 'migrate')),
+    applied jsonb,
     created_at timestamptz NOT NULL,
     created_by uuid NOT NULL,
     updated_at timestamptz NOT NULL,
@@ -1133,7 +1134,7 @@ INSERT INTO registry.integration_type_version
      '{"type":"object","properties":{"provider":{"type":"string","enum":["gcs"],"immutable":true},"container":{"type":"string","minLength":1,"immutable":true},"prefix":{"type":"string","minLength":1,"immutable":true},"cdn_host":{"type":"string","minLength":1}},"required":["container","prefix","provider"]}', 'wasmcloud:blobstore/imports@0.1.0', ARRAY['wasmcloud:blobstore/types@0.1.0','wasmcloud:blobstore/container@0.1.0','wasmcloud:blobstore/blobstore@0.1.0'], '{}', transaction_timestamp()),
     ('s3', 1, NULL,
      '{"type":"object","properties":{"provider":{"type":"string","enum":["s3"],"immutable":true},"container":{"type":"string","minLength":1,"immutable":true},"prefix":{"type":"string","minLength":1,"immutable":true},"cdn_host":{"type":"string","minLength":1},"endpoint":{"type":"string","minLength":1,"immutable":true}},"required":["container","prefix","endpoint"]}', 'wasmcloud:blobstore/imports@0.1.0', ARRAY['wasmcloud:blobstore/types@0.1.0','wasmcloud:blobstore/container@0.1.0','wasmcloud:blobstore/blobstore@0.1.0'], '{}', transaction_timestamp()),
-    ('modbus', 1, 'sha256:d7a7e5e097a8084c8a2e33d66b33ae848739ac2d7bbfe503a08d700586517575',
+    ('modbus', 1, 'sha256:c98237193ce69f49f8b0adb51216eddbce00eae10376da54eec4d62d870cee04',
      '{"type":"object","properties":{},"additionalProperties":false}', 'wamn:modbus/client@1.0.0', ARRAY['wamn:modbus/read@1.0.0','wamn:modbus/write@1.0.0'], ARRAY['wamn:modbus/write@1.0.0'], transaction_timestamp());
 
 INSERT INTO registry.auth_type (code, credential_schema, parameter_schema) VALUES

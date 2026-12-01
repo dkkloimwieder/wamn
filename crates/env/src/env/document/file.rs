@@ -46,7 +46,7 @@ pub struct EnvFile {
 }
 
 /// Database sizing for every project in this environment.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
     #[schemars(range(min = 1))]
@@ -62,7 +62,7 @@ pub struct Database {
 }
 
 /// Base backup schedule and recovery window.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Backup {
     #[schemars(regex(pattern = r"\S"))]
