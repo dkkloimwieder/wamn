@@ -292,7 +292,7 @@ pub async fn read_env_default_cpu_millicores(database: &Path) -> anyhow::Result<
 pub enum EnvSqlStep {
     /// Record the environment before Helm installs its boundary chart.
     Record,
-    /// Rotate and publish the worker login after the operator prepares its Secret.
+    /// Rotate and publish the worker login after the `env-boundary` chart creates its Secret.
     PublishWorker,
 }
 
