@@ -43,12 +43,13 @@ use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths}
 use wamn_package::PackageName;
 use wamn_package::manifest::deploy::PublishedComponent;
 use wamn_platform_install::org::Provider;
+use wamn_platform_install::platform_install::{self, ChartPhase};
 use wamn_platform_install::release_chart::{
     PodRegistry,
     bundle::{self, SelectedChart},
     registry_uses_http,
 };
-use wamn_platform_install::{env_install, org_install, platform_install};
+use wamn_platform_install::{env_install, org_install};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{OrgId, name};
 
@@ -219,17 +220,20 @@ async fn render(
     std::fs::write(&platform_file, serde_yaml::to_string(&platform_values)?)?;
     let chart_reference = std::fs::read_to_string(chart.directory().join("chart.ref"))
         .context("read chart.ref of the bundle")?;
-    let mut resolved = json!({
+    let resolved = json!({
         "appChart": chart_reference.trim(),
         "registryEgress": platform_install::registry_egress(&platform_file)?,
         "apiServer": api_server,
     });
-    platform_install::set_platform_values(&mut resolved);
-    let resolved_file = write_json(directory, "platform-resolved.json", &resolved)?;
-    let infrastructure_values = write_json(
-        directory,
-        "infrastructure-resolved.json",
-        &platform_install::infrastructure_values(api_server, true),
+    let resolved_file = directory.join("platform-resolved.json");
+    platform_install::write_chart_values(
+        ChartPhase::Platform(resolved),
+        std::fs::File::create(&resolved_file)?,
+    )?;
+    let infrastructure_file = directory.join("infrastructure-resolved.json");
+    platform_install::write_chart_values(
+        ChartPhase::Infrastructure(api_server),
+        std::fs::File::create(&infrastructure_file)?,
     )?;
     let infrastructure = template(
         directory,
@@ -237,7 +241,7 @@ async fn render(
         INFRASTRUCTURE_RELEASE,
         &charts.join("infra"),
         PLATFORM,
-        &[&platform_file, &infrastructure_values],
+        &[&platform_file, &infrastructure_file],
         true,
         tally,
     )
@@ -257,16 +261,18 @@ async fn render(
     // wamn org create: org values from the rendered platform inputs.
     let org: OrgId = ORG.parse()?;
     let inputs = &find(&platform.objects, "ConfigMap", "wamn-org-inputs")?["data"];
-    let sql_config = &find(
-        &infrastructure.objects,
-        "ConfigMap",
-        org_install::SYSTEM_SQL_CONFIG,
-    )?["data"];
-    let database: wamn_postgres::database::ConnectionConfig = serde_json::from_str(
-        sql_config["database.json"]
-            .as_str()
-            .context("system SQL ConfigMap has no database.json")?,
-    )?;
+    let (sql_config, database) = infrastructure
+        .objects
+        .iter()
+        .filter(|object| object["kind"] == "ConfigMap")
+        .find_map(|object| {
+            let data = &object["data"];
+            data["database.json"]
+                .as_str()
+                .map(|database| (data, database))
+        })
+        .context("the infrastructure chart renders no system SQL configuration")?;
+    let database: wamn_postgres::database::ConnectionConfig = serde_json::from_str(database)?;
     let default_cpu_millicores = sql_config[env_install::ENV_DEFAULT_CPU_MILLICORES_FILE]
         .as_str()
         .map(str::parse::<i64>)

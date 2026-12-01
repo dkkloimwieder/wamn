@@ -6250,7 +6250,6 @@ dependencies = [
  "futures-util",
  "moka",
  "object_store",
- "sqlx",
  "tokio",
  "url",
  "uuid",
@@ -6259,11 +6258,9 @@ dependencies = [
  "wamn-connection-type",
  "wamn-digest",
  "wamn-http",
- "wamn-identity-protocol",
  "wamn-postgres",
  "wamn-registry",
  "wamn-storage",
- "wamn-test-infrastructure",
 ]
 
 [[package]]

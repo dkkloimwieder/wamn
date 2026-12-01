@@ -30,10 +30,8 @@ Both identity replicas share a wrapping key. With local encryption, each environ
 
 The infrastructure chart denies ingress in `platform` by default. The platform chart allows traffic to its shared services.
 `wamn platform deploy` discovers Kubernetes API destinations and sets `apiServer` in both charts. The infrastructure chart uses them for the CloudNativePG webhook. The platform chart uses them for kind edge egress.
-For an offline render, supply representative `cidr` and `port` pairs.
-For the platform chart, supply `workloadNetwork` from `set_platform_values` in `wamn-platform-install`.
-Set `systemSqlName` and `orgSqlAccount` in both charts from `SYSTEM_SQL_CONFIG` and `SQL_ACCOUNT` in `wamn-platform-install`.
-Set `envSqlComponent` in the infrastructure chart from `ENV_SQL_COMPONENT` in the same crate.
+Run `cargo xtask preflight --chart <bundle> --print-cluster-requests` to write the input files for an offline Helm render.
+Use `platform-kind.yaml` and the resolved values file for each chart from `target/preflight`.
 On kind, the edge can reach org and env host groups, org control, identity, DNS and the Kubernetes API. GCP leaves edge egress open for the web bucket.
 
 For local encryption, supply the existing `identity.oauthSecret` with a 32-byte `key`. For Cloud KMS, supply the matching project and region under `identity.oauthEncryption` and configure the pod identity. Identity stores signing keys in encrypted form.
