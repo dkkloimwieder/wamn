@@ -968,6 +968,64 @@ CREATE TRIGGER project_env_membership_require_active
     AFTER INSERT OR UPDATE OF org, env, project ON identity.project_env_membership
     FOR EACH ROW EXECUTE FUNCTION identity.require_active_project_env();
 
+-- Keep the version after the membership and grants are gone.
+CREATE TABLE identity.project_authority_version (
+    principal_id uuid NOT NULL,
+    org text NOT NULL,
+    version bigint NOT NULL CHECK (version > 0),
+    PRIMARY KEY (principal_id, org)
+);
+
+CREATE FUNCTION identity.advance_project_authority(principal uuid, org_id text)
+RETURNS void LANGUAGE sql SET search_path = pg_catalog AS $$
+    INSERT INTO identity.project_authority_version AS stored (principal_id, org, version)
+    VALUES (principal, org_id, 1)
+    ON CONFLICT (principal_id, org) DO UPDATE SET version = stored.version + 1
+$$;
+REVOKE ALL ON FUNCTION identity.advance_project_authority(uuid,text) FROM PUBLIC;
+
+CREATE FUNCTION identity.advance_grant_authority() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP = 'DELETE' OR
+       (TG_OP = 'UPDATE' AND (OLD.principal_id, OLD.org) <> (NEW.principal_id, NEW.org)) THEN
+        PERFORM identity.advance_project_authority(OLD.principal_id, OLD.org);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM identity.advance_project_authority(NEW.principal_id, NEW.org);
+    END IF;
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION identity.advance_grant_authority() FROM PUBLIC;
+
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.org_membership
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.org_role
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.project_role
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.project_env_membership
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+
+CREATE FUNCTION identity.advance_principal_authority() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    UPDATE identity.project_authority_version SET version = version + 1 WHERE principal_id = NEW.id;
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION identity.advance_principal_authority() FROM PUBLIC;
+
+CREATE TRIGGER project_authority_version
+    AFTER UPDATE OF active ON identity.principal
+    FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active)
+    EXECUTE FUNCTION identity.advance_principal_authority();
+
 -- ---------------------------------------------------------------------------
 -- Each project deployment records its first CDC reader registration time.
 -- Recovery uses this time if the source stream holds no CDC event.
@@ -1296,6 +1354,7 @@ DO $control_surface$ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_control', current_database());
     REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; REVOKE ALL PRIVILEGES ON SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; GRANT USAGE ON SCHEMA "identity", "registry" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_role" TO "wamn_control"; GRANT SELECT ON TABLE "identity"."password_login" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE ON TABLE "identity"."principal" TO "wamn_control"; GRANT SELECT (platform_domain) ON registry.meta TO wamn_control; GRANT SELECT ON registry.integration_type, registry.integration_type_version, registry.integration_type_auth, registry.auth_type TO wamn_control; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_env_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_role" TO "wamn_control"; GRANT SELECT ON TABLE "registry"."project_env", "registry"."env_app", "registry"."env_app_connection", "registry"."env_integration", "registry"."target" TO "wamn_control"; GRANT SELECT, INSERT ON TABLE "registry"."project" TO "wamn_control"; GRANT UPDATE ("active") ON TABLE "registry"."env", "registry"."project" TO "wamn_control";
     GRANT SELECT (id, active) ON registry.org TO wamn_control;
+    GRANT SELECT ON identity.project_authority_version TO wamn_control;
   END IF;
 END $control_surface$;
 
@@ -1342,7 +1401,8 @@ BEGIN
         'registry.env_integration', 'registry.event_reader',
         'registry.capture_gap',
         'identity.org_membership', 'identity.org_role',
-        'identity.project_role', 'identity.project_env_membership'
+        'identity.project_role', 'identity.project_env_membership',
+        'identity.project_authority_version'
     ] LOOP
         predicate := CASE relation_name
           WHEN 'registry.org' THEN 'id = (SELECT registry.login_org())'

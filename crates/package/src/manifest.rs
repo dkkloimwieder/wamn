@@ -514,35 +514,46 @@ pub struct CustomOperationResultDeclaration {
     pub signed_reads: BTreeMap<String, crate::SignedFileRead>,
 }
 
-/// Closed operation-error detail keys serialized on per request element refusals.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationErrorDetailKey {
-    Field,
-    Id,
-    ExpectedRowVersion,
-    ObservedRowVersion,
-    Minimum,
-    Maximum,
-    Observed,
-    Constraint,
-    Operation,
+macro_rules! operation_error_literals {
+    (
+        $(#[$enum_attribute:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attribute:meta])* $variant:ident => $literal:literal,)+
+        }
+    ) => {
+        $(#[$enum_attribute])*
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+        pub enum $name {
+            $(
+                $(#[$variant_attribute])*
+                #[serde(rename = $literal)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            /// The literal used in the package contract.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $literal,)+
+                }
+            }
+        }
+    };
 }
 
-impl OperationErrorDetailKey {
-    /// Name of this member in a JSON operation result.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Field => "field",
-            Self::Id => "id",
-            Self::ExpectedRowVersion => "expected_row_version",
-            Self::ObservedRowVersion => "observed_row_version",
-            Self::Minimum => "minimum",
-            Self::Maximum => "maximum",
-            Self::Observed => "observed",
-            Self::Constraint => "constraint",
-            Self::Operation => "operation",
-        }
+operation_error_literals! {
+    /// Closed operation-error detail keys serialized on per request element refusals.
+    pub enum OperationErrorDetailKey {
+        Field => "field",
+        Id => "id",
+        ExpectedRowVersion => "expected_row_version",
+        ObservedRowVersion => "observed_row_version",
+        Minimum => "minimum",
+        Maximum => "maximum",
+        Observed => "observed",
+        Constraint => "constraint",
+        Operation => "operation",
     }
 }
 
@@ -562,56 +573,27 @@ pub struct OperationErrorDetailDeclaration {
     pub text: Option<String>,
 }
 
-/// Closed generated-operation refusal vocabulary.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessOperationErrorLiteral {
-    InvalidInput,
-    NotFound,
-    ConcurrencyConflict,
-    IdempotencyConflict,
-    UniqueViolation,
-    ForeignKeyViolation,
-    CheckViolation,
-    ExclusionViolation,
-    Retry,
-    Timeout,
-    PermissionDenied,
-    InternalError,
-    /// The change feed no longer holds the history a cursor starts from.
-    CursorExpired,
-}
-
-impl Serialize for AccessOperationErrorLiteral {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_unit_variant(
-            "AccessOperationErrorLiteral",
-            *self as u32,
-            self.as_str(),
-        )
+operation_error_literals! {
+    /// Closed generated-operation refusal vocabulary.
+    pub enum AccessOperationErrorLiteral {
+        InvalidInput => "invalid_input",
+        NotFound => "not_found",
+        ConcurrencyConflict => "concurrency_conflict",
+        IdempotencyConflict => "idempotency_conflict",
+        UniqueViolation => "unique_violation",
+        ForeignKeyViolation => "foreign_key_violation",
+        CheckViolation => "check_violation",
+        ExclusionViolation => "exclusion_violation",
+        Retry => "retry",
+        Timeout => "timeout",
+        PermissionDenied => "permission_denied",
+        InternalError => "internal_error",
+        /// The change feed no longer holds the history a cursor starts from.
+        CursorExpired => "cursor_expired",
     }
 }
 
 impl AccessOperationErrorLiteral {
-    /// The literal used in the package contract.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidInput => "invalid_input",
-            Self::NotFound => "not_found",
-            Self::ConcurrencyConflict => "concurrency_conflict",
-            Self::IdempotencyConflict => "idempotency_conflict",
-            Self::UniqueViolation => "unique_violation",
-            Self::ForeignKeyViolation => "foreign_key_violation",
-            Self::CheckViolation => "check_violation",
-            Self::ExclusionViolation => "exclusion_violation",
-            Self::Retry => "retry",
-            Self::Timeout => "timeout",
-            Self::PermissionDenied => "permission_denied",
-            Self::InternalError => "internal_error",
-            Self::CursorExpired => "cursor_expired",
-        }
-    }
-
     fn from_literal(literal: &str) -> Option<Self> {
         Self::deserialize(
             serde::de::value::StrDeserializer::<serde::de::value::Error>::new(literal),

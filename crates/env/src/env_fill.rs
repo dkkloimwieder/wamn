@@ -50,7 +50,7 @@ pub async fn fill(
     )
     .await?;
     for (id, authority) in authorities {
-        app::write_project_authority(&mut project, &id, issuer, authority.as_ref()).await?;
+        app::write_project_authority(&mut project, &id, issuer, &authority).await?;
     }
     project.commit().await?;
     Ok(())

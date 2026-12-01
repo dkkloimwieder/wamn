@@ -1,6 +1,6 @@
 //! Package and guest build orchestration shared by xtask and its command clients.
 mod components;
-pub mod composer;
+pub(crate) mod composer;
 pub mod dev;
 pub mod eject;
 #[cfg(target_os = "linux")]

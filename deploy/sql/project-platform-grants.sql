@@ -3,7 +3,7 @@
 GRANT USAGE ON SCHEMA catalog, wamn_run, wamn_history TO wamn_platform;
 
 GRANT SELECT, INSERT, UPDATE ON platform."user", platform.pat, platform.role,
-    platform.env TO wamn_platform;
+    platform.env, platform.user_authority_version TO wamn_platform;
 GRANT SELECT, INSERT, DELETE ON platform.user_role, platform.permission TO wamn_platform;
 
 GRANT SELECT, INSERT, UPDATE ON platform.connection TO wamn_platform;

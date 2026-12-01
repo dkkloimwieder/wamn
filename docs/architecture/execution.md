@@ -230,13 +230,13 @@ A refusal is a declared error of its route, with the input member it names in `f
 A write that changes administrative authority or membership also changes the application rows of each environment it covers, one transaction per environment, with the project's administration login.
 Native control reads a public connection file per `<env>--<project>` at each write. The login directory holds `tls.crt`, `tls.key`, and the server's `ca.crt`.
 Every authority mutation commits its system rows before application projection.
-Route projection locks `identity.org_membership` for the principal and org, then reads current authority.
-It commits the application write before releasing that system lock.
+Route projection locks `identity.org_membership` for the principal and org, then reads current authority and its version.
+It commits the system read before opening the project database.
 If an environment fails, the route answers `app_write_incomplete` with that environment and the environments that completed.
 The system mutation remains committed.
 Control's maintenance loop also reconciles each recorded project environment from current system authority.
-It reads authority under the org membership locks and commits before it starts the project transaction.
-The next reconciliation picks up grant changes that follow the system reads.
+It reads versioned authority under the org membership locks and commits before it starts the project transaction.
+The project transaction skips an older version, so a stale read cannot undo a revoke that the project database already applied.
 The provisional period is 60 seconds. An unavailable database does not stop the other copies.
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
 Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.

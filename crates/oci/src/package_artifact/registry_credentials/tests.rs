@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wamn_oci::package_artifact::registry_credentials::read_registry_credentials;
+use super::read_registry_credentials;
 
 const REGISTRY: &str = "registry.example:5000";
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);

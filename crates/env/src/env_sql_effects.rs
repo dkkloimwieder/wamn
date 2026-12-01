@@ -1179,14 +1179,15 @@ pub(crate) async fn save_project_applied(
 }
 
 pub(crate) async fn fill(
-    system: &LifecycleLock,
+    system_transaction_url: &str,
     owner: &str,
     triple: &Triple,
     issuer: &str,
 ) -> anyhow::Result<()> {
     let mut project = connect(owner).await?;
+    let mut system = connect(system_transaction_url).await?;
     crate::env_fill::fill(
-        &mut *system.client().await,
+        &mut system,
         &mut project,
         issuer,
         wamn_authentication::administration::AppTarget {
