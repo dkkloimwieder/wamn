@@ -85,6 +85,7 @@ use crate::writer::Writer;
 pub(crate) fn invalid_input(field: impl Into<String>) -> Refusal {
     DeclaredRefusal::InvalidInput {
         field: Value::String(field.into()),
+        message: None,
     }
     .into()
 }
@@ -115,6 +116,7 @@ pub(super) fn identity_refusal(error: IdentityError) -> Refusal {
     Refusal::from(match error.refusal() {
         Some(IdentityRefusal::Invalid(field)) => DeclaredRefusal::InvalidInput {
             field: json!(field),
+            message: None,
         },
         Some(IdentityRefusal::ProjectNotFound) => DeclaredRefusal::ProjectNotFound {
             field: json!("project"),
@@ -148,6 +150,7 @@ pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
         return match service.type_ {
             ServiceErrorType::InvalidInput(field) => Refusal::from(DeclaredRefusal::InvalidInput {
                 field: json!(field),
+                message: None,
             }),
             ServiceErrorType::NotFound(field) => Refusal::from(DeclaredRefusal::NotFound {
                 field: json!(field),
@@ -160,6 +163,7 @@ pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
             wamn_kubernetes::job::ObservationErrorType::InvalidName => {
                 DeclaredRefusal::InvalidInput {
                     field: json!("job"),
+                    message: None,
                 }
             }
             wamn_kubernetes::job::ObservationErrorType::NotFound => DeclaredRefusal::NotFound {
@@ -324,7 +328,7 @@ impl ControlRoutes<'_> {
                 .await?
             }
             HostRouteAuthority::ProjectAdmin => {
-                let project = parse::<ProjectTarget, _>(payload)?.project;
+                let project = parse::<ProjectTarget>(payload)?.project;
                 self.read(caller, async |connection| {
                     self.admits(connection, caller, Some(&project)).await
                 })
@@ -817,6 +821,7 @@ impl ControlRoutes<'_> {
                 let project = request.project.parse().map_err(|_| {
                     Refusal::from(DeclaredRefusal::InvalidInput {
                         field: json!("project"),
+                        message: None,
                     })
                 })?;
                 let mut writer = self.writer.lock().await?;
@@ -1334,7 +1339,7 @@ fn decode_page<I: DeserializeOwned, O: Serialize>(
         |field: &str| matches!(field, "limit" | "cursor") || member_env && field == "env";
     decode_route(route, input).map_err(|error| {
         if matches!(&error, Refusal::Declared(refusal) if matches!(refusal.as_ref(),
-            DeclaredRefusal::InvalidInput { field } if field.as_str().is_some_and(paging_field)
+            DeclaredRefusal::InvalidInput { field, .. } if field.as_str().is_some_and(paging_field)
         )) {
             return error;
         }
@@ -1377,6 +1382,7 @@ pub(crate) fn control_page(
     let invalid_env = || {
         Refusal::from(DeclaredRefusal::InvalidInput {
             field: json!("env"),
+            message: None,
         })
     };
     let mut target =
@@ -1518,7 +1524,7 @@ mod tests {
                 assert!(matches!(result,
                     Err(Refusal::Declared(refusal)) if matches!(
                         refusal.as_ref(),
-                        DeclaredRefusal::InvalidInput { field } if field.as_str() == Some("cursor")
+                        DeclaredRefusal::InvalidInput { field, .. } if field.as_str() == Some("cursor")
                     )
                 ));
             };
@@ -1558,7 +1564,7 @@ mod tests {
                 page(request),
                 Err(Refusal::Declared(refusal)) if matches!(
                         refusal.as_ref(),
-                        DeclaredRefusal::InvalidInput { field: observed } if observed == &json!("cursor")
+                        DeclaredRefusal::InvalidInput { field: observed, .. } if observed == &json!("cursor")
                     )
             ));
         }
@@ -1567,7 +1573,7 @@ mod tests {
                 page(input),
                 Err(Refusal::Declared(refusal)) if matches!(
                         refusal.as_ref(),
-                        DeclaredRefusal::InvalidInput { field: observed } if observed == &json!("env")
+                        DeclaredRefusal::InvalidInput { field: observed, .. } if observed == &json!("env")
                     )
             ));
         }

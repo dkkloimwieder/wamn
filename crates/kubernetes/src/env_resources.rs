@@ -11,7 +11,7 @@ use serde_json::json;
 
 use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 
-/// Publish both keys together to the Secret the operator prepared for the Job.
+/// The chart creates the Secret. The SQL Job writes the login and password to it together.
 pub async fn publish_login(
     api: &KubernetesApi,
     namespace: &str,

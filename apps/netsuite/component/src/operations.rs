@@ -68,9 +68,10 @@ macro_rules! export_request {
                                 ErrorType::Input(field) => map_error("invalid_input", |key| {
                                     (key == "field").then(|| format!("value.{field}"))
                                 }),
-                                ErrorType::Connection(ConnectionError::CredentialUnavailable) => {
-                                    contract::$error::Retry
-                                }
+                                ErrorType::Connection(
+                                    ConnectionError::CredentialUnavailable
+                                    | ConnectionError::Transport(_),
+                                ) => contract::$error::Retry,
                                 ErrorType::Connection(ConnectionError::Timeout) => {
                                     contract::$error::Timeout
                                 }

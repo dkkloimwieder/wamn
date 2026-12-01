@@ -13,7 +13,7 @@ use wamn_edge::read_status;
 use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
 
 pub const ATTACHMENT: &str = "sample-read-http";
-/// The built-in role that holds every served operation.
+/// The role of the local device caller.
 pub const ROLE: &str = "admin";
 /// The route host of the release.
 pub const HOST: &str = "receiving.localhost";

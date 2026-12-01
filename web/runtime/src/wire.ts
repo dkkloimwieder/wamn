@@ -44,11 +44,6 @@ export interface WireRequest {
 export type Outcome<T> =
   | { readonly status: "completed"; readonly value: T }
   | {
-      readonly status: "partiallyCompleted";
-      readonly committedResult: T;
-      readonly failedOutcome: JsonValue;
-    }
-  | {
       readonly status: "refused";
       readonly code: string | null;
       readonly detail: JsonValue;
@@ -58,7 +53,6 @@ export type Outcome<T> =
   | {
       readonly status: "uncertain";
       readonly reason: string;
-      readonly retryRefusal: JsonValue | null;
     };
 
 /** Everything one operation sends except its items. */

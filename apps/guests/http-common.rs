@@ -1,6 +1,17 @@
-use crate::bindings::wamn::connection::http::{ConnectionError, Header};
-use crate::bindings::wamn::node::types::{ErrorDetail, NodeError};
+use crate::bindings::wamn::connection::http::{ConnectionError, Header, Response};
+use crate::bindings::wamn::node::types::{ErrorDetail, NodeError, RateLimitDetail};
 use crate::node_errors::{invalid_config, terminal};
+
+pub(super) fn required_string(
+    config: &serde_json::Value,
+    field: &str,
+) -> Result<String, NodeError> {
+    config
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| invalid_config(format!("{field} must be a string")))
+}
 
 pub(super) fn configured_headers(config: &serde_json::Value) -> Result<Vec<Header>, NodeError> {
     let Some(headers) = config.get("headers") else {
@@ -51,6 +62,34 @@ pub(super) fn classify_connection_error(error: ConnectionError) -> NodeError {
             format!("connection refused: {error:?}"),
         ),
     }
+}
+
+pub(super) fn classify_status(response: &Response) -> Result<(), NodeError> {
+    match response.status {
+        429 => Err(NodeError::RateLimited(RateLimitDetail {
+            detail: response_error(response),
+            retry_after_ms: retry_after_ms(&response.headers),
+        })),
+        408 | 500..=599 => Err(NodeError::Retryable(response_error(response))),
+        400..=499 => Err(NodeError::Terminal(response_error(response))),
+        _ => Ok(()),
+    }
+}
+
+fn response_error(response: &Response) -> ErrorDetail {
+    ErrorDetail {
+        message: format!("upstream answered HTTP {}", response.status),
+        code: Some(format!("HTTP_{}", response.status)),
+    }
+}
+
+fn retry_after_ms(headers: &[Header]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|header| core::str::from_utf8(&header.value).ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .and_then(|seconds| seconds.checked_mul(1_000))
 }
 
 fn retryable(code: &str, message: impl Into<String>) -> NodeError {

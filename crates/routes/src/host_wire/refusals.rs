@@ -67,6 +67,10 @@ pub enum DeclaredRefusal {
     },
     InvalidInput {
         field: Value,
+        // Workflow authoring sends this diagnostic outside the published schema.
+        #[schemars(skip)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     Ipv6AuthorityNotSupported {
         field: Value,
@@ -128,12 +132,4 @@ pub enum DeclaredRefusal {
     },
     WorkflowVersionExists {},
     WorkflowVersionNotFound {},
-}
-
-impl TryFrom<DeclaredRefusal> for Value {
-    type Error = serde_json::Error;
-
-    fn try_from(refusal: DeclaredRefusal) -> Result<Self, Self::Error> {
-        serde_json::to_value(refusal)
-    }
 }

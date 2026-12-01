@@ -8,9 +8,11 @@
 use std::collections::BTreeMap;
 
 use bindings::exports::wamn::node::async_handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::connection::http::{Header, Request, Response};
-use bindings::wamn::node::types::{ErrorDetail, RateLimitDetail};
-use http_common::{classify_connection_error, configured_headers, push_header_unless_present};
+use bindings::wamn::connection::http::{Request, Response};
+use http_common::{
+    classify_connection_error, classify_status, configured_headers, push_header_unless_present,
+    required_string,
+};
 use node_errors::{invalid_config, parse_config, parse_input, terminal};
 
 #[allow(
@@ -126,66 +128,30 @@ fn request_body(
     })
 }
 
-fn required_string(config: &serde_json::Value, field: &str) -> Result<String, NodeError> {
-    config
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| invalid_config(format!("{field} must be a string")))
-}
-
 fn classify_response(response: Response) -> Result<Emission, NodeError> {
-    if response.status == 429 {
-        return Err(NodeError::RateLimited(RateLimitDetail {
-            detail: response_error(&response),
-            retry_after_ms: retry_after_ms(&response.headers),
-        }));
-    }
-    match response.status {
-        408 | 500..=599 => Err(NodeError::Retryable(response_error(&response))),
-        400..=499 => Err(NodeError::Terminal(response_error(&response))),
-        _ => {
-            let headers: BTreeMap<_, _> = response
-                .headers
-                .into_iter()
-                .map(|header| {
-                    (
-                        header.name.to_ascii_lowercase(),
-                        String::from_utf8_lossy(&header.value).into_owned(),
-                    )
-                })
-                .collect();
-            let body =
-                serde_json::from_slice::<serde_json::Value>(&response.body).unwrap_or_else(|_| {
-                    serde_json::Value::String(String::from_utf8_lossy(&response.body).into_owned())
-                });
-            let payload = serde_json::json!({
-                "status": response.status,
-                "headers": headers,
-                "body": body,
-            });
-            Ok(Emission {
-                payload: payload.to_string(),
-                port: None,
-            })
-        }
-    }
-}
-
-fn response_error(response: &Response) -> ErrorDetail {
-    ErrorDetail {
-        message: format!("upstream answered HTTP {}", response.status),
-        code: Some(format!("HTTP_{}", response.status)),
-    }
-}
-
-fn retry_after_ms(headers: &[Header]) -> Option<u64> {
-    headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("retry-after"))
-        .and_then(|header| core::str::from_utf8(&header.value).ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .and_then(|seconds| seconds.checked_mul(1_000))
+    classify_status(&response)?;
+    let headers: BTreeMap<_, _> = response
+        .headers
+        .into_iter()
+        .map(|header| {
+            (
+                header.name.to_ascii_lowercase(),
+                String::from_utf8_lossy(&header.value).into_owned(),
+            )
+        })
+        .collect();
+    let body = serde_json::from_slice::<serde_json::Value>(&response.body).unwrap_or_else(|_| {
+        serde_json::Value::String(String::from_utf8_lossy(&response.body).into_owned())
+    });
+    let payload = serde_json::json!({
+        "status": response.status,
+        "headers": headers,
+        "body": body,
+    });
+    Ok(Emission {
+        payload: payload.to_string(),
+        port: None,
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
