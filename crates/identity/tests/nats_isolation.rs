@@ -59,7 +59,7 @@ struct Platform {
 }
 
 async fn platform() -> Result<Platform> {
-    let rendered = containers::render_platform_with(&json!({}), &[])?;
+    let rendered = containers::render_platform_with(json!({}), &[])?;
     let settings = identity_settings(&rendered)?;
     let system = database::system().await?;
     register_envs(&system).await?;
@@ -278,7 +278,7 @@ impl Platform {
 #[ignore = "requires: docker, bin:helm"]
 async fn env_account_publication_serializes_one_env_and_retries_its_committed_revision()
 -> Result<()> {
-    let settings = identity_settings(&containers::render_platform_with(&json!({}), &[])?)?;
+    let settings = identity_settings(&containers::render_platform_with(json!({}), &[])?)?;
     let system = database::system().await?;
     register_envs(&system).await?;
     let connect = || connect_identity(&system, &settings.database.username);
@@ -408,7 +408,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> {
-    let settings = identity_settings(&containers::render_platform_with(&json!({}), &[])?)?;
+    let settings = identity_settings(&containers::render_platform_with(json!({}), &[])?)?;
     let system = database::system().await?;
     register_envs(&system).await?;
     edit_disk_limits(&system, settings.nats.file_store_bytes / 2 + 1).await?;

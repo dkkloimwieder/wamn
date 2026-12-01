@@ -1,7 +1,4 @@
-//! Write log claims through product deployment; SQL on `platform.write_log` only observes.
-//!
-//! Not written here: the call bound, late completion and expiry under retention wait
-//! for the Open item X4 (no deployed caller of write log retention).
+//! Exercise write log claims through product deployment. Observe them in `platform.write_log`.
 
 mod common;
 

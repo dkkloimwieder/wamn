@@ -5,6 +5,7 @@ use cargo_metadata::semver::{Prerelease, Version};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use wamn_build::{
     BuildMode, BuildRequest, DescribeMode, GuestTarget, default_output_root, package_output,
@@ -109,8 +110,9 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     .await
     .context("prepare the failed rollback fixture build")?;
 
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let digest_version = Version {
-        pre: Prerelease::new("installed-digest")?,
+        pre: Prerelease::new(&format!("installed-digest-{timestamp}"))?,
         ..fixture_version.clone()
     };
     let digest_a = fixture_variant(

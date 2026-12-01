@@ -5,22 +5,21 @@
 mod support;
 
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use wamn_app::native_routes::OperationRefusal;
+use wamn_digest::Digest;
 use wamn_edge::read_status;
 
 use support::{
-    ATTACHMENT, ENV, Edge, HOST, ORG, PRINCIPAL, PROJECT, ROLE, bundle, pseudo_terminal,
+    ATTACHMENT, ENV, Edge, HOST, ORG, PRINCIPAL, PROJECT, ROLE, bundle, copy_bundle,
+    pseudo_terminal,
 };
 
-/// The device stores one sample for each accepted frame and drops long frames.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_device_stores_one_sample_per_accepted_frame() {
-    let (directory, digest) = bundle("device");
-    let (mut controller, device) = pseudo_terminal();
-    let db = directory.join("edge.db");
+fn write_config(directory: &Path, digest: Digest, device: &Path, role: &str) -> PathBuf {
     let config = directory.join("edge.toml");
     std::fs::write(
         &config,
@@ -45,7 +44,7 @@ listen = "127.0.0.1:0"
 [device]
 attachment = "{ATTACHMENT}"
 principal = "{PRINCIPAL}"
-role = "{ROLE}"
+role = "{role}"
 
 [device.serial]
 path = "{device}"
@@ -53,11 +52,34 @@ baud = 9600
 max_frame = 16
 "#,
             dir = directory.display(),
-            db = db.display(),
+            db = directory.join("edge.db").display(),
             device = device.display(),
         ),
     )
     .expect("write the device configuration");
+    config
+}
+
+#[tokio::test]
+async fn the_device_refuses_to_start_without_the_operation_grant() {
+    let directory = tempfile::tempdir().expect("create the device run directory");
+    let digest = copy_bundle(directory.path());
+    let (_controller, device) = pseudo_terminal();
+    let config = write_config(directory.path(), digest, &device, "ungranted");
+    let config = wamn_edge::EdgeConfig::load(&config).expect("read the device configuration");
+    let error = wamn_edge::serve(config)
+        .await
+        .expect_err("refuse a device role without the operation grant");
+    assert!(error.is::<OperationRefusal>(), "{error:#}");
+}
+
+/// The device stores one sample for each accepted frame and drops long frames.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_device_stores_one_sample_per_accepted_frame() {
+    let (directory, digest) = bundle("device");
+    let (mut controller, device) = pseudo_terminal();
+    let db = directory.join("edge.db");
+    let config = write_config(&directory, digest, &device, ROLE);
     let mut edge = Edge::start(&config).await;
     let before = edge.wait_for(|_| true).await;
     assert!(before["started_at"].is_string(), "{before}");

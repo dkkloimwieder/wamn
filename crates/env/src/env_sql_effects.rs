@@ -22,7 +22,6 @@ use sqlx::{Connection as _, FromRow as _, PgConnection as Client, Row as _};
 use wamn_app::app_config::AppConfig;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
-use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_package::{PackageName, package_schema::AppliedPackage};
 use wamn_postgres::connect;
 use wamn_postgres::database::ConnectionConfig;
@@ -627,23 +626,6 @@ async fn reserve_project(
     .await
 }
 
-pub(crate) async fn initialize_project(
-    project: &LifecycleLock,
-    database: &str,
-    unconfigured: bool,
-) -> anyhow::Result<()> {
-    let mut client = project.client().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(crate::project_setup::privilege_sql(
-        database,
-    )))
-    .execute(&mut *client)
-    .await?;
-    if unconfigured {
-        crate::project_setup::install_project(&mut client).await?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn save_deployment(
     system: &LifecycleLock,
     triple: &Triple,
@@ -1221,13 +1203,6 @@ pub(crate) async fn instance(
 
 pub(crate) async fn disposable(system: &LifecycleLock, triple: &Triple) -> anyhow::Result<bool> {
     Ok(crate::registry::deployment::disposable(&mut *system.client().await, triple).await?)
-}
-
-pub(crate) async fn grant_workload(
-    project: &LifecycleLock,
-    connections: &[(WorkloadRoleFamily, ConnectionConfig)],
-) -> anyhow::Result<()> {
-    crate::project_setup::grant(&mut *project.client().await, connections).await
 }
 
 pub(crate) async fn unfinished_runs(
