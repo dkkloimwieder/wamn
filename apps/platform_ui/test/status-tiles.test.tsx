@@ -100,7 +100,7 @@ describe("Control splash", () => {
               JSON.stringify([
                 {
                   value: {
-                    projects: [...envs.keys()].map((name) => ({ name, state: "active" })),
+                    projects: [...envs.keys()].map((name) => ({ name, active: true })),
                   },
                 },
               ]),

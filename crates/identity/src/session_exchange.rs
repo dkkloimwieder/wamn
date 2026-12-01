@@ -17,7 +17,7 @@ use crate::identity::{
 use crate::password::{Password, PasswordError, PasswordWork};
 use crate::password_login::Renewal;
 use crate::principal::AuthenticatedPrincipal;
-use crate::session_token::IssuedSessionToken;
+use crate::session_token::{self, IssuedSessionToken};
 use sqlx::{Postgres, Transaction};
 use wamn_authentication::identity_error::IdentityError;
 
@@ -217,12 +217,9 @@ async fn finish_session(
     commit_success(tx, event, Outcome::Succeeded, Some(&token.claims().jti))
         .await
         .map_err(|_| ExchangeFailure::Unavailable)?;
-    if unix_seconds().is_none_or(|now| now >= token.claims().exp) {
+    let now = session_token::unix_seconds().map_err(|_| ExchangeFailure::Unavailable)?;
+    if now >= token.claims().exp {
         return Err(ExchangeFailure::Unavailable);
     }
     Ok(Session { token, renewal })
-}
-
-pub fn unix_seconds() -> Option<i64> {
-    crate::session_token::unix_seconds().ok()
 }

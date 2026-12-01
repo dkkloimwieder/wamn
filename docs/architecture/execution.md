@@ -152,7 +152,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:user/disable@0.10.0` | Takes `principal_id` and disables the principal. Answers `principal_id` and `status: disabled`. Refuses with `user_in_another_org` if another org has an active membership for the user. |
 | `wamn-control:user/activate@0.10.0` | Takes `principal_id` and makes the org membership active. It restores no access. |
 | `wamn-control:user/deactivate@0.10.0` | Takes `principal_id`, removes the member's environment memberships, project roles and org roles in the org, then makes the membership inactive. |
-| `wamn-control:project/list@0.10.0` | Lists the org’s projects as `{name, state}`. `state` comes from the project flag. |
+| `wamn-control:project/list@0.10.0` | Lists the org's projects as `{name, active}`. `active` is a boolean. |
 | `wamn-control:org-admin/grant@0.10.0` | Takes `principal_id` of an active member and writes only the explicit `org-admin` grant. Authorization derives access below it. |
 | `wamn-control:org-admin/revoke@0.10.0` | Takes `principal_id` and removes only `org-admin`. Other explicit grants stay. |
 | `wamn-control:env/list@0.10.0` | Takes `project`. Answers `envs`: environments of the project as `{name, state}`. |

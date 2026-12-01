@@ -13,7 +13,7 @@ use wamn_identity_protocol::wire::{
     IdentityRefusalCode, PrincipalRequest, RefusalBody, UserRequest, UserResponse,
 };
 
-use super::{IdentityHttp, service_endpoint};
+use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
 
 const MAX_USER_RESPONSE_BYTES: usize = 4096;
 
@@ -45,13 +45,13 @@ pub enum DisableOutcome {
 
 impl UserClient {
     /// Use the control service account token file and identity server CA.
-    pub fn new(endpoint: &str, ca: &Path, token: &Path) -> anyhow::Result<Self> {
+    pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             create: service_endpoint(endpoint, "users")?,
             invite: service_endpoint(endpoint, "invitations")?,
             disable: service_endpoint(endpoint, "users/disable")?,
             refresh_nats: service_endpoint(endpoint, REFRESH_ACCOUNT_PATH.trim_start_matches('/'))?,
-            http: IdentityHttp::new(ca, token)?,
+            http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
         })
     }
 
@@ -67,18 +67,7 @@ impl UserClient {
                 })?,
             )
             .await?;
-        let status = response.status();
-        let body = read_response(response).await?;
-        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
-            && let Ok(refusal) = serde_json::from_slice::<RefusalBody<String>>(&body)
-        {
-            return Err(UserRefused(refusal.error).into());
-        }
-        anyhow::ensure!(
-            status == StatusCode::OK,
-            "identity did not create the user: {status}"
-        );
-        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("identity user reply is invalid"))
+        decode_create_response(response).await
     }
 
     /// Ask identity to mail an invitation to the user's stored address.
@@ -134,6 +123,21 @@ impl UserClient {
             _ => anyhow::bail!("identity did not disable the user: {status}"),
         }
     }
+}
+
+pub(super) async fn decode_create_response(response: HttpResponse) -> anyhow::Result<UserResponse> {
+    let status = response.status();
+    let body = read_response(response).await?;
+    if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
+        && let Ok(refusal) = serde_json::from_slice::<RefusalBody<String>>(&body)
+    {
+        return Err(UserRefused(refusal.error).into());
+    }
+    anyhow::ensure!(
+        status == StatusCode::OK,
+        "identity did not create the user: {status}"
+    );
+    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("identity user reply is invalid"))
 }
 
 fn encode(body: &impl Serialize) -> anyhow::Result<Vec<u8>> {

@@ -58,13 +58,13 @@ pub struct ProjectMember {
     pub envs: Vec<wamn_registry::EnvName>,
 }
 
-/// A project and its current state.
+/// A project and its activity flag.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectSummary {
     /// The project name.
     pub name: wamn_registry::ProjectId,
-    /// The state exposed by project.list.
-    pub state: String,
+    /// Whether the project is active.
+    pub active: bool,
 }
 
 /// The grants an invitation asks for, beside the org membership.
