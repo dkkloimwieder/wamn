@@ -40,8 +40,8 @@ These outcomes require stated recovery assumptions and do not promise immediate 
 
 The platform fixture journeys observe stamps and the log through deployed routes.
 
-- The [request path journey](../../tests/journeys/tests/request_path.rs) checks that each caller's identity reaches the row and history stamps.
-- The [application route journey](../../tests/journeys/tests/app_routes_kind.rs) checks that overlay inserts inherit actor stamps and that a role without the list permission cannot read the feed.
+- The [request path journey](../../tests/journey-tests/tests/request_path.rs) checks that each caller's identity reaches the row and history stamps.
+- The [application route journey](../../tests/journey-tests/tests/app_routes_kind.rs) checks that overlay inserts inherit actor stamps and that a role without the list permission cannot read the feed.
 
 See [database tests](database-tests.md#record-history) for the fixture rules and limits.
 

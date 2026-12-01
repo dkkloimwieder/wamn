@@ -90,7 +90,7 @@ Each library has one concern.
 | `test-support/infrastructure` | Temporary external resources, HTTP fixtures, and shared test adapters |
 | `test-support/grant-tests` | `wamn-grant-tests`: grant refusal tests of every restricted deployed login |
 | `test-support/fixture-package` | Platform fixture application paths and inputs |
-| `tests/journeys` | Tests across services through product commands and routes |
+| `tests/journey-tests` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
 | `deploy/charts/infrastructure` | Cluster operators and system PostgreSQL |
 | `deploy/charts/platform` | Shared identity, edge, NATS, database Poolers, and runtime operator |
