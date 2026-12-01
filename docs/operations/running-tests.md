@@ -81,6 +81,7 @@ A changed file selects its owner.
 A selected package also selects its normal and build dependents, transitively.
 Then each package with a development dependency on a selected package is also selected.
 Dependents count across both workspaces.
+If selection includes the device guest, it also includes `wamn-edge` for the bundle digest test.
 
 A change to a `Cargo.toml` or a `Cargo.lock` selects every package of its workspace.
 A file that no package owns also selects every package of a workspace.
@@ -262,7 +263,7 @@ Secret-redaction checks search for the actual supplied secret. Payload round tri
 
 ## Local application business tests
 
-The edge tests in `wamn-edge` copy the [edge bundle fixture](../../services/edge/tests/fixtures/edge-device) into a temporary directory.
+The edge application tests in `wamn-edge` use the committed edge bundle. [Edge bundle fixture](../../services/edge/tests/fixtures/edge-device)
 The fixture contains the `edge_device` and `ingress` guests and the documents that pin their bytes.
 
 ### Local saved-edit acceptance
