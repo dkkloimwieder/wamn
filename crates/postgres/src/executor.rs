@@ -2,12 +2,10 @@
 
 use std::{error::Error, fmt};
 
-use wamn_identity_protocol::{AuthorityClass, PlatformComponent};
-
 use crate::WamnPostgres;
 use crate::connection_guard::ConnectionGuard;
 use crate::postgres_error_detail;
-use crate::transaction_identity::{TransactionIdentity, prepare_identity};
+use crate::transaction_identity::prepare_executor_identity;
 
 /// Failure to check out or start an executor transaction.
 #[derive(Debug)]
@@ -139,27 +137,11 @@ pub async fn open_executor_transaction(
         .map_err(|error| ExecutorOpenError::new("checkout executor connection", error))?;
     // Cancellation destroys a connection whose transaction has not ended.
     let mut connection = ConnectionGuard::new(connection);
-    let principal = PlatformComponent::Executor.principal_id();
-    let operation = PlatformComponent::Executor
-        .principal_name()
-        .parse()
-        .expect("platform operation");
-    let identity = TransactionIdentity {
-        schema,
-        principal: Some(&principal),
-        operation: Some(&operation),
-        ..TransactionIdentity::default()
-    };
-    prepare_identity(
-        AuthorityClass::Platform,
-        read_only,
-        &identity,
-        policy.statement_timeout_ms,
-    )
-    .map_err(|error| ExecutorOpenError::new("begin executor transaction", error))?
-    .bind(connection.connection())
-    .await
-    .map_err(|error| ExecutorOpenError::new("begin executor transaction", error))?;
+    prepare_executor_identity(read_only, schema, policy.statement_timeout_ms)
+        .map_err(|error| ExecutorOpenError::new("begin executor transaction", error))?
+        .bind(connection.connection())
+        .await
+        .map_err(|error| ExecutorOpenError::new("begin executor transaction", error))?;
     Ok(connection)
 }
 

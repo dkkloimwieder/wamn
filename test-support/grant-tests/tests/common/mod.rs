@@ -416,23 +416,22 @@ pub async fn mapped_logins_reached(admin: &mut PgConnection, role: &str) -> Resu
 
 /// Every login mapped to a principal is restricted and maps to a platform component.
 pub async fn assert_mapped_logins_are_platform_components(admin: &mut PgConnection) -> Result<()> {
-    let rows: Vec<(String, sqlx::types::Uuid, bool)> = sqlx::query_as(
+    let rows: Vec<(String, sqlx::types::Uuid, bool, bool)> = sqlx::query_as(
         "SELECT p.login::text, p.principal_id,
-                NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication),
+                EXISTS (SELECT FROM platform.\"user\" WHERE id = p.principal_id AND type = 'platform')
            FROM platform.login_principal p JOIN pg_catalog.pg_roles r ON r.rolname = p.login",
     )
     .fetch_all(&mut *admin)
     .await?;
     ensure!(!rows.is_empty(), "the install maps no login to a principal");
-    for (login, principal, restricted) in rows {
+    for (login, principal, restricted, is_platform) in rows {
         ensure!(
             restricted,
             "mapped login {login} can bypass database privileges"
         );
         ensure!(
-            wamn_identity_protocol::PlatformComponent::ALL
-                .into_iter()
-                .any(|component| sqlx::types::Uuid::from(component.principal_id()) == principal),
+            is_platform,
             "{login} maps to an unknown principal {principal}"
         );
     }

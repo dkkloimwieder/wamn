@@ -63,7 +63,11 @@ async fn identity_issuer_login_refusals() -> anyhow::Result<()> {
     )
     .execute(&mut issuer)
     .await?;
-    let principal = PlatformComponent::IdentityService.principal_id();
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut issuer,
+        &PlatformComponent::IdentityService.principal_name(),
+    )
+    .await?;
     commit(
         &mut issuer,
         &principal,
@@ -124,7 +128,11 @@ async fn control_login_refusals() -> anyhow::Result<()> {
     common::assert_no_grant_options(&mut system.admin().await?, org.login.as_str()).await?;
     let checked = login_refusals(&system, org.login.as_str(), &org.password).await?;
     let mut control = common::log_in(&system.login_url(org.login.as_str(), &org.password)?).await?;
-    let principal = PlatformComponent::ApplyPackage.principal_id();
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut control,
+        &PlatformComponent::ApplyPackage.principal_name(),
+    )
+    .await?;
     commit(
         &mut control,
         &principal,
@@ -154,7 +162,11 @@ async fn env_worker_login_refusals() -> anyhow::Result<()> {
     let checked = login_refusals(&system, worker.login.as_str(), &worker.password).await?;
     let mut apply =
         common::log_in(&system.login_url(worker.login.as_str(), &worker.password)?).await?;
-    let principal = PlatformComponent::ApplyPackage.principal_id();
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut apply,
+        &PlatformComponent::ApplyPackage.principal_name(),
+    )
+    .await?;
     commit(
         &mut apply,
         &principal,

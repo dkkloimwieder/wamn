@@ -149,9 +149,11 @@ async fn read_configuration(
     connection: &mut sqlx::PgConnection,
     triple: &Triple,
 ) -> Result<Option<EnvConfiguration>, sqlx::Error> {
-    let principal = wamn_principal::PlatformComponent::Provisioning.principal_id();
-    let mut transaction =
-        wamn_identity::identity::transaction::read_connection(connection, &principal).await?;
+    let mut transaction = wamn_identity::identity::transaction::read_platform_connection(
+        connection,
+        wamn_principal::PlatformComponent::Provisioning,
+    )
+    .await?;
     let configuration = crate::registry::configuration::read(&mut transaction, triple).await?;
     transaction.commit().await?;
     Ok(configuration)
@@ -307,14 +309,12 @@ async fn write_runtime_grants(
                 })?;
         let role = format!("app-{}", package.package.id.as_str().replace('_', "-"));
         let owned: bool = sqlx::query(
-            "SELECT EXISTS (SELECT FROM platform.role WHERE name=$1 AND created_by=$3) \
+            "SELECT EXISTS (SELECT FROM platform.role WHERE name=$1 AND created_by=wamn_authority.platform_principal($3)) \
              AND NOT EXISTS (SELECT FROM platform.user_role WHERE role_name=$1 AND user_id<>$2)",
         )
         .bind(&role)
         .bind(sqlx::types::Uuid::from(principal))
-        .bind(sqlx::types::Uuid::from(
-            wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        ))
+        .bind(wamn_principal::PlatformComponent::Provisioning.principal_name())
         .fetch_one(&mut **transaction)
         .await?
         .get(0);

@@ -18,8 +18,13 @@ const PASSWORD: &str = "my uncommon warehouse passphrase";
 fn password() -> Password {
     Password::new(PASSWORD.to_owned()).unwrap()
 }
-fn actor() -> PrincipalId {
-    PlatformComponent::Provisioning.principal_id()
+async fn provisioning_actor(client: &mut Client) -> PrincipalId {
+    wamn_test_infrastructure::identity::platform_principal_id(
+        client,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await
+    .unwrap()
 }
 async fn connect(url: &str) -> Client {
     let mut client = wamn_postgres::connect(url).await.unwrap();
@@ -62,13 +67,9 @@ async fn email_delivery_records_acceptance_and_consumes_failed_credentials() {
         ("append-refused", true, None),
     ] {
         let principal = new_user(&mut owner, name).await;
-        let token = issue_invitation(
-            &mut issuer,
-            &PlatformComponent::IdentityService.principal_id(),
-            &principal,
-        )
-        .await
-        .unwrap();
+        let token = issue_invitation(&mut issuer, PlatformComponent::IdentityService, &principal)
+            .await
+            .unwrap();
         let hash = wamn_digest::bytes_sha256(token.secret().as_bytes()).to_string();
         let token_consumed = |hash: &str| {
             sqlx::query_scalar::<_, bool>(
@@ -132,6 +133,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         .unwrap();
     let database = common::system(&postgres).await;
     let mut client = connect(database.as_str()).await;
+    let actor = provisioning_actor(&mut client).await;
     let user = new_user(&mut client, "alice").await;
     let other = new_user(&mut client, "bob").await;
     let work = password_work();
@@ -165,10 +167,10 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     .await
     .unwrap()
     .get(0);
-    let first = issue_invitation(&mut client, &actor(), &user)
+    let first = issue_invitation(&mut client, PlatformComponent::Provisioning, &user)
         .await
         .unwrap();
-    let second = issue_invitation(&mut client, &actor(), &user)
+    let second = issue_invitation(&mut client, PlatformComponent::Provisioning, &user)
         .await
         .unwrap();
     assert_ne!(first.secret(), second.secret());
@@ -235,7 +237,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         );
     }
     assert_eq!(
-        issue_invitation(&mut client, &actor(), &user)
+        issue_invitation(&mut client, PlatformComponent::Provisioning, &user)
             .await
             .unwrap_err()
             .cause(),
@@ -307,7 +309,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
-            .all(|r| r.get::<bool, _>(1) && r.get::<&str, _>(2) == actor().to_string().as_str())
+            .all(|r| r.get::<bool, _>(1) && r.get::<&str, _>(2) == actor.to_string().as_str())
     );
     assert!(rows.iter().any(
         |r| r.get::<&str, _>(0).parse::<wamn_digest::Digest>().unwrap()
@@ -336,9 +338,10 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
         .unwrap();
     let database = common::system(&postgres).await;
     let mut client = connect(database.as_str()).await;
+    let actor = provisioning_actor(&mut client).await;
     let user = new_user(&mut client, "expired").await;
     let work = password_work();
-    let invitation = issue_invitation(&mut client, &actor(), &user)
+    let invitation = issue_invitation(&mut client, PlatformComponent::Provisioning, &user)
         .await
         .unwrap();
     sqlx::query("UPDATE identity.password_token SET expires_at = created_at + interval '1 microsecond' WHERE principal_id = $1::text::uuid").bind(user.to_string().as_str()).execute(&mut client).await.map(|result| result.rows_affected()).unwrap();
@@ -358,7 +361,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
         Some(RefusalCause::Expired)
     );
     assert_eq!(
-        issue_invitation(&mut client, &actor(), &actor())
+        issue_invitation(&mut client, PlatformComponent::Provisioning, &actor)
             .await
             .unwrap_err()
             .cause(),
@@ -381,7 +384,7 @@ async fn invitation_expiry_type_purpose_and_transaction_rollback_refuse() {
             .as_deref(),
         Some("23514")
     );
-    let invitation = issue_invitation(&mut client, &actor(), &user)
+    let invitation = issue_invitation(&mut client, PlatformComponent::Provisioning, &user)
         .await
         .unwrap();
     sqlx::raw_sql("CREATE FUNCTION identity.refuse_consumption() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test refusal'; END $$; CREATE TRIGGER test_refuse BEFORE UPDATE ON identity.password_token FOR EACH ROW EXECUTE FUNCTION identity.refuse_consumption()").execute(&mut client).await.map(drop).unwrap();
@@ -436,8 +439,12 @@ async fn concurrent_enrollment_creates_exactly_one_password() {
     let mut left = connect(database.as_str()).await;
     let mut right = connect(database.as_str()).await;
     let user = new_user(&mut left, "concurrent").await;
-    let first = issue_invitation(&mut left, &actor(), &user).await.unwrap();
-    let second = issue_invitation(&mut right, &actor(), &user).await.unwrap();
+    let first = issue_invitation(&mut left, PlatformComponent::Provisioning, &user)
+        .await
+        .unwrap();
+    let second = issue_invitation(&mut right, PlatformComponent::Provisioning, &user)
+        .await
+        .unwrap();
     let work = password_work();
     let (a, b) = tokio::join!(
         establish_password(
@@ -502,7 +509,7 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         .await
         .unwrap();
     let work = password_work();
-    let invitation = issue_invitation(&mut client, &actor(), &user)
+    let invitation = issue_invitation(&mut client, PlatformComponent::Provisioning, &user)
         .await
         .unwrap();
     establish_password(
@@ -522,12 +529,22 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         .unwrap()
         .unwrap();
     tx.commit().await.unwrap();
-    let first = issue_reset(&mut client, &actor(), &user, "reset-user@example.invalid")
-        .await
-        .unwrap();
-    let second = issue_reset(&mut client, &actor(), &user, "reset-user@example.invalid")
-        .await
-        .unwrap();
+    let first = issue_reset(
+        &mut client,
+        PlatformComponent::Provisioning,
+        &user,
+        "reset-user@example.invalid",
+    )
+    .await
+    .unwrap();
+    let second = issue_reset(
+        &mut client,
+        PlatformComponent::Provisioning,
+        &user,
+        "reset-user@example.invalid",
+    )
+    .await
+    .unwrap();
     assert!(
         establish_password(
             &mut client,
@@ -690,13 +707,23 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
     .map(|result| result.rows_affected())
     .unwrap();
     assert!(
-        issue_reset(&mut client, &actor(), &user, "reset-user@example.invalid")
-            .await
-            .is_err()
-    );
-    let expired = issue_reset(&mut client, &actor(), &user, "replacement@example.invalid")
+        issue_reset(
+            &mut client,
+            PlatformComponent::Provisioning,
+            &user,
+            "reset-user@example.invalid"
+        )
         .await
-        .unwrap();
+        .is_err()
+    );
+    let expired = issue_reset(
+        &mut client,
+        PlatformComponent::Provisioning,
+        &user,
+        "replacement@example.invalid",
+    )
+    .await
+    .unwrap();
     sqlx::raw_sql("UPDATE identity.password_token SET expires_at=created_at+interval '1 microsecond' WHERE purpose='reset'").execute(&mut client).await.map(drop).unwrap();
     assert!(
         establish_password(

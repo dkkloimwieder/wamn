@@ -15,7 +15,7 @@ use sqlx::PgConnection as Client;
 use sqlx::types::Uuid;
 use sqlx::{Connection as _, Row as _};
 use wamn_authentication::identity_error::IdentityError;
-use wamn_identity_protocol::{PrincipalId, secret::SecretToken};
+use wamn_identity_protocol::{PlatformComponent, PrincipalId, secret::SecretToken};
 
 use super::decode_principal;
 
@@ -88,7 +88,7 @@ async fn lock_account(
 /// library. The database client must hold identity-writer authority.
 pub async fn issue_invitation(
     client: &mut Client,
-    actor: &PrincipalId,
+    actor: PlatformComponent,
     principal: &PrincipalId,
 ) -> Result<Invitation, PasswordError> {
     issue_token(client, actor, principal, INVITATION_PURPOSE, None).await
@@ -97,7 +97,7 @@ pub async fn issue_invitation(
 /// Issue a reset credential for an active user who already has a password.
 pub async fn issue_reset(
     client: &mut Client,
-    actor: &PrincipalId,
+    actor: PlatformComponent,
     principal: &PrincipalId,
     email: &str,
 ) -> Result<Invitation, PasswordError> {
@@ -106,7 +106,7 @@ pub async fn issue_reset(
 
 async fn issue_token(
     client: &mut Client,
-    actor: &PrincipalId,
+    actor: PlatformComponent,
     principal: &PrincipalId,
     purpose: &str,
     expected_email: Option<&str>,
@@ -125,7 +125,9 @@ async fn issue_token(
     let hash = token.digest();
     let secret = token.into_secret();
     let mut tx = client.begin().await.map_err(|source| database(&source))?;
-    bind_actor(&mut tx, actor, None).await?;
+    wamn_postgres::bind_platform_identity(&mut tx, actor, "", None)
+        .await
+        .map_err(|source| database(&source))?;
     if let Some((cause, reason)) =
         lock_account(&mut tx, principal, purpose == RESET_PURPOSE).await?
     {
