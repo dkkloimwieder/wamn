@@ -134,7 +134,7 @@ pub async fn open_executor_transaction(
     read_only: bool,
 ) -> Result<ConnectionGuard, ExecutorOpenError> {
     let (connection, policy) = postgres
-        .checkout_platform(project, AuthorityClass::Platform)
+        .checkout_platform(project)
         .await
         .map_err(|error| ExecutorOpenError::new("checkout executor connection", error))?;
     // Cancellation destroys a connection whose transaction has not ended.

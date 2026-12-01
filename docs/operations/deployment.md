@@ -196,12 +196,7 @@ Control reads the environment OAuth key for authorize and callback.
 If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
 If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
 If Helm reports a pending boundary release, make sure that no installer is active.
-Inspect `env-boundary-<env>` in the `wamn-helm-<org>` namespace with `helm status`.
-If the first install stopped, use `helm uninstall` on that release.
-If an upgrade stopped, run `helm history env-boundary-<env> --namespace wamn-helm-<org>`.
-Find the highest revision number with status `deployed`.
-Pass that number to `helm rollback env-boundary-<env> <revision> --namespace wamn-helm-<org>`.
-Retry the environment command with the original `prod` value in the environment file.
+On retry, the command uninstalls a pending first install or rolls back a pending upgrade.
 If the quota changes in the system database, run the command again to apply it.
 
 The system database stores each environment's NATS limits in `registry.env`.

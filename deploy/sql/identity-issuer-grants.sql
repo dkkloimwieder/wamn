@@ -4,23 +4,6 @@ DO $connect$ BEGIN
 END $connect$;
 
 GRANT USAGE ON SCHEMA identity, registry TO wamn_identity_issuer;
-REVOKE USAGE ON SCHEMA wamn_history FROM wamn_identity_issuer;
-REVOKE EXECUTE ON FUNCTION wamn_history.row_image(record) FROM wamn_identity_issuer;
-
-DO $revoke_history_insert$
-DECLARE history record;
-BEGIN
-    FOR history IN
-        SELECT n.nspname, c.relname
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind IN ('r', 'p') AND c.relname::text ~ '_history$'
-    LOOP
-        EXECUTE format('REVOKE INSERT ON %I.%I FROM wamn_identity_issuer',
-                       history.nspname, history.relname);
-    END LOOP;
-END
-$revoke_history_insert$;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON identity.session_key, identity.session_signing_state TO wamn_identity_issuer;
 GRANT SELECT, INSERT ON identity.nats_key TO wamn_identity_issuer;

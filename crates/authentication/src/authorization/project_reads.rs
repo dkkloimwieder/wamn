@@ -126,9 +126,7 @@ pub(super) async fn resolve_subject(
     issuer: &str,
     subject: &str,
 ) -> anyhow::Result<Option<wamn_identity_protocol::PrincipalId>> {
-    let (mut connection, _policy) = postgres
-        .checkout_platform(project, AuthorityClass::Platform)
-        .await?;
+    let (mut connection, _policy) = postgres.checkout_platform(project).await?;
     let result = sqlx::query_scalar::<_, uuid::Uuid>(
         "SELECT id FROM platform.\"user\" WHERE issuer = $1 AND sub = $2 AND active AND type = 'user'",
     )
@@ -151,9 +149,7 @@ pub(super) async fn read_project_pat(
     project: &wamn_registry::ProjectId,
     token: &wamn_identity_protocol::secret::PatToken,
 ) -> anyhow::Result<Option<Arc<ProjectPat>>> {
-    let (mut connection, _) = postgres
-        .checkout_platform(project, AuthorityClass::Platform)
-        .await?;
+    let (mut connection, _) = postgres.checkout_platform(project).await?;
     match project_pat(&mut connection, token).await {
         Ok(principal) => Ok(principal),
         Err(error) => {
@@ -192,7 +188,7 @@ async fn read_principal_grants(
             .checkout_guest(project, project_env_key)
             .await
             .context(SqlError::ConnectionUnavailable)?,
-        AuthorityClass::Platform => postgres.checkout_platform(project, class).await?,
+        AuthorityClass::Platform => postgres.checkout_platform(project).await?,
     };
     let result = principal_grants(&mut connection, principal)
         .instrument(tracing::info_span!("wamn.auth.perm.query"))
