@@ -33,7 +33,10 @@ pub(super) fn connection_refusal(error: ConnectionError) -> Refusal {
             DeclaredRefusal::CredentialKeyUnavailable { field }
         }
         "immutable_field" => DeclaredRefusal::ImmutableField { field },
-        "invalid_input" => DeclaredRefusal::InvalidInput { field },
+        "invalid_input" => DeclaredRefusal::InvalidInput {
+            field,
+            message: None,
+        },
         "not_found" => DeclaredRefusal::NotFound { field },
         "referenced" => DeclaredRefusal::Referenced { field },
         "resource_in_use" => DeclaredRefusal::ResourceInUse { field },
@@ -85,6 +88,7 @@ impl ControlRoutes<'_> {
         let env = target.env.as_ref().ok_or_else(|| {
             Refusal::from(DeclaredRefusal::InvalidInput {
                 field: json!("env"),
+                message: None,
             })
         })?;
         authorized.commit().await.map_err(anyhow::Error::from)?;

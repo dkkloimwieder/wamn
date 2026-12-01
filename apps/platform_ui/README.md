@@ -3,7 +3,7 @@
 This application owns the Solid 2 shell for the org console.
 [Execution](../../docs/architecture/execution.md) owns those rules.
 The application uses wfe components from the `web/wfe` submodule and the shared session and transport in `web/runtime`.
-Vite uses the `wfe-source` export condition, so it compiles the pinned source without a separate wfe build.
+The lint, test, and build scripts run `wfe:build` first. Only `tsc` uses the `wfe-source` export condition.
 The runtime and compiler use Solid `2.0.0-rc.18`.
 The build requires all bundled Solid modules to use the pinned version.
 
@@ -86,7 +86,7 @@ The platform UI is a platform asset with no `wamn.k` or package artifact.
 [Platform artifacts](../../docs/operations/building.md#platform-artifacts) describes the build.
 [Deployment](../../docs/operations/deployment.md#platform-ui-files) describes upload and routing for the org's control host.
 
-If the OpenAPI document and types already exist, run these commands from the repository root.
+If the OpenAPI document, types, and wfe build outputs already exist, run these commands from the repository root.
 
 ```sh
 pnpm --filter @wamn/platform-ui exec tsc --noEmit

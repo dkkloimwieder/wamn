@@ -19,7 +19,7 @@ pub const CONTROL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Admit and deliver one native JSON route request.
 /// Control authenticates headers before it reads the body. App authentication can use the body.
-pub async fn respond<E, D: TryInto<Value>>(
+pub async fn respond<E>(
     routes: HostRouteSet,
     request: Request<UnsyncBoxBody<Bytes, E>>,
     authenticate: impl AsyncFnOnce(
@@ -33,7 +33,7 @@ pub async fn respond<E, D: TryInto<Value>>(
         AuthenticatedCaller,
         Option<&str>,
         Value,
-    ) -> Result<Value, Refusal<D>>,
+    ) -> Result<Value, Refusal>,
 ) -> Response<UnsyncBoxBody<Bytes, E>>
 where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,

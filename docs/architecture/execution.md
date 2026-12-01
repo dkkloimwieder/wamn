@@ -1204,10 +1204,10 @@ Each column shows one fact. Growing lists appear as counts in parent rows.
 Tables with actions retain their own screens.
 Data entry uses a separate form screen. [Create project](../../apps/platform_ui/src/projects.tsx) and [Grant membership](../../apps/platform_ui/src/membership.tsx) use `FormView`.
 Successful submission and Cancel return to the owning table. A refusal leaves the form open with its error.
-Modals serve confirmations only, as in [ConfirmAction](../../apps/platform_ui/src/confirm-action.tsx).
+Modals serve confirmations only, for example when a user [applies a schema](../../apps/platform_ui/src/env.tsx).
 
 Inline row actions use icon buttons. Delete and Revoke use the wfe `cross` icon.
-[ConfirmAction](../../apps/platform_ui/src/confirm-action.tsx) keeps the full action label in `aria-label` and `title`.
+The revoke buttons keep the full action label in `aria-label` and `title`.
 The [wfe icon](../../web/wfe/packages/components/src/components/Icon.tsx) is decorative, so the button supplies its accessible name.
 State toggles keep text, including Activate and Grant org admin in [Users](../../apps/platform_ui/src/users.tsx).
 Toolbar actions and form buttons also keep text.
