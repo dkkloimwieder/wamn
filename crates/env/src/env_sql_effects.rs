@@ -149,9 +149,11 @@ async fn read_configuration(
     connection: &mut sqlx::PgConnection,
     triple: &Triple,
 ) -> Result<Option<EnvConfiguration>, sqlx::Error> {
-    let principal = wamn_principal::PlatformComponent::Provisioning.principal_id();
-    let mut transaction =
-        wamn_identity::identity::transaction::read_connection(connection, &principal).await?;
+    let mut transaction = wamn_identity::identity::transaction::read_platform_connection(
+        connection,
+        wamn_principal::PlatformComponent::Provisioning,
+    )
+    .await?;
     let configuration = crate::registry::configuration::read(&mut transaction, triple).await?;
     transaction.commit().await?;
     Ok(configuration)
@@ -307,14 +309,12 @@ async fn write_runtime_grants(
                 })?;
         let role = format!("app-{}", package.package.id.as_str().replace('_', "-"));
         let owned: bool = sqlx::query(
-            "SELECT EXISTS (SELECT FROM platform.role WHERE name=$1 AND created_by=$3) \
+            "SELECT EXISTS (SELECT FROM platform.role WHERE name=$1 AND created_by=wamn_authority.platform_principal($3)) \
              AND NOT EXISTS (SELECT FROM platform.user_role WHERE role_name=$1 AND user_id<>$2)",
         )
         .bind(&role)
         .bind(sqlx::types::Uuid::from(principal))
-        .bind(sqlx::types::Uuid::from(
-            wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        ))
+        .bind(wamn_principal::PlatformComponent::Provisioning.principal_name())
         .fetch_one(&mut **transaction)
         .await?
         .get(0);
@@ -430,8 +430,20 @@ pub(crate) async fn reset_database(
         login
     };
     let mut tx = client.begin().await?;
-    sqlx::query(wamn_postgres::PACKAGE_LOCK_SQL)
+    let timeout_ms = i32::try_from(crate::apply_package::SCHEMA_LOCK_TIMEOUT.as_millis())?;
+    sqlx::query(
+        "SELECT set_config('lock_timeout', LEAST(NULLIF(setting::integer, 0), $1)::text, true) \
+         FROM pg_settings WHERE name = 'lock_timeout'",
+    )
+    .bind(timeout_ms)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(wamn_postgres::TEXT_TRANSACTION_LOCK_SQL)
         .bind(wamn_postgres::package_lock_key(&database))
+        .execute(&mut *tx)
+        .await
+        .context("lock the database for schema reset")?;
+    sqlx::raw_sql("SET LOCAL lock_timeout TO DEFAULT")
         .execute(&mut *tx)
         .await?;
     wamn_postgres::bind_platform_principal(
@@ -681,7 +693,7 @@ pub(crate) async fn capture_exists(
     capture_name: &str,
     data: bool,
 ) -> anyhow::Result<bool> {
-    let observer = wamn_postgres::database_configuration(&owner.to_json()?, "postgres")?;
+    let observer = wamn_postgres::database_configuration(&owner.to_json()?, "postgres").await?;
     let mut observer = connect_for_delete(connect(&observer), data).await?;
     if let Some(row) = sqlx::query("SELECT active FROM pg_replication_slots WHERE slot_name=$1")
         .bind(capture_name)
@@ -1197,13 +1209,6 @@ pub(crate) async fn fill(
         },
     )
     .await
-}
-
-pub(crate) async fn capture_instance(
-    system: &LifecycleLock,
-    triple: &Triple,
-) -> anyhow::Result<InstanceSuffix> {
-    crate::env_registry::read_project_env_instance(&mut *system.client().await, triple).await
 }
 
 pub(crate) async fn instance(

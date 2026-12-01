@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use anyhow::{Context as _, ensure};
 
 use wamn_component_policy::AdmittedComponentOperation;
-use wamn_edge_document::ServingRelation;
 use wamn_package::{
     OperationType, PackageCoordinate, ServingAttachment, validate_canonical_operation_for_package,
 };
@@ -109,14 +108,14 @@ pub type RouteContracts = BTreeMap<
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteContract {
     pub type_: OperationType,
-    reads: BTreeSet<ServingRelation>,
+    reads: BTreeSet<(String, String)>,
     revision: Option<String>,
     pub idempotency: Option<String>,
 }
 
 impl RouteContract {
-    /// Relations read by this operation.
-    pub fn reads(&self) -> &BTreeSet<ServingRelation> {
+    /// Schema and relation names read by this operation.
+    pub fn reads(&self) -> &BTreeSet<(String, String)> {
         &self.reads
     }
 
@@ -199,7 +198,7 @@ pub fn deployment_routes(
                 contract
                     .reads()
                     .iter()
-                    .map(|relation| (relation.schema.as_str(), relation.relation.as_str())),
+                    .map(|(schema, relation)| (schema.as_str(), relation.as_str())),
                 contract.revision(),
                 contract.idempotency.as_deref(),
                 signs_files,

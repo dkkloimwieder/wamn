@@ -7,7 +7,7 @@ pub(super) fn require_import(
     interface: &str,
 ) -> anyhow::Result<()> {
     ensure!(
-        wamn_package::manifest::valid_connection_name(name),
+        wamn_package::manifest::valid_wit_connection_label(name),
         "connection name must match ^[a-z][a-z0-9-]{{0,62}}$: {name}"
     );
     let host = wamn_package::manifest::host_connection_interface(interface);

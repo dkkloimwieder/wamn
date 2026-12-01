@@ -26,7 +26,12 @@ async fn admission_stamps_every_bucket_as_the_platform_principal() {
             );
         }
     }
-    let actor = PlatformComponent::IdentityService.principal_id();
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut client,
+        &PlatformComponent::IdentityService.principal_name(),
+    )
+    .await
+    .unwrap();
     wamn_test_infrastructure::record_history::assert_stamp(
         &mut client,
         "identity.password_attempt",
@@ -66,7 +71,12 @@ async fn password_exchange_requires_current_org_membership() {
 
     let system = wamn_test_infrastructure::database::system().await.unwrap();
     let mut admin = system.admin().await.unwrap();
-    let owner = PlatformComponent::Provisioning.principal_id();
+    let owner = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut admin,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await
+    .unwrap();
     let org = "session-test".parse().unwrap();
     let email = "alice@example.invalid";
     let passphrase = || Password::new("warehouse session fixture password".to_owned()).unwrap();
@@ -85,9 +95,10 @@ async fn password_exchange_requires_current_org_membership() {
     setup.commit().await.unwrap();
 
     let work = password_work();
-    let invitation = password::issue_invitation(&mut admin, &owner, &principal)
-        .await
-        .unwrap();
+    let invitation =
+        password::issue_invitation(&mut admin, PlatformComponent::Provisioning, &principal)
+            .await
+            .unwrap();
     let mut client = system.admin().await.unwrap();
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut client)
@@ -272,13 +283,16 @@ async fn concurrent_issuer_connections_share_the_account_limit() {
     }
     assert_eq!(allowed, limit);
     assert_eq!(first_denial, 1);
-    let mut tx = wamn_test_infrastructure::identity::transaction(
+    let owner = wamn_test_infrastructure::identity::platform_principal_id(
         &mut admin,
-        &PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+        &PlatformComponent::Provisioning.principal_name(),
     )
     .await
     .unwrap();
+    let mut tx =
+        wamn_test_infrastructure::identity::transaction(&mut admin, &owner, "wamn:provisioning")
+            .await
+            .unwrap();
     sqlx::raw_sql("UPDATE identity.password_attempt SET started_at = clock_timestamp() - interval '60 seconds' WHERE bucket = 'race-account'")
         .execute(&mut *tx)
         .await

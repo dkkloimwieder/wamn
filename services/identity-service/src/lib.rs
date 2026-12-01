@@ -84,8 +84,9 @@ pub struct IdentityConfig {
 
 impl IdentityConfig {
     /// Validate the targeted credential before any database socket is opened.
-    pub fn new(issuer: &str, database_url: &str) -> Result<Self, IdentityServiceError> {
+    pub async fn new(issuer: &str, database_url: &str) -> Result<Self, IdentityServiceError> {
         let (username, database) = wamn_postgres::identity(database_url)
+            .await
             .map_err(|_| IdentityServiceError::new("identity database configuration refused"))?;
         let parsed =
             url::Url::parse(issuer).map_err(|_| IdentityServiceError::new("invalid issuer"))?;

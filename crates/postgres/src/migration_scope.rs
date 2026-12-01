@@ -3,17 +3,15 @@
 use anyhow::Context as _;
 
 /// Select the project migration credential for a managed connection.
-pub fn project_configuration(input: &str) -> anyhow::Result<String> {
-    let input = crate::connection_options::configuration(input)?;
+pub async fn project_configuration(input: &str) -> anyhow::Result<String> {
+    let input = crate::connection_options::configuration(input).await?;
     if !input.trim_start().starts_with('{') {
         return Ok(input.into_owned());
     }
-    let mut config: crate::database::ConnectionConfig = serde_json::from_str(&input)?;
-    config.username = crate::database::project_migration_login();
-    config.credentials.name =
-        wamn_registry::name::project_login_certificate(&config.database, config.username.as_str());
-    config.server_ca.name.clone_from(&config.credentials.name);
-    config.to_json()
+    let config: crate::database::ConnectionConfig = serde_json::from_str(&input)?;
+    config
+        .with_login(crate::database::project_migration_login())
+        .to_json()
 }
 
 /// Check the authenticated session before any package-controlled SQL runs.

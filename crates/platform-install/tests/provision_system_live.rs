@@ -159,12 +159,10 @@ async fn bootstrap_is_atomic_and_uses_database_facts() {
             SELECT FROM registry.target t
             JOIN registry.target_history h ON h.row_key = jsonb_build_object('id', t.id)
             WHERE t.name = 'cloud' AND h.type = 'insert'
-              AND h.changed_by = $1 AND h.operation = 'wamn:provisioning'
+              AND h.changed_by = wamn_authority.platform_principal($1) AND h.operation = 'wamn:provisioning'
          )",
     )
-    .bind(sqlx::types::Uuid::from(
-        wamn_principal::PlatformComponent::Provisioning.principal_id(),
-    ))
+    .bind(wamn_principal::PlatformComponent::Provisioning.principal_name())
     .fetch_one(&mut client)
     .await
     .unwrap();

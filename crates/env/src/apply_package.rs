@@ -21,8 +21,8 @@ pub use error::{APPLY_PACKAGE_REFUSAL, ApplyPackageError, PACKAGE_ARTIFACT_REQUI
 pub use package_version::{load_applied_package, read_package_migrations};
 use wamn_release::package_source::PackageRoot;
 
-/// Maximum total wait for the three package schema locks.
-const SCHEMA_LOCK_TIMEOUT: Duration = Duration::from_mins(10);
+/// Maximum wait for schema locks during package apply or database reset.
+pub(crate) const SCHEMA_LOCK_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Package bytes and migration policy prepared before database mutation.
 #[derive(Debug)]

@@ -30,13 +30,15 @@ async fn user(client: &mut Client) -> PrincipalId {
         .principal_id
 }
 async fn create(client: &mut Client, user: &PrincipalId) -> Renewal {
-    let mut tx = common::transaction(
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
         client,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+        &wamn_principal::PlatformComponent::Provisioning.principal_name(),
     )
     .await
     .unwrap();
+    let mut tx = common::transaction(client, &actor, "wamn:provisioning")
+        .await
+        .unwrap();
     let issued = login::create_login(&mut tx, user, ISSUER, AUDIENCE)
         .await
         .unwrap()
@@ -86,13 +88,15 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     let user = user(&mut owner).await;
     let mut issuer = connect(db.as_str(), "wamn_identity_issuer").await;
     let org = "demo".parse().unwrap();
-    let mut setup = common::transaction(
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
         &mut owner,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+        &wamn_principal::PlatformComponent::Provisioning.principal_name(),
     )
     .await
     .unwrap();
+    let mut setup = common::transaction(&mut owner, &actor, "wamn:provisioning")
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO registry.org (id) VALUES ($1)")
         .bind(wamn_registry::OrgId::as_str(&org))
         .execute(&mut *setup)
@@ -276,13 +280,15 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
             .as_deref(),
         Some("42501")
     );
-    let mut tx = common::transaction(
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
         &mut issuer,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+        &wamn_principal::PlatformComponent::Provisioning.principal_name(),
     )
     .await
     .unwrap();
+    let mut tx = common::transaction(&mut issuer, &actor, "wamn:provisioning")
+        .await
+        .unwrap();
     assert_eq!(login::prune_expired(&mut tx, ISSUER).await.unwrap(), 0);
     tx.commit().await.unwrap();
 }
@@ -311,13 +317,15 @@ async fn inactivity_absolute_expiry_and_bounded_cleanup() {
     sqlx::raw_sql("UPDATE identity.password_login SET authenticated_at=authenticated_at-interval '9 hours',expires_at=expires_at-interval '9 hours',renewal_expires_at=renewal_expires_at-interval '9 hours'").execute(&mut owner).await.map(drop).unwrap();
     assert!(rotate(&mut owner, &user, last.secret()).await.is_none());
     let mut issuer = connect(db.as_str(), "wamn_identity_issuer").await;
-    let mut tx = common::transaction(
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
         &mut issuer,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+        &wamn_principal::PlatformComponent::Provisioning.principal_name(),
     )
     .await
     .unwrap();
+    let mut tx = common::transaction(&mut issuer, &actor, "wamn:provisioning")
+        .await
+        .unwrap();
     assert_eq!(
         login::prune_expired(&mut tx, "https://other.invalid")
             .await

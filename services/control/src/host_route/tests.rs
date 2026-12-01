@@ -554,7 +554,6 @@ async fn control_sessions(
         |_| Ok(PublicKeys(jwks)),
     )?;
     let work = password_work();
-    let provisioning = PlatformComponent::Provisioning.principal_id();
     let mut tokens = Vec::with_capacity(principals.len());
     for principal in principals {
         let email: String =
@@ -562,7 +561,8 @@ async fn control_sessions(
                 .bind(uuid::Uuid::from(*principal))
                 .fetch_one(&mut *admin)
                 .await?;
-        let invitation = issue_invitation(admin, &provisioning, principal).await?;
+        let invitation =
+            issue_invitation(admin, PlatformComponent::Provisioning, principal).await?;
         Issuer(issuer)
             .enroll(
                 &work,

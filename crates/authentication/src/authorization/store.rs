@@ -188,6 +188,7 @@ impl Authorization {
         read_guest_grants(&self.postgres, project, key, principal).await
     }
 
+    /// Read a role's permissions for the active workflow user.
     pub async fn workflow_role_permissions(
         &self,
         project: &ProjectId,
@@ -199,12 +200,15 @@ impl Authorization {
                 Ok(sqlx::query_scalar::<_, Vec<String>>(
                     "SELECT ARRAY(SELECT permission FROM platform.permission WHERE role_name = r.name)
                        FROM platform.role AS r
-                      WHERE r.name = $1 AND r.active AND EXISTS (
+                      WHERE r.name = $1 AND r.active
+                        AND $2 = wamn_authority.platform_principal($3)
+                        AND EXISTS (
                           SELECT 1 FROM platform.\"user\" WHERE id = $2 AND active
                       )",
                 )
                 .bind(role)
                 .bind(uuid::Uuid::from(*principal))
+                .bind(wamn_identity_protocol::WORKFLOW_USER_NAME)
                 .fetch_optional(connection)
                 .await?)
             })

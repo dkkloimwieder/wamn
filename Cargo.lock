@@ -7233,6 +7233,7 @@ name = "wamn-postgres"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "postgres-protocol",
  "serde",
  "serde_json",
@@ -7286,7 +7287,6 @@ dependencies = [
  "wamn-build-output",
  "wamn-component-policy",
  "wamn-digest",
- "wamn-edge-document",
  "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",

@@ -32,7 +32,7 @@ pub(super) async fn suspend_project(
         drain_bound_seconds,
     )
     .await?;
-    upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+    super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
     let connection = env_sql_effects::connection(system, triple).await?;
     let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
     let started = Instant::now();
@@ -79,23 +79,6 @@ pub(super) async fn suspend_project(
         deadline = deadline.max(started + Duration::from_secs(grace.saturating_add(15)));
         next_check = Instant::now() + Duration::from_secs(2);
     }
-}
-
-/// Upgrade the environment host and wait for readiness.
-pub(super) async fn upgrade_host(
-    platform: &Platform,
-    org: &OrgId,
-    env: &EnvName,
-    values: &Value,
-) -> anyhow::Result<()> {
-    super::release::prepare_host_upgrade(
-        &platform.cluster,
-        &platform.chart,
-        name::env_host_name(org, env),
-        values,
-    )
-    .await?
-    .await
 }
 
 pub(super) async fn read_host_values(
@@ -230,11 +213,5 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    wamn_broker::deployment::provision(
-        &platform.nats_url,
-        &broker,
-        triple,
-        &wamn_broker::deployment::EventBroker::default(),
-    )
-    .await
+    wamn_broker::deployment::provision(&platform.nats_url, &broker, triple).await
 }

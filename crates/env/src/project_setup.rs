@@ -35,7 +35,7 @@ pub fn grant_workload_login_sql(
     if family == WorkloadRoleFamily::Platform {
         grants.push_str(&login_principal_sql(
             role,
-            wamn_identity_protocol::PlatformComponent::Executor.principal_id(),
+            wamn_identity_protocol::PlatformComponent::Executor,
         ));
     }
     if family == WorkloadRoleFamily::Migration {
@@ -48,11 +48,12 @@ pub fn grant_workload_login_sql(
 
 pub(crate) fn login_principal_sql(
     login: &wamn_role::LoginName,
-    principal: wamn_principal::PrincipalId,
+    component: wamn_principal::PlatformComponent,
 ) -> String {
     format!(
-        "INSERT INTO platform.login_principal(login,principal_id) VALUES ({login}, '{principal}') ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id;",
+        "INSERT INTO platform.login_principal(login,principal_id) VALUES ({login}, wamn_authority.platform_principal({principal})) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id;",
         login = escape_literal(login.as_str()),
+        principal = escape_literal(&component.principal_name()),
     )
 }
 
@@ -142,7 +143,7 @@ pub async fn grant(
 }
 
 /// Bootstrap the project schemas in one transaction as the database owner.
-pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<bool> {
+pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<()> {
     use sqlx::Connection as _;
 
     let login = wamn_postgres::migration_scope::require_project_login(client).await?;
@@ -168,5 +169,5 @@ pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<
         .await?;
     }
     tx.commit().await?;
-    Ok(!present)
+    Ok(())
 }

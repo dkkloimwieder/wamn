@@ -1,5 +1,3 @@
-use std::sync::{Arc, atomic::AtomicU64};
-
 use crate::Object;
 
 /// Owns an acquired connection across an await.
@@ -9,14 +7,12 @@ use crate::Object;
 #[derive(Debug)]
 pub struct ConnectionGuard {
     connection: Option<Object>,
-    destroyed: Arc<AtomicU64>,
 }
 
 impl ConnectionGuard {
-    pub fn new(connection: Object, destroyed: Arc<AtomicU64>) -> Self {
+    pub fn new(connection: Object) -> Self {
         Self {
             connection: Some(connection),
-            destroyed,
         }
     }
 
@@ -40,7 +36,7 @@ impl ConnectionGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
-            crate::destroy_connection(connection, &self.destroyed);
+            crate::destroy_connection(connection);
         }
     }
 }

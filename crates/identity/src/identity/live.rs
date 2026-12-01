@@ -25,10 +25,8 @@ async fn platform_identity_round_trip_on_postgres() {
     let provisioning = provisioning_principal_is_seeded(&mut client).await;
     unbound_identity_writes_refuse(&mut client).await;
     // The fixture is platform setup, so it writes as wamn:provisioning.
-    sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,$1)")
-        .bind(sqlx::types::Uuid::from(
-            PlatformComponent::Provisioning.principal_id(),
-        ))
+    sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,wamn_authority.platform_principal($1))")
+        .bind(PlatformComponent::Provisioning.principal_name())
         .execute(&mut client)
         .await
         .expect("map the native fixture login");
@@ -341,10 +339,15 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
     );
 }
 
-/// The SQL seed row defines the wamn:provisioning ID. The row stamps itself.
+/// The seeded wamn:provisioning principal stamps itself.
 async fn provisioning_principal_is_seeded(client: &mut sqlx::PgConnection) -> PrincipalId {
     let component = PlatformComponent::Provisioning;
-    let id: PrincipalId = component.principal_id();
+    let id: PrincipalId = wamn_test_infrastructure::identity::platform_principal_id(
+        client,
+        &component.principal_name(),
+    )
+    .await
+    .unwrap();
     let row = sqlx::query(
         "SELECT subject, display_name, created_by::text, updated_by::text, type \
              FROM identity.principal WHERE id = $1::text::uuid",
@@ -410,6 +413,18 @@ async fn platform_principal_constraint_refuses_other_rows(client: &mut sqlx::PgC
     const ADDRESS: Option<&str> = Some("refused@example.invalid");
     let provisioning = PlatformComponent::Provisioning;
     let executor = PlatformComponent::Executor;
+    let executor_id = wamn_test_infrastructure::identity::platform_principal_id(
+        client,
+        &executor.principal_name(),
+    )
+    .await
+    .unwrap();
+    let provisioning_id = wamn_test_infrastructure::identity::platform_principal_id(
+        client,
+        &provisioning.principal_name(),
+    )
+    .await
+    .unwrap();
     for (type_, id, subject, email, display_name) in [
         (
             "platform",
@@ -420,21 +435,21 @@ async fn platform_principal_constraint_refuses_other_rows(client: &mut sqlx::PgC
         ),
         (
             "platform",
-            executor.principal_id(),
+            executor_id,
             provisioning.principal_name().as_str(),
             None,
             provisioning.principal_name().as_str(),
         ),
         (
             "platform",
-            executor.principal_id(),
+            executor_id,
             executor.principal_name().as_str(),
             None,
             executor.principal_name().as_str(),
         ),
         (
             "platform",
-            provisioning.principal_id(),
+            provisioning_id,
             provisioning.principal_name().as_str(),
             None,
             "Provisioning",

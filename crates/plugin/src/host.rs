@@ -15,7 +15,6 @@ pub struct OperationHost {
     pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
     pub(super) file_storage: Arc<ObjectStorage>,
     pub(super) authorization: Arc<Authorization>,
-    pub(super) connection_cache: Option<Arc<Authorization>>,
     pub(super) ingress_memory_bytes: usize,
     pub(super) operation_metrics: super::operation::OperationMetrics,
     pub(super) operation_workloads:
@@ -33,18 +32,16 @@ impl std::fmt::Debug for OperationHost {
 }
 
 impl OperationHost {
-    /// Use the host's operation and authorization stores and its application connection cache.
+    /// Use the host's operation, authorization, and file stores.
     pub fn new(
         store: Arc<WamnPostgres>,
         authorization: Arc<Authorization>,
-        connection_cache: Option<Arc<Authorization>>,
         ingress_memory_bytes: u64,
         file_storage: Arc<ObjectStorage>,
     ) -> Self {
         Self {
             store,
             authorization,
-            connection_cache,
             ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
             file_storage,
             file_workloads: RwLock::default(),
@@ -66,20 +63,21 @@ impl OperationHost {
             });
     }
 
-    /// The caller of one node of a workflow run that executes as `principal_id`
-    /// with `role` active, from the grants the principal holds now, read
-    /// through the project's guest login
-    /// (docs/architecture/execution.md#environment-workflows). None when the
-    /// principal is inactive or no longer holds the role. The workflow service
-    /// reads the run role directly from the project platform login.
+    /// Read the current caller for one workflow node.
+    ///
+    /// Admission or lease selection sets `is_workflow_user` for the run.
+    /// The project platform login reads the run role for the workflow user.
+    /// The guest login reads the current grants for other principals.
+    /// Return `None` if the principal is inactive or cannot use the role.
     pub async fn workflow_node_caller(
         &self,
         project: &wamn_registry::ProjectId,
         project_env_key: &wamn_registry::ProjectEnvKey,
         principal_id: &wamn_identity_protocol::PrincipalId,
+        is_workflow_user: bool,
         role: &str,
     ) -> anyhow::Result<Option<wamn_app::ingress::AuthenticatedCaller>> {
-        if *principal_id == wamn_identity_protocol::workflow_user_id() {
+        if is_workflow_user {
             use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
             let permissions = self
                 .authorization
@@ -87,7 +85,9 @@ impl OperationHost {
                 .await?;
             return Ok(permissions.map(|permissions| {
                 AuthenticatedCaller::new(
-                    "workflow".parse().expect("fixed workflow caller"),
+                    wamn_identity_protocol::WORKFLOW_USER_NAME
+                        .parse()
+                        .expect("fixed workflow caller"),
                     *principal_id,
                     CredentialType::QueuedService,
                     role == wamn_identity_protocol::ADMIN_ROLE,

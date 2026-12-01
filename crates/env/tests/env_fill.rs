@@ -7,26 +7,40 @@ use wamn_authentication::administration::{
 use wamn_env::env_fill::fill;
 use wamn_identity::identity::{app::write_project_authority, create_or_reuse_user, org};
 use wamn_identity_protocol::records::MemberGrants;
+use wamn_principal::{PlatformComponent, PrincipalId};
 
 use wamn_test_infrastructure::identity as common;
 
 /// Seed the organization `fill`, its project `fixture` and the environment `dev`.
-fn seed_org_project_env_sql() -> String {
-    let actor = wamn_principal::PlatformComponent::Provisioning.principal_id();
-    let bind = wamn_postgres::transaction_identity_sql(
-        &actor,
-        "",
+async fn seed_org_project_env(connection: &mut sqlx::PgConnection) -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+
+    let mut tx = connection.begin().await?;
+    wamn_postgres::bind_platform_identity(
+        &mut tx,
+        PlatformComponent::Provisioning,
         "fixture",
         Some("wamn:provisioning"),
-        None,
-    );
-    format!(
-        "{bind}; \
-         INSERT INTO registry.org(id) VALUES ('fill'); \
+    )
+    .await?;
+    sqlx::raw_sql(
+        "INSERT INTO registry.org(id) VALUES ('fill'); \
          INSERT INTO registry.project(org,id) VALUES ('fill','fixture'); \
          SELECT registry.provision_env('fill','dev'); \
-         INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix) VALUES ('fill','fixture','dev','s1','aaaaaaa1');"
+         INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix) VALUES ('fill','fixture','dev','s1','aaaaaaa1');",
     )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn provisioner(connection: &mut sqlx::PgConnection) -> sqlx::Result<PrincipalId> {
+    wamn_test_infrastructure::identity::platform_principal_id(
+        connection,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -35,15 +49,13 @@ async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let system = common::system(&postgres).await;
     let mut authority_connection = wamn_postgres::connect(system.as_str()).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(seed_org_project_env_sql()))
-        .execute(&mut authority_connection)
-        .await?;
+    seed_org_project_env(&mut authority_connection).await?;
     let target = AppTarget {
         org: &"fill".parse()?,
         project: &"fixture".parse()?,
         env: &"dev".parse()?,
     };
-    let provisioner = wamn_principal::PlatformComponent::Provisioning.principal_id();
+    let provisioner = provisioner(&mut authority_connection).await?;
     let mut authority =
         common::transaction(&mut authority_connection, &provisioner, "admin:env-fill").await?;
     let admin = create_or_reuse_user(&mut authority, "admin@example.invalid", "Admin")
@@ -101,16 +113,14 @@ async fn stale_fill_cannot_restore_revoked_authority() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let system = common::system(&postgres).await;
     let mut system = wamn_postgres::connect(system.as_str()).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(seed_org_project_env_sql()))
-        .execute(&mut system)
-        .await?;
+    seed_org_project_env(&mut system).await?;
     let target = AppTarget {
         org: &"fill".parse()?,
         project: &"fixture".parse()?,
         env: &"dev".parse()?,
     };
     let issuer = "https://identity.example.invalid";
-    let actor = wamn_principal::PlatformComponent::Provisioning.principal_id();
+    let actor = provisioner(&mut system).await?;
     let mut tx = common::transaction(&mut system, &actor, "admin:invite").await?;
     let admin = create_or_reuse_user(&mut tx, "admin@example.invalid", "Admin")
         .await?
@@ -195,16 +205,11 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let system = common::system(&postgres).await;
     let mut setup_connection = wamn_postgres::connect(system.as_str()).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(seed_org_project_env_sql()))
-        .execute(&mut setup_connection)
-        .await?;
+    seed_org_project_env(&mut setup_connection).await?;
     let mut authority_connection = wamn_postgres::connect(system.as_str()).await?;
-    let mut authority = common::transaction(
-        &mut authority_connection,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        "admin:env-fill",
-    )
-    .await?;
+    let provisioner = provisioner(&mut authority_connection).await?;
+    let mut authority =
+        common::transaction(&mut authority_connection, &provisioner, "admin:env-fill").await?;
     let member = create_or_reuse_user(&mut authority, "member@example.invalid", "Member")
         .await?
         .principal_id;
@@ -240,8 +245,7 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
     )
     .await?;
     let member_id = sqlx::types::Uuid::from(member);
-    let actor = wamn_principal::PlatformComponent::Provisioning.principal_id();
-    let mut app = common::transaction(&mut client, &actor, "admin:app-grants").await?;
+    let mut app = common::transaction(&mut client, &provisioner, "admin:app-grants").await?;
     wamn_authentication::administration::create_role(&mut app, "editor").await?;
     sqlx::query("INSERT INTO platform.user_role (user_id, role_name) VALUES ($1, 'editor')")
         .bind(member_id)
@@ -250,7 +254,7 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
     app.commit().await?;
     let mut authority = common::transaction(
         &mut authority_connection,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
+        &provisioner,
         "admin:revoke-env-member",
     )
     .await?;
@@ -288,11 +292,12 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
             .await?;
     assert!(!has_roles);
 
-    let mut tx = common::transaction(&mut client, &actor, "admin:grant-disabled-member").await?;
+    let mut tx =
+        common::transaction(&mut client, &provisioner, "admin:grant-disabled-member").await?;
     let error = mutate_grant(
         &mut tx,
         &"fill--dev--fixture".parse()?,
-        GrantAuthority::User(&actor),
+        GrantAuthority::User(&provisioner),
         GrantChange::UserRole {
             user_id: &member,
             role: "editor",
@@ -307,8 +312,12 @@ async fn provisioning_disables_and_reactivates_env_member_rows() -> anyhow::Resu
     ));
     tx.rollback().await?;
 
-    let mut authority =
-        common::transaction(&mut authority_connection, &actor, "admin:re-add-member").await?;
+    let mut authority = common::transaction(
+        &mut authority_connection,
+        &provisioner,
+        "admin:re-add-member",
+    )
+    .await?;
     wamn_identity::identity::org::grant_member(
         &mut authority,
         &member,

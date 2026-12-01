@@ -13,7 +13,6 @@ async fn workflow_caller_retains_typed_connection_unavailable() -> anyhow::Resul
     let postgres = OperationHost::new(
         pools,
         Arc::new(authorization),
-        None,
         wamn_engine::engine::MEMORY_CAP_BYTES as u64,
         Arc::new(wamn_blobstore::client::ObjectStorage::default()),
     );
@@ -24,6 +23,7 @@ async fn workflow_caller_retains_typed_connection_unavailable() -> anyhow::Resul
             &"00000000-0000-4000-8000-000000000081"
                 .parse::<wamn_identity_protocol::PrincipalId>()
                 .unwrap(),
+            false,
             "reader",
         )
         .await

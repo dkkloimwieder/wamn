@@ -18,8 +18,6 @@ const U2: &str = "22222222-2222-2222-2222-222222222222";
 const SEQUENCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 /// The application that owns [`SEQUENCE`].
 const APP: &str = "receiving";
-/// The pinned `wamn:provisioning` id, the row a project must not create.
-const PROVISIONING: &str = "770df186-ac15-579e-b46b-c297cae2011b";
 
 /// Seed the project as its database owner and return the App login name.
 fn prelude() -> (&'static str, String) {
@@ -112,7 +110,7 @@ DECLARE probe_sql text;
 BEGIN
   FOREACH probe_sql IN ARRAY ARRAY[
     'INSERT INTO platform."user" (id, issuer, sub, type, email) VALUES (''{U2}'', ''https://fixture.example'', ''{U2}'', ''user'', ''intruder@t1'')',
-    'INSERT INTO platform."user" (id, issuer, sub, type, email, display_name) VALUES (''{PROVISIONING}'', ''wamn:platform'', ''{PROVISIONING}'', ''platform'', ''provisioning@example.invalid'', ''wamn:provisioning'')',
+    'INSERT INTO platform."user" (id, issuer, sub, type, email, display_name) SELECT id, ''wamn:platform'', id::text, ''platform'', ''provisioning@example.invalid'', ''wamn:provisioning'' FROM wamn_authority.platform_principal(''wamn:provisioning'') AS provisioning(id)',
     'UPDATE platform."user" SET active = true',
     'UPDATE platform."user" SET display_name = ''wamn:intruder''',
     'DELETE FROM platform."user"',

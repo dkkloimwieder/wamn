@@ -5,8 +5,6 @@ use sqlx::Row as _;
 use sqlx::postgres::{PgDatabaseError, PgRow as Row, PgSeverity};
 use std::fmt::Write as _;
 
-use std::sync::Arc;
-
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
@@ -205,7 +203,7 @@ impl Transaction {
     /// Run one write log statement on this transaction's connection.
     async fn log_statement(&self, query: LogQuery) -> Result<Vec<Row>, SqlError> {
         let state = &self.state;
-        let mut connection = ConnectionGuard::new(take_conn(state)?, Arc::clone(&self.destroyed));
+        let mut connection = ConnectionGuard::new(take_conn(state)?);
         let result = query
             .fetch_all(connection.connection())
             .await
