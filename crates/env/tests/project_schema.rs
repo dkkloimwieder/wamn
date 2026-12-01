@@ -192,7 +192,7 @@ BEGIN
     relation := to_regclass(format('%I.%I', source.schemaname, source.tablename));
     logs_rows := source.schemaname = 'catalog' OR (source.tablename NOT IN (
       'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter', 'write_log',
-      'tx_identity', 'login_principal', 'connection_event'
+      'tx_identity', 'login_principal', 'connection_event', 'user_authority_version'
     ) AND NOT EXISTS (
       SELECT FROM pg_constraint c
       JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)

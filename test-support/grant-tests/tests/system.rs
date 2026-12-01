@@ -270,6 +270,7 @@ const OTHER_PRINCIPAL: &str = "00000000-0000-4000-8000-00000000000b";
 /// The project and environment of the seed rows of each org.
 const PROJECT: &str = "billing";
 const ENV: &str = "dev";
+const AUTHORITY_VERSION_TABLE: &str = "identity.project_authority_version";
 
 /// One org of the cross-org test.
 struct Org<'a> {
@@ -402,6 +403,10 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
         Seed::new(
             "identity.project_env_membership",
             &[&target[..], &[("principal_id", principal)]].concat(),
+        ),
+        Seed::new(
+            AUTHORITY_VERSION_TABLE,
+            &[("principal_id", principal), ("org", name)],
         ),
         Seed::new(
             "registry.env_integration",
@@ -746,7 +751,8 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
                 &other_seed.insert(),
             )
             .await?;
-        } else {
+        } else if table != AUTHORITY_VERSION_TABLE {
+            // The authority triggers already create the version rows.
             for (org, seed) in [(&home, home_seed), (&other, other_seed)] {
                 let statement = if table == "registry.env" {
                     format!(
@@ -1000,7 +1006,7 @@ async fn env_worker_reaches_only_its_own_env() -> Result<()> {
         let table = own.table;
         let env_table = tables.iter().any(|candidate| candidate == table);
         match table {
-            "registry.org" => continue,
+            "registry.org" | AUTHORITY_VERSION_TABLE => continue,
             "registry.env" => {}
             _ => {
                 if env_table

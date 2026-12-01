@@ -24,6 +24,7 @@ GRANT SELECT, INSERT, UPDATE (end_lsn, resync_at), DELETE ON registry.capture_ga
 -- The grant projection locks the org membership row.
 GRANT SELECT (principal_id, org, active), UPDATE (active)
     ON identity.org_membership TO wamn_apply;
+GRANT SELECT ON identity.project_authority_version TO wamn_apply;
 
 GRANT SELECT ON registry.env TO wamn_apply;
 GRANT UPDATE (disposable, target_id, readiness_budget_seconds, drain_bound_seconds, revocation_seconds)

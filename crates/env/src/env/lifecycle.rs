@@ -187,7 +187,13 @@ async fn configure_project(
         async |project_lock| {
             env_sql_effects::initialize_project(project_lock, &connection.database, unconfigured)
                 .await?;
-            env_sql_effects::fill(lock, &owner, triple, &platform.identity_issuer).await?;
+            env_sql_effects::fill(
+                &platform.system_transaction_url,
+                &owner,
+                triple,
+                &platform.identity_issuer,
+            )
+            .await?;
             env_sql_effects::grant_workload(project_lock, &connections).await?;
             if !schemas.is_empty() {
                 platform.prepare_database(&capture).await?;

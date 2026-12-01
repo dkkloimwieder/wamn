@@ -36,8 +36,9 @@ Control authenticates native JSON requests before it reads their bodies. It allo
 The registry provides the environment namespace for Job submission.
 
 Control commits grant changes before it copies authority to project databases.
-Route projection holds the system membership row lock across project writes. This keeps those writes in order with grant changes.
-Periodic reconciliation commits its system reads before it starts the project transaction.
+Route projection and periodic reconciliation read the authority version under the system membership lock.
+They commit the system read before they start a project transaction.
+The project transaction skips versions older than the one it already applied.
 
 Control admits integration administration based on current system grants and project status.
 An active project can accept these requests in an inactive environment.

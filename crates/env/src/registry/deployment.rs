@@ -1,3 +1,4 @@
+use wamn_identity::identity::org::lock_org_memberships;
 use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
 
 /// Values recorded when provisioning a project deployment.
@@ -150,7 +151,8 @@ pub async fn record(
 pub async fn deactivate(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     triple: &Triple,
-) -> Result<(), sqlx::Error> {
+) -> anyhow::Result<()> {
+    lock_org_memberships(transaction, &triple.org).await?;
     let updated = sqlx::query(
         "UPDATE registry.project_env SET active=false WHERE org=$1 AND project=$2 AND env=$3 AND active",
     )

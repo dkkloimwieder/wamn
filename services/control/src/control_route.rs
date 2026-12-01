@@ -14,10 +14,10 @@
 //! `wamn_platform` login, built at login from the registry, one transaction
 //! per environment
 //! (docs/architecture/overview.md#organization-membership-and-administration).
-//! Every authority mutation commits system state first. Projection then locks
-//! the org membership and reads current authority before each application write.
-//! The system lock lasts until the application commits. The route reports
-//! success only when every environment is done.
+//! Every authority mutation commits system state first. Projection locks the
+//! org membership and reads authority for every target environment. It commits
+//! the system read and releases the lock before the first project write.
+//! The route reports success after every environment completes.
 //!
 //! The status routes mirror the combined project and env flags into
 //! `platform.env` in each affected project database
@@ -57,12 +57,15 @@ use anyhow::Context as _;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use wamn_app::native_routes::{DeliveryError, PermissionDenial, Refusal, parse, parse_route};
-use wamn_authentication::administration::{AppTarget, require_platform_rows, write_env_status};
+use wamn_authentication::administration::{
+    AppTarget, VersionedProjectAuthority, read_project_authority, require_platform_rows,
+    write_env_status,
+};
 use wamn_authentication::identity_error::{IdentityError, IdentityRefusal};
 use wamn_env::env_org::{create_project, org_project_envs, set_env_status, status_envs};
 use wamn_env::status;
 use wamn_identity::control_admission;
-use wamn_identity::identity::app::project_authority;
+use wamn_identity::identity::app::write_project_authority;
 use wamn_identity::identity::control::{
     control_projects_page, is_org_admin, is_project_admin, org_projects_page,
 };
@@ -1074,8 +1077,7 @@ impl ControlRoutes<'_> {
         .await
     }
 
-    /// Project current authority while holding the user's system membership lock.
-    /// This transaction spans project writes so those writes follow membership changes in order.
+    /// Read authority under the membership lock and project it after commit.
     async fn write_apps(
         &self,
         attachment: &HostAttachment,
@@ -1098,21 +1100,33 @@ impl ControlRoutes<'_> {
         wamn_identity::identity::org::lock_membership(&mut system, principal, self.org)
             .await
             .map_err(identity_refusal)?;
-        let mut completed = Vec::new();
-        for ((project, env), login) in project_envs.iter().zip(logins) {
+        let mut authorities = Vec::with_capacity(project_envs.len());
+        for (project, env) in project_envs {
             let target = AppTarget {
                 org: self.org,
                 project,
                 env,
             };
+            let authority = read_project_authority(&mut system, target, principal)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, %project, %env, "an application authority read failed");
+                    incomplete(project, env, &[])
+                })?;
+            authorities.push(authority);
+        }
+        system.commit().await.map_err(anyhow::Error::from)?;
+
+        let mut completed = Vec::new();
+        for (((project, env), login), authority) in project_envs.iter().zip(logins).zip(authorities)
+        {
             match write_app(
-                &mut system,
                 login,
-                target,
                 attachment.operation.as_str(),
                 caller,
                 principal,
                 self.issuer,
+                &authority,
             )
             .await
             {
@@ -1129,7 +1143,6 @@ impl ControlRoutes<'_> {
             }
             completed.push(format!("{project}/{env}"));
         }
-        system.commit().await.map_err(anyhow::Error::from)?;
         Ok(())
     }
 
@@ -1227,13 +1240,12 @@ async fn app_counts(
 /// One environment's application write, in its own transaction on its
 /// administration login.
 async fn write_app(
-    system: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     login: ConnectionInput<'_>,
-    target: AppTarget<'_>,
     operation: &str,
     caller: &PrincipalId,
     principal: &PrincipalId,
     issuer: &str,
+    authority: &VersionedProjectAuthority,
 ) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(login).await?;
 
@@ -1249,7 +1261,7 @@ async fn write_app(
         )
         .await?;
         require_platform_rows(&mut transaction).await?;
-        project_authority(system, &mut transaction, target, principal, issuer).await?;
+        write_project_authority(&mut transaction, principal, issuer, authority).await?;
         transaction.commit().await?;
         anyhow::Ok(())
     }

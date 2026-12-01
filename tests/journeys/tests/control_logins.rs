@@ -134,6 +134,7 @@ common::journey! {
             &org.owner,
         )
         .await?
+        .authority
         .context("the owner lost project authority while the project was inactive")?;
         assert!(authority.admin, "the owner keeps admin authority for the inactive project");
 

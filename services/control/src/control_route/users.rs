@@ -238,8 +238,9 @@ pub(crate) async fn first_owner(
     email: &str,
 ) -> anyhow::Result<hyper::StatusCode> {
     use hyper::StatusCode;
-    use wamn_authentication::administration::AppTarget;
+    use wamn_authentication::administration::{AppTarget, read_project_authority};
     use wamn_identity::control_admission::ORG_ADMIN_ROLE;
+    use wamn_identity::identity::org::lock_membership;
     use wamn_identity_protocol::PlatformComponent;
 
     let display_name = email.trim().split('@').next().unwrap_or_default();
@@ -301,24 +302,34 @@ pub(crate) async fn first_owner(
     let operation = provisioner.principal_name();
     for (triple, instance) in deployments {
         let login = handlers.logins.login(&triple, &instance).await?;
-        let mut system = handlers.control.acquire().await?;
-        let mut system =
-            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut system).await?;
+        let authority = {
+            let mut connection = handlers.control.acquire().await?;
+            let mut system =
+                wamn_postgres::provisioning_transaction::provisioning_transaction(&mut connection)
+                    .await?;
+            lock_membership(&mut system, &user.principal_id, org).await?;
+            let authority = read_project_authority(
+                &mut system,
+                AppTarget {
+                    org,
+                    project: &triple.project,
+                    env: &triple.env,
+                },
+                &user.principal_id,
+            )
+            .await?;
+            system.commit().await?;
+            authority
+        };
         super::write_app(
-            &mut system,
             login.into(),
-            AppTarget {
-                org,
-                project: &triple.project,
-                env: &triple.env,
-            },
             &operation,
             &actor,
             &user.principal_id,
             &handlers.issuer,
+            &authority,
         )
         .await?;
-        system.commit().await?;
     }
     if !user.enrolled {
         identity.invite(&user.principal_id).await?;

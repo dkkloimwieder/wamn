@@ -67,9 +67,8 @@ const PLATFORM_SURFACE_SQL: &str = include_str!("../../../deploy/sql/project-pla
 /// The per-project authorization and configuration schema, applied to a project
 /// database after its catalog schema.
 ///
-/// Every relation it creates carries a stamp trigger that calls
-/// `wamn_history.stamp_row()`, so the applier installs
-/// the record history schema first. The catalog bootstrap includes it.
+/// The catalog bootstrap installs record history before this schema installs
+/// the triggers for its stamped relations.
 pub const APP_SCHEMA_SQL: &str = concat!(
     include_str!("../../../deploy/sql/app-schema.sql"),
     include_str!("../../../deploy/sql/definer-privileges.sql"),
