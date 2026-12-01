@@ -4,13 +4,45 @@ use futures::channel::mpsc;
 use futures::executor::block_on;
 use futures::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
+use wamn_routes::http_route_data::{PageLimit, PageLimitType, ReadLimits};
 
 use super::{
     AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse, OperationRequest,
     ProviderError, ReadCache, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
+    validate_read_limits,
 };
 
 const AUTHENTICATED_USER_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+#[test]
+fn read_page_limits_follow_the_declared_type_and_nullability() {
+    let mut selected = route();
+    for (wire_type, nullable, limit, accepted) in [
+        (PageLimitType::Integer, false, json!(10), true),
+        (PageLimitType::Integer, false, json!("10"), false),
+        (PageLimitType::DecimalString, false, json!("10"), true),
+        (PageLimitType::DecimalString, false, json!(10), false),
+        (PageLimitType::DecimalString, false, json!("010"), false),
+        (PageLimitType::DecimalString, true, Value::Null, true),
+        (PageLimitType::DecimalString, false, Value::Null, false),
+    ] {
+        selected.read_limits = Some(ReadLimits {
+            page_limit: Some(PageLimit {
+                minimum: Some(1),
+                maximum: Some(10),
+                wire_type,
+                nullable,
+            }),
+            band_starts: Vec::new(),
+        });
+        let payload = json!([{"limit": limit}]).to_string();
+        assert_eq!(
+            validate_read_limits(&selected, &payload).is_ok(),
+            accepted,
+            "{wire_type:?} page limit {limit}, nullable={nullable}"
+        );
+    }
+}
 
 #[test]
 fn health_head_needs_no_route_authentication_or_body() {

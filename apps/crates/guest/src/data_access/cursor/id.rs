@@ -164,7 +164,7 @@ mod tests {
 #[cfg(test)]
 mod uuid_tests {
     use super::*;
-    use crate::postgres_statements::TimestampTz;
+    use crate::postgres_statements::{Numeric, TimestampTz};
 
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 
@@ -203,6 +203,16 @@ mod uuid_tests {
                 decode_with_id::<TimestampTz, Uuid>(&encoded, "created_at", Direction::Ascending)
                     .unwrap();
             assert_eq!(key.0, timestamp);
+        }
+
+        for value in ["NaN", "Infinity", "-Infinity"] {
+            let key = Numeric(value.to_owned());
+            let encoded = encode_with_id("amount", Direction::Ascending, &key, &id)
+                .expect("a special numeric key encodes");
+            let (decoded, _) =
+                decode_with_id::<Numeric, Uuid>(&encoded, "amount", Direction::Ascending)
+                    .expect("its own cursor decodes");
+            assert_eq!(decoded, key);
         }
     }
 
