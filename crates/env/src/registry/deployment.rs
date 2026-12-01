@@ -66,21 +66,6 @@ pub async fn disposable(
         .bind(triple.org.as_str()).bind(triple.project.as_str()).bind(triple.env.as_str()).fetch_one(&mut *connection).await
 }
 
-/// Read whether the project deployment is active.
-pub async fn exists(
-    connection: &mut sqlx::PgConnection,
-    triple: &Triple,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM registry.project_env WHERE org=$1 AND project=$2 AND env=$3 AND active)",
-    )
-    .bind(triple.org.as_str())
-    .bind(triple.project.as_str())
-    .bind(triple.env.as_str())
-    .fetch_one(&mut *connection)
-    .await
-}
-
 /// Record a project and return whether it was inserted.
 pub(crate) async fn record_project(
     connection: &mut sqlx::PgConnection,

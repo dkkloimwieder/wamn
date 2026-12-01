@@ -71,11 +71,6 @@ fn read_apps<'de, D: serde::Deserializer<'de>>(
 }
 
 impl EnvDocument {
-    /// Use migration mode when the document omits a mode.
-    pub fn schema_mode(&self) -> SchemaMode {
-        self.settings.schema.mode.unwrap_or(SchemaMode::Migrate)
-    }
-
     /// Read a document from its JSON form and require_valid every field.
     ///
     /// # Errors

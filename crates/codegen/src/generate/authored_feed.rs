@@ -8,8 +8,12 @@ use wamn_scalar::SqlValueType;
 use super::rust::projected_rust_type;
 use super::rust_source::{insert_rust, rust_ident};
 use super::{CatalogIr, PAGE_LIMIT, sql};
-use wamn_package::manifest::ManifestError as GenerateError;
-use wamn_package::manifest::{CustomOperationDeclaration, rust_type_identifier};
+use crate::feed::refusal;
+use wamn_package::local_operation::LocalOperation;
+use wamn_package::manifest::{
+    CustomOperationDeclaration, CustomOperationResultDeclaration, ManifestError as GenerateError,
+    ManifestErrorType, rust_type_identifier,
+};
 use wamn_package::manifest::{
     StaticSqlFetch, StaticSqlStatementDeclaration, StaticSqlValueDeclaration, custom_artifact_stem,
 };
@@ -22,42 +26,63 @@ fn value(
     StaticSqlValueDeclaration { name, ty, nullable }
 }
 
-/// Add the snapshot statements and the host data function for one authored read.
-pub(super) fn prepare_sql(
+#[derive(Debug)]
+pub(super) struct PreparedFeed<'a> {
+    pub sql: CustomOperationDeclaration,
+    statement: &'a StaticSqlStatementDeclaration,
+    key: &'a StaticSqlValueDeclaration,
+}
+
+/// Add the snapshot statements for one authored read.
+pub(super) fn prepare_sql<'a>(
     corpus: &mut BTreeMap<String, Vec<u8>>,
     catalog: &CatalogIr,
-    name: &wamn_package::local_operation::LocalOperation,
-    operation: &CustomOperationDeclaration,
-) -> Result<Option<CustomOperationDeclaration>, GenerateError> {
+    name: &LocalOperation,
+    operation: &'a CustomOperationDeclaration,
+) -> Result<Option<PreparedFeed<'a>>, GenerateError> {
     if operation.feed != Some(true) {
         return Ok(None);
     }
     let source = operation
         .feed_source
         .as_ref()
-        .expect("validated authored feed source");
-    let statement = operation
-        .statements
-        .values()
-        .next()
-        .expect("validated authored statement");
-    let text = std::str::from_utf8(&corpus[&statement.path]).expect("validated authored SQL");
+        .ok_or_else(|| refusal(name, "missing feed source"))?;
+    let mut statements = operation.statements.values();
+    let (Some(statement), None) = (statements.next(), statements.next()) else {
+        return Err(refusal(name, "expected one authored statement"));
+    };
+    let bytes = corpus.get(&statement.path).ok_or_else(|| {
+        GenerateError::for_path(
+            ManifestErrorType::MissingAuthoredSql,
+            format!("{name} feed statement is absent from the SQL corpus"),
+            statement.path.as_str(),
+        )
+    })?;
+    let text = std::str::from_utf8(bytes).map_err(|source| {
+        GenerateError::with_source(
+            ManifestErrorType::InvalidOperation,
+            format!("{name} feed statement {} is not UTF-8", statement.path),
+            source,
+        )
+    })?;
     let fields = statement
         .row
         .iter()
         .map(|field| field.name.to_string())
         .collect::<Vec<_>>();
-    let key = &operation
+    let Some([key_name]) = operation
         .lists
         .as_ref()
-        .expect("validated feed list")
-        .key_field[0];
-    let key_type = statement
+        .map(|lists| lists.key_field.as_slice())
+    else {
+        return Err(refusal(name, "lists needs exactly one key field"));
+    };
+    let key = statement
         .row
         .iter()
-        .find(|field| &field.name == key)
-        .expect("validated root key")
-        .ty;
+        .find(|field| &field.name == key_name)
+        .ok_or_else(|| refusal(name, format!("statement has no column for key {key_name}")))?;
+    let key_type = key.ty;
     let stem = custom_artifact_stem(name);
     let page_path = format!("generated/sql/{stem}/feed_page.sql");
     let changes_path = format!("generated/sql/{stem}/feed_changes.sql");
@@ -69,7 +94,7 @@ pub(super) fn prepare_sql(
                 catalog,
                 source,
                 text,
-                key,
+                key_name,
                 &fields,
                 statement.parameters.len() + 1,
             )?,
@@ -158,22 +183,36 @@ pub(super) fn prepare_sql(
             .collect(),
         },
     );
-    Ok(Some(prepared))
+    Ok(Some(PreparedFeed {
+        sql: prepared,
+        statement,
+        key,
+    }))
 }
 
 pub(super) fn emit(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &wamn_component_policy::PackageManifest,
-    name: &wamn_package::local_operation::LocalOperation,
+    name: &LocalOperation,
+    operation_name: (&str, &str),
     compiled: &super::operations::CustomDescription<'_>,
 ) -> Result<(), GenerateError> {
-    let operation = compiled.declaration;
-    if operation.feed != Some(true) {
+    let Some(feed) = compiled.feed else {
         return Ok(());
-    }
-    let key_type = compiled.feed_key.expect("compiled feed key");
-    emit_data(files, &manifest.package, name, compiled, key_type)?;
-    emit_component(files, &manifest.package.id, name, compiled, key_type)
+    };
+    let result = compiled
+        .result
+        .as_deref()
+        .ok_or_else(|| refusal(name, "missing compiled result"))?;
+    emit_data(files, &manifest.package, name, feed, result)?;
+    emit_component(
+        files,
+        &manifest.package.id,
+        name,
+        operation_name,
+        feed,
+        result,
+    )
 }
 
 const HEADER: &str = "// @generated from the authored feed; do not edit.\n";
@@ -181,23 +220,17 @@ const HEADER: &str = "// @generated from the authored feed; do not edit.\n";
 fn emit_data(
     files: &mut BTreeMap<String, Vec<u8>>,
     package: &wamn_package::manifest::PackageIdentity,
-    name: &wamn_package::local_operation::LocalOperation,
-    compiled: &super::operations::CustomDescription<'_>,
-    key_type: SqlValueType,
+    name: &LocalOperation,
+    feed: &PreparedFeed<'_>,
+    result: &CustomOperationResultDeclaration,
 ) -> Result<(), GenerateError> {
-    let operation = compiled.declaration;
     let stem = custom_artifact_stem(name);
-    let statement = operation
-        .statements
-        .values()
-        .next()
-        .expect("validated statement");
-    let key = rust_ident(&operation.lists.as_ref().expect("validated list").key_field[0]);
-    let id_type = super::data::cursor_key_type(key_type);
+    let statement = feed.statement;
+    let key = rust_ident(feed.key.name.as_str());
+    let id_type = super::data::cursor_key_type(feed.key.ty);
     let permission = wamn_package::manifest::canonical_operation_identity(package, name)?;
     let query = name.as_str();
     let permission_text = permission.as_str();
-    let result = compiled.result.as_ref().expect("compiled feed result");
     let row_fields = result
         .fields
         .iter()
@@ -302,14 +335,14 @@ fn emit_data(
 fn emit_component(
     files: &mut BTreeMap<String, Vec<u8>>,
     namespace: &wamn_package::PackageName,
-    name: &wamn_package::local_operation::LocalOperation,
-    compiled: &super::operations::CustomDescription<'_>,
-    key_type: SqlValueType,
+    name: &LocalOperation,
+    (group, local): (&str, &str),
+    feed: &PreparedFeed<'_>,
+    result: &CustomOperationResultDeclaration,
 ) -> Result<(), GenerateError> {
     let default_limit = Literal::u32_unsuffixed(PAGE_LIMIT.default);
-    let operation = compiled.declaration;
     let stem = custom_artifact_stem(name);
-    let (group, local) = name.as_str().split_once('.').expect("validated operation");
+    let has_enum_fields = result.fields.iter().any(|field| !field.values.is_empty());
     let namespace = rust_ident(namespace.as_str());
     let group = rust_ident(group);
     let local_module = rust_ident(local);
@@ -322,12 +355,7 @@ fn emit_component(
     let changes = rust_ident(&[&ty, "Changes"].concat());
     let change = rust_ident(&[&ty, "Change"].concat());
     let row = rust_ident(&[&ty, "Row"].concat());
-    let statement = operation
-        .statements
-        .values()
-        .next()
-        .expect("validated statement");
-    let inputs = statement.parameters.iter().map(|field| {
+    let inputs = feed.statement.parameters.iter().map(|field| {
         let name = rust_ident(field.name.as_str());
         let value = match (field.ty, field.nullable) {
             (SqlValueType::Json, true) => quote!(request.#name.map(|value| value.encoded_json)),
@@ -336,17 +364,13 @@ fn emit_component(
         };
         quote!(#name: #value,)
     });
-    let id = if key_type == SqlValueType::Uuid {
+    let id = if feed.key.ty == SqlValueType::Uuid {
         quote!(change.id.0)
     } else {
         quote!(change.id)
     };
     let row = quote!(operation::row!(row, contract::#row));
-    let (page_rows, change_rows) = if compiled
-        .result
-        .as_ref()
-        .is_some_and(|result| result.fields.iter().any(|field| !field.values.is_empty()))
-    {
+    let (page_rows, change_rows) = if has_enum_fields {
         (
             quote!(rows.into_iter().map(|row| Ok(#row)).collect::<Result<_, contract::#error>>()?),
             quote!(changes.rows.into_iter().map(|change| Ok(contract::#change {

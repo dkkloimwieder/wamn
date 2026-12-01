@@ -506,7 +506,7 @@ pub(super) async fn reset(
                 None,
             )
             .await?;
-            super::ensure::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+            super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
             Ok(json!({"reset":triple.project}))
         },
     )

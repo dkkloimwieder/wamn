@@ -41,8 +41,8 @@ const ERROR_ENVELOPE = z.looseObject({
   error: z.looseObject({ code: z.string() }),
 });
 
-function uncertain(reason: string, retryRefusal: JsonValue | null = null): Outcome<JsonValue> {
-  return { status: "uncertain", reason, retryRefusal };
+function uncertain(reason: string): Outcome<JsonValue> {
+  return { status: "uncertain", reason };
 }
 
 function refused(code: string | null, detail: JsonValue): Outcome<JsonValue> {

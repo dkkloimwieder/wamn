@@ -4,6 +4,7 @@ use sqlx::types::Uuid;
 use wamn_identity_protocol::PlatformComponent;
 use wamn_platform_install::platform_event::{Command, EventType, Outcome, record};
 use wamn_platform_install::provision_org::{create_env_worker_login, create_org_control_login};
+use wamn_platform_install::provision_system::install_system;
 use wamn_registry::{EnvName, ProjectId, name::SYSTEM_DATABASE};
 use wamn_test_infrastructure::{containers::start_postgres, database};
 
@@ -11,12 +12,13 @@ use wamn_test_infrastructure::{containers::start_postgres, database};
 #[ignore = "requires: docker, bin:helm"]
 async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
     let postgres = start_postgres().await?;
-    let url = wamn_test_infrastructure::identity::system(&postgres).await;
+    let url = database::bootstrap_system(&postgres).await?;
     let mut admin = wamn_postgres::connect(url.as_str()).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::apply_grants_sql(),
-    ))
-    .execute(&mut admin)
+    install_system(
+        &mut admin,
+        postgres.admin_url(),
+        &"example.invalid".parse()?,
+    )
     .await?;
     let org = "journal".parse()?;
     let control = create_org_control_login(&mut admin, &org).await?;

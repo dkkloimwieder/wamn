@@ -15,19 +15,17 @@ mod platform_sql;
 pub mod provision_org;
 pub mod provision_system;
 pub mod release_chart;
-pub mod sql;
+pub(crate) mod sql;
 pub mod worker_mounts;
 
 #[cfg(test)]
 #[path = "../tests/common/database.rs"]
 mod test_database;
 
-pub use apply::apply_grants_sql;
-
 /// Core control-database schema, applied first by a fresh bootstrap.
 ///
 /// It installs record history before identity and registry storage.
-pub fn system_schema_sql() -> &'static str {
+pub(crate) fn system_schema_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         let immutable_trigger = include_str!("../../../deploy/sql/reject-immutable-row-change.sql")
             .replace("__SCHEMA__", "provisioning");

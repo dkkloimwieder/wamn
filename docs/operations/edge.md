@@ -47,10 +47,9 @@ After opening the store, the command waits up to 30 seconds for its SQLite conne
 
 ```bash
 wamn-edge --config <path> samples list
-wamn-edge --config <path> samples resolve <sample_key> <basis>
+wamn-edge --config <path> samples resolve <sample_key>
 ```
 
-`<basis>` is `external-evidence`, `counterparty-confirmation` or `operator-judgment`.
 The resolve command deletes the sample and its claim.
 
 ## Serve the cluster web edge

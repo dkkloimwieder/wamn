@@ -430,8 +430,20 @@ pub(crate) async fn reset_database(
         login
     };
     let mut tx = client.begin().await?;
-    sqlx::query(wamn_postgres::PACKAGE_LOCK_SQL)
+    let timeout_ms = i32::try_from(crate::apply_package::SCHEMA_LOCK_TIMEOUT.as_millis())?;
+    sqlx::query(
+        "SELECT set_config('lock_timeout', LEAST(NULLIF(setting::integer, 0), $1)::text, true) \
+         FROM pg_settings WHERE name = 'lock_timeout'",
+    )
+    .bind(timeout_ms)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(wamn_postgres::TEXT_TRANSACTION_LOCK_SQL)
         .bind(wamn_postgres::package_lock_key(&database))
+        .execute(&mut *tx)
+        .await
+        .context("lock the database for schema reset")?;
+    sqlx::raw_sql("SET LOCAL lock_timeout TO DEFAULT")
         .execute(&mut *tx)
         .await?;
     wamn_postgres::bind_platform_principal(
@@ -1197,13 +1209,6 @@ pub(crate) async fn fill(
         },
     )
     .await
-}
-
-pub(crate) async fn capture_instance(
-    system: &LifecycleLock,
-    triple: &Triple,
-) -> anyhow::Result<InstanceSuffix> {
-    crate::env_registry::read_project_env_instance(&mut *system.client().await, triple).await
 }
 
 pub(crate) async fn instance(

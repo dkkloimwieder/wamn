@@ -60,7 +60,7 @@ pub(crate) fn compile_authored_manifest(package_root: &Path) -> Result<AuthoredM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::prepare_source;
+    use crate::build::{apply_statement_types, prepare_source};
     use crate::generate::{
         GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
     };
@@ -112,9 +112,11 @@ interface read {
         let source = prepare_source(&root);
         fs::remove_dir_all(&root).unwrap();
         let source = source.unwrap();
-        let mut manifest = source
-            .describe_manifest(&std::collections::BTreeMap::new())
-            .unwrap();
+        let mut manifest = apply_statement_types(
+            source.manifest().clone(),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
         let mut document = serde_json::to_value(&manifest).unwrap();
         document["custom_operations"]["file.read"]
             .as_object_mut()

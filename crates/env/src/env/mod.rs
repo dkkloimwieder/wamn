@@ -19,9 +19,10 @@ pub mod stage;
 pub mod worker;
 pub mod write;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use wamn_kubernetes::Target;
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, bundle::SelectedChart};
@@ -36,11 +37,11 @@ pub struct Platform {
     /// The system database endpoint for SQL that needs no session state.
     pub system_transaction_url: String,
     /// The operation worker's writer for database credentials.
-    pub database_files: Arc<DatabaseFiles>,
+    pub database_files: DatabaseFiles,
     /// The cluster, its context and the operator release's namespace (R6).
     pub cluster: Arc<Target>,
-    /// A stamped release chart directory.
-    pub chart: PathBuf,
+    /// The local path or OCI reference used to select the release chart.
+    pub chart_reference: PathBuf,
     /// The selected chart and its temporary files for this operation.
     pub selected_chart: Option<SelectedChart>,
     /// The registry address that pods use on kind.
@@ -59,6 +60,13 @@ pub struct Platform {
 }
 
 impl Platform {
+    fn chart_directory(&self) -> anyhow::Result<&Path> {
+        self.selected_chart
+            .as_ref()
+            .map(SelectedChart::directory)
+            .context("release chart is not selected")
+    }
+
     /// Stage this database's credentials when running in an operation Job.
     pub async fn prepare_database(
         &self,

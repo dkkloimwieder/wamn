@@ -323,38 +323,3 @@ fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
     job::container(&mut manifest)["name"] = account.into();
     manifest
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{invitation_job, provision_job};
-    use crate::test_database::system_database;
-    use wamn_kubernetes::job;
-
-    #[test]
-    fn org_jobs_use_the_wamn_job_security_contexts_and_resources() -> anyhow::Result<()> {
-        let org = "acme".parse()?;
-        let image = "registry.example/control";
-        let database = system_database()?;
-        let operation_job = job::manifest("op-example", image, &[], &[]);
-        let operation_pod = &operation_job["spec"]["template"]["spec"];
-        let operation_container = &operation_pod["containers"][0];
-
-        for manifest in [
-            provision_job(&org, image, &database),
-            invitation_job(&org, image, "owner@example.com"),
-        ] {
-            let pod = &manifest["spec"]["template"]["spec"];
-            assert_eq!(pod["securityContext"], operation_pod["securityContext"]);
-            let containers = pod["containers"].as_array().expect("Job containers");
-            assert!(!containers.is_empty());
-            for container in containers {
-                assert_eq!(
-                    container["securityContext"],
-                    operation_container["securityContext"]
-                );
-                assert_eq!(container["resources"], operation_container["resources"]);
-            }
-        }
-        Ok(())
-    }
-}

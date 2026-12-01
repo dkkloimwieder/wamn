@@ -397,14 +397,7 @@ async fn remove_release(
                 values["deleteData"] = serde_json::json!({
                     "database": database, "cluster": cluster,
                 });
-                super::release::submit_project(
-                    target,
-                    &platform.chart,
-                    &namespace,
-                    &release,
-                    &values,
-                )
-                .await?;
+                super::release::submit_project(platform, &namespace, &release, &values).await?;
                 helm::uninstall(target, &namespace, &release, wait).await?;
             }
             lines.push(format!("removed retained project resources for {triple}"));

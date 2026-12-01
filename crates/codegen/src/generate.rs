@@ -225,26 +225,23 @@ pub(crate) fn derive_model(
 
 #[derive(Debug)]
 pub(crate) struct SqlCorpus<'a> {
-    models:
-        BTreeMap<wamn_package::manifest::source_name::SourceName, validation::ValidatedModel<'a>>,
+    validation: validation::ValidatedManifest<'a>,
     pub(crate) statements: BTreeMap<String, Vec<u8>>,
     model_paths:
         BTreeMap<wamn_package::manifest::source_name::SourceName, BTreeMap<String, Vec<String>>>,
-    custom_operations: BTreeMap<
-        wamn_package::local_operation::LocalOperation,
-        wamn_package::manifest::CustomOperationDeclaration,
-    >,
+    authored_feeds:
+        BTreeMap<wamn_package::local_operation::LocalOperation, authored_feed::PreparedFeed<'a>>,
 }
 
 pub(crate) fn sql_corpus<'a>(
     input: &GenerationInput<'a, '_>,
     manifest: &'a PackageManifest,
 ) -> Result<SqlCorpus<'a>, GenerateError> {
-    let models = validate(input, manifest)?;
+    let validation = validate(input, manifest)?;
     let mut statements = authored_sql_map(input.authored_sql)?;
     let mut model_paths = BTreeMap::new();
     for (name, model) in &manifest.models {
-        let validated = &models[name];
+        let validated = &validation.models[name];
         let mut operations = BTreeMap::new();
         for (action, operation) in &validated.operations {
             operations.insert(
@@ -261,19 +258,19 @@ pub(crate) fn sql_corpus<'a>(
         }
         model_paths.insert(name.clone(), operations);
     }
-    let mut custom_operations = BTreeMap::new();
+    let mut authored_feeds = BTreeMap::new();
     for (name, operation) in &manifest.custom_operations {
         if let Some(prepared) =
             authored_feed::prepare_sql(&mut statements, input.catalog, name, operation)?
         {
-            custom_operations.insert(name.clone(), prepared);
+            authored_feeds.insert(name.clone(), prepared);
         }
     }
     Ok(SqlCorpus {
-        models,
+        validation,
         statements,
         model_paths,
-        custom_operations,
+        authored_feeds,
     })
 }
 
@@ -314,17 +311,15 @@ pub(crate) fn generate_described(
             &corpus.model_paths[model_name],
             model_name,
             model,
-            &corpus.models[model_name],
+            &corpus.validation.models[model_name],
         )?;
     }
     for (operation_name, operation) in &manifest.custom_operations {
         let compiled = operations::compile_custom(
+            operation_name,
             operation,
-            corpus
-                .custom_operations
-                .get(operation_name.as_str())
-                .unwrap_or(operation),
-        );
+            corpus.authored_feeds.get(operation_name),
+        )?;
         emit_custom_operation(
             &mut files,
             &mut operations,
@@ -333,7 +328,7 @@ pub(crate) fn generate_described(
             compiled,
         )?;
     }
-    data::emit_package_data(&mut files, manifest)?;
+    data::emit_package_data(&mut files, manifest, &corpus.validation.sequence_patterns)?;
     component::emit_package_component(&mut files, manifest)?;
     publication::emit_package_publication(&mut files, manifest, &operations)?;
     let operations = operations

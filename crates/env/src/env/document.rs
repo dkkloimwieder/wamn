@@ -157,13 +157,4 @@ mod tests {
         assert_eq!(applied.revocation_seconds, 0);
         Ok(())
     }
-
-    #[test]
-    fn omitted_schema_mode_defaults_to_migrate() -> anyhow::Result<()> {
-        let mut document = EnvDocument::from_json(&serde_json::to_vec(&configuration())?)?;
-        assert_eq!(document.schema_mode(), SchemaMode::Reset);
-        document.settings.schema.mode = None;
-        assert_eq!(document.schema_mode(), SchemaMode::Migrate);
-        Ok(())
-    }
 }

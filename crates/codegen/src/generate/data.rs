@@ -17,8 +17,8 @@ use super::rust_source::{insert_rust, rust_ident};
 use super::{AccessorBind, WamnApi, query_variants, sql};
 use crate::key::KeyType;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{CrudAction, OperationDeclaration, SortKey, rust_type_identifier};
+use wamn_package::manifest::{ManifestError as GenerateError, ManifestErrorType};
 use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from the package manifest and migration IR; do not edit.\n\n";
@@ -126,14 +126,9 @@ pub(super) fn emit_model_data(
                     default_sort,
                     compiled.feed,
                 ),
-                CrudAction::Create => emit_create(
-                    model_name,
-                    &row,
-                    table,
-                    operation,
-                    api,
-                    compiled.number.as_ref(),
-                ),
+                CrudAction::Create => {
+                    emit_create(model_name, &row, table, operation, api, compiled.number)
+                }
                 CrudAction::Update => emit_update(
                     model_name,
                     &row,
@@ -243,7 +238,7 @@ fn emit_create(
     table: &super::operations::ModelShape<'_>,
     operation: &OperationDeclaration,
     api: &WamnApi,
-    number: Option<&(&str, &SourceName, wamn_number_pattern::Pattern)>,
+    number: Option<(&str, &SourceName, &wamn_number_pattern::Pattern)>,
 ) -> Result<TokenStream, GenerateError> {
     let accessor = api
         .accessors
@@ -704,6 +699,7 @@ pub(super) fn change_columns() -> TokenStream {
 pub(super) fn emit_package_data(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &PackageManifest,
+    patterns: &BTreeMap<&SourceName, wamn_number_pattern::Pattern>,
 ) -> Result<(), GenerateError> {
     let modules = package_modules(manifest, "operations", "feed");
     if modules.is_empty() && manifest.sequences.is_empty() {
@@ -716,7 +712,7 @@ pub(super) fn emit_package_data(
             files,
             "generated/data/sequences.rs",
             HEADER,
-            emit_sequences(manifest),
+            emit_sequences(manifest, patterns)?,
         )?;
         Some(quote! {
             /// The package's sequences.
@@ -768,15 +764,28 @@ pub(super) fn package_modules(
     quote!(#(#models)* #(#feeds)*)
 }
 
-fn emit_sequences(manifest: &PackageManifest) -> TokenStream {
-    let modules = manifest.sequences.iter().map(|(name, sequence)| {
+fn emit_sequences(
+    manifest: &PackageManifest,
+    patterns: &BTreeMap<&SourceName, wamn_number_pattern::Pattern>,
+) -> Result<TokenStream, GenerateError> {
+    let mut modules = TokenStream::new();
+    for (name, sequence) in &manifest.sequences {
         let name_text = name.as_str();
         let module = rust_ident(name_text);
-        let pattern = wamn_number_pattern::parse(&sequence.pattern)
-            .expect("validation parsed every sequence pattern");
+        let pattern = patterns.get(name).ok_or_else(|| {
+            GenerateError::new(
+                ManifestErrorType::InvalidManifest,
+                format!("sequence {name} has no parsed pattern"),
+            )
+        })?;
         let field_names = pattern.fields();
-        let fields = field_names.iter().map(|name| rust_ident(name)).collect::<Vec<_>>();
-        let keys = field_names.iter().zip(&fields)
+        let fields = field_names
+            .iter()
+            .map(|name| rust_ident(name))
+            .collect::<Vec<_>>();
+        let keys = field_names
+            .iter()
+            .zip(&fields)
             .map(|(name, field)| quote!((#name, Some(#field))));
         let (key_type, parameter, bind) = if fields.is_empty() {
             (None, None, None)
@@ -793,8 +802,11 @@ fn emit_sequences(manifest: &PackageManifest) -> TokenStream {
             )
         };
         let keys = quote!(#(#keys),*);
-        let doc = format!(" The `{name}` sequence, pattern `{}` by default.", sequence.pattern.escape_debug());
-        quote! {
+        let doc = format!(
+            " The `{name}` sequence, pattern `{}` by default.",
+            sequence.pattern.escape_debug()
+        );
+        modules.extend(quote! {
             #[doc = #doc]
             pub mod #module {
                 #key_type
@@ -822,7 +834,7 @@ fn emit_sequences(manifest: &PackageManifest) -> TokenStream {
                     wamn_guest::postgres_statements::peek_number(&mut transaction, #name_text, &[#keys]).await
                 }
             }
-        }
-    });
-    quote!(#(#modules)*)
+        });
+    }
+    Ok(modules)
 }
