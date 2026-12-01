@@ -336,7 +336,6 @@ Connection requests share the invocation deadline and stop when the invocation e
 A late completion records its result, and the next retry returns it.
 Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
-Sample refusals have their own local operator decision.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
 Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.

@@ -14,7 +14,7 @@ pub struct Sample {
     pub body: Value,
 }
 
-/// A refused sample that awaits an operator decision.
+/// A refused sample that an operator can resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedSample {
     pub sample_key: String,
@@ -166,39 +166,62 @@ impl SampleStore {
     }
 }
 
-/// The evidence an operator used to close a refused sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperatorDecision {
-    ExternalEvidence,
-    CounterpartyConfirmation,
-    OperatorJudgment,
-}
-impl OperatorDecision {
-    pub(crate) const ALL: [Self; 3] = [
-        Self::ExternalEvidence,
-        Self::CounterpartyConfirmation,
-        Self::OperatorJudgment,
-    ];
+#[cfg(test)]
+mod tests {
+    use super::SampleStore;
+    use crate::forward::SAMPLE_ATTEMPT_LIMIT;
+    use crate::store::{Claim, EdgeStore};
+    use serde_json::json;
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ExternalEvidence => "external-evidence",
-            Self::CounterpartyConfirmation => "counterparty-confirmation",
-            Self::OperatorJudgment => "operator-judgment",
+    #[tokio::test]
+    async fn retryable_failure_refuses_the_sample_at_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = EdgeStore::open(directory.path().join("edge.db"))
+            .await
+            .unwrap();
+        let closed = store.closed();
+        let key = "sample-key";
+        let Claim::New(id) = store
+            .claim(
+                &"partition".parse().unwrap(),
+                &"sample:device/read@1".parse().unwrap(),
+                key,
+                b"request",
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("new key is claimable");
+        };
+        store
+            .complete(id, key, Some(("2026-01-01T00:00:00Z", &json!({}))))
+            .await
+            .unwrap();
+        let samples = SampleStore::new(store);
+        let expected_attempt = 20;
+        for attempt in 1..expected_attempt {
+            assert!(
+                !samples
+                    .retryable_failure(key, "503", SAMPLE_ATTEMPT_LIMIT)
+                    .await
+                    .unwrap(),
+                "attempt {attempt} refused the sample before the limit"
+            );
+            assert!(samples.refused_samples().await.unwrap().is_empty());
         }
-    }
-}
-impl std::fmt::Display for OperatorDecision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-impl std::str::FromStr for OperatorDecision {
-    type Err = anyhow::Error;
-    fn from_str(value: &str) -> anyhow::Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|decision| decision.as_str() == value)
-            .ok_or_else(|| anyhow::anyhow!("unknown sample operator decision: {value}"))
+        assert!(
+            samples
+                .retryable_failure(key, "503", SAMPLE_ATTEMPT_LIMIT)
+                .await
+                .unwrap()
+        );
+        let refused = samples.refused_samples().await.unwrap();
+        let [sample] = refused.as_slice() else {
+            panic!("expected one refused sample, got {refused:?}");
+        };
+        assert_eq!(sample.sample_key, key);
+        assert_eq!(sample.attempts, expected_attempt);
+        drop(samples);
+        closed.wait().await.unwrap();
     }
 }
