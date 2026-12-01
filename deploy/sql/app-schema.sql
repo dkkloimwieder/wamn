@@ -56,7 +56,7 @@ GRANT USAGE ON SCHEMA platform TO wamn_app;
 -- `type` names the type of principal: a user, a service (a station or an
 -- integration), or a platform component. It has no default, so every insert
 -- names its type. A platform row carries its `wamn:<component>` name in
--- `display_name` and the fixed id from its seed row.
+-- `display_name` and the fixed ID from wamn_authority.platform_principal().
 -- `user_platform_principal_check` pins each (display_name, id) pair and
 -- refuses a `wamn:` name on any other type. The schema seeds
 -- the platform rows and the workflow service before installing their triggers.
@@ -83,28 +83,28 @@ CREATE TABLE platform."user" (
     CONSTRAINT user_platform_principal_check
         CHECK (CASE WHEN type = 'platform'
                     THEN COALESCE((display_name, id) IN (
-                             ('wamn:provisioning', '770df186-ac15-579e-b46b-c297cae2011b'::uuid),
-                             ('wamn:apply-package', '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid),
-                             ('wamn:executor', 'd318d033-29ea-5cb0-ab56-24340413fbcc'::uuid),
-                             ('wamn:audit-retention', '34cbd151-990e-5800-93be-4fba8878b943'::uuid)),
+                             ('wamn:provisioning', wamn_authority.platform_principal('wamn:provisioning')),
+                             ('wamn:apply-package', wamn_authority.platform_principal('wamn:apply-package')),
+                             ('wamn:executor', wamn_authority.platform_principal('wamn:executor')),
+                             ('wamn:audit-retention', wamn_authority.platform_principal('wamn:audit-retention'))),
                          false)
                     ELSE display_name IS NULL OR display_name NOT LIKE 'wamn:%'
                END)
 );
--- Rust reads each seed row's name and UUID from its first two fields.
 INSERT INTO platform."user"
     (id, issuer, sub, type, email, display_name, created_at, created_by, updated_at, updated_by)
-SELECT id::uuid, CASE WHEN type = 'service' THEN 'wamn' ELSE 'wamn:platform' END,
-       CASE WHEN type = 'service' THEN display_name ELSE id END, type, email, display_name,
-       transaction_timestamp(), '770df186-ac15-579e-b46b-c297cae2011b'::uuid,
-       transaction_timestamp(), '770df186-ac15-579e-b46b-c297cae2011b'::uuid
-FROM (VALUES -- Principal seed rows.
-    ('wamn:provisioning', '770df186-ac15-579e-b46b-c297cae2011b', 'platform', 'provisioning@platform.invalid'),
-    ('wamn:apply-package', '7695180f-4b9a-581f-84ef-d7e9cdbd2b77', 'platform', 'apply-package@platform.invalid'),
-    ('wamn:executor', 'd318d033-29ea-5cb0-ab56-24340413fbcc', 'platform', 'executor@platform.invalid'),
-    ('wamn:audit-retention', '34cbd151-990e-5800-93be-4fba8878b943', 'platform', 'audit-retention@platform.invalid'),
-    ('workflow', '42b638ce-4892-52a4-95a9-316c4c0e820d', 'service', 'workflow@platform.invalid')
-) AS seed(display_name, id, type, email);
+SELECT id, CASE WHEN type = 'service' THEN 'wamn' ELSE 'wamn:platform' END,
+       CASE WHEN type = 'service' THEN display_name ELSE id::text END, type, email, display_name,
+       transaction_timestamp(), wamn_authority.platform_principal('wamn:provisioning'),
+       transaction_timestamp(), wamn_authority.platform_principal('wamn:provisioning')
+FROM (VALUES
+    ('wamn:provisioning', 'platform', 'provisioning@platform.invalid'),
+    ('wamn:apply-package', 'platform', 'apply-package@platform.invalid'),
+    ('wamn:executor', 'platform', 'executor@platform.invalid'),
+    ('wamn:audit-retention', 'platform', 'audit-retention@platform.invalid'),
+    ('workflow', 'service', 'workflow@platform.invalid')
+) AS seed(display_name, type, email)
+CROSS JOIN LATERAL wamn_authority.platform_principal(seed.display_name) AS principal(id);
 
 -- Install stamp keys now that the project principals exist.
 ALTER TABLE platform."user"

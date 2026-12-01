@@ -27,7 +27,11 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
         postgres.database_url(SYSTEM_DATABASE, worker.login.as_str(), &worker.password)?;
     let mut control = wamn_postgres::connect(control_url.as_str()).await?;
     let mut worker = wamn_postgres::connect(worker_url.as_str()).await?;
-    let actor = PlatformComponent::Provisioning.principal_id();
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut admin,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await?;
     let command = Command {
         id: Uuid::from_u128(1),
         event_type: EventType::EnvApply,
@@ -172,6 +176,11 @@ async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result
         }
     });
 
+    let actor: Uuid =
+        sqlx::query_scalar("SELECT id FROM identity.principal WHERE display_name = $1")
+            .bind(PlatformComponent::Provisioning.principal_name())
+            .fetch_one(&mut observer)
+            .await?;
     for (name, expected) in [("refused-org", "failed"), ("created-org", "succeeded")] {
         let org = name.parse()?;
         let setup = if expected == "succeeded" {
@@ -203,7 +212,6 @@ async fn org_provisioning_journals_success_and_early_failure() -> anyhow::Result
         let [started, ended] = events.as_slice() else {
             panic!("expected two events for {name}, got {events:?}");
         };
-        let actor = Uuid::from(PlatformComponent::Provisioning.principal_id());
         assert_eq!(started, &(ended.0, actor, "started".to_owned()));
         assert_eq!(ended, &(started.0, actor, expected.to_owned()));
     }

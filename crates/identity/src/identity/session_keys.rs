@@ -432,10 +432,14 @@ pub(super) async fn sign_message<T>(
 pub(crate) async fn bind_identity_service(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), IdentityError> {
-    let actor = wamn_identity_protocol::PlatformComponent::IdentityService.principal_id();
-    wamn_postgres::bind_transaction_identity(transaction, &actor, "", "", None, None)
-        .await
-        .map_err(key_database_error)
+    wamn_postgres::bind_platform_identity(
+        transaction,
+        wamn_identity_protocol::PlatformComponent::IdentityService,
+        "",
+        None,
+    )
+    .await
+    .map_err(key_database_error)
 }
 
 async fn lock_issuer(

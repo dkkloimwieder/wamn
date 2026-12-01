@@ -40,13 +40,16 @@ pub async fn provision_org(
     let mut connection = connect_system_database(database)
         .await
         .context("connect to the system database for org provisioning")?;
-    let command = Command {
-        id: sqlx::query_scalar("SELECT uuidv7()")
+    let (id, principal_id): (sqlx::types::Uuid, sqlx::types::Uuid) =
+        sqlx::query_as("SELECT uuidv7(), wamn_authority.platform_principal($1)")
+            .bind(PlatformComponent::Provisioning.principal_name())
             .fetch_one(&mut connection)
             .await
-            .context("allocate the org provisioning command ID")?,
+            .context("allocate the org provisioning command ID and resolve its principal")?;
+    let command = Command {
+        id,
         event_type: EventType::OrgCreate,
-        principal_id: PlatformComponent::Provisioning.principal_id(),
+        principal_id: principal_id.into(),
         env: None,
         project: None,
         app: None,

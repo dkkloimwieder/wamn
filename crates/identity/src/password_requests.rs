@@ -104,8 +104,7 @@ pub async fn invite(
         .await
         .map_err(|_| DeliveryFailure::Unavailable)?
         .ok_or(DeliveryFailure::UnknownPrincipal)?;
-    let actor = PlatformComponent::IdentityService.principal_id();
-    match issue_invitation(store.0, &actor, principal).await {
+    match issue_invitation(store.0, PlatformComponent::IdentityService, principal).await {
         Ok(token) => Ok(AddressedInvitation { email, token }),
         Err(error) => Err(DeliveryFailure::Refused {
             error,
@@ -125,13 +124,17 @@ pub async fn recover<'email>(
         .await
         .map_err(|_| DeliveryFailure::Unavailable)?
         .ok_or(DeliveryFailure::UnknownPrincipal)?;
-    let actor = PlatformComponent::IdentityService.principal_id();
-    issue_reset(store.0, &actor, &principal, email)
-        .await
-        .map_err(|error| DeliveryFailure::Refused {
-            error,
-            email: Cow::Borrowed(email),
-        })
+    issue_reset(
+        store.0,
+        PlatformComponent::IdentityService,
+        &principal,
+        email,
+    )
+    .await
+    .map_err(|error| DeliveryFailure::Refused {
+        error,
+        email: Cow::Borrowed(email),
+    })
 }
 
 /// Persistence of the terminal delivery decision failed.

@@ -95,7 +95,11 @@ async fn app_login_refusals() -> anyhow::Result<()> {
         .await?;
 
     // A bound identity is not replaced, and no identity binds another transaction.
-    let principal = wamn_principal::PlatformComponent::Executor.principal_id();
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut admin,
+        &wamn_principal::PlatformComponent::Executor.principal_name(),
+    )
+    .await?;
     let mut transaction = actor.begin().await?;
     wamn_postgres::bind_transaction_identity(
         &mut transaction,
@@ -132,13 +136,11 @@ async fn app_login_refusals() -> anyhow::Result<()> {
 
     // Catalog rows stay hidden from a transaction without a bound identity.
     let mut seed = admin.begin().await?;
-    wamn_postgres::bind_transaction_identity(
+    wamn_postgres::bind_platform_identity(
         &mut seed,
-        &wamn_principal::PlatformComponent::ApplyPackage.principal_id(),
-        "",
+        wamn_principal::PlatformComponent::ApplyPackage,
         "fixture",
         Some("wamn:apply-package"),
-        None,
     )
     .await?;
     execute(

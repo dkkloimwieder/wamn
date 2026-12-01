@@ -21,7 +21,11 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     let control =
         postgres.database_url(SYSTEM_DATABASE, control.login.as_str(), &control.password)?;
     let control = wamn_postgres::pool(control.as_str(), 1).await?;
-    let actor = wamn_identity_protocol::PlatformComponent::Provisioning.principal_id();
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut authority,
+        &wamn_identity_protocol::PlatformComponent::Provisioning.principal_name(),
+    )
+    .await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:project-authority").await?;
     sqlx::raw_sql(
         "INSERT INTO registry.project (org,id) VALUES ('fill','fixture');

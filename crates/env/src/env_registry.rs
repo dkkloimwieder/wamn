@@ -9,9 +9,9 @@ pub async fn read_project_env_instance(
     client: &mut sqlx::PgConnection,
     triple: &Triple,
 ) -> anyhow::Result<InstanceSuffix> {
-    let mut transaction = wamn_identity::identity::transaction::read_connection(
+    let mut transaction = wamn_identity::identity::transaction::read_platform_connection(
         client,
-        &wamn_principal::PlatformComponent::Provisioning.principal_id(),
+        wamn_principal::PlatformComponent::Provisioning,
     )
     .await?;
     let result = async {

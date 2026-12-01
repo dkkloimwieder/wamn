@@ -260,6 +260,7 @@ impl PostgresRunStore<'_> {
         let Some(row) = sqlx::query(select_sql)
             .bind(app.as_str())
             .bind(env.as_str())
+            .bind(wamn_identity_protocol::WORKFLOW_USER_NAME)
             .fetch_optional(&mut *connection)
             .await
             .map_err(|error| postgres_error("select production lease", &error))?
@@ -458,6 +459,7 @@ fn decode_selected_lease(row: &Row) -> Result<SelectedLease, LeaseError> {
         graph_hash,
         execution_principal_id: wamn_identity_protocol::PrincipalId::from(principal),
         execution_role: row_value(row, 6, "execution role")?,
+        is_workflow_user: row_value(row, 10, "workflow principal match")?,
         causation: None,
     };
     let root: Option<String> = row_value(row, 8, "event root")?;

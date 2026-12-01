@@ -89,6 +89,7 @@ impl Workflow {
                     &workload.app.project,
                     &workload.project_key,
                     &authority.principal,
+                    authority.is_workflow_user,
                     &authority.role,
                 )
                 .await

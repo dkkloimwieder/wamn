@@ -397,7 +397,7 @@ mod tests {
         let mut issuer = connect_database(url.as_str()).await.unwrap();
         let earlier = issue_invitation(
             &mut issuer.client,
-            &PlatformComponent::IdentityService.principal_id(),
+            PlatformComponent::IdentityService,
             &principal,
         )
         .await

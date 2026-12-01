@@ -39,9 +39,15 @@ async fn command(
         .attachments()
         .find_map(|(_, attachment)| (attachment.route.operation == operation).then_some(attachment))
         .expect("control connection route");
+    let caller = wamn_test_infrastructure::identity::platform_principal_id(
+        system,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await
+    .map_err(|error| Refusal::Failed(error.into()))?;
     ProjectOperation {
         attachment,
-        caller: &PlatformComponent::Provisioning.principal_id(),
+        caller: &caller,
         org: &org,
         env,
         name: target.name,
@@ -502,7 +508,11 @@ async fn candidate(
     env: &str,
     name: &str,
 ) -> anyhow::Result<TestContext> {
-    let caller = PlatformComponent::Provisioning.principal_id();
+    let caller = wamn_test_infrastructure::identity::platform_principal_id(
+        system,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await?;
     let facts = read_system_facts(
         system,
         project,
@@ -575,7 +585,11 @@ async fn connection_copy_keeps_the_destination_credential() -> anyhow::Result<()
         expected.credential_id.expect("source credential"),
         destination_id
     );
-    let caller = PlatformComponent::Provisioning.principal_id();
+    let caller = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut system,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await?;
     let mut tx =
         wamn_identity::identity::transaction::read_connection(&mut source_observer, &caller)
             .await?;
