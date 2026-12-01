@@ -40,6 +40,7 @@ pub async fn provision_system(request: &ProvisionSystemRequest) -> anyhow::Resul
         .context("connect to the system database")?;
     wait_group_role(&mut client, &wamn_role::APPLY_ROLE.parse()?).await?;
     let pooler = wamn_postgres::database_configuration(&database, "postgres")
+        .await
         .context("select postgres for Pooler authentication setup")?;
     install_system(&mut client, &pooler, &request.platform_domain).await
 }

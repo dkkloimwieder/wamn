@@ -18,6 +18,10 @@ pub mod release_chart;
 pub mod sql;
 pub mod worker_mounts;
 
+#[cfg(test)]
+#[path = "../tests/common/database.rs"]
+mod test_database;
+
 pub use apply::apply_grants_sql;
 
 /// Core control-database schema, applied first by a fresh bootstrap.

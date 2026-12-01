@@ -598,6 +598,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut service = IdentityService::connect(
             IdentityConfig::new(issuer, url.as_str())
+                .await
                 .unwrap()
                 .with_local_mail(scratch.path().join("outbox.jsonl")),
             wamn_key::from_file(&key).unwrap(),
@@ -761,6 +762,7 @@ pub(crate) mod tests {
         let mail_path = scratch.path().join("mail.jsonl");
         let mut service = IdentityService::connect(
             IdentityConfig::new(issuer, url.as_str())
+                .await
                 .unwrap()
                 .with_local_mail(mail_path.clone()),
             wamn_key::from_file(&key).unwrap(),

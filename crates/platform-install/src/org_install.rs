@@ -327,21 +327,14 @@ fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{invitation_job, provision_job};
+    use crate::test_database::system_database;
     use wamn_kubernetes::job;
-    use wamn_postgres::database::configuration;
 
     #[test]
     fn org_jobs_use_the_wamn_job_security_contexts_and_resources() -> anyhow::Result<()> {
         let org = "acme".parse()?;
         let image = "registry.example/control";
-        let database = configuration(
-            "platform",
-            "database".into(),
-            5432,
-            "system".into(),
-            "postgres".parse()?,
-            "database-login".into(),
-        );
+        let database = system_database()?;
         let operation_job = job::manifest("op-example", image, &[], &[]);
         let operation_pod = &operation_job["spec"]["template"]["spec"];
         let operation_container = &operation_pod["containers"][0];

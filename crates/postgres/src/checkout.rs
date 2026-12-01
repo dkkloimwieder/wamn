@@ -102,7 +102,7 @@ impl WamnPostgres {
             None
         };
         let failure = |type_, source| CheckoutError::new(type_, project, class, source);
-        let cfg = match self.provider.resolve(project, class, project_env_key) {
+        let cfg = match self.provider.resolve(project, class, project_env_key).await {
             Ok(Some(c)) => c,
             Ok(None) => {
                 tracing::warn!(
@@ -123,6 +123,7 @@ impl WamnPostgres {
             }
         };
         let (login, _) = crate::identity(&cfg.database_url)
+            .await
             .map_err(|error| failure(CheckoutErrorType::CredentialIdentity, Some(error)))?;
         let key = PoolKey::new(project, login);
         if let Some(pool) = self
@@ -156,7 +157,7 @@ impl WamnPostgres {
     }
 
     pub fn destroy(&self, obj: Object) {
-        destroy_connection(obj, self.destroyed_connections());
+        destroy_connection(obj);
     }
 
     async fn checkout_class(

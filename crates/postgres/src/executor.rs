@@ -1,6 +1,6 @@
 //! Authorized connections for executor transactions.
 
-use std::{error::Error, fmt, sync::Arc};
+use std::{error::Error, fmt};
 
 use wamn_identity_protocol::{AuthorityClass, PlatformComponent};
 
@@ -138,8 +138,7 @@ pub async fn open_executor_transaction(
         .await
         .map_err(|error| ExecutorOpenError::new("checkout executor connection", error))?;
     // Cancellation destroys a connection whose transaction has not ended.
-    let mut connection =
-        ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
+    let mut connection = ConnectionGuard::new(connection);
     let principal = PlatformComponent::Executor.principal_id();
     let operation = PlatformComponent::Executor
         .principal_name()

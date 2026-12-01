@@ -17,8 +17,8 @@ pub fn valid_resource_segment(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-/// Whether a bare connection name follows the registry rules.
-pub fn valid_connection_name(name: &str) -> bool {
+/// Whether a name can identify an environment connection.
+pub fn valid_env_connection_name(name: &str) -> bool {
     name.len() <= 63
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && name.bytes().all(|byte| {
@@ -173,17 +173,11 @@ const CDC_SECRET_PREFIX: &str = "wamn-cdc-";
 /// Name budget or prefix.
 const CDC_OBJECT_PREFIX: &str = "wamn_cdc_";
 
-/// The per-project-env database name:
-/// `wamn-db-<org>--<env>--<project>--<instance>`
-/// (wamn-q3n.7).
+/// The database name is `wamn-db-<org>--<env>--<project>--<instance>`.
 ///
-/// The **org** is encoded — unlike the retired 2.3 project-only name — because the shared
-/// T3 trials pool hosts many orgs (two orgs' identically-named projects would
-/// otherwise collide on one cluster), and because every cluster's CNPG `Database`
-/// resources share the one K8s namespace, so the resource name must be unique
-/// there. `--` separates the identity components (the coordinate
-/// convention). Validate the assembled length with the provisioning coordinate validator
-/// before use; quote it in DDL (it contains hyphens) with the provisioning SQL builder.
+/// The org keeps names distinct when orgs share a cluster or namespace.
+/// The provisioning coordinate validator checks the assembled length.
+/// The provisioning SQL builder quotes the name because it contains hyphens.
 pub fn project_env_database_name(
     org: &crate::OrgId,
     project: &crate::ProjectId,

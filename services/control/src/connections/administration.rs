@@ -162,7 +162,7 @@ pub(crate) fn request_target(
     };
     if name
         .as_deref()
-        .is_some_and(|name| !wamn_registry::name::valid_connection_name(name))
+        .is_some_and(|name| !wamn_registry::name::valid_env_connection_name(name))
     {
         return Err(invalid_input("name"));
     }
@@ -181,7 +181,7 @@ pub(crate) fn validate_test_request(request: &ConnectionTestRequest) -> Result<(
     if request.version.is_some_and(|version| version <= 0) {
         return Err(invalid_input("version"));
     }
-    if !wamn_registry::name::valid_connection_name(&request.name) {
+    if !wamn_registry::name::valid_env_connection_name(&request.name) {
         return Err(invalid_input("name"));
     }
     if !request.parameters.is_object() {

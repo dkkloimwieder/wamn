@@ -127,7 +127,7 @@ pub struct ConnectionDeclaration {
 }
 
 /// Whether a declared connection name is a WIT label of at most 63 bytes.
-pub fn valid_connection_name(name: &str) -> bool {
+pub fn valid_wit_connection_label(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && name.as_bytes()[0].is_ascii_lowercase()
@@ -803,7 +803,7 @@ impl<D> PackageManifest<D> {
     pub fn validate(&self) -> Result<(), ManifestError> {
         let manifest = self;
         for (name, connection) in &manifest.connections {
-            if !valid_connection_name(name.as_str()) {
+            if !valid_wit_connection_label(name.as_str()) {
                 return Err(ManifestError::new(
                     ManifestErrorType::InvalidConnection,
                     "connection name must match ^[a-z][a-z0-9-]{0,62}$",

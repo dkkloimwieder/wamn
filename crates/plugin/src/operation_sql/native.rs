@@ -1,7 +1,5 @@
 //! Authorized Postgres transactions for native callers.
 
-use std::sync::Arc;
-
 use anyhow::Context as _;
 use wamn_identity_protocol::{AuthorityClass, PrincipalId};
 use wamn_package::canonical_name::CanonicalName;
@@ -44,7 +42,7 @@ pub async fn prepare_administration(
         .checkout_platform(project)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let connection = ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
+    let connection = ConnectionGuard::new(connection);
     let identity = TransactionIdentity {
         principal: Some(principal_id),
         operation: Some(operation),

@@ -528,12 +528,10 @@ pub enum ForeignKeyAction {
 
 /// One `EXCLUDE` constraint with its required authored name.
 ///
-/// An exclusion constraint is carried beside [`Constraint`] rather than inside
-/// it because its keys are operator comparisons over a column OR an expression,
-/// which a [`ConstraintType`]'s plain column list cannot hold (wamn-10yt.36).
-/// Both are nameable refusals: the `wamn:postgres` contract carries SQLSTATE
-/// 23505, 23503 and 23514 as [`Constraint`] violations and 23P01 as an
-/// exclusion violation, each naming the constraint that refused (wamn-10yt.54).
+/// Each exclusion key pairs a column or expression with an operator.
+/// The `wamn:postgres` contract reports SQLSTATE 23505, 23503, and 23514 as
+/// [`Constraint`] violations and 23P01 as an exclusion violation.
+/// Each violation names the constraint that refused the operation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Exclusion {
     name: Box<str>,

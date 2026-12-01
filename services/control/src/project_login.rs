@@ -6,6 +6,7 @@ use anyhow::Context as _;
 use k8s_openapi::api::core::v1::Secret;
 use kube::Api;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_kubernetes_client::client::{KubernetesApi, REQUEST_TIMEOUT};
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
 
@@ -83,9 +84,9 @@ impl ProjectLogins {
         instance: &InstanceSuffix,
         namespace: &str,
     ) -> anyhow::Result<PgConnectOptions> {
-        let config = wamn_identity::platform_login::platform_connection(
-            wamn_postgres::database::connection_for(triple, instance, namespace),
-        )?;
+        let platform_login = WorkloadRoleFamily::Platform.login_name().parse()?;
+        let config = wamn_postgres::database::connection_for(triple, instance, namespace)
+            .with_login(platform_login);
         let secrets = Api::<Secret>::namespaced(self.kubernetes.client(), namespace);
         let login = tokio::time::timeout(REQUEST_TIMEOUT, secrets.get(&config.credentials.name))
             .await

@@ -166,7 +166,7 @@ pub(super) fn require_settings(
     );
     for (name, integration) in integrations {
         ensure!(
-            wamn_registry::name::valid_connection_name(name) && integration.version > 0,
+            wamn_registry::name::valid_env_connection_name(name) && integration.version > 0,
             "integration {name} requires a valid connection name and positive version"
         );
     }

@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 use sqlx::PgPool;
@@ -49,11 +48,8 @@ impl ClassCredentials {
     }
 }
 
-/// Per-project credentials + policy. In production one project = one database
-/// (plan 2.3); the pool and statement timeout are per-project so
-/// one noisy project cannot starve another. The
-/// CREDENTIAL is per authority class, because two authorities in one database
-/// are two different logins.
+/// Each project has its own database, pools, and statement timeout.
+/// Each authority class uses a separate login.
 #[derive(Clone)]
 pub struct ProjectConfig {
     pub credentials: ClassCredentials,
@@ -105,6 +101,7 @@ impl fmt::Debug for ResolvedCredential {
 }
 
 /// Resolves the database credentials and policy for a host-selected project.
+#[async_trait::async_trait]
 pub trait CredentialProvider: Send + Sync {
     /// `Ok(Some)` = resolved; `Ok(None)` = unknown project (the caller returns
     /// `connection-unavailable`); `Err` = provider failure (also surfaced as
@@ -115,7 +112,7 @@ pub trait CredentialProvider: Send + Sync {
     ///
     /// Guest SQL requires a `project_env_key` that matches the credential.
     /// Host-owned platform work passes `None`.
-    fn resolve(
+    async fn resolve(
         &self,
         project: &wamn_registry::ProjectId,
         class: AuthorityClass,
@@ -155,52 +152,82 @@ impl StaticCredentialProvider {
     pub fn insert(&mut self, project: wamn_registry::ProjectId, config: ProjectConfig) {
         self.projects.insert(project, config);
     }
+
+    pub(super) fn select(
+        &self,
+        project: &wamn_registry::ProjectId,
+        class: AuthorityClass,
+    ) -> anyhow::Result<Option<ResolvedCredential>> {
+        self.projects
+            .get(project)
+            .map(|config| {
+                config.select(class).with_context(|| {
+                    format!(
+                        "project {project:?} names no credential for authority class {class}; refusing \
+                         rather than authenticating as another authority's login"
+                    )
+                })
+            })
+            .transpose()
+    }
 }
 
+#[async_trait::async_trait]
 impl CredentialProvider for StaticCredentialProvider {
     /// Select the login for the requested authority class.
     ///
     /// Guest SQL credentials must match the project environment key and the
     /// database endpoint.
-    fn resolve(
+    async fn resolve(
         &self,
         project: &wamn_registry::ProjectId,
         class: AuthorityClass,
         project_env_key: Option<&wamn_registry::ProjectEnvKey>,
     ) -> anyhow::Result<Option<ResolvedCredential>> {
-        let Some(cfg) = self.projects.get(project) else {
-            return Ok(None);
-        };
-        let resolved = cfg.select(class).with_context(|| {
-            format!(
-                "project {project:?} names no credential for authority class {class}; refusing \
-                 rather than authenticating as another authority's login"
-            )
-        })?;
-        if class == AuthorityClass::GuestSql {
-            let key = project_env_key.context("guest SQL requires a project coordinate")?;
-            let triple = key.triple();
-            let options: sqlx::postgres::PgConnectOptions =
-                crate::connection_options::configuration(&resolved.database_url)?.parse()?;
-            let database = options
-                .get_database()
-                .context("project database is absent")?;
-            anyhow::ensure!(
-                &triple.project == project
-                    && options.get_username() == wamn_role::APP_LOGIN
-                    && wamn_registry::name::project_database_key(database).as_ref() == Some(key)
-                    && options.get_host()
-                        == wamn_registry::name::project_database_host(
-                            database,
-                            &wamn_registry::name::env_key(&triple.org, &triple.env),
-                        )
-                    && options.get_port() == 5432
-                    && options.get_socket().is_none(),
-                "the {class} credential does not match project {key} and its database endpoint"
-            );
-        }
-        Ok(Some(resolved))
+        validate_credential(
+            self.select(project, class)?,
+            project,
+            class,
+            project_env_key,
+        )
+        .await
     }
+}
+
+pub(super) async fn validate_credential(
+    selected: Option<ResolvedCredential>,
+    project: &wamn_registry::ProjectId,
+    class: AuthorityClass,
+    project_env_key: Option<&wamn_registry::ProjectEnvKey>,
+) -> anyhow::Result<Option<ResolvedCredential>> {
+    let Some(resolved) = selected else {
+        return Ok(None);
+    };
+    if class == AuthorityClass::GuestSql {
+        let key = project_env_key.context("guest SQL requires a project coordinate")?;
+        let triple = key.triple();
+        let options: sqlx::postgres::PgConnectOptions =
+            crate::connection_options::configuration(&resolved.database_url)
+                .await?
+                .parse()?;
+        let database = options
+            .get_database()
+            .context("project database is absent")?;
+        anyhow::ensure!(
+            &triple.project == project
+                && options.get_username() == wamn_role::APP_LOGIN
+                && wamn_registry::name::project_database_key(database).as_ref() == Some(key)
+                && options.get_host()
+                    == wamn_registry::name::project_database_host(
+                        database,
+                        &wamn_registry::name::env_key(&triple.org, &triple.env),
+                    )
+                && options.get_port() == 5432
+                && options.get_socket().is_none(),
+            "the {class} credential does not match project {key} and its database endpoint"
+        );
+    }
+    Ok(Some(resolved))
 }
 
 // ---------------------------------------------------------------------------
@@ -231,8 +258,7 @@ pub struct ProjectPool {
 }
 
 /// Discard a connection whose transaction outcome or session state is unknown.
-pub fn destroy_connection(obj: Object, counter: &AtomicU64) {
-    counter.fetch_add(1, Ordering::Relaxed);
+pub fn destroy_connection(obj: Object) {
     drop(obj.detach());
 }
 
@@ -255,8 +281,6 @@ pub struct WamnPostgres {
     pub(super) host_credentials: Option<Arc<crate::host_project::HostCredentials>>,
     /// Pools indexed by project and authenticated login.
     pub(super) pools: std::sync::RwLock<HashMap<PoolKey, Arc<ProjectPool>>>,
-    /// Connections destroyed instead of repooled (chaos-acceptance-test observability).
-    destroyed: Arc<AtomicU64>,
 }
 
 impl WamnPostgres {
@@ -267,18 +291,12 @@ impl WamnPostgres {
             host_projects: std::collections::BTreeMap::new(),
             host_credentials: None,
             pools: std::sync::RwLock::new(HashMap::new()),
-            destroyed: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Projects configured with host-owned database logins.
     pub fn host_projects(&self) -> impl Iterator<Item = &wamn_registry::ProjectId> {
         self.host_projects.keys()
-    }
-
-    /// Share the counter with transaction guards that discard uncertain sessions.
-    pub fn destroyed_connections(&self) -> &Arc<AtomicU64> {
-        &self.destroyed
     }
 }
 
@@ -319,8 +337,8 @@ mod tests {
     }
 
     /// Resolve the guest credential only for its own project environment key.
-    #[test]
-    fn a_guest_credential_resolves_for_its_own_project_env_key_and_no_other() {
+    #[tokio::test]
+    async fn a_guest_credential_resolves_for_its_own_project_env_key_and_no_other() {
         let mut provider = StaticCredentialProvider::default();
         provider.insert(
             DEFAULT_PROJECT.to_owned(),
@@ -333,6 +351,7 @@ mod tests {
                     AuthorityClass::GuestSql,
                     Some(&"test--dev--default".parse().unwrap())
                 )
+                .await
                 .expect("the credential's own project_env_key resolves")
                 .is_some()
         );
@@ -343,12 +362,14 @@ mod tests {
                     AuthorityClass::GuestSql,
                     Some(&"evil--dev--default".parse().unwrap())
                 )
+                .await
                 .is_err(),
             "a credential issued for another project_env_key must be REFUSED, not borrowed"
         );
         assert!(
             provider
                 .resolve(&DEFAULT_PROJECT, AuthorityClass::GuestSql, None)
+                .await
                 .is_err(),
             "guest resolution without an project_env_key has no authority to validate"
         );
@@ -357,6 +378,7 @@ mod tests {
         assert!(
             provider
                 .resolve(&DEFAULT_PROJECT, AuthorityClass::Platform, None)
+                .await
                 .expect("platform resolution needs no project_env_key")
                 .is_some()
         );
@@ -377,8 +399,9 @@ mod tests {
     }
 
     /// Match the project environment key against the selected guest credential.
-    #[test]
-    fn the_guest_project_env_key_requirement_reads_the_credential_the_guest_would_connect_with() {
+    #[tokio::test]
+    async fn the_guest_project_env_key_requirement_reads_the_credential_the_guest_would_connect_with()
+     {
         let credentials = ClassCredentials::default()
             .with_class(AuthorityClass::Platform, guest_url("acme--dev--billing"))
             .with_class(AuthorityClass::GuestSql, guest_url("evil--dev--billing"));
@@ -393,6 +416,7 @@ mod tests {
                     AuthorityClass::GuestSql,
                     Some(&"acme--dev--billing".parse().unwrap())
                 )
+                .await
                 .is_err(),
             "the guest credential is issued for another project and must be REFUSED, \
              not borrowed — reading the platform credential here would admit a \
@@ -405,12 +429,14 @@ mod tests {
                     AuthorityClass::GuestSql,
                     Some(&"evil--dev--billing".parse().unwrap())
                 )
+                .await
                 .expect("the guest credential's own project resolves")
                 .is_some()
         );
         assert!(
             provider
                 .resolve(&"billing".parse().unwrap(), AuthorityClass::GuestSql, None)
+                .await
                 .is_err(),
             "guest resolution without a project has no authority to validate"
         );
@@ -418,14 +444,15 @@ mod tests {
         assert!(
             provider
                 .resolve(&"billing".parse().unwrap(), AuthorityClass::Platform, None)
+                .await
                 .expect("platform resolution needs no project")
                 .is_some()
         );
     }
 
     /// Platform lookup tests project selection. The guest tests cover project binding.
-    #[test]
-    fn an_unlisted_project_does_not_borrow_another_projects_credential() {
+    #[tokio::test]
+    async fn an_unlisted_project_does_not_borrow_another_projects_credential() {
         let mut projects = HashMap::new();
         projects.insert(
             "billing".parse().unwrap(),
@@ -437,6 +464,7 @@ mod tests {
         assert!(
             provider
                 .resolve(&"billing".parse().unwrap(), AuthorityClass::Platform, None)
+                .await
                 .expect("resolve billing")
                 .is_some(),
             "a listed project must still resolve"
@@ -448,6 +476,7 @@ mod tests {
                     AuthorityClass::Platform,
                     None
                 )
+                .await
                 .expect("resolve unlisted")
                 .is_none(),
             "an unlisted project must not borrow a credential"

@@ -681,7 +681,7 @@ pub(crate) async fn capture_exists(
     capture_name: &str,
     data: bool,
 ) -> anyhow::Result<bool> {
-    let observer = wamn_postgres::database_configuration(&owner.to_json()?, "postgres")?;
+    let observer = wamn_postgres::database_configuration(&owner.to_json()?, "postgres").await?;
     let mut observer = connect_for_delete(connect(&observer), data).await?;
     if let Some(row) = sqlx::query("SELECT active FROM pg_replication_slots WHERE slot_name=$1")
         .bind(capture_name)

@@ -407,6 +407,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_database::system_database;
 
     #[test]
     fn env_names_leave_room_for_helm_and_a_project_database() -> anyhow::Result<()> {
@@ -421,14 +422,7 @@ mod tests {
     fn env_sql_uses_the_platform_job() -> anyhow::Result<()> {
         let org: OrgId = "acme".parse()?;
         let env = "dev".parse()?;
-        let database = wamn_postgres::database::configuration(
-            PLATFORM,
-            "database".into(),
-            5432,
-            "system".into(),
-            "postgres".parse()?,
-            "database-login".into(),
-        );
+        let database = system_database()?;
         let image = "registry.example/control";
         let record_job = env_provision_job(&org, &env, true, image, &database, EnvSqlStep::Record);
         let record_pod = &record_job["spec"]["template"]["spec"];

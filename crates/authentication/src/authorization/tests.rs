@@ -17,8 +17,9 @@ struct RecordingProvider {
     asked: std::sync::Mutex<Vec<AuthorityClass>>,
 }
 
+#[async_trait::async_trait]
 impl CredentialProvider for RecordingProvider {
-    fn resolve(
+    async fn resolve(
         &self,
         _project: &wamn_registry::ProjectId,
         class: AuthorityClass,
