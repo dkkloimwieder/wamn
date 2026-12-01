@@ -2,9 +2,17 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
+use wamn_test_infrastructure::containers::{PLATFORM_CHART, render_platform_with};
+
+fn deployed_collector() -> anyhow::Result<Vec<Value>> {
+    let chart = Path::new(PLATFORM_CHART);
+    let values = serde_yaml::from_slice(&fs::read(chart.join("values-gcp.yaml"))?)?;
+    render_platform_with(&values, &[])
+}
 
 fn find<'a>(documents: &'a [Value], type_: &str, name: &str) -> &'a Value {
     documents
@@ -16,7 +24,7 @@ fn find<'a>(documents: &'a [Value], type_: &str, name: &str) -> &'a Value {
 #[test]
 #[ignore = "requires: docker, bin:helm, bin:docker"]
 fn the_collector_configuration_passes_the_pinned_image_validate() {
-    let manifest = wamn_test_infrastructure::collector::deployed_collector().unwrap();
+    let manifest = deployed_collector().unwrap();
     let pod = &find(&manifest, "Deployment", "otel-collector")["spec"]["template"]["spec"];
     let container = &pod["containers"][0];
     let image = container["image"]

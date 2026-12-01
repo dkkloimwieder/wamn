@@ -150,8 +150,8 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     );
     let exports = [
         ("WAMN_WORKFLOW_SERVICE_COMPONENT", workflow),
-        ("WAMN_ROLLBACK_FIXTURE_V1_SOURCE", fixture),
-        ("WAMN_ROLLBACK_FIXTURE_V2_SOURCE", healthy_rollout),
+        ("WAMN_ROLLBACK_FIXTURE_SOURCE", fixture),
+        ("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE", healthy_rollout),
         ("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE", failed_rollout),
         ("WAMN_INSTALLED_DIGEST_A_SOURCE", digest_a),
         ("WAMN_INSTALLED_DIGEST_B_SOURCE", digest_b),

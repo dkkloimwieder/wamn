@@ -18,7 +18,8 @@ use testcontainers::{
 };
 use url::Url;
 
-pub(super) const PLATFORM_CHART: &str =
+/// The platform chart directory used by the test fixtures.
+pub const PLATFORM_CHART: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/platform");
 const PLATFORM_VALUES: &str = include_str!("../../deploy/charts/platform/values.yaml");
 const POSTGRES_IMAGE: &str = include_str!("../../deploy/charts/infrastructure/postgres-image");

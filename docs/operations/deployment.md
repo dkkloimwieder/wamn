@@ -227,6 +227,7 @@ WAMN stores no generic installation-completion ConfigMaps and has no numbered re
 The database determines whether system initialization completed.
 A repeat preserves initialized system data. Incomplete initialization reports a repair action and does not reset the database.
 If the system baseline is missing from existing state, restore a trusted system database backup before repeating initialization.
+Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
 If the baseline differs, use the matching system artifact. Do not replay bootstrap SQL against that database.
 For a disposable local platform, use the separate cluster rebuild procedure under [cleanup](#cleanup).
 

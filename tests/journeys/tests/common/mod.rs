@@ -190,7 +190,7 @@ macro_rules! journey {
 }
 pub(super) use journey;
 
-/// The number of tests that hold an org and environment at one time (Epic 15 ruling C9).
+/// The maximum number of tests that hold an org and environment at one time.
 const CAPACITY: usize = 4;
 pub(crate) const ENV: &str = "dev";
 const PROJECT: &str = "fixture";
@@ -510,7 +510,7 @@ fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObjec
     Api::namespaced_with(client.clone(), namespace, &resource)
 }
 
-/// Resolve the active project Cluster from the registry generation (C2, C3, C6).
+/// Resolve the active project Cluster from the registry generation.
 pub async fn active_project_cluster(cluster: &Cluster, triple: &Triple) -> anyhow::Result<String> {
     let database = active_project_database(cluster, triple).await?;
     Ok(name::project_cluster(&database))
@@ -533,13 +533,13 @@ pub(super) async fn active_project_database(
     ))
 }
 
-/// Admit the read-only observer to the active project Cluster (C2, C3).
+/// Admit the read-only observer to the active project Cluster.
 pub async fn admit_observer(cluster: &Cluster, triple: &Triple) -> anyhow::Result<Observed> {
     let name = active_project_cluster(cluster, triple).await?;
     observe_project_cluster(cluster, &name::env_key(&triple.org, &triple.env), &name).await
 }
 
-/// Admit the read-only observer to a named project Cluster kept after deletion (C2).
+/// Admit the read-only observer to a named project Cluster kept after deletion.
 pub async fn observe_project_cluster(
     cluster: &Cluster,
     namespace: &str,
@@ -690,7 +690,7 @@ pub async fn observe_project_cluster(
     }
 }
 
-/// Read the digest-pinned PostgreSQL image from the project Cluster used by the observer (C6).
+/// Read the digest-pinned PostgreSQL image from the project Cluster used by the observer.
 pub async fn probe_image(
     client: &kube::Client,
     namespace: &str,
@@ -715,7 +715,7 @@ pub async fn probe_image(
         .with_context(|| format!("Cluster {namespace}/{cluster} has no digest-pinned imageName"))
 }
 
-/// Scale a Deployment such as `wamn_registry::name::control_resource` and wait for readiness (C7).
+/// Scale a Deployment and wait for readiness.
 pub async fn scale_deployment(
     client: &kube::Client,
     namespace: &str,

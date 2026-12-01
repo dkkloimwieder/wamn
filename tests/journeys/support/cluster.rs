@@ -87,7 +87,7 @@ pub(crate) struct PortForward {
 }
 
 impl PortForward {
-    /// Forward connections to a named pod and port for metrics or a TLS handshake (C7, C11).
+    /// Forward connections to a named pod and port for metrics or a TLS handshake.
     pub(crate) async fn start(pods: Api<Pod>, pod: &str, port: u16) -> anyhow::Result<Self> {
         let namespace = pods
             .namespace()

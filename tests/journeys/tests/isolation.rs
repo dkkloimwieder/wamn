@@ -1,4 +1,4 @@
-//! Network isolation between environments in one org and across org namespaces (C6).
+//! Network isolation between environments in one org and across org namespaces.
 
 mod common;
 
