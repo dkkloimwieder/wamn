@@ -114,10 +114,15 @@ async fn stale_fill_cannot_restore_revoked_authority() -> anyhow::Result<()> {
     let system = common::system(&postgres).await;
     let mut system = wamn_postgres::connect(system.as_str()).await?;
     seed_org_project_env(&mut system).await?;
+    let triple = wamn_registry::Triple {
+        org: "fill".parse()?,
+        project: "fixture".parse()?,
+        env: "dev".parse()?,
+    };
     let target = AppTarget {
-        org: &"fill".parse()?,
-        project: &"fixture".parse()?,
-        env: &"dev".parse()?,
+        org: &triple.org,
+        project: &triple.project,
+        env: &triple.env,
     };
     let issuer = "https://identity.example.invalid";
     let actor = provisioner(&mut system).await?;
@@ -195,6 +200,26 @@ async fn stale_fill_cannot_restore_revoked_authority() -> anyhow::Result<()> {
             .await?
             .iter()
             .any(|user| user.id == admin && user.roles.iter().any(|role| role == "admin"))
+    );
+
+    let mut tx = common::transaction(&mut system, &actor, "admin:restore").await?;
+    org::grant_org_admin(&mut tx, &pending, target.org).await?;
+    let stale = read_project_authority(&mut tx, target, &pending).await?;
+    tx.commit().await?;
+
+    let mut tx = common::transaction(&mut system, &actor, "admin:deactivate").await?;
+    wamn_env::registry::deployment::deactivate(&mut tx, &triple).await?;
+    tx.commit().await?;
+    fill(&mut system, &mut project, issuer, target).await?;
+
+    let mut tx = common::transaction(&mut project, &actor, "admin:env-fill").await?;
+    write_project_authority(&mut tx, &pending, issuer, &stale).await?;
+    tx.commit().await?;
+    assert!(
+        app_users(&mut observer)
+            .await?
+            .iter()
+            .all(|user| user.id != pending)
     );
     Ok(())
 }

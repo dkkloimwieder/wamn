@@ -993,7 +993,13 @@ CREATE TRIGGER project_authority_version
 CREATE FUNCTION identity.advance_principal_authority() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-    UPDATE identity.project_authority_version SET version = version + 1 WHERE principal_id = NEW.id;
+    WITH version_rows AS MATERIALIZED (
+        SELECT principal_id, org FROM identity.project_authority_version
+        WHERE principal_id = NEW.id ORDER BY principal_id, org FOR NO KEY UPDATE
+    )
+    UPDATE identity.project_authority_version AS stored SET version = stored.version + 1
+    FROM version_rows AS locked
+    WHERE (stored.principal_id, stored.org) = (locked.principal_id, locked.org);
     RETURN NULL;
 END
 $$;
@@ -1003,6 +1009,26 @@ CREATE TRIGGER project_authority_version
     AFTER UPDATE OF active ON identity.principal
     FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active)
     EXECUTE FUNCTION identity.advance_principal_authority();
+
+CREATE FUNCTION identity.advance_project_env_authority() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    WITH version_rows AS MATERIALIZED (
+        SELECT principal_id, org FROM identity.project_authority_version
+        WHERE org = NEW.org ORDER BY principal_id FOR NO KEY UPDATE
+    )
+    UPDATE identity.project_authority_version AS stored SET version = stored.version + 1
+    FROM version_rows AS locked
+    WHERE (stored.principal_id, stored.org) = (locked.principal_id, locked.org);
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION identity.advance_project_env_authority() FROM PUBLIC;
+
+CREATE TRIGGER project_authority_version
+    AFTER UPDATE OF active ON registry.project_env
+    FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active)
+    EXECUTE FUNCTION identity.advance_project_env_authority();
 
 -- ---------------------------------------------------------------------------
 -- Each project deployment records its first CDC reader registration time.

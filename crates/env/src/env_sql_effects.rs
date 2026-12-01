@@ -582,10 +582,14 @@ pub(crate) async fn reserve(
     prod: bool,
     disposable: bool,
 ) -> anyhow::Result<Vec<InstanceSuffix>> {
-    ensure!(!projects.is_empty(), "environment has no selected projects");
+    let first = projects
+        .first()
+        .context("environment has no selected projects")?;
     let mut reserved = Vec::with_capacity(projects.len());
     let mut client = system.client().await;
     let mut transaction = provision_project_env::provisioning_transaction(&mut client).await?;
+    wamn_identity::identity::org::lock_org_memberships(&mut transaction, &first.settings.org)
+        .await?;
     for project in projects {
         reserved.push(
             reserve_project(&mut transaction, project, prod, disposable)

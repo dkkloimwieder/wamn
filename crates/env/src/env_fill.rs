@@ -26,11 +26,9 @@ pub async fn fill(
     lock_org_memberships(&mut system, target.org).await?;
     principals.extend(
         sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM identity.principal WHERE identity.project_access_grant(id,$1,$2,$3)",
+            "SELECT principal_id FROM identity.project_authority_version WHERE org=$1",
         )
         .bind(target.org.as_str())
-        .bind(target.env.as_str())
-        .bind(target.project.as_str())
         .fetch_all(&mut *system)
         .await?,
     );
