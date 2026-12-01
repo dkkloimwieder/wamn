@@ -208,20 +208,22 @@ impl Postgres {
 }
 
 /// Render the platform release with values and optional template paths.
-pub fn render_platform_with(values: &Value, show_only: &[&str]) -> Result<Vec<Value>> {
+pub fn render_platform_with(values: Value, show_only: &[&str]) -> Result<Vec<Value>> {
+    use wamn_platform_install::platform_install::{ChartPhase, write_chart_values};
+
     let chart = Path::new(PLATFORM_CHART);
     let metadata: Value = serde_yaml::from_slice(
         &std::fs::read(chart.join("Chart.yaml")).context("read the platform chart metadata")?,
     )?;
-    let mut entry = json!({
+    let mut resolved = Vec::new();
+    write_chart_values(ChartPhase::Platform(values), &mut resolved)?;
+    let entry = json!({
         "chart": chart,
         "version": metadata["version"],
         "name": "wamn",
         "namespace": "platform",
-        "values": values,
     });
-    wamn_platform_install::platform_install::set_platform_values(&mut entry["values"]);
-    crate::helm::template(&entry, show_only)
+    crate::helm::template_with_values(&entry, &resolved, show_only)
 }
 
 /// A private NATS server with the rendered platform configuration, removed on drop.

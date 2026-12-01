@@ -155,21 +155,21 @@ pub async fn observer(postgres: &Postgres, database: &str) -> Result<PgConnectio
 fn render(
     chart: &str,
     release: (&str, &str),
-    values: &Value,
+    values: &[u8],
     templates: &[&str],
 ) -> Result<Vec<Resource>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../deploy/charts")
         .join(chart);
     let metadata: Value = serde_yaml::from_slice(&std::fs::read(path.join("Chart.yaml"))?)?;
-    crate::helm::template(
+    crate::helm::template_with_values(
         &json!({
             "chart": path,
             "version": metadata["version"],
             "name": release.0,
             "namespace": release.1,
-            "values": values,
         }),
+        values,
         templates,
     )?
     .into_iter()
@@ -315,7 +315,7 @@ async fn apply_project_chart(
     let documents = render(
         "project",
         ("wamn", "default"),
-        &values,
+        &serde_json::to_vec(&values)?,
         &["templates/cluster.yaml", "templates/database.yaml"],
     )?;
     cloudnative_pg(postgres, &documents).await?;
@@ -440,10 +440,14 @@ fn system_cluster(documents: &[Resource]) -> Result<&ClusterSpec> {
 }
 
 fn render_system_database() -> Result<Vec<Resource>> {
+    use wamn_platform_install::platform_install::{ChartPhase, write_chart_values};
+
+    let mut values = Vec::new();
+    write_chart_values(ChartPhase::Infrastructure(&[]), &mut values)?;
     render(
         "infrastructure",
         ("wamn-infrastructure", "platform"),
-        &wamn_platform_install::platform_install::infrastructure_values(&[], true),
+        &values,
         &["templates/system-database.yaml"],
     )
 }
@@ -462,7 +466,7 @@ pub async fn bootstrap_system(postgres: &Postgres) -> Result<Url> {
 pub async fn system() -> Result<System> {
     let postgres = start_postgres().await?;
     let documents = render_system_database()?;
-    let platform = render_platform_with(&json!({}), &["templates/identity-settings.yaml"])?;
+    let platform = render_platform_with(json!({}), &["templates/identity-settings.yaml"])?;
     let identity_settings = platform
         .iter()
         .filter(|resource| resource["kind"] == "ConfigMap")
