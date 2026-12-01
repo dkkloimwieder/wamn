@@ -147,14 +147,9 @@ fn compile(condition: &str) -> Result<jmespath::Expression<'static>, MatchError>
         .map_err(|error| MatchError::condition("compile data-change condition", error))
 }
 
-struct CompiledCondition {
-    version: i32,
-    expression: Arc<jmespath::Expression<'static>>,
-}
-
 /// Reuse parsed conditions for a workload. Admission still reads the current enabled row.
 #[derive(Default)]
-pub struct Conditions(Mutex<HashMap<Box<str>, CompiledCondition>>);
+pub struct Conditions(Mutex<HashMap<Box<str>, Arc<jmespath::Expression<'static>>>>);
 
 impl std::fmt::Debug for Conditions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,7 +173,7 @@ impl Conditions {
         envelope: &Envelope,
         project: &wamn_registry::ProjectEnvKey,
         workflow: &str,
-        condition: Option<(i32, &str)>,
+        condition: Option<&str>,
     ) -> Result<bool, MatchError> {
         if envelope
             .causation
@@ -194,10 +189,10 @@ impl Conditions {
             }
             _ => {}
         }
-        let Some((version, source)) = condition else {
+        let Some(source) = condition else {
             return Ok(true);
         };
-        let condition = self.expression(workflow, version, source)?;
+        let condition = self.expression(workflow, source)?;
         if envelope.old.is_none() && super::oldref::references_old(condition.as_ast()) {
             return Err(MatchError::contract("old image is missing"));
         }
@@ -214,12 +209,9 @@ impl Conditions {
     fn expression(
         &self,
         workflow: &str,
-        version: i32,
         source: &str,
     ) -> Result<Arc<jmespath::Expression<'static>>, MatchError> {
-        let matches = |compiled: &&CompiledCondition| {
-            compiled.version == version && compiled.expression.as_str() == source
-        };
+        let matches = |compiled: &&Arc<jmespath::Expression<'static>>| compiled.as_str() == source;
         if let Some(compiled) = self
             .0
             .lock()
@@ -227,7 +219,7 @@ impl Conditions {
             .get(workflow)
             .filter(matches)
         {
-            return Ok(Arc::clone(&compiled.expression));
+            return Ok(Arc::clone(compiled));
         }
         let expression = Arc::new(compile(source)?);
         let mut expressions = self
@@ -235,15 +227,118 @@ impl Conditions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(compiled) = expressions.get(workflow).filter(matches) {
-            return Ok(Arc::clone(&compiled.expression));
+            return Ok(Arc::clone(compiled));
         }
-        expressions.insert(
-            workflow.into(),
-            CompiledCondition {
-                version,
-                expression: Arc::clone(&expression),
-            },
-        );
+        expressions.insert(workflow.into(), Arc::clone(&expression));
         Ok(expression)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Causation, CdcIdentity};
+    use wamn_registry::ProjectEnvKey;
+
+    const WORKFLOW: &str = "order-ready";
+
+    fn insert() -> (Envelope, ProjectEnvKey) {
+        let project: ProjectEnvKey = "acme--dev--orders".parse().unwrap();
+        let envelope = Envelope {
+            op: Op::Insert,
+            old: None,
+            new: Some(Map::from_iter([
+                ("project_id".into(), project.as_str().into()),
+                ("status".into(), "ready".into()),
+            ])),
+            unavailable: Vec::new(),
+            package_id: "orders".parse().unwrap(),
+            entity: "order".into(),
+            table: "orders".into(),
+            identity: CdcIdentity {
+                system_id: 1,
+                timeline: 1,
+                commit_lsn: 42,
+                row_ordinal: 0,
+            },
+            txid: 1,
+            commit_ts: chrono::DateTime::UNIX_EPOCH,
+            causation: None,
+        };
+        (envelope, project)
+    }
+
+    #[test]
+    fn changed_condition_source_recompiles() {
+        let (envelope, project) = insert();
+        let conditions = Conditions::default();
+        assert!(
+            conditions
+                .matches(&envelope, &project, WORKFLOW, Some("new.status == 'ready'"))
+                .unwrap()
+        );
+        assert!(
+            !conditions
+                .matches(&envelope, &project, WORKFLOW, Some("new.status == 'sent'"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn retain_enabled_drops_absent_workflows() {
+        let conditions = Conditions::default();
+        let disabled = "order-sent";
+        conditions.expression(WORKFLOW, "new.status").unwrap();
+        conditions.expression(disabled, "new.status").unwrap();
+
+        conditions.retain_enabled(&[WORKFLOW.parse().unwrap()]);
+
+        let cached = conditions.0.lock().unwrap();
+        assert!(cached.contains_key(WORKFLOW));
+        assert!(!cached.contains_key(disabled));
+    }
+
+    #[test]
+    fn lineage_depth_sixteen_refuses_the_event() {
+        let (mut envelope, project) = insert();
+        let conditions = Conditions::default();
+        envelope.causation = Some(Causation {
+            run: "parent".into(),
+            root: "root".into(),
+            depth: 15,
+        });
+        assert!(
+            conditions
+                .matches(&envelope, &project, WORKFLOW, None)
+                .unwrap()
+        );
+
+        envelope.causation.as_mut().unwrap().depth = 16;
+        assert!(
+            conditions
+                .matches(&envelope, &project, WORKFLOW, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn another_project_does_not_match() {
+        let (envelope, _) = insert();
+        let project = "acme--dev--billing".parse().unwrap();
+        assert!(
+            !Conditions::default()
+                .matches(&envelope, &project, WORKFLOW, None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn condition_that_reads_old_refuses_an_insert() {
+        let (envelope, project) = insert();
+        assert!(
+            Conditions::default()
+                .matches(&envelope, &project, WORKFLOW, Some("old.status"))
+                .is_err()
+        );
     }
 }
