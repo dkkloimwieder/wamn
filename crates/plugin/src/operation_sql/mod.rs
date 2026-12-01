@@ -86,8 +86,7 @@ pub(crate) async fn begin(
         .checkout_guest(target.project, target.env)
         .await
         .map_err(checkout_pg_error)?;
-    let mut connection =
-        ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));
+    let mut connection = ConnectionGuard::new(connection);
     let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
         read,
@@ -100,7 +99,6 @@ pub(crate) async fn begin(
     let xid = bound.bind(connection.connection()).await?;
     Ok(Arc::new(Transaction::new(
         connection,
-        Arc::clone(postgres.destroyed_connections()),
         xid,
         policy.statement_timeout_ms,
     )))

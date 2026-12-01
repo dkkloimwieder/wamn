@@ -158,10 +158,12 @@ pub(crate) async fn renewal_principal(
     let Ok(token) = SecretToken::parse(SecretType::Renewal, secret) else {
         return Ok(Err(Outcome::TokenMalformed));
     };
-    let actor = wamn_identity_protocol::PlatformComponent::IdentityService.principal_id();
-    let mut transaction = super::transaction::read_connection(connection, &actor)
-        .await
-        .map_err(|error| database(&error))?;
+    let mut transaction = super::transaction::read_platform_connection(
+        connection,
+        wamn_identity_protocol::PlatformComponent::IdentityService,
+    )
+    .await
+    .map_err(|error| database(&error))?;
     let login = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT l.principal_id, l.id FROM identity.renewal_credential c JOIN identity.password_login l ON l.id=c.login_id WHERE c.token_hash=$1 AND l.issuer=$2 AND l.audience=$3")
         .bind(token.digest().to_string()).bind(issuer).bind(audience)
         .fetch_optional(&mut *transaction).await.map_err(|error| database(&error))?;

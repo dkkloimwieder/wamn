@@ -382,7 +382,7 @@ async fn apply_sql(
 ) -> anyhow::Result<()> {
     let order = packages.order()?;
     let schemas = publication_schemas(platform, owner, &packages.manifests).await?;
-    let migration = wamn_postgres::migration_scope::project_configuration(owner)?;
+    let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
     for artifact in order {
         apply_package(ApplyPackageRequest {
             package: artifact.package_root(),
@@ -493,7 +493,7 @@ pub(super) async fn reset(
             }
             packages.order()?;
             super::ensure::suspend_project(platform, system, triple, None).await?;
-            let migration = wamn_postgres::migration_scope::project_configuration(&owner)?;
+            let migration = wamn_postgres::migration_scope::project_configuration(&owner).await?;
             env_sql_effects::reset_database(system, &owner, &migration, triple).await?;
             apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
             let values = super::ensure::read_host_values(
@@ -506,7 +506,7 @@ pub(super) async fn reset(
                 None,
             )
             .await?;
-            super::ensure::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+            super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
             Ok(json!({"reset":triple.project}))
         },
     )

@@ -17,7 +17,6 @@ serde_json.workspace = true
 tar.workspace = true
 wamn-component-policy.workspace = true
 wamn-digest.workspace = true
-wamn-edge-document.workspace = true
 wamn-oci-reference.workspace = true
 wamn-package.workspace = true
 wamn-registry.workspace = true

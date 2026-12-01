@@ -23,6 +23,25 @@
 CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION CURRENT_USER;
 CREATE SCHEMA IF NOT EXISTS wamn_authority AUTHORIZATION CURRENT_USER;
 REVOKE ALL ON SCHEMA wamn_authority FROM PUBLIC;
+
+-- Resolve the fixed IDs of platform components and the workflow service.
+CREATE OR REPLACE FUNCTION wamn_authority.platform_principal(principal_name text)
+RETURNS uuid LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
+BEGIN
+    CASE principal_name
+        WHEN 'wamn:provisioning' THEN RETURN '770df186-ac15-579e-b46b-c297cae2011b'::uuid;
+        WHEN 'wamn:apply-package' THEN RETURN '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid;
+        WHEN 'wamn:executor' THEN RETURN 'd318d033-29ea-5cb0-ab56-24340413fbcc'::uuid;
+        WHEN 'wamn:audit-retention' THEN RETURN '34cbd151-990e-5800-93be-4fba8878b943'::uuid;
+        WHEN 'wamn:identity-service' THEN RETURN '63082942-c2ba-5970-9b32-e86ed5c3eb79'::uuid;
+        WHEN 'workflow' THEN RETURN '42b638ce-4892-52a4-95a9-316c4c0e820d'::uuid;
+        ELSE RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'unknown platform principal';
+    END CASE;
+END
+$$;
+ALTER FUNCTION wamn_authority.platform_principal(text) OWNER TO CURRENT_USER;
+REVOKE ALL ON FUNCTION wamn_authority.platform_principal(text) FROM PUBLIC;
+
 CREATE UNLOGGED TABLE IF NOT EXISTS platform.tx_identity (
     xid xid8 PRIMARY KEY DEFAULT pg_current_xact_id(),
     principal_id uuid NOT NULL,
@@ -61,7 +80,7 @@ CREATE TABLE IF NOT EXISTS platform.login_principal (
 ALTER TABLE platform.login_principal OWNER TO CURRENT_USER;
 REVOKE ALL ON platform.login_principal FROM PUBLIC;
 INSERT INTO platform.login_principal(login, principal_id)
-SELECT pg_get_userbyid(datdba), '770df186-ac15-579e-b46b-c297cae2011b'::uuid
+SELECT pg_get_userbyid(datdba), wamn_authority.platform_principal('wamn:provisioning')
 FROM pg_database WHERE datname = current_database()
 ON CONFLICT (login) DO NOTHING;
 
@@ -74,7 +93,7 @@ SET search_path = pg_catalog AS $$
     UNION ALL
     SELECT ROW(pg_current_xact_id(), principal_id, '', '',
                CASE principal_id
-                   WHEN '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid THEN 'wamn:apply-package'
+                   WHEN wamn_authority.platform_principal('wamn:apply-package') THEN 'wamn:apply-package'
                    ELSE 'wamn:provisioning'
                END, NULL)::platform.tx_identity
       FROM platform.login_principal

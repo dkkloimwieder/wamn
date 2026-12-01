@@ -266,7 +266,7 @@ pub(crate) async fn lock_first_owner(
     Ok(())
 }
 
-/// Read whether the role has any holders and whether the given email holds it.
+/// Read the owner role status and the transaction actor.
 ///
 /// # Errors
 /// Returns an error if the role rows cannot be read.
@@ -275,9 +275,10 @@ pub(crate) async fn org_role_holders(
     org: &OrgId,
     role: &str,
     email: &str,
-) -> Result<(bool, bool), sqlx::Error> {
+) -> Result<(bool, bool, Uuid), sqlx::Error> {
     sqlx::query_as(
-        "SELECT count(*) > 0, COALESCE(bool_or(p.email = $3), false)
+        "SELECT count(*) > 0, COALESCE(bool_or(p.email = $3), false),
+                wamn_authority.current_principal_id()
            FROM identity.org_role r LEFT JOIN identity.principal p ON p.id = r.principal_id
           WHERE r.org = $1 AND r.role = $2",
     )

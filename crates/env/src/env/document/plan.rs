@@ -71,11 +71,6 @@ fn read_apps<'de, D: serde::Deserializer<'de>>(
 }
 
 impl EnvDocument {
-    /// Use migration mode when the document omits a mode.
-    pub fn schema_mode(&self) -> SchemaMode {
-        self.settings.schema.mode.unwrap_or(SchemaMode::Migrate)
-    }
-
     /// Read a document from its JSON form and require_valid every field.
     ///
     /// # Errors
@@ -166,7 +161,7 @@ pub(super) fn require_settings(
     );
     for (name, integration) in integrations {
         ensure!(
-            wamn_registry::name::valid_connection_name(name) && integration.version > 0,
+            wamn_registry::name::valid_env_connection_name(name) && integration.version > 0,
             "integration {name} requires a valid connection name and positive version"
         );
     }

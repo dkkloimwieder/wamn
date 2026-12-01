@@ -5,7 +5,6 @@ mod oauth;
 pub mod store;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use crate::connection_facts::ConnectionSource;
 use crate::connection_memory::ConnectionFact;
@@ -60,10 +59,7 @@ impl ProjectDatabase<'_> {
 
     async fn platform_connection(&self) -> anyhow::Result<ConnectionGuard> {
         let (connection, _) = self.pools.checkout_platform(self.project).await?;
-        Ok(ConnectionGuard::new(
-            connection,
-            Arc::clone(self.pools.destroyed_connections()),
-        ))
+        Ok(ConnectionGuard::new(connection))
     }
 }
 

@@ -20,6 +20,18 @@ pub async fn project(postgres: &Postgres, name: &str) -> url::Url {
     database::database_admin_url(postgres, name).unwrap()
 }
 
+/// Resolve the fixed principal ID that a fixture uses.
+pub async fn platform_principal_id(
+    connection: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<wamn_identity_protocol::PrincipalId, sqlx::Error> {
+    sqlx::query_scalar::<_, sqlx::types::Uuid>("SELECT wamn_authority.platform_principal($1)")
+        .bind(name)
+        .fetch_one(connection)
+        .await
+        .map(wamn_identity_protocol::PrincipalId::from)
+}
+
 /// Begin a fixture write under its principal and operation.
 pub async fn transaction<'connection>(
     connection: &'connection mut sqlx::PgConnection,

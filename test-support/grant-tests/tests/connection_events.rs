@@ -29,12 +29,10 @@ async fn project_connection_event_grants_and_immutability() -> anyhow::Result<()
     let mut platform = wamn_postgres::connect(url.as_str()).await?;
     sqlx::query(
         "INSERT INTO platform.connection_event (connection_id,generation,principal_id,event_type,outcome)
-         VALUES ($1,1,$2,'activate','succeeded')",
+         VALUES ($1,1,wamn_authority.platform_principal($2),'activate','succeeded')",
     )
     .bind(connection)
-    .bind(sqlx::types::Uuid::from(
-        PlatformComponent::Executor.principal_id(),
-    ))
+    .bind(PlatformComponent::Executor.principal_name())
     .execute(&mut platform)
     .await?;
     let outcome: String =

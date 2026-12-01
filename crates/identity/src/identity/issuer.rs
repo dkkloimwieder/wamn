@@ -27,17 +27,12 @@ pub enum Admission {
 #[derive(Debug)]
 pub struct Issuer<'a>(pub &'a mut PgConnection);
 
-async fn bind_issuer_operation(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &PrincipalId,
-) -> Result<(), sqlx::Error> {
-    wamn_postgres::bind_transaction_identity(
+async fn bind_issuer_operation(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    wamn_postgres::bind_platform_identity(
         tx,
-        actor,
-        "",
+        PlatformComponent::IdentityService,
         "identity",
         Some(&PlatformComponent::IdentityService.principal_name()),
-        None,
     )
     .await
 }
@@ -49,7 +44,7 @@ pub async fn begin_user_write(
     let mut tx = client
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    bind_issuer_operation(&mut tx, &PlatformComponent::IdentityService.principal_id()).await?;
+    bind_issuer_operation(&mut tx).await?;
     Ok(tx)
 }
 
@@ -103,10 +98,10 @@ fn org_membership_refusal(
 impl Issuer<'_> {
     /// Read the org's active flag, if the org is registered.
     pub async fn org_activity(&mut self, org: &OrgId) -> Result<Option<bool>, IdentityError> {
-        let actor = PlatformComponent::IdentityService.principal_id();
-        let mut tx = transaction::read_connection(self.0, &actor)
-            .await
-            .map_err(|error| database_error(&error))?;
+        let mut tx =
+            transaction::read_platform_connection(self.0, PlatformComponent::IdentityService)
+                .await
+                .map_err(|error| database_error(&error))?;
         let active = sqlx::query_scalar("SELECT active FROM registry.org WHERE id = $1")
             .bind(org.as_str())
             .fetch_optional(&mut *tx)
@@ -126,7 +121,7 @@ impl Issuer<'_> {
             .begin()
             .await
             .map_err(|error| database_error(&error))?;
-        bind_issuer_operation(&mut tx, &PlatformComponent::IdentityService.principal_id())
+        bind_issuer_operation(&mut tx)
             .await
             .map_err(|error| database_error(&error))?;
         // The upsert owns the row lock, including when another replica inserts the bucket first.
@@ -174,12 +169,10 @@ impl Issuer<'_> {
         email: &str,
         event: &mut Event,
     ) -> Result<Option<PrincipalId>, IdentityError> {
-        let mut tx = transaction::read_connection(
-            self.0,
-            &PlatformComponent::IdentityService.principal_id(),
-        )
-        .await
-        .map_err(|error| database_error(&error))?;
+        let mut tx =
+            transaction::read_platform_connection(self.0, PlatformComponent::IdentityService)
+                .await
+                .map_err(|error| database_error(&error))?;
         let account: Option<(Uuid, bool, bool)> = sqlx::query_as(
             "SELECT p.id, p.active, c.principal_id IS NOT NULL
              FROM identity.principal p LEFT JOIN identity.password_credential c ON c.principal_id=p.id
@@ -234,12 +227,10 @@ impl Issuer<'_> {
         principal: &PrincipalId,
         event: &mut Event,
     ) -> Result<Option<String>, IdentityError> {
-        let mut tx = transaction::read_connection(
-            self.0,
-            &PlatformComponent::IdentityService.principal_id(),
-        )
-        .await
-        .map_err(|error| database_error(&error))?;
+        let mut tx =
+            transaction::read_platform_connection(self.0, PlatformComponent::IdentityService)
+                .await
+                .map_err(|error| database_error(&error))?;
         let (org_active, member_active, account_active, email) =
             membership(&mut tx, principal, org).await?;
         tx.commit().await.map_err(|error| database_error(&error))?;
@@ -331,12 +322,10 @@ impl Issuer<'_> {
         password: Password,
         mut event: Option<&mut Event>,
     ) -> Result<Option<(Transaction<'_, Postgres>, AuthenticatedPrincipal)>, ExchangeFailure> {
-        let mut read = transaction::read_connection(
-            self.0,
-            &PlatformComponent::IdentityService.principal_id(),
-        )
-        .await
-        .map_err(|_| ExchangeFailure::Unavailable)?;
+        let mut read =
+            transaction::read_platform_connection(self.0, PlatformComponent::IdentityService)
+                .await
+                .map_err(|_| ExchangeFailure::Unavailable)?;
         let row =
             sqlx::query("SELECT id::text FROM identity.principal WHERE email=$1 AND type='user'")
                 .bind(email)
@@ -368,9 +357,16 @@ impl Issuer<'_> {
             .begin()
             .await
             .map_err(|_| ExchangeFailure::Unavailable)?;
-        bind_issuer_operation(&mut tx, &id)
-            .await
-            .map_err(|_| ExchangeFailure::Unavailable)?;
+        wamn_postgres::bind_transaction_identity(
+            &mut tx,
+            &id,
+            "",
+            "identity",
+            Some(&PlatformComponent::IdentityService.principal_name()),
+            None,
+        )
+        .await
+        .map_err(|_| ExchangeFailure::Unavailable)?;
         password_login::lock_principal(&mut tx, &id)
             .await
             .map_err(|_| ExchangeFailure::Unavailable)?;

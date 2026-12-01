@@ -15,7 +15,7 @@ pub mod workload_role;
 
 pub use wamn_principal::{
     PLATFORM_PRINCIPAL_PREFIX, ParseIdentityError, PlatformComponent, PrincipalId,
-    WORKFLOW_USER_NAME, workflow_user_id,
+    WORKFLOW_USER_NAME,
 };
 
 /// The built-in role with all served operations.

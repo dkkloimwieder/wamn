@@ -60,7 +60,12 @@ async fn rotation_recovers_after_active_key_removal() {
     };
     assert_ne!(replacement.kid, removed_kid, "rotation must use a new key");
 
-    let actor = PlatformComponent::IdentityService.principal_id();
+    let actor = identity::platform_principal_id(
+        &mut client,
+        &PlatformComponent::IdentityService.principal_name(),
+    )
+    .await
+    .unwrap();
     let mut age = identity::transaction(&mut client, &actor, "fixture:age-session-key")
         .await
         .unwrap();

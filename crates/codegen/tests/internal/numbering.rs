@@ -549,8 +549,19 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
             .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
             .await
             .unwrap();
-        let first = PlatformComponent::ApplyPackage.principal_id();
-        let second = PlatformComponent::Executor.principal_id();
+        let mut observer = wamn_postgres::connect(database.as_str()).await.unwrap();
+        let first = wamn_test_infrastructure::identity::platform_principal_id(
+            &mut observer,
+            &PlatformComponent::ApplyPackage.principal_name(),
+        )
+        .await
+        .unwrap();
+        let second = wamn_test_infrastructure::identity::platform_principal_id(
+            &mut observer,
+            &PlatformComponent::Executor.principal_name(),
+        )
+        .await
+        .unwrap();
         let bind_first = wamn_postgres::transaction_identity_sql(&first, "", "fixture", None, None);
         let bind_second =
             wamn_postgres::transaction_identity_sql(&second, "", "fixture", None, None);
@@ -565,7 +576,6 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
         .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
         .await
         .unwrap();
-        let mut observer = wamn_postgres::connect(database.as_str()).await.unwrap();
         let row: uuid::Uuid = sqlx::query_scalar("SELECT id FROM inventory.gadget")
             .fetch_one(&mut observer)
             .await

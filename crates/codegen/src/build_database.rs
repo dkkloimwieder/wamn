@@ -82,7 +82,7 @@ pub(crate) async fn create_verification_database(server_url: &str) -> Result<Ver
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let url = database_configuration(server_url, &name)?;
+    let url = database_configuration(server_url, &name).await?;
     execute_on_server(
         server_url,
         &format!("CREATE DATABASE {}", escape_identifier(&name)),
@@ -126,7 +126,7 @@ pub(crate) async fn migrate(
             write!(
                 sql,
                 "ALTER DATABASE {} SET search_path TO {}, public",
-                escape_identifier(&identity(database_url)?.1),
+                escape_identifier(&identity(database_url).await?.1),
                 quoted.join(", ")
             )
             .expect("writing to a String cannot fail");
@@ -336,11 +336,12 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
 async fn register_verification_principal(client: &sqlx::PgPool) -> Result<()> {
     let component = wamn_identity_protocol::PlatformComponent::ApplyPackage;
     sqlx::query(
-        "WITH principal AS (INSERT INTO platform.\"user\" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING)
-         INSERT INTO platform.login_principal (login, principal_id) VALUES (current_user, $1)
+        "WITH resolved AS (SELECT wamn_authority.platform_principal($1) AS id),
+         principal AS (INSERT INTO platform.\"user\" (id) SELECT id FROM resolved ON CONFLICT (id) DO NOTHING)
+         INSERT INTO platform.login_principal (login, principal_id) SELECT current_user, id FROM resolved
          ON CONFLICT (login) DO UPDATE SET principal_id = EXCLUDED.principal_id",
     )
-    .bind(sqlx::types::Uuid::from(component.principal_id()))
+    .bind(component.principal_name())
     .execute(client)
     .await?;
     Ok(())

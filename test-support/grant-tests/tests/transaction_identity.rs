@@ -23,7 +23,11 @@ async fn a_bound_identity_holds_for_its_own_transaction_only() -> anyhow::Result
     let project = database::project().await?;
     let login = WorkloadRoleFamily::App.login_name();
     let mut connection = wamn_postgres::connect(project.login_url(login)?.as_str()).await?;
-    let principal = PlatformComponent::Executor.principal_id();
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut connection,
+        &PlatformComponent::Executor.principal_name(),
+    )
+    .await?;
     for (app, operation) in [
         ("orders", "orders:order/place@1.0.0"),
         ("billing", "billing:invoice/send@1.0.0"),
@@ -60,10 +64,11 @@ async fn a_bound_identity_holds_for_its_own_transaction_only() -> anyhow::Result
 async fn migration_and_platform_logins_resolve_their_principal_by_login() -> anyhow::Result<()> {
     let project = database::project().await?;
     let mut admin = project.admin().await?;
-    let platform: Vec<String> = PlatformComponent::ALL
-        .iter()
-        .map(|component| component.principal_id().to_string())
-        .collect();
+    let bound = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut admin,
+        &PlatformComponent::AuditRetention.principal_name(),
+    )
+    .await?;
     for family in WorkloadRoleFamily::ALL {
         let login = family.login_name();
         let mut actor = wamn_postgres::connect(project.login_url(login)?.as_str()).await?;
@@ -76,19 +81,18 @@ async fn migration_and_platform_logins_resolve_their_principal_by_login() -> any
             continue;
         }
         let (principal, _, _) = resolved.unwrap_or_else(|| panic!("{login} resolves no identity"));
+        let seeded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM platform.\"user\" WHERE id = $1::text::uuid AND type = 'platform')",
+        )
+        .bind(&principal)
+        .fetch_one(&mut admin)
+        .await?;
         assert!(
-            platform.contains(&principal),
-            "{login} resolves {principal}"
+            seeded,
+            "{login} resolves {principal} with no platform user row"
         );
-        let seeded: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM platform.\"user\" WHERE id = $1::text::uuid")
-                .bind(&principal)
-                .fetch_one(&mut admin)
-                .await?;
-        assert_eq!(seeded, 1, "{login} resolves {principal} with no user row");
 
         // A bound identity takes the place of the login's principal.
-        let bound = PlatformComponent::AuditRetention.principal_id();
         let mut transaction = actor.begin().await?;
         wamn_postgres::bind_transaction_identity(
             &mut transaction,

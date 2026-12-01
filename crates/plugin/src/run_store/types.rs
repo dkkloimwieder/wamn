@@ -246,6 +246,7 @@ pub struct AdmittedWorkflow {
     pub graph_hash: wamn_digest::Digest,
     pub execution_principal_id: wamn_identity_protocol::PrincipalId,
     pub execution_role: String,
+    pub is_workflow_user: bool,
     pub causation: Option<wamn_event::Causation>,
 }
 

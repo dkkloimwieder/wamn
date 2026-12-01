@@ -12,12 +12,11 @@ pub const EVENT_MAX_PULL_BYTES: i64 = 4 * 1024 * 1024;
 /// File storage limit in bytes for one project's source stream.
 pub const SOURCE_STREAM_MAX_BYTES: u32 = 256 * 1024 * 1024;
 
+const SOURCE_STREAM_REPLICAS: usize = 1;
+const SOURCE_STREAM_DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
+
 /// Declare the source stream with explicit broker defaults.
-pub fn source_stream_config(
-    target: &Triple,
-    replicas: usize,
-    duplicate_window: Duration,
-) -> stream::Config {
+pub fn source_stream_config(target: &Triple) -> stream::Config {
     stream::Config {
         name: name::stream_name(&target.org, &target.project, &target.env),
         subjects: vec![name::stream_subjects(
@@ -26,9 +25,9 @@ pub fn source_stream_config(
             &target.env,
         )],
         storage: StorageType::File,
-        num_replicas: replicas,
+        num_replicas: SOURCE_STREAM_REPLICAS,
         retention: RetentionPolicy::Limits,
-        duplicate_window,
+        duplicate_window: SOURCE_STREAM_DUPLICATE_WINDOW,
         max_consumers: -1,
         max_messages: -1,
         max_bytes: i64::from(SOURCE_STREAM_MAX_BYTES),
@@ -159,15 +158,11 @@ mod tests {
 
     #[test]
     fn source_comparison_refuses_foreign_inputs_and_changed_delivery_policy() {
-        let expected = source_stream_config(
-            &Triple::new(
-                "acme".parse().unwrap(),
-                "dev".parse().unwrap(),
-                "widgets".parse().unwrap(),
-            ),
-            3,
-            Duration::from_secs(120),
-        );
+        let expected = source_stream_config(&Triple::new(
+            "acme".parse().unwrap(),
+            "dev".parse().unwrap(),
+            "widgets".parse().unwrap(),
+        ));
         assert!(stream_config_matches(&expected, &expected.clone()));
         let foreign = Source {
             name: "foreign".into(),
@@ -230,7 +225,7 @@ mod tests {
                 ..expected.clone()
             },
             stream::Config {
-                num_replicas: 1,
+                num_replicas: expected.num_replicas + 1,
                 ..expected.clone()
             },
         ];

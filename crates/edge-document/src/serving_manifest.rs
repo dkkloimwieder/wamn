@@ -33,15 +33,11 @@ type RouteTargets<'a> = BTreeSet<(&'a str, &'a str, &'a str)>;
 /// The only serving-manifest format admitted by this revision.
 pub const SERVING_MANIFEST_FORMAT_VERSION: u32 = 13;
 
-/// Stable refusal literal for a serving-manifest format this reader will not admit.
-pub const UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL: &str =
-    "unsupported-serving-manifest-version";
-
 /// File name of the canonical serving manifest in an edge bundle.
 pub const RELEASE_MANIFEST_FILE_NAME: &str = "manifest.json";
 
 /// Maximum size of a serving manifest in bytes.
-pub const MAX_SERVING_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_SERVING_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// The exact packages of one application release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,11 +139,10 @@ pub struct RouteAttachment {
     pub registered_operation: Option<wamn_package::registered_operation::RegisteredOperation>,
 }
 
-/// One attachment a release serves: authored by a package, or a fixed host
-/// route of the platform.
+/// A package attachment or a fixed host route that the release serves.
 #[derive(Debug, Clone, Copy)]
-pub enum ServedAttachment<'a> {
-    Authored(&'a RouteAttachment),
+enum ServedAttachment {
+    Authored,
     Host(&'static HostAttachment),
 }
 
@@ -190,7 +185,7 @@ impl AdmittedServingManifest {
     /// Return the admitted policy for an authored attachment or a fixed host route.
     pub fn auth_policy(&self, id: &CanonicalName) -> Option<&AttachmentAuthPolicy> {
         match self.manifest.served_attachment(id)? {
-            ServedAttachment::Authored(_) => self.auth_policies.get(id),
+            ServedAttachment::Authored => self.auth_policies.get(id),
             ServedAttachment::Host(attachment) => Some(&attachment.auth_policy),
         }
     }
@@ -270,15 +265,14 @@ impl ServingManifest {
     }
 
     /// One host route of a set this release serves, by attachment id.
-    pub fn host_attachment(&self, id: &CanonicalName) -> Option<&'static HostAttachment> {
+    fn host_attachment(&self, id: &CanonicalName) -> Option<&'static HostAttachment> {
         self.host_routes.iter().find_map(|set| set.attachment(id))
     }
 
-    /// One attachment that this release serves: an authored attachment or
-    /// a host route.
-    pub fn served_attachment(&self, id: &CanonicalName) -> Option<ServedAttachment<'_>> {
+    /// Find the package attachment or fixed host route that the release serves.
+    fn served_attachment(&self, id: &CanonicalName) -> Option<ServedAttachment> {
         self.attachment(id)
-            .map(ServedAttachment::Authored)
+            .map(|_| ServedAttachment::Authored)
             .or_else(|| self.host_attachment(id).map(ServedAttachment::Host))
     }
 

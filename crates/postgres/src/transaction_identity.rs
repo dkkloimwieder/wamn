@@ -8,7 +8,7 @@ use sqlx::{PgConnection, Row as _};
 use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
-use wamn_principal::PrincipalId;
+use wamn_principal::{PlatformComponent, PrincipalId};
 use wamn_registry::AppName;
 use wamn_role::{
     APP_ROLE, APPLY_ROLE, CONTROL_ROLE, IDENTITY_ISSUER_ROLE, PLATFORM_ROLE, SYSTEM_READER_ROLE,
@@ -99,7 +99,7 @@ pub fn grant_identity_surface_sql(role: &str) -> String {
          GRANT INSERT ON platform.tx_identity TO {role}; \
          GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), \
            wamn_authority.current_principal_id(), wamn_authority.current_role(), \
-           wamn_authority.current_app() TO {role};"
+           wamn_authority.current_app(), wamn_authority.platform_principal(text) TO {role};"
     )
 }
 
@@ -252,6 +252,45 @@ pub fn prepare_identity(
     validate_sql_identity(schema, runner, role)?;
     let principal = principal
         .ok_or_else(|| SqlError::QueryError(("55000".to_owned(), "actor-required".to_owned())))?;
+    let bind = transaction_identity_sql(
+        principal,
+        role.unwrap_or_default(),
+        app.map_or("", AppName::as_str),
+        operation.map(CanonicalName::as_str),
+        runner,
+    );
+    Ok(prepare_bound_identity(
+        class,
+        read,
+        schema,
+        &bind,
+        statement_timeout_ms,
+    ))
+}
+
+pub(crate) fn prepare_executor_identity(
+    read: bool,
+    schema: Option<&str>,
+    statement_timeout_ms: u32,
+) -> Result<BoundIdentity, SqlError> {
+    validate_sql_identity(schema, None, None)?;
+    let bind = crate::platform_identity::platform_identity_sql(PlatformComponent::Executor);
+    Ok(prepare_bound_identity(
+        AuthorityClass::Platform,
+        read,
+        schema,
+        &bind,
+        statement_timeout_ms,
+    ))
+}
+
+fn prepare_bound_identity(
+    class: AuthorityClass,
+    read: bool,
+    schema: Option<&str>,
+    bind: &str,
+    statement_timeout_ms: u32,
+) -> BoundIdentity {
     // The isolation level is stated, not inherited from a session default:
     // the write log's retry reads the identity that its insert waited on, and
     // only a fresh READ COMMITTED snapshot sees it
@@ -262,13 +301,6 @@ pub fn prepare_identity(
     } else {
         BEGIN_READ_COMMITTED
     };
-    let bind = transaction_identity_sql(
-        principal,
-        role.unwrap_or_default(),
-        app.map_or("", AppName::as_str),
-        operation.map(CanonicalName::as_str),
-        runner,
-    );
     let schema = escape::escape_literal(schema.unwrap_or("public"));
     let mut batch = format!("{begin}; {bind} RETURNING pg_current_xact_id()::text;");
     if read {
@@ -284,7 +316,7 @@ pub fn prepare_identity(
         batch.push_str(", set_config('client_connection_check_interval', '1s', true)");
     }
     batch.push(';');
-    Ok(BoundIdentity { batch, class })
+    BoundIdentity { batch, class }
 }
 
 #[cfg(test)]

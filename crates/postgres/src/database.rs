@@ -30,6 +30,38 @@ pub struct ConnectionConfig {
 }
 
 impl ConnectionConfig {
+    /// Select a project login and use its Secret for the credentials and server CA.
+    #[must_use]
+    pub fn with_login(mut self, login: wamn_role::LoginName) -> Self {
+        (self.credentials, self.server_ca) = Self::project_login_secrets(
+            &self.database,
+            &login,
+            self.credentials.namespace,
+            self.server_ca.namespace,
+        );
+        self.username = login;
+        self
+    }
+
+    fn project_login_secrets(
+        database: &str,
+        login: &wamn_role::LoginName,
+        credentials_namespace: String,
+        server_ca_namespace: String,
+    ) -> (SecretRef, SecretRef) {
+        let name = wamn_registry::name::project_login_certificate(database, login.as_str());
+        (
+            SecretRef {
+                namespace: credentials_namespace,
+                name: name.clone(),
+            },
+            SecretRef {
+                namespace: server_ca_namespace,
+                name,
+            },
+        )
+    }
+
     /// Encode configuration without including credential or CA bytes.
     pub fn to_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string(self)?)
@@ -48,29 +80,6 @@ pub fn credential_directory(root: &Path, name: &str) -> anyhow::Result<PathBuf> 
     Ok(root.join(name))
 }
 
-pub fn configuration(
-    namespace: &str,
-    host: String,
-    port: u16,
-    database: String,
-    username: wamn_role::LoginName,
-    secret: String,
-) -> ConnectionConfig {
-    let credentials = SecretRef {
-        namespace: namespace.into(),
-        name: secret,
-    };
-    ConnectionConfig {
-        host,
-        port,
-        database,
-        username,
-        credential_root: DATABASE_DIR.into(),
-        server_ca: credentials.clone(),
-        credentials,
-    }
-}
-
 /// Resolve a project endpoint from a generation already read from the registry.
 pub fn connection_for(
     triple: &wamn_registry::Triple,
@@ -80,25 +89,27 @@ pub fn connection_for(
     use wamn_registry::name;
     let database =
         name::project_env_database_name(&triple.org, &triple.project, &triple.env, instance);
-    let owner = project_migration_login();
-    let certificate = name::project_login_certificate(&database, owner.as_str());
-    configuration(
-        namespace,
-        name::project_database_host(&database, namespace),
-        5432,
+    let username = project_migration_login();
+    let (credentials, server_ca) = ConnectionConfig::project_login_secrets(
+        &database,
+        &username,
+        namespace.into(),
+        namespace.into(),
+    );
+    ConnectionConfig {
+        host: name::project_database_host(&database, namespace),
+        port: 5432,
         database,
-        owner,
-        certificate,
-    )
+        username,
+        credential_root: DATABASE_DIR.into(),
+        server_ca,
+        credentials,
+    }
 }
 
 /// Derive the project capture credential from the same endpoint as its owner.
-pub fn capture_configuration(mut config: ConnectionConfig) -> anyhow::Result<ConnectionConfig> {
-    config.username = wamn_role::CDC_LOGIN.parse()?;
-    config.credentials.name =
-        wamn_registry::name::project_login_certificate(&config.database, config.username.as_str());
-    config.server_ca.name.clone_from(&config.credentials.name);
-    Ok(config)
+pub fn capture_configuration(config: ConnectionConfig) -> anyhow::Result<ConnectionConfig> {
+    Ok(config.with_login(wamn_role::CDC_LOGIN.parse()?))
 }
 
 /// The fixed owner login in each project database.

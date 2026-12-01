@@ -2,7 +2,7 @@
 
 use wamn_package::record_history::{HISTORY_TABLE_SUFFIX, is_history_table_name};
 
-use super::{BTreeMap, BTreeSet, OperationType, RouteContract, RouteContracts, ServingRelation};
+use super::{BTreeMap, BTreeSet, OperationType, RouteContract, RouteContracts};
 
 /// Collect the compiled operation contracts for the packages in one deployment.
 pub fn route_contracts(
@@ -43,10 +43,7 @@ fn operation_contracts(
                     } else {
                         table
                     };
-                    ServingRelation {
-                        schema: relation.schema.as_str().to_owned(),
-                        relation: table.to_owned(),
-                    }
+                    (relation.schema.as_str().to_owned(), table.to_owned())
                 })
                 .collect()
         } else {
@@ -99,13 +96,10 @@ mod tests {
             .expect("the fixture operation has a contract")
     }
 
-    fn relations(names: &[(&str, &str)]) -> BTreeSet<ServingRelation> {
+    fn relations(names: &[(&str, &str)]) -> BTreeSet<(String, String)> {
         names
             .iter()
-            .map(|(schema, relation)| ServingRelation {
-                schema: (*schema).to_owned(),
-                relation: (*relation).to_owned(),
-            })
+            .map(|(schema, relation)| ((*schema).to_owned(), (*relation).to_owned()))
             .collect()
     }
 

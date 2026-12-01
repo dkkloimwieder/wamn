@@ -42,17 +42,17 @@ async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConne
 }
 
 /// Read a mounted component configuration or borrow an explicit command input.
-pub(crate) fn configuration(input: &str) -> anyhow::Result<Cow<'_, str>> {
+pub(crate) async fn configuration(input: &str) -> anyhow::Result<Cow<'_, str>> {
     if input.starts_with('/') {
-        Ok(Cow::Owned(std::fs::read_to_string(input)?))
+        Ok(Cow::Owned(tokio::fs::read_to_string(input).await?))
     } else {
         Ok(Cow::Borrowed(input))
     }
 }
 
 /// Resolve public identity without loading credentials or opening a session.
-pub fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, String)> {
-    let input = configuration(input)?;
+pub async fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, String)> {
+    let input = configuration(input).await?;
     if input.trim_start().starts_with('{') {
         let config: ConnectionConfig = serde_json::from_str(&input)?;
         Ok((config.username, config.database))
@@ -166,11 +166,7 @@ pub async fn connect_options<'a>(
         }
         ConnectionInput::Configuration(input) => input,
     };
-    let input = if input.starts_with('/') {
-        Cow::Owned(tokio::fs::read_to_string(input).await?)
-    } else {
-        Cow::Borrowed(input)
-    };
+    let input = configuration(input).await?;
     let options = if input.trim_start().starts_with('{') {
         let config: ConnectionConfig = serde_json::from_str(&input)?;
         credential_options(&config).await?
@@ -221,8 +217,8 @@ impl<'a> From<&'a str> for ConnectionInput<'a> {
 }
 
 /// Select another database while retaining the explicit login and TLS references.
-pub fn database_configuration(input: &str, database: &str) -> anyhow::Result<String> {
-    let input = configuration(input)?;
+pub async fn database_configuration(input: &str, database: &str) -> anyhow::Result<String> {
+    let input = configuration(input).await?;
     if input.trim_start().starts_with('{') {
         let mut config: ConnectionConfig = serde_json::from_str(&input)?;
         config.database = database.into();

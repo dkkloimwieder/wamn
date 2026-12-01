@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 use wamn_event::{Causation, SourceEvent, matching};
 use wamn_identity_protocol::PrincipalId;
-use wamn_identity_protocol::workflow_user_id;
 use wamn_plugin::operation_sql::executor_write;
 use wamn_plugin::run_store::{
     CheckpointResult, Completion, CompletionResult, LeaseError, LeaseRenewal, LeaseResult,
@@ -31,6 +30,7 @@ pub(super) fn wit_definition(definition: Definition) -> wit_run::Workflow {
 pub(super) struct Delivery<'a> {
     pub trigger: RunTrigger,
     pub principal: PrincipalId,
+    pub is_workflow_user: bool,
     pub role: &'a str,
     pub invoked_by: &'a str,
     pub invoker: Option<&'a PrincipalId>,
@@ -130,6 +130,7 @@ impl Workload {
                         version: definition.version.unsigned_abs(),
                         hash: definition.hash,
                         principal: delivery.principal,
+                        is_workflow_user: delivery.is_workflow_user,
                         role: String::from(delivery.role),
                         generation: Some(generation),
                         request_deadline: None,
@@ -164,7 +165,7 @@ impl Workflow {
                 {
                     continue;
                 }
-                let definition = row.definition()?;
+                let (definition, principal) = row.definition()?;
                 let role = row.role()?;
                 if let Some(run) = workload
                     .admit(
@@ -173,7 +174,8 @@ impl Workflow {
                         Delivery {
                             trigger: RunTrigger::Schedule,
                             invoked_by: "schedule",
-                            principal: workflow_user_id(),
+                            principal,
+                            is_workflow_user: true,
                             role,
                             invoker: None,
                             key: &key,
@@ -269,7 +271,7 @@ impl Workflow {
             let actor = PostgresRunStore::new(connection)
                 .history_actor(&envelope)
                 .await?;
-            let definition = row.definition()?;
+            let (definition, principal) = row.definition()?;
             let role = row.role()?;
             workload
                 .admit(
@@ -278,7 +280,8 @@ impl Workflow {
                     Delivery {
                         trigger: RunTrigger::DataChange,
                         invoked_by: &format!("event:{}", source_id.as_str()),
-                        principal: workflow_user_id(),
+                        principal,
+                        is_workflow_user: true,
                         role,
                         invoker: actor.as_ref(),
                         key: source_id.as_str(),
@@ -345,6 +348,7 @@ impl Workflow {
                     version: graph_version.unsigned_abs(),
                     hash: workflow.graph_hash,
                     principal: workflow.execution_principal_id,
+                    is_workflow_user: workflow.is_workflow_user,
                     role: workflow.execution_role,
                     generation: Some(lease_generation),
                     request_deadline: None,

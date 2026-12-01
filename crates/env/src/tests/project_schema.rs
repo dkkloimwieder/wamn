@@ -166,7 +166,7 @@ async fn project_history_covers_platform_and_catalog_writes() {
         .unwrap();
     let database = wamn_test_infrastructure::identity::project(&postgres, "platform_history").await;
     let platform_login = WorkloadRoleFamily::Platform.login_name();
-    let executor = wamn_principal::PlatformComponent::Executor.principal_id();
+    let executor = wamn_principal::PlatformComponent::Executor.principal_name();
     let pat_actor = "11111111-1111-1111-1111-111111111111".parse().unwrap();
     let bind = transaction_identity_sql(
         &pat_actor,
@@ -237,7 +237,7 @@ SET LOCAL ROLE {platform_login};
 INSERT INTO catalog.workflow
     (env, app, workflow_id, version, graph_json, graph_hash, trigger, path, execution_type, created_by)
 VALUES ('dev', 'fixture', 'history-probe', 1, '{{}}', 'sha256:' || repeat('0', 64),
-        'request', '/fixture', 'invoker', '{executor}');
+        'request', '/fixture', 'invoker', wamn_authority.platform_principal('{executor}'));
 COMMIT;
 
 DO $$ BEGIN
@@ -289,7 +289,11 @@ END $$;
     .fetch_one(&mut observer)
     .await
     .unwrap();
-    assert_eq!(changed_by, uuid::Uuid::from(executor));
+    let executor_id =
+        wamn_test_infrastructure::identity::platform_principal_id(&mut connection, &executor)
+            .await
+            .unwrap();
+    assert_eq!(changed_by, uuid::Uuid::from(executor_id));
     assert_eq!(operation, "wamn:provisioning");
 }
 
@@ -830,11 +834,12 @@ INSERT INTO wamn_run.run
     (run_id, graph_id, graph_version, graph_hash, package_id, env,
      trigger_source, execution_principal_id, execution_role, invoked_by)
 VALUES ('run', 'fixture', 1, 'sha256:' || repeat('d', 64), 'package', 'dev',
-        'schedule', '{workflow}', 'admin', 'schedule');
+        'schedule', wamn_authority.platform_principal('{workflow}'), 'admin', 'schedule');
 INSERT INTO wamn_run.run_queue (run_id) VALUES ('run');
 DO $$ BEGIN
     ASSERT EXISTS (SELECT FROM wamn_run.run_queue WHERE run_id = 'run'
-                   AND created_by = '{}' AND updated_by = created_by
+                   AND created_by = wamn_authority.platform_principal('{provisioning}')
+                   AND updated_by = created_by
                    AND created_at = transaction_timestamp() AND updated_at = created_at);
 END $$;
 COMMIT;
@@ -845,8 +850,8 @@ COMMIT;
         include_str!("../../../../deploy/sql/run-state.sql"),
         include_str!("../../../../deploy/sql/run-queue.sql"),
         wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),
-        wamn_principal::PlatformComponent::Provisioning.principal_id(),
-        workflow = wamn_identity_protocol::workflow_user_id(),
+        provisioning = wamn_principal::PlatformComponent::Provisioning.principal_name(),
+        workflow = wamn_identity_protocol::WORKFLOW_USER_NAME,
     );
     run(database.as_str(), &script).await;
 }

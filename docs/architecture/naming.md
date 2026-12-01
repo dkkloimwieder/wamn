@@ -96,8 +96,8 @@ Every environment also holds one `service` user named `workflow`, which runs wor
 Its name is not in the `wamn:` namespace, and the platform grants it no role.
 Admins grant it roles like any user.
 
-The SQL seed rows define the fixed IDs of the platform principals and the `workflow` user.
-[`wamn-principal`](../../crates/principal/src/platform.rs) reads these IDs when Rust compiles the crate.
+The SQL function `wamn_authority.platform_principal` defines the fixed IDs of platform principals and the `workflow` user.
+Rust passes a platform principal name to PostgreSQL when it binds a transaction.
 
 ## Principal IDs and database logins
 

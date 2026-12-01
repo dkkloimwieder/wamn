@@ -28,11 +28,11 @@ use anyhow::Context as _;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 
 use crate::retention::{
-    RECORD_HISTORY_RETENTION_TARGET_SQL, RETENTION_LOCK_KEY, RETENTION_LOCK_SQL,
-    WRITE_LOG_RETENTION_SQL, WRITE_LOG_RETENTION_TARGET_SQL,
+    RECORD_HISTORY_RETENTION_TARGET_SQL, RETENTION_LOCK_KEY, WRITE_LOG_RETENTION_SQL,
+    WRITE_LOG_RETENTION_TARGET_SQL,
 };
 use wamn_package::record_history::LOG_TRIGGER;
-use wamn_postgres::bind_platform_principal;
+use wamn_postgres::{TEXT_TRANSACTION_LOCK_SQL, bind_platform_principal};
 use wamn_principal::PlatformComponent;
 
 const BATCH_SIZE: u32 = 1000;
@@ -64,7 +64,7 @@ pub async fn prune(
             .execute(&mut *transaction)
             .await
             .context("set the retention time zone")?;
-        sqlx::query(RETENTION_LOCK_SQL)
+        sqlx::query(TEXT_TRANSACTION_LOCK_SQL)
             .bind(RETENTION_LOCK_KEY)
             .fetch_one(&mut *transaction)
             .await
@@ -130,7 +130,7 @@ pub async fn expire_write_log(client: &mut Client) -> anyhow::Result<()> {
         bind_platform_principal(&mut transaction, PlatformComponent::AuditRetention)
             .await
             .context("bind wamn:audit-retention as the actor")?;
-        sqlx::query(RETENTION_LOCK_SQL)
+        sqlx::query(TEXT_TRANSACTION_LOCK_SQL)
             .bind(RETENTION_LOCK_KEY)
             .fetch_one(&mut *transaction)
             .await

@@ -13,17 +13,8 @@ pub fn connections(
     WorkloadRoleFamily::ALL
         .into_iter()
         .map(|family| {
-            let mut connection = owner.clone();
-            connection.username = family.login_name().parse()?;
-            connection.credentials.name = wamn_registry::name::project_login_certificate(
-                &connection.database,
-                connection.username.as_str(),
-            );
-            connection
-                .server_ca
-                .name
-                .clone_from(&connection.credentials.name);
-            Ok((family, connection))
+            let login = family.login_name().parse()?;
+            Ok((family, owner.clone().with_login(login)))
         })
         .collect()
 }

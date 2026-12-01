@@ -6,6 +6,7 @@ use crate::{
     pool::{
         ClassCredentials, CredentialProvider, HOST_GUEST_POOL_MAX_SIZE,
         HOST_PLATFORM_POOL_MAX_SIZE, ProjectConfig, ResolvedCredential, StaticCredentialProvider,
+        validate_credential,
     },
 };
 use anyhow::Context as _;
@@ -36,17 +37,20 @@ pub(super) struct HostCredentials {
     max_timeout_ms: u64,
 }
 
+#[async_trait::async_trait]
 impl CredentialProvider for HostCredentials {
-    fn resolve(
+    async fn resolve(
         &self,
         project: &wamn_registry::ProjectId,
         class: AuthorityClass,
         key: Option<&wamn_registry::ProjectEnvKey>,
     ) -> anyhow::Result<Option<ResolvedCredential>> {
-        self.provider
+        let selected = self
+            .provider
             .read()
             .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
-            .resolve(project, class, key)
+            .select(project, class)?;
+        validate_credential(selected, project, class, key).await
     }
 }
 

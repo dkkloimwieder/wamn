@@ -37,6 +37,6 @@ pub(crate) async fn grant_model_schema_access(
 pub fn grants_sql(login: &wamn_role::LoginName) -> String {
     crate::project_setup::login_principal_sql(
         login,
-        wamn_identity_protocol::PlatformComponent::ApplyPackage.principal_id(),
+        wamn_identity_protocol::PlatformComponent::ApplyPackage,
     )
 }
