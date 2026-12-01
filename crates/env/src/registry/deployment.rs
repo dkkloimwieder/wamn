@@ -5,8 +5,6 @@ use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
 #[derive(Debug)]
 pub(crate) struct Registration<'a> {
     pub triple: &'a Triple,
-    pub secret_name: &'a str,
-    pub secret_namespace: Option<&'a str>,
     pub instance_suffix: &'a InstanceSuffix,
     pub prod: bool,
     pub disposable: bool,
@@ -105,8 +103,6 @@ pub(crate) async fn record(
         .bind(r.triple.org.as_str())
         .bind(r.triple.project.as_str())
         .bind(r.triple.env.as_str())
-        .bind(r.secret_name)
-        .bind(r.secret_namespace)
         .bind(r.instance_suffix.as_str())
         .bind(r.disposable)
         .bind(r.target_id)
@@ -171,13 +167,12 @@ pub async fn deactivate(
 
 /// Update the environment and record its project database if the prod value agrees.
 fn upsert_project_env_sql() -> &'static str {
-    "WITH parent AS (UPDATE registry.env SET disposable=$7, target_id=$8::text::uuid \
-       WHERE org=$1 AND env=$3 AND prod=$9 RETURNING org,env) \
+    "WITH parent AS (UPDATE registry.env SET disposable=$5, target_id=$6::text::uuid \
+       WHERE org=$1 AND env=$3 AND prod=$7 RETURNING org,env) \
      INSERT INTO registry.project_env AS deployment \
-       (org,env,project,secret_name,secret_namespace,instance_suffix) \
-       SELECT org,env,$2,$4,$5,$6 FROM parent \
-       ON CONFLICT (org,env,project) DO UPDATE SET secret_name=EXCLUDED.secret_name, \
-         secret_namespace=EXCLUDED.secret_namespace, active=true, \
+       (org,env,project,instance_suffix) \
+       SELECT org,env,$2,$4 FROM parent \
+       ON CONFLICT (org,env,project) DO UPDATE SET active=true, \
          instance_suffix=CASE WHEN deployment.active THEN deployment.instance_suffix ELSE EXCLUDED.instance_suffix END, \
          schema_mode=CASE WHEN deployment.active THEN deployment.schema_mode END \
        RETURNING new.instance_suffix, old.active IS FALSE"

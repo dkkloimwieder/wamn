@@ -171,8 +171,8 @@ async fn project_env_membership_round_trip(client: &mut sqlx::PgConnection, user
              SELECT registry.provision_env(id, env) \
              FROM registry.org CROSS JOIN (VALUES ('dev'), ('prod')) AS envs(env); \
              INSERT INTO registry.project_env \
-               (org, env, project, secret_name, instance_suffix) \
-             SELECT p.org, e.env, p.id, 'membership-test-secret', 'a1b2c3d4' \
+               (org, env, project, instance_suffix) \
+             SELECT p.org, e.env, p.id, 'a1b2c3d4' \
              FROM registry.project p JOIN registry.env e ON p.org = e.org; \
              UPDATE registry.project_env SET active = false \
              WHERE org = 'demo' AND project = 'inventory' AND env = 'prod';")

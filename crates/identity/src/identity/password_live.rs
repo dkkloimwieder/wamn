@@ -140,7 +140,7 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
     sqlx::raw_sql("INSERT INTO registry.org (id) VALUES ('password-test');
         INSERT INTO registry.project (org, id) VALUES ('password-test', 'widgets');
         SELECT registry.provision_env('password-test','dev');
-        INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix) VALUES ('password-test','widgets','dev','password-test-secret','a1b2c3d4')").execute(&mut client).await.map(drop).unwrap();
+        INSERT INTO registry.project_env (org,project,env,instance_suffix) VALUES ('password-test','widgets','dev','a1b2c3d4')").execute(&mut client).await.map(drop).unwrap();
     crate::identity::org::activate_org_membership(
         &mut client,
         &user,

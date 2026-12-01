@@ -31,9 +31,9 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
         "INSERT INTO registry.project (org,id) VALUES ('fill','fixture');
          SELECT registry.provision_env('fill','dev');
          SELECT registry.provision_env('fill','prod');
-         INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix)
-         VALUES ('fill','fixture','dev','secret-dev','aaaaaaa1'),
-                ('fill','fixture','prod','secret-prod','aaaaaaa2');",
+         INSERT INTO registry.project_env (org,project,env,instance_suffix)
+         VALUES ('fill','fixture','dev','aaaaaaa1'),
+                ('fill','fixture','prod','aaaaaaa2');",
     )
     .execute(&mut *tx)
     .await?;
