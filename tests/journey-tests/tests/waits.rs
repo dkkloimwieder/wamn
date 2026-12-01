@@ -1,4 +1,4 @@
-//! C10 checks rollout order and the state at each successful product command.
+//! Check rollout order and resource state when each product command succeeds.
 //!
 //! The platform is already installed here. Its startup waits are covered by
 //! `xtask/src/journey_cluster.rs::check_startup`.
@@ -271,7 +271,7 @@ impl Watches {
             let reader_name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
             let reader = self.deployments.get(&reader_name).await?;
             let deploying = stage == Stage::Deploy;
-            // Epic 16 Open item: the reader has no readiness probe. Availability shows the pod runs.
+            // The reader has no readiness probe. Availability shows that the pod runs.
             self.deployments
                 .check(&reader, returned, deploying, deployment_available)?;
             self.check_workloads(returned, deploying).await?;

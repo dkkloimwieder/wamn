@@ -277,8 +277,7 @@ The journey tests in `wamn-journey-tests` run on a local kind cluster through pr
 The `smoke` and `waits` targets deploy the platform fixture.
 Every journey requires the cluster and Helm.
 The `control_logins` target needs a kind node that reaches `https://example.com/`.
-Load the `prepare-tests` exports before running `installed_digest`.
-You can reuse an existing registry if the installed-digest tag is unused or still points to variant A.
+Run `prepare-tests` and load its new exports before each `installed_digest` run.
 Read stored results through a read-only login and a port-forward.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.

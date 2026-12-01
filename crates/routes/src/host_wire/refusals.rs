@@ -67,8 +67,6 @@ pub enum DeclaredRefusal {
     },
     InvalidInput {
         field: Value,
-        // Workflow authoring sends this diagnostic outside the published schema.
-        #[schemars(skip)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
