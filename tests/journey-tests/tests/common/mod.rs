@@ -305,7 +305,7 @@ fn env_document(org: &OrgId, env: &str, app: &str, prod: bool) -> Value {
     })
 }
 
-/// One test environment. Runs `wamn env deactivate-project` after failure capture, if enabled.
+/// One test environment. Schedules `wamn env deactivate-project` when dropped.
 pub struct Env {
     pub org: Org,
     pub file: PathBuf,

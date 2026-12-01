@@ -1,4 +1,4 @@
-//! Capture failed journeys before running their deferred environment deletions.
+//! Run deferred project cleanup and save evidence when a journey or its cleanup fails.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -36,22 +36,36 @@ struct Capture {
     capacity: Vec<Capacity>,
 }
 
-/// Run a journey and collect artifacts on either an error return or a panic.
+/// Run a journey and its cleanup. Save evidence on error or panic if capture is enabled.
 pub async fn capture<F>(test: &str, journey: impl FnOnce() -> F) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>>,
 {
     let journey = Box::pin(journey());
-    let Some(results) = std::env::var_os("WAMN_RESULTS").filter(|path| !path.is_empty()) else {
-        return journey.await;
-    };
-    let (outcome, capture) = CAPTURE
+    let results = std::env::var_os("WAMN_RESULTS").filter(|path| !path.is_empty());
+    let (outcome, mut capture) = CAPTURE
         .scope(RefCell::default(), async {
             let outcome = AssertUnwindSafe(journey).catch_unwind().await;
             (outcome, CAPTURE.with(RefCell::take))
         })
         .await;
-    if !matches!(outcome, Ok(Ok(()))) {
+    let journey_failed = !matches!(outcome, Ok(Ok(())));
+    let deletes = std::mem::take(&mut capture.deletes);
+    let cleanup = || {
+        let mut result = Ok(());
+        for (command, coordinate) in deletes {
+            if let Err(error) = delete(command, &coordinate, "") {
+                if journey_failed || result.is_err() {
+                    eprintln!("{error:#}");
+                } else {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    };
+    let save = async {
+        let Some(results) = results else { return };
         let save =
             AssertUnwindSafe(Box::pin(capture.save(Path::new(&results), test))).catch_unwind();
         match tokio::time::timeout(Duration::from_secs(60), save).await {
@@ -60,12 +74,19 @@ where
             Ok(Err(_)) => note("collection panicked"),
             Err(_) => note("collection exceeded 60 seconds"),
         }
-    }
-    for (command, coordinate) in capture.deletes {
-        delete(command, &coordinate);
-    }
+    };
+    let cleanup_result = if journey_failed {
+        save.await;
+        cleanup()
+    } else {
+        let result = cleanup();
+        if result.is_err() {
+            save.await;
+        }
+        result
+    };
     match outcome {
-        Ok(result) => result,
+        Ok(result) => result.and(cleanup_result),
         Err(payload) => resume_unwind(payload),
     }
 }
@@ -102,20 +123,23 @@ pub(super) fn delete_env(org: &Org, triple: &Triple) {
     command.args(["env", "deactivate-project", &coordinate]);
     let mut pending = Some((command, coordinate));
     let _ = CAPTURE.try_with(|capture| capture.borrow_mut().deletes.extend(pending.take()));
-    if let Some((command, coordinate)) = pending {
-        delete(command, &coordinate);
+    if let Some((command, coordinate)) = pending
+        && let Err(error) = delete(command, &coordinate, &org.cluster.observer_password)
+    {
+        eprintln!("{error:#}");
     }
 }
 
-fn delete(mut command: Command, coordinate: &str) {
-    match command.output() {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => eprintln!(
-            "wamn env deactivate-project {coordinate} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        Err(error) => eprintln!("wamn env deactivate-project {coordinate}: {error}"),
-    }
+fn delete(mut command: Command, coordinate: &str, password: &str) -> anyhow::Result<()> {
+    let output = command
+        .output()
+        .with_context(|| format!("wamn env deactivate-project {coordinate}"))?;
+    ensure!(
+        output.status.success(),
+        "wamn env deactivate-project {coordinate} failed: {}",
+        redact(&String::from_utf8_lossy(&output.stderr), password)
+    );
+    Ok(())
 }
 
 fn note(action: impl Display) {
@@ -136,7 +160,7 @@ impl Capture {
 
         // Collect the org namespace and the provisioned environment namespaces.
         let mut namespaces: BTreeSet<_> = self.orgs.iter().cloned().collect();
-        namespaces.insert(PLATFORM.to_owned());
+        namespaces.extend([PLATFORM.to_owned(), "kube-system".to_owned()]);
         let mut release_namespaces: BTreeSet<_> = self
             .orgs
             .iter()
