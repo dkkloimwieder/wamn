@@ -11,7 +11,7 @@ use wamn_test_infrastructure::containers::{PLATFORM_CHART, render_platform_with}
 fn deployed_collector() -> anyhow::Result<Vec<Value>> {
     let chart = Path::new(PLATFORM_CHART);
     let values = serde_yaml::from_slice(&fs::read(chart.join("values-gcp.yaml"))?)?;
-    render_platform_with(&values, &[])
+    render_platform_with(values, &[])
 }
 
 fn find<'a>(documents: &'a [Value], type_: &str, name: &str) -> &'a Value {

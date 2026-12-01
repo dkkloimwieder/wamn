@@ -19,7 +19,7 @@ const ORG_INPUTS: &str = "wamn-org-inputs";
 /// The release that owns the org namespace.
 pub const ORG_RELEASE: &str = "wamn-org";
 /// The ConfigMap that supplies the system SQL Job configuration.
-pub const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
+pub(crate) const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
 pub(crate) const PROVISION_JOB: &str = "wamn-provision-org";
 /// Path to the mounted system database configuration.
 pub const SQL_CONFIG_PATH: &str = "/etc/wamn/system-sql/database.json";

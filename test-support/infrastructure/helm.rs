@@ -17,6 +17,14 @@ const COMMAND_DEADLINE: Duration = Duration::from_mins(2);
 ///
 /// Returns an error if the input is invalid, Helm fails or times out, or the YAML is invalid.
 pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>> {
+    template_with_values(entry, &serde_json::to_vec(&entry["values"])?, show_only)
+}
+
+pub(crate) fn template_with_values(
+    entry: &Value,
+    values: &[u8],
+    show_only: &[&str],
+) -> anyhow::Result<Vec<Value>> {
     // Callers use this function with and without a Tokio runtime.
     std::thread::scope(|scope| {
         scope
@@ -24,14 +32,14 @@ pub fn template(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>>
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(render(entry, show_only))
+                    .block_on(render(entry, values, show_only))
             })
             .join()
             .expect("Helm render thread panicked")
     })
 }
 
-async fn render(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>> {
+async fn render(entry: &Value, values: &[u8], show_only: &[&str]) -> anyhow::Result<Vec<Value>> {
     let chart = entry
         .get("render_chart")
         .unwrap_or(&entry["chart"])
@@ -69,8 +77,7 @@ async fn render(entry: &Value, show_only: &[&str]) -> anyhow::Result<Vec<Value>>
     for template in show_only {
         command.args(["--show-only", template]);
     }
-    let values = serde_json::to_vec(&entry["values"])?;
-    let output = output(&mut command, Some(&values))
+    let output = output(&mut command, Some(values))
         .await
         .with_context(|| format!("render local Helm chart {chart}"))?;
     ensure!(
