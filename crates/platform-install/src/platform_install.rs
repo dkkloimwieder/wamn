@@ -1,6 +1,6 @@
 //! Helm installation of the shared platform.
 
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{io::Write, net::IpAddr, path::Path, time::Duration};
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ fn set_platform_sql_names(values: &mut Value) {
 }
 
 /// Set the fixed values for the platform chart.
-pub fn set_platform_values(values: &mut Value) {
+pub(crate) fn set_platform_values(values: &mut Value) {
     set_platform_sql_names(values);
     values["workloadNetwork"] = json!({
         "hostHttpPort": HOST_HTTP_PORT,
@@ -45,7 +45,7 @@ pub fn set_platform_values(values: &mut Value) {
 }
 
 /// Build the infrastructure overrides for the selected install phase.
-pub fn infrastructure_values(api_server: &[Value], enabled: bool) -> Value {
+pub(crate) fn infrastructure_values(api_server: &[Value], enabled: bool) -> Value {
     let mut values = json!({
         "apiServer": api_server,
         "trust-manager": {"enabled": enabled},
@@ -57,6 +57,33 @@ pub fn infrastructure_values(api_server: &[Value], enabled: bool) -> Value {
     values
 }
 
+/// Inputs for the chart values of an install phase.
+#[derive(Debug)]
+pub enum ChartPhase<'a> {
+    /// Install the infrastructure operators before their webhooks are ready.
+    InfrastructureOperators(&'a [Value]),
+    /// Install the full infrastructure release after the webhooks are ready.
+    Infrastructure(&'a [Value]),
+    /// Install the shared platform with its deployment overrides.
+    Platform(Value),
+}
+
+/// Write the resolved Helm values for an install phase as JSON.
+///
+/// # Errors
+/// Returns an error if the values cannot be written.
+pub fn write_chart_values(phase: ChartPhase<'_>, output: impl Write) -> anyhow::Result<()> {
+    let values = match phase {
+        ChartPhase::InfrastructureOperators(api_server) => infrastructure_values(api_server, false),
+        ChartPhase::Infrastructure(api_server) => infrastructure_values(api_server, true),
+        ChartPhase::Platform(mut overrides) => {
+            set_platform_values(&mut overrides);
+            overrides
+        }
+    };
+    serde_json::to_writer(output, &values).context("write resolved Helm values")
+}
+
 pub(crate) async fn install_infrastructure(
     target: &Target,
     charts: &Path,
@@ -66,11 +93,10 @@ pub(crate) async fn install_infrastructure(
     let infrastructure = charts.join("infra");
     let chart_values =
         tempfile::NamedTempFile::new().context("create resolved infrastructure values")?;
-    let set_dependents = |enabled: bool| {
+    let write_values = |phase| {
         let file = std::fs::File::create(chart_values.path())
             .context("open resolved infrastructure values")?;
-        serde_json::to_writer(file, &infrastructure_values(api_server, enabled))
-            .context("write resolved infrastructure values")
+        write_chart_values(phase, file)
     };
     let values = &[values, chart_values.path()];
     let (cert_manager_configured, cnpg_configured) = tokio::try_join!(
@@ -80,14 +106,14 @@ pub(crate) async fn install_infrastructure(
     // Helm resolves resource types before it applies the release. Install the
     // Certificate and Cluster definitions and their webhooks in the first pass.
     if !cert_manager_configured || !cnpg_configured {
-        set_dependents(false)?;
+        write_values(ChartPhase::InfrastructureOperators(api_server))?;
         upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
         tokio::try_join!(
             org_resources::wait_for_webhook_ca(target, CERT_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT),
             org_resources::wait_for_webhook_ca(target, CNPG_WEBHOOK, ROLLOUT_TIMEOUT),
         )?;
     }
-    set_dependents(true)?;
+    write_values(ChartPhase::Infrastructure(api_server))?;
     upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await
 }
@@ -96,13 +122,11 @@ pub(crate) async fn install_platform(
     target: &Target,
     charts: &Path,
     values: &Path,
-    mut overrides: Value,
+    overrides: Value,
 ) -> anyhow::Result<()> {
     let chart_values =
         tempfile::NamedTempFile::new().context("create a file for the resolved platform values")?;
-    set_platform_values(&mut overrides);
-    serde_json::to_writer(chart_values.as_file(), &overrides)
-        .context("write the resolved platform values")?;
+    write_chart_values(ChartPhase::Platform(overrides), chart_values.as_file())?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
     upgrade(
         target,
