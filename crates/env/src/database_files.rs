@@ -12,12 +12,6 @@ use wamn_kubernetes_client::client::{KubernetesApi, secret_entry};
 #[derive(Debug)]
 pub struct DatabaseFiles(Arc<KubernetesApi>);
 
-impl Clone for DatabaseFiles {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
 enum CaSource {
     ProjectSecret,
     SystemConfigMap,

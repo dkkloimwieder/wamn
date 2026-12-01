@@ -8,17 +8,9 @@ use std::fmt;
 /// A Kubernetes API failure with operation context and its source.
 #[derive(Debug)]
 pub struct Error {
-    pub type_: Option<ErrorType>,
     pub operation: &'static str,
     pub reference: String,
     source: Box<dyn StdError + Send + Sync>,
-}
-
-/// A classified Kubernetes API failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorType {
-    /// The process has no in-cluster API endpoint.
-    NoCluster,
 }
 
 impl fmt::Display for Error {
@@ -44,7 +36,6 @@ pub fn failure(
     source: impl Into<Box<dyn StdError + Send + Sync>>,
 ) -> Error {
     Error {
-        type_: None,
         operation,
         reference: reference.to_owned(),
         source: source.into(),

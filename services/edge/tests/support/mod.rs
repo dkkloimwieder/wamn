@@ -13,7 +13,7 @@ use wamn_edge::read_status;
 use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
 
 pub const ATTACHMENT: &str = "sample-read-http";
-/// The built-in role that holds every served operation.
+/// The role of the local device caller.
 pub const ROLE: &str = "admin";
 /// The route host of the release.
 pub const HOST: &str = "receiving.localhost";
@@ -26,16 +26,22 @@ pub const ENV: &str = "edge";
 /// Copy the bundle and return its directory and digest.
 /// Use the system temporary directory to keep the `status.sock` path short.
 pub fn bundle(test: &str) -> (PathBuf, wamn_digest::Digest) {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/edge-device");
     let directory = std::env::temp_dir().join(format!("edge-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("create the bundle directory");
+    let digest = copy_bundle(&directory);
+    (directory, digest)
+}
+
+/// Copy the committed bundle into an existing directory and return its digest.
+pub fn copy_bundle(directory: &Path) -> wamn_digest::Digest {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/edge-device");
     for entry in std::fs::read_dir(source).expect("read the bundle directory") {
         let entry = entry.expect("read a bundle entry");
         std::fs::copy(entry.path(), directory.join(entry.file_name())).expect("copy a bundle file");
     }
     let bundle = std::fs::read(directory.join(BUNDLE_FILE_NAME)).expect("read the bundle");
-    (directory, bytes_sha256(&bundle))
+    bytes_sha256(&bundle)
 }
 
 /// The longest wait for one step of the child.
@@ -109,7 +115,8 @@ impl Edge {
     /// Ask the edge to stop and wait for it to close the run-state file.
     #[allow(dead_code, reason = "only the device test stops the child this way")]
     pub async fn stop(mut self) {
-        kill_process(Pid::from_child(&self.child), Signal::INT).expect("interrupt wamn-edge");
+        kill_process(Pid::from_child(&self.child), Signal::TERM)
+            .expect("send SIGTERM to wamn-edge");
         let deadline = Instant::now() + STEP;
         loop {
             if let Some(status) = self.child.try_wait().expect("read child status") {

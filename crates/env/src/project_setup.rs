@@ -143,7 +143,7 @@ pub async fn grant(
 }
 
 /// Bootstrap the project schemas in one transaction as the database owner.
-pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<bool> {
+pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<()> {
     use sqlx::Connection as _;
 
     let login = wamn_postgres::migration_scope::require_project_login(client).await?;
@@ -169,5 +169,5 @@ pub async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<
         .await?;
     }
     tx.commit().await?;
-    Ok(!present)
+    Ok(())
 }

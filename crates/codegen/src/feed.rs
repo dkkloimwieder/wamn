@@ -34,7 +34,7 @@ fn table_ref(table: &Table) -> FeedTable {
     }
 }
 
-fn refusal(operation: &LocalOperation, reason: impl std::fmt::Display) -> GenerateError {
+pub(crate) fn refusal(operation: &LocalOperation, reason: impl std::fmt::Display) -> GenerateError {
     GenerateError::new(
         GenerateErrorType::InvalidOperation,
         format!("{operation} feed: {reason}"),
@@ -673,11 +673,16 @@ pub(crate) fn missing_indexes(
     catalog: &CatalogIr,
     name: &wamn_package::local_operation::LocalOperation,
     source: &FeedSource,
-) -> Vec<String> {
+) -> Result<Vec<String>, GenerateError> {
     let mut missing = BTreeSet::new();
     for link in &source.join_path {
         let from = &link.foreign_key_table;
-        let table = find_table(catalog, &from.schema, &from.table).expect("validated feed table");
+        let table = find_table(catalog, &from.schema, &from.table).ok_or_else(|| {
+            refusal(
+                name,
+                format!("unknown table {}.{}", from.schema, from.table),
+            )
+        })?;
         for pair in &link.foreign_key_columns {
             let field = pair.column();
             let indexed = table.indexes().iter().any(|index| {
@@ -702,7 +707,7 @@ pub(crate) fn missing_indexes(
             }
         }
     }
-    missing.into_iter().collect()
+    Ok(missing.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -839,7 +844,9 @@ mod tests {
             "order_id"
         );
         assert_eq!(
-            missing_indexes(&catalog, &"feed.load".parse().unwrap(), &source).len(),
+            missing_indexes(&catalog, &"feed.load".parse().unwrap(), &source)
+                .unwrap()
+                .len(),
             2
         );
         let line = catalog
@@ -864,7 +871,11 @@ mod tests {
                 .collect(),
         );
         let indexed = CatalogIr::new(vec![indexed, table("item", &[]), table("orders", &[])]);
-        assert!(missing_indexes(&indexed, &"feed.load".parse().unwrap(), &source).is_empty());
+        assert!(
+            missing_indexes(&indexed, &"feed.load".parse().unwrap(), &source)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

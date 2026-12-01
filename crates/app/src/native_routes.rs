@@ -30,11 +30,11 @@ pub enum DeliveryError {
 
 /// Why a native route refused a request.
 #[derive(Debug)]
-pub enum Refusal<D = DeclaredRefusal> {
+pub enum Refusal {
     /// A refusal before the operation can deliver an outcome.
     Delivery(DeliveryError),
     /// The refusal declared by the operation contract.
-    Declared(Box<D>),
+    Declared(Box<DeclaredRefusal>),
     /// A failure of the host or of a service it calls.
     Failed(anyhow::Error),
 }
@@ -45,40 +45,29 @@ impl From<DeclaredRefusal> for Refusal {
     }
 }
 
-impl<D> From<anyhow::Error> for Refusal<D> {
+impl From<anyhow::Error> for Refusal {
     fn from(error: anyhow::Error) -> Self {
         Self::Failed(error)
     }
 }
 
-impl Refusal<Value> {
-    /// Build a declared refusal with its original code and detail.
-    pub fn declared(code: &str, detail: Value) -> Self {
-        let error = serde_json::Map::from_iter([
-            ("code".to_owned(), Value::String(code.to_owned())),
-            ("detail".to_owned(), detail),
-        ]);
-        Self::Declared(Box::new(Value::Object(error)))
-    }
-}
-
 /// Parse the JSON input of an admitted native route.
-pub fn parse<T: serde::de::DeserializeOwned, D>(payload: &Value) -> Result<T, Refusal<D>> {
+pub fn parse<T: serde::de::DeserializeOwned>(payload: &Value) -> Result<T, Refusal> {
     T::deserialize(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
 }
 
 /// Decode a request with the contract of its host operation.
-pub fn parse_route<I: serde::de::DeserializeOwned, O: serde::Serialize, D>(
+pub fn parse_route<I: serde::de::DeserializeOwned, O: serde::Serialize>(
     route: &wamn_routes::HostRouteContract<I, O>,
     payload: &Value,
-) -> Result<I, Refusal<D>> {
+) -> Result<I, Refusal> {
     route
         .parse(payload)
         .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
 }
 
 /// Decode, handle and report one admitted native route request.
-pub async fn serve<D: TryInto<Value>>(
+pub async fn serve(
     attachment: &HostAttachment,
     payload: Value,
     caller: AuthenticatedCaller,
@@ -87,7 +76,7 @@ pub async fn serve<D: TryInto<Value>>(
         AuthenticatedCaller,
         Option<&str>,
         Value,
-    ) -> Result<Value, Refusal<D>>,
+    ) -> Result<Value, Refusal>,
 ) -> Result<DeliveryOutcome, DeliveryError> {
     let (request_id, input) =
         host_wire::request_element(payload, attachment).ok_or(DeliveryError::InvalidPayload)?;
@@ -105,13 +94,13 @@ pub async fn serve<D: TryInto<Value>>(
 fn delivery_outcome(
     attachment: &HostAttachment,
     request_id: Option<Value>,
-    result: Result<Value, Refusal<impl TryInto<Value>>>,
+    result: Result<Value, Refusal>,
 ) -> Result<DeliveryOutcome, DeliveryError> {
     let result = match result {
         Ok(result) => Ok(result),
-        Err(Refusal::Declared(error)) => Err((*error)
-            .try_into()
-            .map_err(|_| DeliveryError::ExecutionFailed)?),
+        Err(Refusal::Declared(error)) => {
+            Err(serde_json::to_value(error).map_err(|_| DeliveryError::ExecutionFailed)?)
+        }
         Err(Refusal::Delivery(error)) => return Err(error),
         Err(Refusal::Failed(error)) => {
             tracing::warn!(%error, reference = attachment.reference, "host route failed");

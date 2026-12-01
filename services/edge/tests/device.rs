@@ -80,6 +80,7 @@ max_frame = 16
     {
         let observed = &(after["device"]);
         assert_eq!(observed["dropped_frames"], serde_json::json!(1));
+        assert_eq!(observed["failed_calls"], serde_json::json!(1));
     };
     {
         let observed = &(after["samples"]);
@@ -117,4 +118,11 @@ max_frame = 16
             .collect::<Vec<_>>(),
         [Some("12.5 kg"), Some("13.0 kg")]
     );
+    let has_other_claims: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT id FROM claim EXCEPT SELECT claim_id FROM sample)",
+    )
+    .fetch_one(&mut store)
+    .await
+    .expect("read claims without samples");
+    assert!(!has_other_claims, "only claims with samples remain");
 }

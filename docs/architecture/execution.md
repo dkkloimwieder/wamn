@@ -336,7 +336,6 @@ Connection requests share the invocation deadline and stop when the invocation e
 A late completion records its result, and the next retry returns it.
 Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
-Sample refusals have their own local operator decision.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
 Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
@@ -1204,10 +1203,10 @@ Each column shows one fact. Growing lists appear as counts in parent rows.
 Tables with actions retain their own screens.
 Data entry uses a separate form screen. [Create project](../../apps/platform_ui/src/projects.tsx) and [Grant membership](../../apps/platform_ui/src/membership.tsx) use `FormView`.
 Successful submission and Cancel return to the owning table. A refusal leaves the form open with its error.
-Modals serve confirmations only, as in [ConfirmAction](../../apps/platform_ui/src/confirm-action.tsx).
+Modals serve confirmations only, for example when a user [applies a schema](../../apps/platform_ui/src/env.tsx).
 
 Inline row actions use icon buttons. Delete and Revoke use the wfe `cross` icon.
-[ConfirmAction](../../apps/platform_ui/src/confirm-action.tsx) keeps the full action label in `aria-label` and `title`.
+The revoke buttons keep the full action label in `aria-label` and `title`.
 The [wfe icon](../../web/wfe/packages/components/src/components/Icon.tsx) is decorative, so the button supplies its accessible name.
 State toggles keep text, including Activate and Grant org admin in [Users](../../apps/platform_ui/src/users.tsx).
 Toolbar actions and form buttons also keep text.

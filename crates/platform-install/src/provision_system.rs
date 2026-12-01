@@ -12,7 +12,7 @@ use wamn_postgres::grant_identity_surface_sql;
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_registry::platform_domain::PlatformDomain;
 
-use crate::{CONTROL_PORTABLE_STORE_SQL, apply_grants_sql, sql, system_schema_sql};
+use crate::{CONTROL_PORTABLE_STORE_SQL, apply::apply_grants_sql, sql, system_schema_sql};
 
 const IDENTITY_ISSUER_GRANTS_SQL: &str =
     include_str!("../../../deploy/sql/identity-issuer-grants.sql");

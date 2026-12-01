@@ -117,13 +117,11 @@ pub async fn consumer_workflows(
 pub struct DataChangeWorkflow(PgRow);
 
 impl DataChangeWorkflow {
-    /// Read the workflow version and condition to evaluate against the event.
-    pub fn condition(&self) -> Result<Option<(i32, &str)>, LeaseError> {
-        let error = |error| LeaseError::storage("read data-change condition", error);
-        let condition: Option<&str> = self.0.try_get("condition").map_err(error)?;
-        condition
-            .map(|condition| Ok((self.0.try_get("version").map_err(error)?, condition)))
-            .transpose()
+    /// Read the condition to evaluate against the event.
+    pub fn condition(&self) -> Result<Option<&str>, LeaseError> {
+        self.0
+            .try_get("condition")
+            .map_err(|error| LeaseError::storage("read data-change condition", error))
     }
 
     /// Read the graph and workflow principal for a matching event.

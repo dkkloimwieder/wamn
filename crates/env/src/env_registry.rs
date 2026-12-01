@@ -4,28 +4,6 @@ use crate::registry::deployment;
 use anyhow::Context as _;
 use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
 
-/// Read one project-env's stored instance suffix from the registry.
-pub async fn read_project_env_instance(
-    client: &mut sqlx::PgConnection,
-    triple: &Triple,
-) -> anyhow::Result<InstanceSuffix> {
-    let mut transaction = wamn_identity::identity::transaction::read_platform_connection(
-        client,
-        wamn_principal::PlatformComponent::Provisioning,
-    )
-    .await?;
-    let result = async {
-        let stored = deployment::instance_suffix(&mut transaction, triple)
-            .await
-            .context("read project deployment")?
-            .with_context(|| format!("project-env {triple} is not recorded"))?;
-        Ok(stored)
-    }
-    .await;
-    transaction.commit().await?;
-    result
-}
-
 /// Record the project and its deployment in a provisioned environment.
 ///
 /// Returns the stored instance suffix. A new or re-added deployment uses `candidate`.
@@ -81,14 +59,4 @@ pub(crate) async fn record_project_env(
         ),
         result => result.context("record project deployment"),
     }
-}
-
-/// Require the environment's registry coordinate to exist.
-pub async fn require_connected(
-    client: &mut sqlx::PgConnection,
-    triple: &Triple,
-) -> anyhow::Result<()> {
-    let present = deployment::exists(client, triple).await?;
-    anyhow::ensure!(present, "project environment is not recorded");
-    Ok(())
 }

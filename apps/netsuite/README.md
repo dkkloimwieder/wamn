@@ -51,7 +51,7 @@ Keep it as the last clause so that NetSuite uses a stable order across pages.
 ## Pull and push
 
 Pull reads customer changes from the supplied `last_synced_at` up to `due`.
-The pull workflow reads the checkpoint directly through `wamn-integration:setting/read@0.1.2`.
+Read the checkpoint through `wamn-integration:setting/read@0.1.2` before you call pull.
 The lower bound is inclusive. The upper bound is exclusive.
 Set `last_synced_at` to null to start at `1970-01-01T00:00:00Z`.
 Pull converts query bounds to UTC at second precision.
@@ -66,9 +66,6 @@ The setting holds an RFC 3339 timestamp as a JSON string.
 
 Push uses the consumer's stable key as the NetSuite external ID.
 A retry or a changed name targets the same record.
-For scheduled pulls and event-driven pushes, see the examples in `tests/workflows`.
-Replace the fixture consumer references in your copies with your application's consumer bindings.
-The package build does not publish these graphs.
 
 ## Connection
 
@@ -188,18 +185,12 @@ Set `scopes` to `["restlets"]`.
 Keep the token endpoint on SuiteTalk.
 Set `parameters.auth.token_authority` to `<account>.suitetalk.api.netsuite.com:443` to allow that endpoint.
 
-## Build and tests
+## Build
 
 Build the base package before NetSuite:
 
 ```sh
 target/debug/wamn build apps/wamn_integration apps/netsuite
-```
-
-Run the workflow example mapping tests:
-
-```sh
-cargo test --locked --offline --manifest-path apps/Cargo.toml -p netsuite --lib
 ```
 
 ## Owner-run live calls

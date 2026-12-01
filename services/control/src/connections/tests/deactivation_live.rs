@@ -211,7 +211,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     assert!(matches!(
         refused,
         Refusal::Declared(refusal)
-            if matches!(refusal.as_ref(), DeclaredRefusal::InvalidInput { field } if field == "credential")
+            if matches!(refusal.as_ref(), DeclaredRefusal::InvalidInput { field, .. } if field == "credential")
     ));
 
     let replacement = json!({"client_secret":"replacement fixture value"}).to_string();

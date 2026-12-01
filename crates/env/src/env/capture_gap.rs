@@ -32,7 +32,7 @@ pub(super) async fn recover(
     triple: &Triple,
 ) -> anyhow::Result<RecoveredCaptureGap> {
     env_sql_effects::require_project_applied(system, triple).await?;
-    let instance = env_sql_effects::capture_instance(system, triple).await?;
+    let instance = env_sql_effects::instance(system, triple).await?;
     let owner =
         wamn_postgres::database::connection_for(triple, &instance, &platform.cluster.namespace);
     let publication_exists = platform
@@ -58,7 +58,7 @@ pub(super) async fn close(
     env_sql_effects::require_project_applied(system, triple).await?;
     let closed = env_sql_effects::close_capture_gap(system, triple).await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
-    let instance = env_sql_effects::capture_instance(system, triple).await?;
+    let instance = env_sql_effects::instance(system, triple).await?;
     set_paused(platform, system, triple, &instance, paused).await?;
     Ok(closed)
 }

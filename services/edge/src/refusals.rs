@@ -1,30 +1,20 @@
 //! `wamn-edge samples`: list and resolve refused samples while the edge is
 //! stopped.
 //!
-//! The forward stores each refused sample with its last error. An operator
-//! reads the error and resolves the refusal with an operator decision.
+//! The forward stores each refused sample with its last error. An operator can
+//! read the error and resolve the refusal.
 //! Resolution deletes the sample and its claim.
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::LazyLock;
 
-use crate::samples::OperatorDecision;
+use crate::samples::SampleStore;
 use crate::store::EdgeStore;
 use anyhow::{Context as _, bail};
 
-use crate::samples::SampleStore;
-
 /// How to call the samples commands.
-pub static USAGE: LazyLock<String> = LazyLock::new(|| {
-    let decisions = OperatorDecision::ALL
-        .map(OperatorDecision::as_str)
-        .join("|");
-    format!(
-        "usage: wamn-edge [--config <path>] samples list, or wamn-edge \
-         [--config <path>] samples resolve <sample_key> <{decisions}>"
-    )
-});
+pub const USAGE: &str = "usage: wamn-edge [--config <path>] samples list, or wamn-edge \
+     [--config <path>] samples resolve <sample_key>";
 
 /// Run one samples command over the run-state file at `db`, and return its
 /// output.
@@ -55,12 +45,11 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
                 }
                 Ok(output)
             }
-            [command, sample_key, basis] if command == "resolve" => {
-                let basis: OperatorDecision = basis.parse()?;
+            [command, sample_key] if command == "resolve" => {
                 samples.resolve(sample_key).await?;
-                Ok(format!("resolved sample {sample_key} by {basis}\n"))
+                Ok(format!("resolved sample {sample_key}\n"))
             }
-            _ => bail!(USAGE.as_str()),
+            _ => bail!(USAGE),
         }
     }
     .await;

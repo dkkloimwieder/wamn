@@ -56,6 +56,7 @@ impl ControlRoutes<'_> {
         let invalid = |field| {
             Refusal::from(DeclaredRefusal::InvalidInput {
                 field: json!(field),
+                message: None,
             })
         };
         administration::validate_test_request(&request)?;

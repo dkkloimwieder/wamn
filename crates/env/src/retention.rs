@@ -11,9 +11,6 @@
 /// database. Package apply waits while pruning reads the policy and deletes entries.
 pub(crate) const RETENTION_LOCK_KEY: &str = "wamn.audit-retention";
 
-/// Take the lock named by `$1` for the current retention transaction.
-pub const RETENTION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
-
 /// Expire up to `$1` claims older than 30 days in UTC.
 pub const WRITE_LOG_RETENTION_SQL: &str = "DELETE FROM platform.write_log AS claim \
     USING (SELECT operation, idempotency_key FROM platform.write_log \

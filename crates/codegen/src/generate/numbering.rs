@@ -26,10 +26,10 @@ use wamn_package::manifest::{
 /// Refuse what the package's numbering declarations cannot mean.
 ///
 /// Validation of every model ran first, so each model resolves its relation.
-pub(super) fn validate_numbering(
+pub(super) fn validate_numbering<'a>(
     models: &BTreeMap<SourceName, ValidatedModel<'_>>,
-    manifest: &PackageManifest,
-) -> Result<(), GenerateError> {
+    manifest: &'a PackageManifest,
+) -> Result<BTreeMap<&'a SourceName, Pattern>, GenerateError> {
     if !manifest.models.is_empty()
         && manifest
             .targets
@@ -56,7 +56,8 @@ pub(super) fn validate_numbering(
             )?;
         }
     }
-    refuse_supplied_fields(manifest)
+    refuse_supplied_fields(manifest)?;
+    Ok(patterns)
 }
 
 /// Each sequence's parsed pattern, by name.
