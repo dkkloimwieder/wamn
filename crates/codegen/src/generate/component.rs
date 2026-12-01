@@ -25,8 +25,8 @@ use super::insert_bytes;
 use super::rust_source::{insert_rust, rust_ident};
 use super::wit::wit_ident;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{CrudAction, ModelDeclaration, rust_type_identifier};
+use wamn_package::manifest::{ManifestError as GenerateError, ManifestErrorType};
 use wamn_package::schema::FilterMatch;
 
 const HEADER: &str = "// @generated from the package manifest; do not edit.\n\n";
@@ -313,10 +313,12 @@ fn emit_package_world(
     let mut exports = Vec::new();
     let mut postgres = !models.is_empty();
     for (local, operation) in &manifest.custom_operations {
-        let (group, name) = local
-            .as_str()
-            .split_once('.')
-            .expect("validated operation identity has one separator");
+        let (group, name) = local.as_str().split_once('.').ok_or_else(|| {
+            GenerateError::new(
+                ManifestErrorType::InvalidOperation,
+                format!("operation {local} needs a group and name"),
+            )
+        })?;
         let group = wit_ident(group);
         let name = wit_ident(name);
         postgres |= operation.connection.is_some();

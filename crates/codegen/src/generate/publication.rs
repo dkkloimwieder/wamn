@@ -73,20 +73,20 @@ pub(super) fn emit_package_publication(
     let mut components = component_declarations(manifest)?;
     let mut routes = BTreeMap::new();
     for (local, compiled) in operations {
-        let (module, action) = local
-            .as_str()
-            .split_once('.')
-            .expect("validated operation name");
-        let (component, is_model_operation) = operation_component(manifest, local, module, action);
-        publish_component_operation(
-            components
-                .get_mut(component)
-                .expect("validated component owner"),
-            manifest,
-            local,
-            component,
-            compiled,
-        )?;
+        let (module, action) = local.as_str().split_once('.').ok_or_else(|| {
+            GenerateError::new(
+                ManifestErrorType::InvalidOperation,
+                format!("operation {local} needs a group and name"),
+            )
+        })?;
+        let (component, is_model_operation) = operation_component(manifest, local, module, action)?;
+        let declaration = components.get_mut(component).ok_or_else(|| {
+            GenerateError::new(
+                ManifestErrorType::InvalidComponent,
+                format!("operation {local} references unknown component {component}"),
+            )
+        })?;
+        publish_component_operation(declaration, manifest, local, component, compiled)?;
         if let Some((id, path)) = validate_route(
             &manifest.routes,
             local,
@@ -153,7 +153,7 @@ fn operation_component<'a>(
     local: &LocalOperation,
     module: &str,
     action: &str,
-) -> (&'a SourceName, bool) {
+) -> Result<(&'a SourceName, bool), GenerateError> {
     let model_operation = manifest.models.get(module).and_then(|model| {
         model
             .operations
@@ -174,8 +174,13 @@ fn operation_component<'a>(
                 .then(|| manifest.components.keys().next())
                 .flatten()
         })
-        .expect("validated component owner");
-    (component, model_operation.is_some())
+        .ok_or_else(|| {
+            GenerateError::new(
+                ManifestErrorType::InvalidComponent,
+                format!("operation {local} needs a component"),
+            )
+        })?;
+    Ok((component, model_operation.is_some()))
 }
 
 fn validate_route(

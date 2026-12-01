@@ -1,6 +1,7 @@
 //! Operation contracts, schema contracts, and their SQL output.
 
 use super::adapter::{emit_custom_adapter, emit_model_adapters};
+use super::authored_feed::PreparedFeed;
 use super::client_fields::{self, FieldIr, authored_input_fields};
 use super::rust::{emit_projection, emit_static_sql_projection, static_sql_rows, wamn_api};
 use super::validation::{ValidatedAction, ValidatedModel};
@@ -87,7 +88,7 @@ pub(super) struct ModelDescription<'a> {
     pub number: Option<(
         &'a str,
         &'a wamn_package::manifest::source_name::SourceName,
-        wamn_number_pattern::Pattern,
+        &'a wamn_number_pattern::Pattern,
     )>,
 }
 
@@ -101,7 +102,7 @@ pub(super) struct CustomDescription<'a> {
     >,
     input_fields: Vec<FieldIr>,
     pub request_wrapped: bool,
-    pub feed_key: Option<SqlValueType>,
+    pub feed: Option<&'a PreparedFeed<'a>>,
     pub result: Option<std::borrow::Cow<'a, CustomOperationResultDeclaration>>,
     pub refusals:
         BTreeMap<wamn_package::manifest::source_name::SourceName, OperationErrorDetailDeclaration>,
@@ -153,14 +154,22 @@ pub(super) fn emit_model(
         );
         compiled.insert(*action, facts);
     }
-    let number = model.number_field().map(|(field, sequence)| {
-        (
-            field,
-            sequence,
-            wamn_number_pattern::parse(&context.manifest.sequences[sequence].pattern)
-                .expect("validated number pattern"),
-        )
-    });
+    let number = if let Some((field, sequence)) = model.number_field() {
+        let pattern = context
+            .corpus
+            .validation
+            .sequence_patterns
+            .get(sequence)
+            .ok_or_else(|| {
+                GenerateError::new(
+                    GenerateErrorType::InvalidModel,
+                    format!("{model_name}.{field} numbers from undeclared sequence {sequence}"),
+                )
+            })?;
+        Some((field, sequence, pattern))
+    } else {
+        None
+    };
     let compiled = ModelDescription {
         package: &context.manifest.package,
         name: model_name,
@@ -180,9 +189,10 @@ pub(super) fn emit_model(
 }
 
 pub(super) fn compile_custom<'a>(
+    name: &wamn_package::local_operation::LocalOperation,
     operation: &'a CustomOperationDeclaration,
-    sql: &'a CustomOperationDeclaration,
-) -> CustomDescription<'a> {
+    feed: Option<&'a PreparedFeed<'a>>,
+) -> Result<CustomDescription<'a>, GenerateError> {
     let mut result = operation.result.as_ref().map(std::borrow::Cow::Borrowed);
     let mut refusals: BTreeMap<_, _> = operation
         .errors
@@ -194,8 +204,12 @@ pub(super) fn compile_custom<'a>(
             )
         })
         .collect();
-    let feed_key = if operation.feed == Some(true) {
-        let result = result.as_mut().expect("validated feed result").to_mut();
+    let feed = if operation.feed == Some(true) {
+        let feed = feed.ok_or_else(|| crate::feed::refusal(name, "missing prepared statements"))?;
+        let result = result
+            .as_mut()
+            .ok_or_else(|| crate::feed::refusal(name, "missing result declaration"))?
+            .to_mut();
         result.class = ResultClass::Page;
         if !result
             .fields
@@ -218,26 +232,11 @@ pub(super) fn compile_custom<'a>(
             .or_insert_with(|| {
                 wamn_package::manifest::custom_operation_error_detail(operation, "cursor_expired")
             });
-        let key = &operation
-            .lists
-            .as_ref()
-            .expect("validated feed list")
-            .key_field[0];
-        Some(
-            operation
-                .statements
-                .values()
-                .next()
-                .expect("validated statement")
-                .row
-                .iter()
-                .find(|field| &field.name == key)
-                .expect("validated key")
-                .ty,
-        )
+        Some(feed)
     } else {
         None
     };
+    let sql = feed.map_or(operation, |feed| &feed.sql);
     let revision = result
         .as_ref()
         .and_then(|result| {
@@ -249,10 +248,10 @@ pub(super) fn compile_custom<'a>(
         .map(|field| field.ty);
     let request_wrapped =
         crate::authored_wit::request_is_wrapped(operation.type_, operation.idempotent_by.as_ref());
-    CustomDescription {
+    Ok(CustomDescription {
         declaration: operation,
         statements: &sql.statements,
-        feed_key,
+        feed,
         input_fields: authored_input_fields(&operation.input),
         request_wrapped,
         result,
@@ -260,7 +259,7 @@ pub(super) fn compile_custom<'a>(
         refusals,
         rows: static_sql_rows(sql),
         accessors: super::rust::static_sql_accessors(sql),
-    }
+    })
 }
 
 pub(super) fn emit_custom_operation(
@@ -278,7 +277,13 @@ pub(super) fn emit_custom_operation(
         )
     })?;
     emit_custom_adapter(files, group, local_name, &operation)?;
-    super::authored_feed::emit(files, context.manifest, operation_name, &operation)?;
+    super::authored_feed::emit(
+        files,
+        context.manifest,
+        operation_name,
+        (group, local_name),
+        &operation,
+    )?;
     if !operation.statements.is_empty() {
         emit_static_sql_projection(
             files,

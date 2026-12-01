@@ -475,7 +475,9 @@ fn authored() -> Value {
     let source = crate::build::prepare_source(&root).expect("compile the fixture's wamn.k");
     let evidence: crate::describe_cache::Evidence =
         serde_json::from_slice(&crate::describe_cache::read(&root).unwrap()).unwrap();
-    let manifest = source.describe_manifest(&evidence.statements).unwrap();
+    let manifest =
+        crate::build::apply_statement_types(source.manifest().clone(), &evidence.statements)
+            .unwrap();
     let mut document = serde_json::to_value(manifest).unwrap();
     for operation in document["custom_operations"]
         .as_object_mut()

@@ -21,13 +21,13 @@ use wamn_schema::ir::CatalogIr;
 
 use crate::authoring::compile_authored_manifest;
 use crate::build_database::{self, HistoryTable};
-pub use crate::describe::{DescribedColumn, DescribedStatement};
+use crate::describe::DescribedStatement;
 use crate::describe_cache::{self, Evidence};
+use crate::generate::publication::{ATTACHMENTS, COMPONENTS};
 use crate::generate::validation::authored_paths;
 use crate::generate::{AuthoredSql, GenerationInput, StatementTransactionality};
 use crate::key::ID_FIELD;
 use crate::materialize::{expected_files, introspect_with_manifest, read_sql_sources, write_files};
-use crate::publication::{ATTACHMENTS, COMPONENTS};
 
 /// Identity of the code and SQL helpers compiled into this generator.
 pub const GENERATOR_ID: &str = include_str!(concat!(env!("OUT_DIR"), "/generator-id"));
@@ -124,14 +124,6 @@ impl PreparedSource {
 
     pub fn manifest(&self) -> &AuthoredManifest {
         &self.manifest
-    }
-
-    /// Complete the declaration with the PostgreSQL statement descriptions.
-    pub fn describe_manifest(
-        &self,
-        descriptions: &BTreeMap<String, DescribedStatement>,
-    ) -> Result<PackageManifest> {
-        apply_statement_types(self.manifest.clone(), descriptions)
     }
 
     /// Refuse changes to the files frozen for KCL and code generation.
@@ -519,7 +511,7 @@ async fn generate_from_evidence(
     }
     for (name, operation) in &manifest.custom_operations {
         if let Some(source) = &operation.feed_source {
-            for warning in crate::feed::missing_indexes(catalog, name, source) {
+            for warning in crate::feed::missing_indexes(catalog, name, source)? {
                 eprintln!("warning: {warning}");
             }
         }
@@ -673,7 +665,7 @@ fn set_statement_paths(manifest: &mut AuthoredManifest) -> Result<()> {
     Ok(())
 }
 
-fn apply_statement_types(
+pub(crate) fn apply_statement_types(
     manifest: AuthoredManifest,
     descriptions: &BTreeMap<String, DescribedStatement>,
 ) -> Result<PackageManifest> {
