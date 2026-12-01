@@ -1297,12 +1297,6 @@ DO $control_surface$ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_control', current_database());
     REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; REVOKE ALL PRIVILEGES ON SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; GRANT USAGE ON SCHEMA "identity", "registry" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_role" TO "wamn_control"; GRANT SELECT ON TABLE "identity"."password_login" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE ON TABLE "identity"."principal" TO "wamn_control"; GRANT SELECT (platform_domain) ON registry.meta TO wamn_control; GRANT SELECT ON registry.integration_type, registry.integration_type_version, registry.integration_type_auth, registry.auth_type TO wamn_control; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_env_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_role" TO "wamn_control"; GRANT SELECT ON TABLE "registry"."project_env", "registry"."env_app", "registry"."env_app_connection", "registry"."env_integration", "registry"."target" TO "wamn_control"; GRANT SELECT, INSERT ON TABLE "registry"."project" TO "wamn_control"; GRANT UPDATE ("active") ON TABLE "registry"."env", "registry"."project" TO "wamn_control";
     GRANT SELECT (id, active) ON registry.org TO wamn_control;
-    GRANT USAGE ON SCHEMA wamn_history TO wamn_control;
-    GRANT EXECUTE ON FUNCTION wamn_history.row_image(record) TO wamn_control;
-    GRANT INSERT ON identity.principal_history, identity.org_membership_history,
-        identity.org_role_history, identity.project_role_history,
-        identity.project_env_membership_history, registry.project_history,
-        registry.env_history TO wamn_control;
   END IF;
 END $control_surface$;
 

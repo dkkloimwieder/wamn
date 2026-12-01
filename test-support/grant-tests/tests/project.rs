@@ -66,23 +66,25 @@ async fn app_login_refusals() -> anyhow::Result<()> {
     ]
     .map(String::from)
     .to_vec();
-    // History entries take no direct update or delete. The history tables are the
-    // tables that the log trigger writes.
-    let history: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT format('%I.%I', n.nspname, c.relname || '_history')
-           FROM pg_catalog.pg_trigger t
-           JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
-           JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
-           JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
-           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-          WHERE pn.nspname = 'wamn_history' AND p.proname = 'log_row_change'",
-    )
-    .fetch_all(&mut admin)
-    .await?;
-    assert!(!history.is_empty(), "the project install logs no relation");
-    for table in &history {
-        contract.push(format!("UPDATE {table} SET operation = operation"));
+    // The application login has no write privileges on platform or catalog history.
+    for table in common::history_tables(&mut admin).await? {
+        let can_write: bool = sqlx::query_scalar(
+            "SELECT has_any_column_privilege($1::name, $2::text, 'INSERT,UPDATE')
+                 OR has_any_column_privilege('wamn_app'::name, $2::text, 'INSERT,UPDATE')",
+        )
+        .bind(login)
+        .bind(&table)
+        .fetch_one(&mut admin)
+        .await?;
+        assert!(
+            !can_write,
+            "{login} can insert or update a column of {table}"
+        );
+        contract.push(format!("SELECT FROM {table}"));
+        contract.push(common::history_insert(&table));
+        contract.push(format!("UPDATE {table} SET operation = 'admin:grant-test'"));
         contract.push(format!("DELETE FROM {table}"));
+        contract.push(format!("TRUNCATE {table}"));
     }
     let checked = login_refusals(&project, login, false, &contract).await?;
 
@@ -172,8 +174,14 @@ async fn app_login_refusals() -> anyhow::Result<()> {
 async fn platform_login_refusals() -> anyhow::Result<()> {
     let project = database::project().await?;
     let login = WorkloadRoleFamily::Platform.login_name();
-    common::assert_no_grant_options(&mut project.admin().await?, login).await?;
-    let checked = login_refusals(&project, login, false, &[]).await?;
+    let mut admin = project.admin().await?;
+    common::assert_no_grant_options(&mut admin, login).await?;
+    let contract = common::history_tables(&mut admin)
+        .await?
+        .iter()
+        .map(|table| common::history_insert(table))
+        .collect::<Vec<_>>();
+    let checked = login_refusals(&project, login, false, &contract).await?;
     println!("{login}: {checked} refused actions");
     Ok(())
 }

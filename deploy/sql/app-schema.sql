@@ -34,8 +34,8 @@
 --   The engine claims the key of every create, update, delete and command here. It is outside
 --   the project base grants and the record history. See the write log below.
 --
---   HISTORY: the <table>_history tables. No grant. The log trigger fires as
---   the writer, and wamn_app writes no table that has a history table.
+--   History triggers write to <table>_history as the table owner.
+--   The platform login can read history and delete entries for retention.
 --
 -- The table owner holds TRUNCATE.
 --
@@ -141,7 +141,7 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 GRANT SELECT ON platform."user" TO wamn_app;
 
--- Only the platform login reads or writes PATs and their history.
+-- The platform login reads and writes PATs. It reads their history.
 CREATE TABLE platform.pat (
     id         uuid PRIMARY KEY DEFAULT uuidv7(),
     user_id    uuid NOT NULL REFERENCES platform."user" (id) ON DELETE RESTRICT,

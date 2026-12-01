@@ -6,9 +6,7 @@
 -- record-history.sql in their own transaction. The system database never
 -- applies it. The file names wamn_app, so an applier without that role fails.
 --
--- wamn_app writes logged relations, and the log function calls
--- wamn_history.row_image with the authority of the writer. A history read
--- renders the current row through wamn_history.row_image or
+-- A history read renders the current row through wamn_history.row_image or
 -- wamn_history.timestamptz_image.
 GRANT USAGE ON SCHEMA wamn_history TO wamn_app;
 GRANT EXECUTE ON FUNCTION wamn_history.row_image(record) TO wamn_app;

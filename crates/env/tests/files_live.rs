@@ -21,7 +21,6 @@ async fn app_file_writes_are_refused_and_history_uses_the_standard_contract() ->
         "UPDATE platform.file SET name='forged'",
         "DELETE FROM platform.file",
         "TRUNCATE platform.file",
-        "INSERT INTO platform.file_history DEFAULT VALUES",
     ] {
         let error = sqlx::raw_sql(sqlx::AssertSqlSafe((statement).to_string()))
             .execute(&mut fixture.guest)

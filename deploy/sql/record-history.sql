@@ -1,5 +1,4 @@
--- Record history: the platform stamp trigger function, the history table
--- function, and the log trigger function.
+-- Record history stamp and log triggers and the history table function.
 --
 -- This file carries no transaction of its own. Each applier owns its transaction.
 --
@@ -14,7 +13,8 @@
 -- definition of the history table shape. wamn_history.row_image(record) is the
 -- one rendering of a row image. wamn_history.log_row_change() is an AFTER
 -- INSERT OR UPDATE OR DELETE row trigger that writes one entry into the history
--- table of the changed relation, in the same transaction.
+-- table of the changed relation, in the same transaction. It writes as the
+-- table owner and records the actor of the base table write.
 --
 -- Both trigger functions compare JSONB text, so a change of numeric scale alone
 -- is a change.
@@ -219,6 +219,12 @@ BEGIN
     IF to_regrole('wamn_platform') IS NOT NULL THEN
         EXECUTE format('GRANT SELECT, DELETE ON %I.%I TO wamn_platform', schema, history);
     END IF;
+    IF to_regrole('wamn_app') IS NOT NULL THEN
+        EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON %I.%I FROM wamn_app',
+                       schema, history);
+        EXECUTE format('REVOKE ALL ON SEQUENCE %I.%I FROM wamn_app',
+                       schema, history || '_position_seq');
+    END IF;
     -- The change feed reads the entries of a range of transactions.
     EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I.%I (transaction_id)',
                    history || '_transaction_id_idx', schema, history);
@@ -276,6 +282,7 @@ REVOKE ALL ON FUNCTION wamn_history.timestamptz_image(timestamptz) FROM PUBLIC;
 CREATE OR REPLACE FUNCTION wamn_history.log_row_change()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = pg_catalog
 AS $log_row_change$
 DECLARE

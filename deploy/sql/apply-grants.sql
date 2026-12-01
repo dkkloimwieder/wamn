@@ -36,24 +36,22 @@ GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text), identity.ha
 GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
     identity.project_access_grant(uuid,text,text,text) TO wamn_apply;
 
-GRANT USAGE ON SCHEMA wamn_history TO wamn_apply;
-GRANT EXECUTE ON FUNCTION wamn_history.row_image(record) TO wamn_apply;
+-- This file also runs when the system schema already exists.
+ALTER FUNCTION wamn_history.log_row_change() SECURITY DEFINER;
+REVOKE USAGE ON SCHEMA wamn_history FROM wamn_apply, wamn_control;
+REVOKE EXECUTE ON FUNCTION wamn_history.row_image(record) FROM wamn_apply, wamn_control;
 
-DO $apply_history$
-DECLARE source record;
+DO $revoke_history_insert$
+DECLARE history record;
 BEGIN
-    FOR source IN
+    FOR history IN
         SELECT n.nspname, c.relname
-        FROM pg_trigger t
-        JOIN pg_class c ON c.oid = t.tgrelid
+        FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE t.tgfoid = 'wamn_history.log_row_change()'::regprocedure
-          AND n.nspname IN ('registry', 'identity')
-          AND (has_any_column_privilege('wamn_apply', c.oid, 'INSERT,UPDATE')
-               OR has_table_privilege('wamn_apply', c.oid, 'DELETE'))
+        WHERE c.relkind IN ('r', 'p') AND c.relname::text ~ '_history$'
     LOOP
-        EXECUTE format('GRANT INSERT ON %I.%I TO wamn_apply',
-                       source.nspname, source.relname || '_history');
+        EXECUTE format('REVOKE INSERT ON %I.%I FROM wamn_apply, wamn_control',
+                       history.nspname, history.relname);
     END LOOP;
 END
-$apply_history$;
+$revoke_history_insert$;

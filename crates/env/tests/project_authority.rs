@@ -153,19 +153,18 @@ ROLLBACK;"#
         .unwrap();
 }
 
-/// An App generation cannot read or write history tables of `platform`.
-///
-/// These history tables have no row security, so `42501` here means that
-/// the caller lacks the privilege to write an entry.
+/// App history stays readable and records the actor of a base table write.
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn author_sql_reads_and_writes_no_history_table() {
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
-        .await
-        .unwrap();
-    let url = identity::project(&postgres, "project_history").await;
+async fn author_sql_reads_app_history_and_cannot_write_it_directly() -> anyhow::Result<()> {
+    use std::path::Path;
 
-    let (app_generation, mut script) = prelude();
+    use wamn_test_infrastructure::database;
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database_name = "project_history";
+    let url = identity::project(&postgres, database_name).await;
+
     let bind = transaction_identity_sql(
         &U1.parse().unwrap(),
         "",
@@ -173,53 +172,98 @@ async fn author_sql_reads_and_writes_no_history_table() {
         Some("admin:authority-fixture"),
         None,
     );
-    writeln!(
-        script,
-        r"
-BEGIN;
-{bind};
-SET LOCAL ROLE {app_generation};
-
+    let mut connection = wamn_postgres::connect(url.as_str()).await?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_fixture");
+    let migration_login: wamn_role::LoginName =
+        WorkloadRoleFamily::Migration.login_name().parse()?;
+    database::execute(
+        &mut connection,
+        &format!("SET ROLE {migration_login}; CREATE SCHEMA inventory"),
+    )
+    .await?;
+    wamn_env::project_migration::grant_model_schema_access(
+        &mut connection,
+        &migration_login,
+        "inventory",
+    )
+    .await?;
+    wamn_postgres::package_migrations::migrator(&fixture)
+        .await?
+        .run_direct(None, &mut connection, false)
+        .await?;
+    let app_login = WorkloadRoleFamily::App.login_name();
+    database::execute(
+        &mut connection,
+        &format!(
+            r"
 DO $$
-DECLARE history text; operation text; probe_sql text;
 BEGIN
-  ASSERT current_user = '{app_generation}',
-    'the project authority is the prepared App generation';
-  FOR history IN
-    SELECT DISTINCT format('%I.%I', n.nspname, c.relname || '_history')
-    FROM pg_trigger t
+  ASSERT NOT EXISTS (
+    SELECT FROM pg_trigger t
+    JOIN pg_proc p ON p.oid = t.tgfoid
     JOIN pg_class c ON c.oid = t.tgrelid
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'platform' AND t.tgfoid = 'wamn_history.log_row_change()'::regprocedure
-  LOOP
-    FOREACH operation IN ARRAY ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE'] LOOP
-      ASSERT NOT has_table_privilege('wamn_app'::name, history, operation),
-        format('wamn_app holds table %s on %s', operation, history);
-    END LOOP;
-    FOREACH operation IN ARRAY ARRAY['SELECT','INSERT','UPDATE'] LOOP
-      ASSERT NOT has_any_column_privilege('wamn_app'::name, history, operation),
-        format('wamn_app holds column %s on %s', operation, history);
-    END LOOP;
-    FOREACH probe_sql IN ARRAY ARRAY[
-      format('SELECT count(*) FROM %s', history),
-      format('INSERT INTO %s (row_key, type, operation, changed_by, changed_at, transaction_id, before, after) '
-             'VALUES (''{{}}'', ''delete'', ''admin:forge-history'', ''{U1}'', now(), 1, ''{{}}'', ''{{}}'')', history)
-    ] LOOP
-      BEGIN
-        EXECUTE probe_sql;
-        RAISE EXCEPTION 'author SQL reached a platform history table: %', probe_sql;
-      EXCEPTION WHEN insufficient_privilege THEN NULL;
-      END;
-    END LOOP;
-  END LOOP;
-  ASSERT FOUND, 'the platform schema installs history triggers';
+    JOIN pg_class h ON h.relnamespace = c.relnamespace AND h.relname = c.relname || '_history'
+    WHERE c.relnamespace = 'inventory'::regnamespace
+      AND t.tgname = 'wamn_record_history_log'
+      AND (NOT p.prosecdef OR p.proowner <> h.relowner OR EXISTS (
+        SELECT FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner)))
+        WHERE grantee = 0 AND privilege_type = 'EXECUTE'
+      ))
+  ), 'generated history functions must run as the history table owner';
 END $$;
 
-ROLLBACK;"
+BEGIN;
+SET LOCAL ROLE {app_login};
+{bind};
+DO $$
+DECLARE history text;
+BEGIN
+  FOR history IN
+    SELECT format('%I.%I', n.nspname, c.relname)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'inventory' AND c.relkind IN ('r', 'p') AND c.relname::text ~ '_history$'
+  LOOP
+    ASSERT has_table_privilege(history, 'SELECT'), history;
+    ASSERT NOT has_table_privilege(history, 'DELETE'), history;
+    ASSERT NOT has_any_column_privilege(history, 'INSERT,UPDATE'), history;
+    ASSERT NOT has_sequence_privilege(pg_get_serial_sequence(history, 'position'),
+                                      'USAGE,SELECT,UPDATE'), history;
+    BEGIN
+      EXECUTE format('INSERT INTO %s (row_key, type, operation, changed_by, changed_at, transaction_id, before, after) '
+                     'VALUES (''{{}}'', ''insert'', ''admin:forge-history'', ''{U1}'', now(), 1, ''{{}}'', ''{{}}'')', history);
+      RAISE EXCEPTION 'author SQL inserted into %', history;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+  END LOOP;
+  ASSERT FOUND, 'the application installs history tables';
+END $$;
+INSERT INTO inventory.feed_item (id, label) VALUES ('{U2}', 'history-probe');
+COMMIT;"
+        ),
     )
-    .expect("writing to a String cannot fail");
-    let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
-    wamn_test_infrastructure::database::execute(&mut connection, &script)
-        .await
-        .unwrap();
+    .await?;
+    let mut observer = database::observer(&postgres, database_name).await?;
+    let changed_by: String = sqlx::query_scalar(
+        "SELECT changed_by::text FROM inventory.feed_item_history
+         WHERE type = 'insert' AND after->>'label' = 'history-probe'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, U1);
+
+    database::execute(
+        &mut connection,
+        "GRANT INSERT ON inventory.feed_item_history TO wamn_app",
+    )
+    .await?;
+    let platform_grants = wamn_env::project_setup::stable_surface_sql(WorkloadRoleFamily::Platform)
+        .expect("the platform role has project grants");
+    database::execute(&mut connection, &platform_grants).await?;
+    let can_insert: bool = sqlx::query_scalar(
+        "SELECT has_any_column_privilege('wamn_app', 'inventory.feed_item_history', 'INSERT')",
+    )
+    .fetch_one(&mut connection)
+    .await?;
+    assert!(!can_insert, "project grants revoke direct history inserts");
+    Ok(())
 }

@@ -10,6 +10,7 @@ use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::{Connection as _, PgConnection};
 use wamn_identity_protocol::PrincipalId;
 use wamn_platform_install::provision_org::{create_env_worker_login, create_org_control_login};
+use wamn_principal::PlatformComponent;
 use wamn_test_infrastructure::database::{self, PASSWORD, System};
 
 /// Log in as `login`, then check its catalog-derived refusals.
@@ -17,13 +18,18 @@ async fn login_refusals(system: &System, login: &str, password: &str) -> anyhow:
     let mut admin = system.admin().await?;
     common::assert_unelevated(&mut admin, login, false).await?;
     let mut actor = common::log_in(&system.login_url(login, password)?).await?;
+    let contract = common::history_tables(&mut admin)
+        .await?
+        .iter()
+        .map(|table| common::history_insert(table))
+        .collect::<Vec<_>>();
     common::assert_login_refusals(
         &mut admin,
         &system.postgres,
         login,
         password,
         &mut actor,
-        &[],
+        &contract,
     )
     .await
 }
@@ -57,6 +63,22 @@ async fn identity_issuer_login_refusals() -> anyhow::Result<()> {
     )
     .execute(&mut issuer)
     .await?;
+    let principal = PlatformComponent::IdentityService.principal_id();
+    commit(
+        &mut issuer,
+        &principal,
+        "INSERT INTO identity.principal (type, subject, email, display_name)
+         VALUES ('user', 'history-probe', 'history@example.invalid', 'History probe')",
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let changed_by: sqlx::types::Uuid = sqlx::query_scalar(
+        "SELECT changed_by FROM identity.principal_history
+         WHERE type = 'insert' AND after->>'subject' = 'history-probe'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, sqlx::types::Uuid::from(principal));
     // login_refusals exercises the catalog-derived SELECT, UPDATE, DELETE and TRUNCATE denials.
     // Use the owner for the same row so ACL and RLS denials cannot mask a missing trigger.
     let mut owner = admin.begin().await?;
@@ -101,6 +123,22 @@ async fn control_login_refusals() -> anyhow::Result<()> {
     let org = &system.control_login;
     common::assert_no_grant_options(&mut system.admin().await?, org.login.as_str()).await?;
     let checked = login_refusals(&system, org.login.as_str(), &org.password).await?;
+    let mut control = common::log_in(&system.login_url(org.login.as_str(), &org.password)?).await?;
+    let principal = PlatformComponent::ApplyPackage.principal_id();
+    commit(
+        &mut control,
+        &principal,
+        "INSERT INTO registry.project (org, id) VALUES ('acme', 'history-probe')",
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let changed_by: sqlx::types::Uuid = sqlx::query_scalar(
+        "SELECT changed_by FROM registry.project_history
+         WHERE type = 'insert' AND row_key = '{\"org\": \"acme\", \"id\": \"history-probe\"}'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, sqlx::types::Uuid::from(principal));
     println!("{}: {checked} refused actions", org.login);
     Ok(())
 }
@@ -114,6 +152,24 @@ async fn env_worker_login_refusals() -> anyhow::Result<()> {
         create_env_worker_login(&mut admin, &"acme".parse()?, &ENV.parse()?, false, None).await?;
     common::assert_no_grant_options(&mut admin, worker.login.as_str()).await?;
     let checked = login_refusals(&system, worker.login.as_str(), &worker.password).await?;
+    let mut apply =
+        common::log_in(&system.login_url(worker.login.as_str(), &worker.password)?).await?;
+    let principal = PlatformComponent::ApplyPackage.principal_id();
+    commit(
+        &mut apply,
+        &principal,
+        "UPDATE registry.env SET disposable = true WHERE org = 'acme' AND env = 'dev'",
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let changed_by: sqlx::types::Uuid = sqlx::query_scalar(
+        "SELECT changed_by FROM registry.env_history
+         WHERE type = 'update' AND row_key = '{\"org\": \"acme\", \"env\": \"dev\"}'
+           AND (after->>'disposable')::boolean",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, sqlx::types::Uuid::from(principal));
     println!("{}: {checked} refused actions", worker.login);
     Ok(())
 }

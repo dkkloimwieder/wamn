@@ -53,8 +53,9 @@ The worker connects as `wamn_migration` to install the platform schema before it
 The other logins are `wamn_app_login`, `wamn_platform_login`, and `wamn_cdc`.
 The runtime logins inherit the existing group roles.
 Project role provisioning sets default privileges on the package migration login.
-Its new tables grant SELECT, INSERT, UPDATE and DELETE to `wamn_app`.
-Its new sequences grant USAGE, SELECT and UPDATE to `wamn_app`.
+Its new model tables grant SELECT, INSERT, UPDATE and DELETE to `wamn_app`.
+Its new model sequences grant USAGE, SELECT and UPDATE to `wamn_app`.
+The role can read model history tables. It has no access to their position sequences.
 The platform owner creates model schemas. Package apply grants USAGE on each model schema to `wamn_app` and `wamn_platform`.
 It grants USAGE and CREATE on that schema to the migration login. These grants do not apply to future platform schemas.
 The separate catalog connection creates platform-owned relations. The table and sequence defaults do not cover those relations.
@@ -712,12 +713,12 @@ The catalog reader reads the relations selected by the compiler.
 
 Each relation whose retention is not `"none"` keeps a log in its own history table.
 The history table is `<relation>_history` in the schema of the relation.
-`wamn_history.create_history_table` in `record-history.sql` is the one definition of the table shape.
+`wamn_history.create_history_table` defines the table shape. [History table SQL](../../deploy/sql/record-history.sql)
 A package relation gets no `project_id` column.
 Platform relations use `wamn_history.log_row_change` as their `AFTER INSERT OR UPDATE OR DELETE` row trigger function.
 Package relations use a generated function named `wamn_history.<schema>__<relation>_log()`.
 These functions write history entries in the same transaction as the change.
-It writes with the authority of the writer, so the `current_user` project base grants also governs the entry.
+They use the history table owner's privileges and record the actor of the base table write.
 
 An entry has these columns:
 
@@ -771,8 +772,7 @@ Among the project runtime logins, only the platform login can read it, as with `
 A primary key column of type `timestamptz` keeps the canonical spelling in `row_key`, so every entry of one row has one key.
 Such a change moves the stamps and writes an entry. A true no-op moves no stamp and writes no entry.
 
-The log function calls `row_image` with the authority of the writer.
-The migration login owns its generated functions.
+The log function calls `row_image` with the privileges of the migration login that owns the generated log function and its history table.
 [`deploy/sql/record-history-app-grants.sql`](../../deploy/sql/record-history-app-grants.sql) grants `wamn_app` schema access and permission to run `row_image` and `timestamptz_image`.
 The catalog bootstrap applies it after the record history schema and its transaction identity grants.
 Project initialization installs these shared helpers and grants before package migrations run.
@@ -815,16 +815,16 @@ Each generated migration records the authored versions it follows.
 An authored version change appends a history checkpoint even when its trigger definitions stay the same.
 The compiler uses these immutable source checkpoints and committed migrations to refuse insertions below an existing version.
 Publication also compares the sequence with earlier package artifacts.
-Platform initialization installs the shared helpers from `deploy/sql/record-history.sql`.
+Platform initialization installs the shared history helpers.
 Apply executes the emitted files through SQLx and records each successful version.
+On an existing project, apply the app history migration first.
+The next environment apply revokes direct app writes to its history tables and access to their position sequences.
 The changes statement reads entries at or after the cursor transaction.
 One snapshot supplies xmin, xmax, and the visibility test.
 It includes entries below xmin and visible entries below xmax.
 Rows below xmin page first, and visible rows at or above xmin fill the remaining page space.
 A page that carries any such row completes the pass and leaves its next cursor at xmin without an id.
 `create_history_table` creates an index on `transaction_id` when the generated migration runs.
-The log function is `SECURITY INVOKER`, so the writer needs that grant.
-The reconciler reads the history table like any other package relation and keeps that grant.
 The generation database creates the history tables before statement description, as [running tests](../operations/running-tests.md#application-generation-and-sqlx) describes.
 
 ### Retention task
@@ -942,7 +942,7 @@ It can run the counter functions and use the write log. The role has no grant on
 The guest calls the counter functions in the host operation transaction.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It is the write of the `number_counter.set` host route: under the row lock, it inserts the counter row with the value or sets the value of the row. It refuses a value below 1 with `invalid_parameter_value`.
-The `wamn_platform` role holds project administration grants, including the grants to append history entries. [Project grants](../../deploy/sql/project-platform-grants.sql)
+The `wamn_platform` role holds project administration grants. History triggers record changes to the base tables. [Project grants](../../deploy/sql/project-platform-grants.sql)
 Role commands use the application host's `wamn_platform` grants of `SELECT`, `INSERT`, and `UPDATE` on `role`. The next authorization read sees changes to role activity.
 Identity password login reads active org membership in the system database and needs no project role reader.
 The retention task skips these history tables because their retention is `unlimited`.
@@ -950,7 +950,7 @@ Foreign keys refuse deletion of a referenced user or role. Explicit grant revoca
 For `platform.pat`, inserts and deletes record the full row, including `prefix` and `hash`.
 Updates that keep the same primary key record only the changed columns.
 A column that is secret at rest does not belong in a stamped relation.
-Project initialization installs `record-history.sql` and then `record-history-app-grants.sql` before `app-schema.sql`.
+Project initialization installs the shared history helpers and the app history grants before `app-schema.sql`.
 `platform.write_log` is the one exception: it has no stamps and no trigger.
 The rows that the work writes carry the actor. [The write log](#the-write-log)
 

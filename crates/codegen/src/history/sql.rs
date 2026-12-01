@@ -58,7 +58,7 @@ $stamp$;"
     )
 }
 
-/// The `CREATE OR REPLACE FUNCTION` text of the log function of one relation.
+/// Define the log function of one relation and revoke public access to it.
 ///
 /// The entry keys the row by its primary key columns. A relation with no
 /// primary key raises `history-key-required`. An update under the same key
@@ -134,6 +134,7 @@ pub(super) fn log_function_sql(
         "CREATE OR REPLACE FUNCTION wamn_history.{name}()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = pg_catalog
 AS $log$
 DECLARE
@@ -172,7 +173,8 @@ BEGIN
     END IF;
     RETURN NULL;
 END
-$log$;"
+$log$;
+REVOKE ALL ON FUNCTION wamn_history.{name}() FROM PUBLIC;"
     )
 }
 

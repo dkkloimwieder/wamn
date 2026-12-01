@@ -165,6 +165,8 @@ async fn project_history_covers_platform_and_catalog_writes() {
         .await
         .unwrap();
     let database = wamn_test_infrastructure::identity::project(&postgres, "platform_history").await;
+    let platform_login = WorkloadRoleFamily::Platform.login_name();
+    let executor = wamn_principal::PlatformComponent::Executor.principal_id();
     let bind = transaction_identity_sql(
         &"11111111-1111-1111-1111-111111111111".parse().unwrap(),
         "",
@@ -227,6 +229,14 @@ INSERT INTO platform.connection_generation (connection_id, generation, credentia
 SELECT connection_id, 1, id FROM credential;
 COMMIT;
 
+BEGIN;
+SET LOCAL ROLE {platform_login};
+INSERT INTO catalog.workflow
+    (env, app, workflow_id, version, graph_json, graph_hash, trigger, path, execution_type, created_by)
+VALUES ('dev', 'fixture', 'history-probe', 1, '{{}}', 'sha256:' || repeat('0', 64),
+        'request', '/fixture', 'invoker', '{executor}');
+COMMIT;
+
 DO $$ BEGIN
   ASSERT EXISTS (
     SELECT FROM platform.pat p JOIN platform.pat_history h ON h.row_key = jsonb_build_object('id', p.id)
@@ -246,6 +256,18 @@ END $$;
         ),
     )
     .await;
+    let mut observer = wamn_test_infrastructure::database::observer(&postgres, "platform_history")
+        .await
+        .unwrap();
+    let (changed_by, operation): (uuid::Uuid, String) = sqlx::query_as(
+        "SELECT changed_by, operation FROM catalog.workflow_history
+         WHERE type = 'insert' AND row_key->>'workflow_id' = 'history-probe'",
+    )
+    .fetch_one(&mut observer)
+    .await
+    .unwrap();
+    assert_eq!(changed_by, uuid::Uuid::from(executor));
+    assert_eq!(operation, "wamn:provisioning");
 }
 
 /// Row changes record the actor and operation, including key changes and revocations.
@@ -510,7 +532,6 @@ async fn app_history_keeps_bound_actor_and_records_scale_changes() {
         &format!(
             r"
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.history_probe TO wamn_app;
-GRANT INSERT ON public.history_probe_history TO wamn_app;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
@@ -609,7 +630,6 @@ SELECT wamn_history.create_history_table('public', 'keyless_history_probe');
 CREATE TRIGGER history_log AFTER INSERT ON public.keyless_history_probe
     FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.history_probe TO wamn_app;
-GRANT INSERT ON public.history_probe_history TO wamn_app;
 
 INSERT INTO public.history_probe (id, amount) VALUES (1, 1);
 

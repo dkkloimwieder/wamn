@@ -198,6 +198,35 @@ pub async fn refused_actions(admin: &mut PgConnection, role: &str) -> Result<Vec
     Ok(actions)
 }
 
+/// Find the history tables and make sure the database owner owns each one.
+pub async fn history_tables(admin: &mut PgConnection) -> Result<Vec<String>> {
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT format('%I.%I', n.nspname, c.relname),
+                c.relowner = (SELECT datdba FROM pg_catalog.pg_database WHERE datname = current_database())
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p') AND c.relname::text ~ '_history$'",
+    )
+    .fetch_all(admin)
+    .await?;
+    ensure!(!tables.is_empty(), "the database has no history tables");
+    tables
+        .into_iter()
+        .map(|(table, owned)| {
+            ensure!(owned, "the database owner does not own {table}");
+            Ok(table)
+        })
+        .collect()
+}
+
+/// Try every column that the history log normally supplies, including old column grants.
+pub fn history_insert(table: &str) -> String {
+    format!(
+        "INSERT INTO {table} (row_key, type, operation, changed_by, changed_at, \
+         transaction_id, before, after) \
+         VALUES ('{{}}', 'insert', 'admin:grant-test', uuidv7(), now(), 1, '{{}}', '{{}}')"
+    )
+}
+
 /// Check the refusals that the catalog alone shows for `role`. It may reference no table
 /// that it does not own, it executes no trigger function, and it executes no other
 /// function without a grant to a role that it uses.
