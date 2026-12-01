@@ -10,7 +10,6 @@ use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple, name};
 
 use super::Platform;
-use super::document::EnvDocument;
 
 /// Remove one project's runtime access and wait until its credentials are unmounted.
 pub(super) async fn suspend_project(
@@ -222,25 +221,6 @@ pub fn host_values(
     })
 }
 
-/// Read every installed baseline, independent of the selected application release.
-async fn installed_manifests(
-    platform: &Platform,
-    system: &LifecycleLock,
-    document: &EnvDocument,
-) -> anyhow::Result<Vec<wamn_component_policy::PackageManifest>> {
-    let owner = env_sql_effects::connection(system, &document.triple())
-        .await?
-        .to_json()?;
-    let installed = env_sql_effects::installed_packages_in_database(&owner)
-        .await
-        .context("read the installed packages")?;
-    Ok(super::stage::open(platform, installed)
-        .await?
-        .into_iter()
-        .map(|(_, _, manifest)| manifest)
-        .collect())
-}
-
 /// Provision the project source stream through its environment account.
 pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyhow::Result<()> {
     let broker = super::broker::job_user(
@@ -257,24 +237,4 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         &wamn_broker::deployment::EventBroker::default(),
     )
     .await
-}
-
-/// Resolve the schemas already recorded in the project database.
-pub(super) async fn publication_schemas(
-    platform: &Platform,
-    system: &LifecycleLock,
-    document: &EnvDocument,
-) -> anyhow::Result<Vec<wamn_package::canonical_name::CanonicalName>> {
-    Ok(installed_manifests(platform, system, document)
-        .await?
-        .into_iter()
-        .flat_map(|manifest| {
-            manifest
-                .models
-                .into_values()
-                .map(|model| model.schema.into())
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect())
 }

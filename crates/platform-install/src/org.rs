@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use wamn_registry::{OrgId, name};
 
 use crate::org_install::OrgInstaller;
-use crate::provision_org::OAUTH_ENCRYPTION_INPUT;
+use crate::provision_org::{CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT, SQL_ACCOUNT};
 use crate::release_chart::{PodRegistry, pod_registry_reference};
 use wamn_postgres::database::ConnectionConfig;
 
@@ -134,6 +134,8 @@ pub fn org_values(
         "provider": provider,
         "controlName": name::control_resource(org),
         "controlAccount": name::control_service_account(org),
+        "controlLoginSecret": CONTROL_SECRET,
+        "orgSqlAccount": SQL_ACCOUNT,
         "networkPolicy": network_policy,
         "control": {
             "image": image,

@@ -1,91 +1,15 @@
-//! Cross-environment parameter copy and session identity on pooled connections.
+//! Session identity on pooled connections.
 
 mod common;
 
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE, control, control_reply, fixture};
-use common::request::{self, OtherEnv};
-use common::{App, Org, Routes};
-use serde_json::{Value, json};
+use common::host::{FIXTURE, fixture};
+use common::request;
+use common::{App, Routes};
+use serde_json::json;
 use wamn_http_client::HttpClient;
-use wamn_registry::Triple;
-
-const CONNECTION: &str = "upstream";
-
-fn connection_target(triple: &Triple, name: &str) -> Value {
-    json!({"project": triple.project, "env": triple.env, "name": name})
-}
-
-fn connection_parameters(header: &str) -> Value {
-    json!({
-        "primary-authority": "https://api.example.invalid",
-        "tls-verification": "verify-authority",
-        "auth": {"in": "header", "name": header},
-    })
-}
-
-async fn write_connection(org: &Org, target: Value, parameters: Value) -> anyhow::Result<()> {
-    let mut input = target;
-    input["integration_type"] = json!("http");
-    input["auth_type"] = json!("api_key");
-    input["parameters"] = parameters;
-    input["credential"] = json!({"key": uuid::Uuid::new_v4()}).to_string().into();
-    control(org, "connection.write", input).await?;
-    Ok(())
-}
-
-common::journey! {
-    /// Copy parameters through control across project environments and keep the destination credential.
-    async fn connection_copy_keeps_the_destination_credential() -> anyhow::Result<()> {
-        let org = Org::create().await?;
-        let a = OtherEnv::apply(&org, "alpha", FIXTURE).await?;
-        let b = OtherEnv::apply(&org, "beta", FIXTURE).await?;
-        let alpha_target = connection_target(&a.triple, CONNECTION);
-        let beta_target = connection_target(&b.triple, CONNECTION);
-        write_connection(&org, alpha_target.clone(), connection_parameters("X-Alpha-Key")).await?;
-        write_connection(&org, beta_target.clone(), connection_parameters("X-Beta-Key")).await?;
-        let alpha = control(&org, "connection.get", alpha_target).await?;
-        let beta = control(&org, "connection.get", beta_target.clone()).await?;
-        let mut copy = beta_target.clone();
-        copy["source_env"] = json!(a.triple.env);
-        control(&org, "connection.copy", copy).await?;
-        let copied = control(&org, "connection.get", beta_target).await?;
-
-        assert!(copied["parameters"].is_object());
-        assert_eq!(copied["parameters"], alpha["parameters"]);
-        assert!(copied["credential_created_at"].is_string());
-        assert_ne!(copied["credential_created_at"], alpha["credential_created_at"]);
-        assert_eq!(copied["credential_created_at"], beta["credential_created_at"]);
-
-        drop((b, a));
-        Ok(())
-    }
-}
-
-common::journey! {
-    async fn deactivation_refuses_only_the_selected_connection() -> anyhow::Result<()> {
-        let org = Org::create().await?;
-        let project = OtherEnv::apply(&org, "credentials", FIXTURE).await?;
-        let selected = connection_target(&project.triple, "retiring");
-        let unrelated = connection_target(&project.triple, "unrelated");
-        let parameters = connection_parameters("X-Test-Key");
-        write_connection(&org, selected.clone(), parameters.clone()).await?;
-        write_connection(&org, unrelated.clone(), parameters.clone()).await?;
-        control(&org, "connection.deactivate", selected.clone()).await?;
-
-        let mut candidate = selected;
-        candidate["parameters"] = parameters;
-        let answer = control_reply(&org, "connection.test", candidate).await?;
-        assert_eq!(answer["error"]["code"], "connection_inactive");
-
-        let answer = control(&org, "connection.get", unrelated).await?;
-        assert_eq!(answer["status"], "active");
-        assert!(answer["credential_created_at"].is_string());
-        Ok(())
-    }
-}
 
 common::journey! {
     /// After the host pod restarts, the first read parses its statements cold and answers.

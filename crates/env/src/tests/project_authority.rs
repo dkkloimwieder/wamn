@@ -181,7 +181,7 @@ async fn author_sql_reads_app_history_and_cannot_write_it_directly() -> anyhow::
         &format!("SET ROLE {migration_login}; CREATE SCHEMA inventory"),
     )
     .await?;
-    wamn_env::project_migration::grant_model_schema_access(
+    crate::project_migration::grant_model_schema_access(
         &mut connection,
         &migration_login,
         "inventory",

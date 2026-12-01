@@ -1,78 +1,64 @@
 //! Connection administration against the installed project schema.
 
+use std::sync::Arc;
+
 use crate::connections::{
-    administration::{Outcome, configure, prepare_write, read_system_facts, request_target},
-    project::{Administration, SystemFacts},
+    administration::{ConnectionLookup, Outcome, configure, read_system_facts, request_target},
+    project::{Administration, CopySource, SystemFacts, TestContext, copy_source},
 };
+use crate::control_route::integration::ProjectOperation;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
+use wamn_app::native_routes::Refusal;
 use wamn_connection::administration::ConnectionError;
 use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
 use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::PlatformComponent;
+use wamn_postgres::advisory_lock::{try_env_lock, unlock_all_advisory_locks};
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::OrgId;
-use wamn_routes::HostOperation;
+use wamn_routes::{HostOperation, HostRouteSet, host_wire::DeclaredRefusal};
 use wamn_test_infrastructure::database;
 
 async fn command(
     project: &mut PgConnection,
     system: &mut PgConnection,
-    envelope: &Envelope,
+    envelope: &Arc<Envelope>,
     operation: HostOperation,
     payload: Value,
-) -> anyhow::Result<()> {
-    let org = "acme".parse::<OrgId>()?;
-    let target =
-        request_target(operation, payload).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    source: Option<CopySource>,
+) -> Result<Outcome, Refusal> {
+    let org = "acme".parse::<OrgId>().expect("fixture org");
+    let target = request_target(operation, payload)?;
     let env = target
         .env
         .as_ref()
         .expect("connection routes name an environment");
-    let mut facts = read_system_facts(
-        system,
-        project,
-        PlatformComponent::Provisioning.principal_id(),
-        &org,
+    let attachment = HostRouteSet::Control
+        .attachments()
+        .find_map(|(_, attachment)| (attachment.route.operation == operation).then_some(attachment))
+        .expect("control connection route");
+    ProjectOperation {
+        attachment,
+        caller: &PlatformComponent::Provisioning.principal_id(),
+        org: &org,
         env,
-        operation,
-        target.write.lookup(target.name.as_deref()),
-    )
-    .await?;
-    let mut transaction = provisioning_transaction(project).await?;
-    let mut database = Administration::new(&mut transaction);
-    if operation == HostOperation::ConnectionDeactivate {
-        configure(
-            &mut database,
-            &facts,
-            operation,
-            target.name.as_deref(),
-            None,
-        )
-        .await?;
-        transaction.commit().await?;
-        return Ok(());
+        name: target.name,
+        before: target.before,
+        write: target.write,
     }
-    let write = prepare_write(
-        &mut database,
-        operation,
-        target.name.unwrap(),
-        target.write,
-        &mut facts,
-        None,
-    )
-    .await;
-    transaction.rollback().await?;
-    let mut write = write?;
-    let encrypted = write.encrypt_credential(envelope).await?;
-    let mut transaction = provisioning_transaction(project).await?;
-    let mut database = Administration::new(&mut transaction);
-    write
-        .publish(&mut database, env, &mut facts, encrypted.as_ref())
-        .await?;
-    transaction.commit().await?;
-    Ok(())
+    .execute(project, system, source, &mut None, async || {
+        Ok(Arc::clone(envelope))
+    })
+    .await
+}
+
+fn command_error(refusal: Refusal) -> anyhow::Error {
+    match refusal {
+        Refusal::Failed(error) => error.context("control connection operation"),
+        refusal => anyhow::anyhow!("control connection operation: {refusal:?}"),
+    }
 }
 
 async fn credentials(project: &mut PgConnection, id: Uuid) -> sqlx::Result<Vec<Uuid>> {
@@ -112,7 +98,7 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
     let mut platform = wamn_postgres::connect(platform.as_str()).await?;
     let mut project = project.admin().await?;
     let mut system = system.admin().await?;
-    let envelope = wamn_key::from_secret(&[7; 32])?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
     let mut tx = provisioning_transaction(&mut project).await?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id)
@@ -144,8 +130,10 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
             &envelope,
             HostOperation::ConnectionSetCredential,
             candidate,
+            None,
         )
-        .await?;
+        .await
+        .map_err(command_error)?;
     }
     let saved_credentials = credentials(&mut project, id).await?;
     for credential in &saved_credentials {
@@ -181,8 +169,10 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         &envelope,
         HostOperation::ConnectionDeactivate,
         request(),
+        None,
     )
-    .await?;
+    .await
+    .map_err(command_error)?;
     assert!(!is_active(&mut project, id).await?);
     assert_eq!(credentials(&mut project, id).await?, saved_credentials);
     for credential in &saved_credentials {
@@ -208,14 +198,15 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         &envelope,
         HostOperation::ConnectionActivate,
         request(),
+        None,
     )
     .await
     .unwrap_err();
-    let refusal = refused.downcast_ref::<ConnectionError>().unwrap();
-    assert_eq!(
-        (refusal.code, refusal.field),
-        ("invalid_input", "credential")
-    );
+    assert!(matches!(
+        refused,
+        Refusal::Declared(refusal)
+            if matches!(refusal.as_ref(), DeclaredRefusal::InvalidInput { field } if field == "credential")
+    ));
 
     let replacement = json!({"client_secret":"replacement fixture value"}).to_string();
     let mut candidate = request();
@@ -226,8 +217,10 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         &envelope,
         HostOperation::ConnectionActivate,
         candidate,
+        None,
     )
-    .await?;
+    .await
+    .map_err(command_error)?;
     assert!(is_active(&mut project, id).await?);
     let (generation, credential) = generations(&mut project, id).await?.pop().unwrap();
     let credential = credential.unwrap();
@@ -308,16 +301,20 @@ async fn deactivation_keeps_history_and_activation_writes_a_fresh_generation() -
         &envelope,
         HostOperation::ConnectionDeactivate,
         plain(),
+        None,
     )
-    .await?;
+    .await
+    .map_err(command_error)?;
     command(
         &mut project,
         &mut system,
         &envelope,
         HostOperation::ConnectionActivate,
         plain(),
+        None,
     )
-    .await?;
+    .await
+    .map_err(command_error)?;
     assert!(is_active(&mut project, plain_id).await?);
     let (generation, credential) = generations(&mut project, plain_id).await?.pop().unwrap();
     assert!(generation > 1 && credential.is_none());
@@ -363,11 +360,13 @@ async fn deactivated_store_refuses_new_files() -> anyhow::Result<()> {
     command(
         &mut project,
         &mut system,
-        &wamn_key::from_secret(&[7; 32])?,
+        &Arc::new(wamn_key::from_secret(&[7; 32])?),
         HostOperation::ConnectionDeactivate,
         json!({"project":"billing","env":"dev","name":"files"}),
+        None,
     )
-    .await?;
+    .await
+    .map_err(command_error)?;
 
     let mut tx = provisioning_transaction(&mut project).await?;
     let error = insert_file(&mut tx, store_id).await.unwrap_err();
@@ -377,5 +376,288 @@ async fn deactivated_store_refuses_new_files() -> anyhow::Result<()> {
             .is_some_and(sqlx::error::DatabaseError::is_check_violation)
     );
     tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn connection_write_refuses_while_deployment_holds_env_lock() -> anyhow::Result<()> {
+    let database = database::project().await?;
+    let mut deployment = database.admin().await?;
+    let mut setup = database.admin().await?;
+    let login = database.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut control = wamn_postgres::connect(login.as_str()).await?;
+    let mut observer = database::observer(&database.postgres, &database.database).await?;
+    let system = database::system().await?;
+    let mut system = system.admin().await?;
+    let org = "acme".parse()?;
+    let env = "dev".parse()?;
+    let name = "upstream";
+    let old_header = "X-Original-Key";
+    let new_header = "X-Updated-Key";
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
+    api_key_connection(&mut setup, &mut system, &envelope, "dev", name, old_header).await?;
+
+    let payload = || {
+        json!({
+            "project": "billing", "env": env, "name": name,
+            "integration_type": "http", "auth_type": "api_key",
+            "parameters": {
+                "primary-authority": "https://api.example.invalid",
+                "tls-verification": "verify-authority",
+                "auth": {"in": "header", "name": new_header}
+            }
+        })
+    };
+    let saved_header = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT g.parameters #>> '{auth,name}'
+               FROM platform.connection c
+               JOIN platform.connection_generation g
+                 ON (g.connection_id, g.generation) = (c.id, c.active_generation)
+              WHERE c.name = $1",
+        )
+        .bind(name)
+    };
+
+    assert!(try_env_lock(&mut deployment, &org, &env).await?);
+    let refusal = command(
+        &mut control,
+        &mut system,
+        &envelope,
+        HostOperation::ConnectionWrite,
+        payload(),
+        None,
+    )
+    .await
+    .expect_err("the deployment holds the environment lock");
+    assert!(matches!(
+        refusal,
+        Refusal::Declared(refusal)
+            if matches!(refusal.as_ref(), DeclaredRefusal::DeploymentInProgress { field } if field == "env")
+    ));
+    assert_eq!(saved_header().fetch_one(&mut observer).await?, old_header);
+
+    unlock_all_advisory_locks(&mut deployment).await?;
+    command(
+        &mut control,
+        &mut system,
+        &envelope,
+        HostOperation::ConnectionWrite,
+        payload(),
+        None,
+    )
+    .await
+    .map_err(command_error)?;
+    assert_eq!(saved_header().fetch_one(&mut observer).await?, new_header);
+    Ok(())
+}
+
+async fn api_key_connection(
+    project: &mut PgConnection,
+    system: &mut PgConnection,
+    envelope: &Arc<Envelope>,
+    env: &str,
+    name: &str,
+    header: &str,
+) -> anyhow::Result<()> {
+    let mut tx = provisioning_transaction(project).await?;
+    sqlx::query(
+        "WITH saved AS (
+             INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id)
+             VALUES ($1,'http','api_key',uuidv7(),1,uuidv7()) RETURNING id
+         )
+         INSERT INTO platform.connection_generation(connection_id,generation,parameters)
+         SELECT id,1,$2 FROM saved",
+    )
+    .bind(name)
+    .bind(json!({
+        "primary-authority": "https://api.example.invalid",
+        "tls-verification": "verify-authority",
+        "auth": {"in": "header", "name": header}
+    }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    command(
+        project,
+        system,
+        envelope,
+        HostOperation::ConnectionSetCredential,
+        json!({
+            "project": "billing", "env": env, "name": name,
+            "credential": json!({"key": Uuid::new_v4()}).to_string()
+        }),
+        None,
+    )
+    .await
+    .map_err(command_error)?;
+    Ok(())
+}
+
+async fn candidate(
+    project: &mut PgConnection,
+    system: &mut PgConnection,
+    env: &str,
+    name: &str,
+) -> anyhow::Result<TestContext> {
+    let caller = PlatformComponent::Provisioning.principal_id();
+    let facts = read_system_facts(
+        system,
+        project,
+        caller,
+        &"acme".parse()?,
+        &env.parse()?,
+        HostOperation::ConnectionTest,
+        ConnectionLookup {
+            name: Some(name),
+            creation_types: None,
+        },
+    )
+    .await?;
+    let mut tx = wamn_identity::identity::transaction::read_connection(project, &caller).await?;
+    let mut database = Administration::new(&mut tx);
+    let outcome = configure(
+        &mut database,
+        &facts,
+        HostOperation::ConnectionTest,
+        Some(name),
+        None,
+    )
+    .await;
+    tx.rollback().await?;
+    let Outcome::Test(context) = outcome? else {
+        panic!("expected connection test context");
+    };
+    Ok(context)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn connection_copy_keeps_the_destination_credential() -> anyhow::Result<()> {
+    let source = database::project().await?;
+    let destination = database::project().await?;
+    let system = database::system().await?;
+    let mut stored = database::observer(&destination.postgres, &destination.database).await?;
+    let login = destination.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut observer = wamn_postgres::connect(login.as_str()).await?;
+    let login = source.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut source_observer = wamn_postgres::connect(login.as_str()).await?;
+    let mut source = source.admin().await?;
+    let mut destination = destination.admin().await?;
+    let mut system = system.admin().await?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
+    let name = "upstream";
+    api_key_connection(
+        &mut source,
+        &mut system,
+        &envelope,
+        "alpha",
+        name,
+        "X-Alpha-Key",
+    )
+    .await?;
+    api_key_connection(
+        &mut destination,
+        &mut system,
+        &envelope,
+        "beta",
+        name,
+        "X-Beta-Key",
+    )
+    .await?;
+
+    let expected = candidate(&mut source_observer, &mut system, "alpha", name).await?;
+    let before = candidate(&mut observer, &mut system, "beta", name).await?;
+    let destination_id = before.credential_id.expect("destination credential");
+    assert_ne!(
+        expected.credential_id.expect("source credential"),
+        destination_id
+    );
+    let caller = PlatformComponent::Provisioning.principal_id();
+    let mut tx =
+        wamn_identity::identity::transaction::read_connection(&mut source_observer, &caller)
+            .await?;
+    let source = copy_source(&mut tx, name)
+        .await?
+        .expect("source generation");
+    tx.rollback().await?;
+    assert_ne!(before.parameters, expected.parameters);
+    command(
+        &mut observer,
+        &mut system,
+        &envelope,
+        HostOperation::ConnectionCopy,
+        json!({"project":"billing","env":"beta","name":name,"source_env":"alpha"}),
+        Some(source),
+    )
+    .await
+    .map_err(command_error)?;
+
+    let copied = candidate(&mut observer, &mut system, "beta", name).await?;
+    assert_eq!(copied.parameters, expected.parameters);
+    assert_eq!(copied.credential_id, Some(destination_id));
+    assert!(
+        read_encrypted_credential(&mut stored, destination_id)
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn deactivation_refuses_only_the_selected_connection() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let system = database::system().await?;
+    let mut stored = database::observer(&project.postgres, &project.database).await?;
+    let login = project.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut observer = wamn_postgres::connect(login.as_str()).await?;
+    let mut project = project.admin().await?;
+    let mut system = system.admin().await?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
+    for name in ["retiring", "unrelated"] {
+        api_key_connection(
+            &mut project,
+            &mut system,
+            &envelope,
+            "dev",
+            name,
+            "X-Test-Key",
+        )
+        .await?;
+    }
+    let previous = candidate(&mut observer, &mut system, "dev", "unrelated")
+        .await?
+        .credential_id
+        .expect("unrelated credential");
+
+    command(
+        &mut observer,
+        &mut system,
+        &envelope,
+        HostOperation::ConnectionDeactivate,
+        json!({"project":"billing","env":"dev","name":"retiring"}),
+        None,
+    )
+    .await
+    .map_err(command_error)?;
+
+    let refusal = candidate(&mut observer, &mut system, "dev", "retiring")
+        .await
+        .expect_err("the selected connection is inactive");
+    let refusal = refusal.downcast_ref::<ConnectionError>().unwrap();
+    assert_eq!(
+        (refusal.code, refusal.field),
+        ("connection_inactive", "connection")
+    );
+    let unrelated = candidate(&mut observer, &mut system, "dev", "unrelated").await?;
+    assert_eq!(unrelated.credential_id, Some(previous));
+    assert!(
+        read_encrypted_credential(&mut stored, previous)
+            .await?
+            .is_some()
+    );
     Ok(())
 }

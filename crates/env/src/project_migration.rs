@@ -10,7 +10,7 @@ pub fn history_table(
 }
 
 /// Grant runtime use and default access on one application model schema.
-pub async fn grant_model_schema_access(
+pub(crate) async fn grant_model_schema_access(
     connection: &mut sqlx::PgConnection,
     login: &wamn_role::LoginName,
     schema: &str,

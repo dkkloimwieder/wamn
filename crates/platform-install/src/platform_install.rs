@@ -5,6 +5,10 @@ use std::{net::IpAddr, path::Path, time::Duration};
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use wamn_kubernetes::{Target, helm, org_resources};
+use wamn_registry::configuration::HOST_HTTP_PORT;
+
+use crate::org_install::{ENV_SQL_COMPONENT, SYSTEM_SQL_CONFIG};
+use crate::provision_org::SQL_ACCOUNT;
 
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const CERT_MANAGER_WEBHOOK: &str = "wamn-infrastructure-cert-manager-webhook";
@@ -12,6 +16,46 @@ const CNPG_WEBHOOK: &str = "cnpg-validating-webhook-configuration";
 const TRUST_MANAGER_WEBHOOK: &str = "trust-manager";
 const PLATFORM_RELEASE: &str = "wamn";
 const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(16);
+const EXCLUDED_IPV4_RANGES: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+fn set_platform_sql_names(values: &mut Value) {
+    values["systemSqlName"] = SYSTEM_SQL_CONFIG.into();
+    values["orgSqlAccount"] = SQL_ACCOUNT.into();
+}
+
+/// Set the fixed values for the platform chart.
+pub fn set_platform_values(values: &mut Value) {
+    set_platform_sql_names(values);
+    values["workloadNetwork"] = json!({
+        "hostHttpPort": HOST_HTTP_PORT,
+        "excludedIpv4Ranges": EXCLUDED_IPV4_RANGES,
+    });
+}
+
+/// Build the infrastructure overrides for the selected install phase.
+pub fn infrastructure_values(api_server: &[Value], enabled: bool) -> Value {
+    let mut values = json!({
+        "apiServer": api_server,
+        "trust-manager": {"enabled": enabled},
+        "plugin-barman-cloud": {"enabled": enabled},
+        "systemDatabase": {"enabled": enabled},
+        "envSqlComponent": ENV_SQL_COMPONENT,
+    });
+    set_platform_sql_names(&mut values);
+    values
+}
 
 pub(crate) async fn install_infrastructure(
     target: &Target,
@@ -25,16 +69,8 @@ pub(crate) async fn install_infrastructure(
     let set_dependents = |enabled: bool| {
         let file = std::fs::File::create(chart_values.path())
             .context("open resolved infrastructure values")?;
-        serde_json::to_writer(
-            file,
-            &json!({
-                "apiServer": api_server,
-                "trust-manager": {"enabled": enabled},
-                "plugin-barman-cloud": {"enabled": enabled},
-                "systemDatabase": {"enabled": enabled},
-            }),
-        )
-        .context("write resolved infrastructure values")
+        serde_json::to_writer(file, &infrastructure_values(api_server, enabled))
+            .context("write resolved infrastructure values")
     };
     let values = &[values, chart_values.path()];
     let (cert_manager_configured, cnpg_configured) = tokio::try_join!(
@@ -60,11 +96,12 @@ pub(crate) async fn install_platform(
     target: &Target,
     charts: &Path,
     values: &Path,
-    overrides: &Value,
+    mut overrides: Value,
 ) -> anyhow::Result<()> {
     let chart_values =
         tempfile::NamedTempFile::new().context("create a file for the resolved platform values")?;
-    serde_json::to_writer(chart_values.as_file(), overrides)
+    set_platform_values(&mut overrides);
+    serde_json::to_writer(chart_values.as_file(), &overrides)
         .context("write the resolved platform values")?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
     upgrade(

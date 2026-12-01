@@ -1,8 +1,8 @@
 //! PostgreSQL contracts of SQLx package migrations and the restricted login.
 
+use crate::project_migration;
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{MigrateError, Migration, MigrationType, Migrator};
-use wamn_env::project_migration;
 use wamn_postgres::migrations;
 
 fn source(version: i64, sql: &str) -> Migration {
@@ -26,13 +26,13 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let database = postgres.create_database("project").await?;
     let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    sqlx::raw_sql(wamn_env::project_setup::ensure_project_roles_sql())
+    sqlx::raw_sql(crate::project_setup::ensure_project_roles_sql())
         .execute(&mut admin)
         .await?;
-    sqlx::raw_sql(wamn_env::project_setup::catalog_schema_sql())
+    sqlx::raw_sql(crate::project_setup::catalog_schema_sql())
         .execute(&mut admin)
         .await?;
-    sqlx::raw_sql(wamn_env::project_setup::APP_SCHEMA_SQL)
+    sqlx::raw_sql(crate::project_setup::APP_SCHEMA_SQL)
         .execute(&mut admin)
         .await?;
     let component = wamn_principal::PlatformComponent::ApplyPackage;

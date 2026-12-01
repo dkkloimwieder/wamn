@@ -954,7 +954,6 @@ pub async fn run_job(
     }
 }
 
-/// Run a pod command such as `SHOW CONFIG` (C9), returning stdout on success.
 /// Ask the API server to authorize a request with the groups of a service-account token.
 pub(crate) async fn service_account_can(
     reviews: &Api<SubjectAccessReview>,
@@ -986,7 +985,6 @@ pub(crate) async fn service_account_can(
     Ok(status.allowed)
 }
 
-/// Run a command and return its standard output.
 /// The identity pods that the identity Service selects.
 pub(crate) async fn identity_pods(client: &kube::Client) -> anyhow::Result<(Service, Vec<Pod>)> {
     let service = Api::<Service>::namespaced(client.clone(), PLATFORM)

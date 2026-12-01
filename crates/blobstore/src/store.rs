@@ -114,40 +114,37 @@ fn backend(error: ObjectError) -> StoreError {
 
 /// One component's confined view of an object store.
 ///
-/// The bucket is fixed by the binding — this type never names another — and
-/// every key is resolved under `prefix`.
+/// The binding fixes the bucket. Every key resolves under the bound prefix.
+#[derive(Clone)]
 pub struct BoundContainer {
+    pub(super) objects: ContainerObjects,
+    pub(super) authority: ConnectionAuthority,
+}
+
+#[derive(Clone)]
+pub(super) struct ContainerObjects {
     pub(super) store: Objects,
     container: Arc<str>,
     prefix: Arc<str>,
     read_only: bool,
-    authority: ConnectionAuthority,
-}
-
-impl Clone for BoundContainer {
-    fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-            container: Arc::clone(&self.container),
-            prefix: Arc::clone(&self.prefix),
-            read_only: self.read_only,
-            authority: self.authority.clone(),
-        }
-    }
 }
 
 #[derive(Clone)]
-pub(super) enum ConnectionAuthority {
-    Live {
-        facts: Arc<ConnectionFacts>,
-        id: uuid::Uuid,
-        generation: i64,
-    },
+pub(super) struct ConnectionAuthority {
+    pub(super) facts: Arc<ConnectionFacts>,
+    pub(super) id: uuid::Uuid,
+    pub(super) generation: i64,
 }
 
 impl core::fmt::Debug for BoundContainer {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // The store handle can carry credentials; it is never rendered.
+        self.objects.fmt(formatter)
+    }
+}
+
+impl core::fmt::Debug for ContainerObjects {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The store handle can carry credentials.
         formatter
             .debug_struct("BoundContainer")
             .field("container", &self.container)
@@ -156,51 +153,21 @@ impl core::fmt::Debug for BoundContainer {
     }
 }
 
-impl BoundContainer {
-    /// Bind a component to one container and prefix.
-    pub(super) fn new(
-        store: Objects,
-        container: impl Into<Arc<str>>,
-        prefix: impl Into<Arc<str>>,
-        authority: ConnectionAuthority,
-    ) -> Self {
-        Self {
-            store,
-            container: container.into(),
-            prefix: prefix.into(),
-            read_only: false,
-            authority,
-        }
-    }
-
-    pub(super) fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    pub(super) async fn permit_connection(&self, verb: &'static str) -> Result<(), StoreError> {
-        self.permit_connection_from(verb, &mut ConnectionSource::Pool)
-            .await
-    }
-
-    pub(super) async fn permit_connection_from(
+impl ConnectionAuthority {
+    pub(super) async fn permit(
         &self,
         verb: &'static str,
         source: &mut ConnectionSource<'_>,
     ) -> Result<(), StoreError> {
-        let ConnectionAuthority::Live {
-            facts,
-            id,
-            generation,
-        } = &self.authority;
-        if !facts
-            .answer_from(id, source)
+        if !self
+            .facts
+            .answer_from(&self.id, source)
             .await
             .ok()
             .flatten()
             .is_some_and(|answer| {
                 answer.fact.status == ConnectionStatus::Active
-                    && answer.fact.active_generation == *generation
+                    && answer.fact.active_generation == self.generation
             })
         {
             return Err(StoreError::Refused {
@@ -209,6 +176,30 @@ impl BoundContainer {
             });
         }
         Ok(())
+    }
+}
+
+impl ContainerObjects {
+    pub(super) fn new(
+        store: Objects,
+        container: impl Into<Arc<str>>,
+        prefix: impl Into<Arc<str>>,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            store,
+            container: container.into(),
+            prefix: prefix.into(),
+            read_only,
+        }
+    }
+
+    pub(super) fn container(&self) -> &str {
+        &self.container
+    }
+
+    pub(super) fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     pub(super) fn permit_write(&self, verb: &'static str) -> Result<(), StoreError> {
@@ -233,52 +224,20 @@ impl BoundContainer {
         permit_raw_key(author_key, "raw mutation")?;
         self.path(author_key)
     }
-}
 
-impl BoundContainer {
-    /// The bound container's name. The only container this component can see.
-    pub fn container(&self) -> &str {
-        &self.container
-    }
-
-    pub(super) fn generation(&self) -> i64 {
-        let ConnectionAuthority::Live { generation, .. } = &self.authority;
-        *generation
-    }
-
-    pub(super) fn prefix(&self) -> &str {
-        &self.prefix
-    }
-
-    /// Write `body` at the caller's key, overwriting any existing object.
-    ///
-    /// The caller supplies the key and this never generates one, so a
-    /// redelivery of the same logical write lands on the same object — an
-    /// idempotent overwrite rather than a duplicate.
-    ///
-    /// # Errors
-    ///
-    /// Confinement or backend failure. The drain tests that the body is
-    /// complete before it reaches here.
-    pub async fn put(&self, author_key: &str, body: Vec<u8>) -> Result<(), StoreError> {
-        self.permit_connection("put").await?;
+    pub(super) async fn put(&self, author_key: &str, body: Vec<u8>) -> Result<(), StoreError> {
         self.permit_write("put")?;
         let path = self.raw_mutation_path(author_key)?;
         self.store.put(&path, body).await.map_err(backend)
     }
 
-    /// Read an inclusive byte range up to the object size.
-    ///
-    /// # Errors
-    ///
-    /// Returns an intake error if the resulting range exceeds [`MAX_OBJECT_BYTES`].
-    pub async fn get_range(
+    pub(super) async fn get_range(
         &self,
         author_key: &str,
         start: u64,
         end: u64,
+        permit_read: impl Future<Output = Result<(), StoreError>>,
     ) -> Result<Vec<u8>, StoreError> {
-        self.permit_connection("get").await?;
         let path = self.path(author_key)?;
         permit_raw_key(path.as_ref(), "get")?;
         let meta = self.store.head(&path).await.map_err(|error| match error {
@@ -296,7 +255,7 @@ impl BoundContainer {
                 observed,
             }));
         }
-        self.permit_connection("get").await?;
+        permit_read.await?;
         self.store
             .get_range(&path, start..to)
             .await
@@ -304,14 +263,7 @@ impl BoundContainer {
             .map_err(|error| StoreError::ResponseLost(error.into_source()))
     }
 
-    /// Whether an object exists at the caller's key.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the key is refused or the store fails.
-    /// Returns `Ok(false)` if the object is absent.
-    pub async fn has(&self, author_key: &str) -> Result<bool, StoreError> {
-        self.permit_connection("has").await?;
+    pub(super) async fn has(&self, author_key: &str) -> Result<bool, StoreError> {
         let path = self.path(author_key)?;
         permit_raw_key(path.as_ref(), "has")?;
         match self.store.head(&path).await {
@@ -321,15 +273,7 @@ impl BoundContainer {
         }
     }
 
-    /// Delete the object at the caller's key.
-    ///
-    /// Deleting an absent object succeeds, as the contract requires.
-    ///
-    /// # Errors
-    ///
-    /// Confinement or backend failure.
-    pub async fn delete(&self, author_key: &str) -> Result<(), StoreError> {
-        self.permit_connection("delete").await?;
+    pub(super) async fn delete(&self, author_key: &str) -> Result<(), StoreError> {
         self.permit_write("delete")?;
         let path = self.raw_mutation_path(author_key)?;
         match self.store.delete(&path).await {
@@ -339,14 +283,7 @@ impl BoundContainer {
         }
     }
 
-    /// Metadata for the object at the caller's key.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::NoSuchObject`] if the object is absent.
-    /// Returns an error if the key is refused or the store fails.
-    pub async fn head(&self, author_key: &str) -> Result<ObjectHead, StoreError> {
-        self.permit_connection("head").await?;
+    pub(super) async fn head(&self, author_key: &str) -> Result<ObjectHead, StoreError> {
         let path = self.path(author_key)?;
         permit_raw_key(path.as_ref(), "head")?;
         match self.store.head(&path).await {
@@ -363,33 +300,24 @@ impl BoundContainer {
         }
     }
 
-    /// Remove every author object under the bound prefix.
-    ///
-    /// Native file objects stay in the store.
-    ///
-    /// # Errors
-    ///
-    /// Backend failure.
-    pub async fn clear(&self) -> Result<(), StoreError> {
-        self.permit_connection("clear").await?;
+    pub(super) async fn clear<F>(
+        &self,
+        permit: impl Fn(&'static str) -> F,
+    ) -> Result<(), StoreError>
+    where
+        F: Future<Output = Result<(), StoreError>>,
+    {
         self.permit_write("clear")?;
+        permit("list").await?;
         for key in self.list().await? {
+            permit("delete").await?;
             self.delete(&key).await?;
         }
         Ok(())
     }
 
-    /// List author object keys relative to the bound prefix.
-    ///
-    /// Native file objects are omitted.
-    ///
-    /// # Errors
-    ///
-    /// Backend failure.
-    pub async fn list(&self) -> Result<Vec<String>, StoreError> {
+    pub(super) async fn list(&self) -> Result<Vec<String>, StoreError> {
         use futures_util::TryStreamExt as _;
-
-        self.permit_connection("list").await?;
 
         let trimmed = self.prefix.trim_end_matches('/');
         let scope = (!trimmed.is_empty()).then(|| ObjectPath::new(trimmed));
@@ -413,15 +341,115 @@ impl BoundContainer {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/common/connection.rs"]
-pub(crate) mod test_binding;
+impl BoundContainer {
+    async fn permit_connection(&self, verb: &'static str) -> Result<(), StoreError> {
+        self.authority
+            .permit(verb, &mut ConnectionSource::Pool)
+            .await
+    }
+
+    /// The bound container's name. The only container this component can see.
+    pub fn container(&self) -> &str {
+        self.objects.container()
+    }
+
+    /// Write `body` at the caller's key, overwriting any existing object.
+    ///
+    /// The caller supplies the key. A retry at the same key overwrites the object.
+    ///
+    /// # Errors
+    ///
+    /// Confinement or backend failure. The drain tests that the body is
+    /// complete before it reaches here.
+    pub async fn put(&self, author_key: &str, body: Vec<u8>) -> Result<(), StoreError> {
+        self.permit_connection("put").await?;
+        self.objects.put(author_key, body).await
+    }
+
+    /// Read an inclusive byte range up to the object size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an intake error if the resulting range exceeds [`MAX_OBJECT_BYTES`].
+    pub async fn get_range(
+        &self,
+        author_key: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.permit_connection("get").await?;
+        self.objects
+            .get_range(author_key, start, end, self.permit_connection("get"))
+            .await
+    }
+
+    /// Whether an object exists at the caller's key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key is refused or the store fails.
+    /// Returns `Ok(false)` if the object is absent.
+    pub async fn has(&self, author_key: &str) -> Result<bool, StoreError> {
+        self.permit_connection("has").await?;
+        self.objects.has(author_key).await
+    }
+
+    /// Delete the object at the caller's key.
+    ///
+    /// Deleting an absent object succeeds, as the contract requires.
+    ///
+    /// # Errors
+    ///
+    /// Confinement or backend failure.
+    pub async fn delete(&self, author_key: &str) -> Result<(), StoreError> {
+        self.permit_connection("delete").await?;
+        self.objects.delete(author_key).await
+    }
+
+    /// Metadata for the object at the caller's key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NoSuchObject`] if the object is absent.
+    /// Returns an error if the key is refused or the store fails.
+    pub async fn head(&self, author_key: &str) -> Result<ObjectHead, StoreError> {
+        self.permit_connection("head").await?;
+        self.objects.head(author_key).await
+    }
+
+    /// Remove every author object under the bound prefix.
+    ///
+    /// Native file objects stay in the store.
+    ///
+    /// # Errors
+    ///
+    /// Backend failure.
+    pub async fn clear(&self) -> Result<(), StoreError> {
+        self.permit_connection("clear").await?;
+        self.objects
+            .clear(|verb| self.permit_connection(verb))
+            .await
+    }
+
+    /// List author object keys relative to the bound prefix.
+    ///
+    /// Native file objects are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Backend failure.
+    pub async fn list(&self) -> Result<Vec<String>, StoreError> {
+        self.permit_connection("list").await?;
+        self.objects.list().await
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+
     use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
 
-    use super::test_binding::ActiveConnection;
     use super::*;
 
     fn unavailable(store: Arc<dyn ObjectStore>, container: &str, prefix: &str) -> BoundContainer {
@@ -445,27 +473,25 @@ mod tests {
             &"project-a".parse().unwrap(),
             &"dev".parse().unwrap(),
         );
-        BoundContainer::new(
-            Objects::new(store),
-            container,
-            prefix,
-            ConnectionAuthority::Live {
+        BoundContainer {
+            objects: ContainerObjects::new(Objects::new(store), container, prefix, false),
+            authority: ConnectionAuthority {
                 facts: Arc::new(facts),
                 id: uuid::Uuid::new_v4(),
                 generation: 1,
             },
-        )
+        }
     }
-    fn bound(connection: &ActiveConnection, prefix: &str) -> (BoundContainer, Arc<InMemory>) {
+
+    fn bound(prefix: &str) -> (ContainerObjects, Arc<InMemory>) {
         let store = Arc::new(InMemory::new());
-        (
-            connection.bind(
-                Arc::clone(&store) as Arc<dyn ObjectStore>,
-                "wamn-labels",
-                prefix,
-            ),
-            store,
-        )
+        let objects = ContainerObjects::new(
+            Objects::new(Arc::clone(&store) as Arc<dyn ObjectStore>),
+            "wamn-labels",
+            prefix,
+            false,
+        );
+        (objects, store)
     }
 
     #[test]
@@ -523,10 +549,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn put_get_delete_list_round_trip() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _store) = bound(&connection, "org-a/labels");
+        let (container, _store) = bound("org-a/labels");
 
         assert!(!container.has("a.zpl").await.expect("has succeeds"));
         container
@@ -536,15 +560,21 @@ mod tests {
         assert!(container.has("a.zpl").await.expect("has succeeds"));
         assert_eq!(
             container
-                .get_range("a.zpl", 0, u64::MAX)
+                .get_range("a.zpl", 0, u64::MAX, ready(Ok(())))
                 .await
                 .expect("get"),
             b"^XA^XZ"
         );
-        assert_eq!(container.get_range("a.zpl", 1, 2).await.unwrap(), b"XA");
+        assert_eq!(
+            container
+                .get_range("a.zpl", 1, 2, ready(Ok(())))
+                .await
+                .unwrap(),
+            b"XA"
+        );
         assert!(
             container
-                .get_range("a.zpl", 10, 20)
+                .get_range("a.zpl", 10, 20, ready(Ok(())))
                 .await
                 .unwrap()
                 .is_empty()
@@ -559,13 +589,10 @@ mod tests {
         assert!(container.list().await.expect("list").is_empty());
     }
 
-    /// The at-least-once rule: the CALLER supplies a deterministic key and put
-    /// overwrites, so a redelivery is one object, not two.
+    /// A repeated write at the same key overwrites the object.
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn a_redelivery_overwrites_rather_than_duplicating() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _store) = bound(&connection, "p");
+        let (container, _store) = bound("p");
 
         container
             .put("widget/W-42.zpl", b"first".to_vec())
@@ -583,7 +610,7 @@ mod tests {
         );
         assert_eq!(
             container
-                .get_range("widget/W-42.zpl", 0, u64::MAX)
+                .get_range("widget/W-42.zpl", 0, u64::MAX, ready(Ok(())))
                 .await
                 .expect("get"),
             b"second"
@@ -591,10 +618,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn listing_returns_author_relative_keys_and_never_the_prefix() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _store) = bound(&connection, "org-a/labels");
+        let (container, _store) = bound("org-a/labels");
         container.put("a.zpl", b"x".to_vec()).await.expect("put");
         container
             .put("deep/b.zpl", b"x".to_vec())
@@ -612,10 +637,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn a_traversal_key_is_refused_before_the_store_is_touched() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, store) = bound(&connection, "org-a");
+        let (container, store) = bound("org-a");
         // An object belonging to another project, planted directly.
         store
             .put(&Path::from("org-b/secret"), b"theirs".to_vec().into())
@@ -623,7 +646,7 @@ mod tests {
             .expect("plant");
 
         let error = container
-            .get_range("../org-b/secret", 0, u64::MAX)
+            .get_range("../org-b/secret", 0, u64::MAX, ready(Ok(())))
             .await
             .expect_err("must refuse");
         assert!(matches!(
@@ -638,10 +661,8 @@ mod tests {
 
     /// Deleting an absent object succeeds, as the contract requires.
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn deleting_an_absent_object_succeeds() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _store) = bound(&connection, "p");
+        let (container, _store) = bound("p");
         container
             .delete("never-existed")
             .await
@@ -649,12 +670,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn getting_an_absent_object_is_no_such_object() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _store) = bound(&connection, "p");
+        let (container, _store) = bound("p");
         let error = container
-            .get_range("absent", 0, u64::MAX)
+            .get_range("absent", 0, u64::MAX, ready(Ok(())))
             .await
             .expect_err("must fail");
         assert!(matches!(error, StoreError::NoSuchObject));
@@ -662,12 +681,20 @@ mod tests {
 
     /// Two bindings on one store cannot see each other's objects.
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn two_prefixes_on_one_store_are_isolated() {
-        let connection = ActiveConnection::start().await.expect("active connection");
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let a = connection.bind(Arc::clone(&store), "wamn-labels", "org-a");
-        let b = connection.bind(Arc::clone(&store), "wamn-labels", "org-b");
+        let a = ContainerObjects::new(
+            Objects::new(Arc::clone(&store)),
+            "wamn-labels",
+            "org-a",
+            false,
+        );
+        let b = ContainerObjects::new(
+            Objects::new(Arc::clone(&store)),
+            "wamn-labels",
+            "org-b",
+            false,
+        );
 
         a.put("shared-name.zpl", b"a's".to_vec())
             .await
@@ -677,13 +704,13 @@ mod tests {
             .expect("put");
 
         assert_eq!(
-            a.get_range("shared-name.zpl", 0, u64::MAX)
+            a.get_range("shared-name.zpl", 0, u64::MAX, ready(Ok(())))
                 .await
                 .expect("get"),
             b"a's"
         );
         assert_eq!(
-            b.get_range("shared-name.zpl", 0, u64::MAX)
+            b.get_range("shared-name.zpl", 0, u64::MAX, ready(Ok(())))
                 .await
                 .expect("get"),
             b"b's"
@@ -695,10 +722,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn head_reports_size_and_a_real_timestamp() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _store) = bound(&connection, "p");
+        let (container, _store) = bound("p");
         container.put("a.bin", vec![7; 42]).await.expect("put");
 
         let head = container.head("a.bin").await.expect("head");
@@ -715,18 +740,26 @@ mod tests {
 
     /// Clearing removes only author objects under the bound prefix.
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn clear_leaves_author_objects_in_another_prefix() {
-        let connection = ActiveConnection::start().await.expect("active connection");
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let mine = connection.bind(Arc::clone(&store), "wamn-labels", "org-a");
-        let theirs = connection.bind(Arc::clone(&store), "wamn-labels", "org-b");
+        let mine = ContainerObjects::new(
+            Objects::new(Arc::clone(&store)),
+            "wamn-labels",
+            "org-a",
+            false,
+        );
+        let theirs = ContainerObjects::new(
+            Objects::new(Arc::clone(&store)),
+            "wamn-labels",
+            "org-b",
+            false,
+        );
 
         mine.put("x.zpl", b"mine".to_vec()).await.expect("put");
         mine.put("deep/y.zpl", b"mine".to_vec()).await.expect("put");
         theirs.put("x.zpl", b"theirs".to_vec()).await.expect("put");
 
-        mine.clear().await.expect("clear");
+        mine.clear(|_| ready(Ok(()))).await.expect("clear");
 
         assert!(mine.list().await.expect("list").is_empty());
         assert_eq!(
@@ -735,23 +768,32 @@ mod tests {
             "clearing one binding must not touch a neighbour sharing the container"
         );
         assert_eq!(
-            theirs.get_range("x.zpl", 0, u64::MAX).await.expect("get"),
+            theirs
+                .get_range("x.zpl", 0, u64::MAX, ready(Ok(())))
+                .await
+                .expect("get"),
             b"theirs"
         );
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
     async fn read_binding_reads_but_refuses_every_mutation() {
-        let connection = ActiveConnection::start().await.expect("active connection");
-        let (container, _) = bound(&connection, "p");
+        let (container, store) = bound("p");
         container.put("item", b"original".to_vec()).await.unwrap();
-        let reader = container.with_read_only(true);
+        let reader = ContainerObjects::new(
+            Objects::new(store),
+            container.container(),
+            container.prefix(),
+            true,
+        );
         assert!(reader.put("item", b"changed".to_vec()).await.is_err());
         assert!(reader.delete("item").await.is_err());
-        assert!(reader.clear().await.is_err());
+        assert!(reader.clear(|_| ready(Ok(()))).await.is_err());
         assert_eq!(
-            reader.get_range("item", 0, u64::MAX).await.unwrap(),
+            reader
+                .get_range("item", 0, u64::MAX, ready(Ok(())))
+                .await
+                .unwrap(),
             b"original"
         );
         assert!(reader.has("item").await.unwrap());
@@ -759,7 +801,7 @@ mod tests {
         assert_eq!(reader.list().await.unwrap(), vec!["item"]);
     }
 
-    /// The store handle can carry credentials; Debug must never render it.
+    /// Debug must hide the store handle because it can carry credentials.
     #[test]
     fn debug_does_not_render_the_store_handle() {
         let private = "private-backend-marker";

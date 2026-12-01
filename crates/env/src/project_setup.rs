@@ -70,13 +70,13 @@ const PLATFORM_SURFACE_SQL: &str = include_str!("../../../deploy/sql/project-pla
 /// Every relation it creates carries a stamp trigger that calls
 /// `wamn_history.stamp_row()`, so the applier installs
 /// the record history schema first. The catalog bootstrap includes it.
-pub const APP_SCHEMA_SQL: &str = concat!(
+pub(crate) const APP_SCHEMA_SQL: &str = concat!(
     include_str!("../../../deploy/sql/app-schema.sql"),
     include_str!("../../../deploy/sql/definer-privileges.sql"),
 );
 
 /// Complete catalog bootstrap for a fresh project database.
-pub fn catalog_schema_sql() -> &'static str {
+pub(crate) fn catalog_schema_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         [
             include_str!("../../../deploy/sql/catalog-schema-prefix.sql"),
@@ -93,14 +93,14 @@ pub fn catalog_schema_sql() -> &'static str {
 }
 
 /// Create shared project roles before selecting the database owner.
-pub fn ensure_project_roles_sql() -> &'static str {
+pub(crate) fn ensure_project_roles_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         wamn_postgres::ensure_acl_roles_sql(&[APP_ROLE, wamn_role::PLATFORM_ROLE])
     });
     &SQL
 }
 
-pub fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
+pub(crate) fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
     match family {
         WorkloadRoleFamily::Platform => Some(PLATFORM_SURFACE_SQL.to_owned()),
         _ => None,
