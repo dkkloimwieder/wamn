@@ -22,5 +22,8 @@ wamn-connection-type.workspace = true
 wamn-gcp-metadata.workspace = true
 wamn-registry.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros"] }
+
 [lints]
 workspace = true
