@@ -1,4 +1,4 @@
--- Grant access after the identity issuer role and control store exist.
+-- Grant identity issuer access during finalization.
 DO $connect$ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_identity_issuer', current_database());
 END $connect$;

@@ -93,7 +93,7 @@ pub async fn run(cli: Cli) -> Result<(), IdentityServiceError> {
         .database
         .to_json()
         .map_err(|_| IdentityServiceError::new("encode identity database configuration failed"))?;
-    let mut config = IdentityConfig::new(&issuer, &database)?;
+    let mut config = IdentityConfig::new(&issuer, &database).await?;
     if let Command::Serve { password_port, .. } = cli.command {
         config.nats = settings.nats;
         let config = match settings.mail {

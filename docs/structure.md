@@ -111,7 +111,7 @@ Share nodes by default. An org can use a dedicated node pool. Keep the stock hos
 Store compute limits in `registry.env_quota`. Apply CPU and memory request quotas, a memory limit quota, and the LimitRange at provisioning. Require CPU and memory requests on WAMN pods. Run `wamn env create` to apply quota changes without restarting workloads.
 
 Use the environment account and Role for environment apply and `project_env.deactivate` Jobs. Use the project operation account and Role for deploy, rollback, stop, schema diff, schema apply, schema reset, and capture-gap Jobs.
-The owner ruling on B1-02 and D1-08 lets the operation Job upgrade the project chart and its environment host. The Job is trusted for the whole environment.
+The operation Job can upgrade the project chart and its environment host. The Job is trusted for the whole environment.
 Grant no `pods/exec` to the environment worker. Give it no Ingress rights. The project operation Role names the resources that Helm changes.
 Use one Helm storage namespace, `wamn-helm-<org>--<env>`, for each environment. Only Helm release records belong there. Project operation accounts can list those records and write their releases. This access spans projects in that environment.
 Scope Secret access by `resourceNames` where possible. WAMN charts grant no Secret watch. Charts name each object's target namespace. Helm uses server-side apply.
@@ -158,7 +158,7 @@ Provisioning checks namespace and database name limits. The first SQL Job record
 The environment boundary chart uses those values for namespaces, access, quotas, network policies, and worker configuration. It prepares the shared NATS user Secrets before environment apply.
 The org Helm storage namespace holds the boundary release. The boundary chart creates the separate environment storage namespace for env and project releases. Both environment namespaces and the default-deny NetworkPolicy survive boundary removal.
 Helm serializes installation and upgrades of the boundary release.
-Cloud provisioning owns the repository read grants and the environment backup bucket. [Backups and files](plan/review-restructure.md#t7-backups-and-files) and [Registry and deploy credentials](plan/review-restructure.md#t8-registry-and-deploy-credentials) specify the cloud grants.
+Cloud provisioning owns the repository read grants and the environment backup bucket.
 Helm creates the initial platform and org release namespaces. The infrastructure and org charts apply their labels.
 The platform chart supplies identity's envelope encryption settings.
 
@@ -220,7 +220,6 @@ Author, enable, disable, and list workflows through the application host. Check 
 Keep run SQL in the host. Each node call carries the run identity and role. A run executes its stored graph against the live release. Keep the implementation and delivery contract in [Request execution](architecture/execution.md#workflows).
 Use a durable consumer for an enabled Data change workflow. Start after the last stream sequence before the enable LSN, which is the log position at enable. Filter by entity and operation and discard earlier changes. Acknowledge admitted deliveries. End delivery on permanent refusals. Take back expired leases every 30 seconds. Default to three attempts for retryable and rate-limited errors.
 Workload teardown aborts the service and removes its routes and bindings. An aborted Request fails. A leased run can resume after the lease expires.
-The [workflow design](plan/review-restructure.md#6-workflow-design) owns the proposed component and consumer changes.
 
 ## Authored and generated contracts
 

@@ -1,7 +1,7 @@
 //! Repository tasks and platform publication.
 
 mod journey_cluster;
-#[path = "../../tests/journeys/support/cluster.rs"]
+#[path = "../../tests/journey-tests/support/cluster.rs"]
 mod journey_support;
 mod kind;
 mod machete;

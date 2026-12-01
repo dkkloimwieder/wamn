@@ -150,8 +150,8 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     );
     let exports = [
         ("WAMN_WORKFLOW_SERVICE_COMPONENT", workflow),
-        ("WAMN_ROLLBACK_FIXTURE_V1_SOURCE", fixture),
-        ("WAMN_ROLLBACK_FIXTURE_V2_SOURCE", healthy_rollout),
+        ("WAMN_ROLLBACK_FIXTURE_SOURCE", fixture),
+        ("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE", healthy_rollout),
         ("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE", failed_rollout),
         ("WAMN_INSTALLED_DIGEST_A_SOURCE", digest_a),
         ("WAMN_INSTALLED_DIGEST_B_SOURCE", digest_b),
@@ -319,17 +319,17 @@ fn rollback_edits(staged: &Path, failed: bool) -> Result<()> {
     fs::write(&handler, source)?;
     fs::write(
         handler.with_file_name("rollback_list_row.rs"),
-        include_bytes!("../../tests/journeys/fixtures/rollback/list_row.rs"),
+        include_bytes!("../../tests/journey-tests/fixtures/rollback/list_row.rs"),
     )?;
     fs::write(
         staged.join("migrations/0100_rollout_fixture.sql"),
-        include_bytes!("../../tests/journeys/fixtures/rollback/0100_rollout_fixture.sql"),
+        include_bytes!("../../tests/journey-tests/fixtures/rollback/0100_rollout_fixture.sql"),
     )?;
     Ok(())
 }
 
 fn installed_digest_edits(root: &Path, staged: &Path) -> Result<()> {
-    let fixtures = root.join("tests/journeys/fixtures/installed_digest");
+    let fixtures = root.join("tests/journey-tests/fixtures/installed_digest");
     let mut copied_migration = false;
     for entry in fs::read_dir(&fixtures)? {
         let path = entry?.path();

@@ -754,8 +754,8 @@ async fn register_projects(platform: &Platform) -> Result<()> {
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO registry.project_env (org, env, project, secret_name, instance_suffix)
-         SELECT p.org, e.env, p.id, p.id || '-db', '12345678'
+        "INSERT INTO registry.project_env (org, env, project, instance_suffix)
+         SELECT p.org, e.env, p.id, '12345678'
          FROM registry.project p JOIN registry.env e USING (org) WHERE p.org = $1",
     )
     .bind(ORG)

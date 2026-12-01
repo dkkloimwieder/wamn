@@ -76,21 +76,15 @@ impl OperationHost {
         component: &str,
         config: Arc<AppConfig>,
     ) -> anyhow::Result<()> {
-        if let Some(cache) = &self.connection_cache {
-            cache.bind_app(workload, &config)?;
-        }
+        self.authorization.bind_app(workload, &config)?;
         let context = if config
             .components
             .iter()
             .any(|component| !component.connections.is_empty())
         {
-            let cache = self
-                .connection_cache
-                .as_ref()
-                .context("connection cache is not configured")?;
             Some(Arc::new(wamn_connection::invocation::ReleaseContext::new(
                 Arc::clone(&config),
-                Arc::clone(cache).facts(Arc::clone(&config))?,
+                Arc::clone(&self.authorization).facts(Arc::clone(&config))?,
             )?))
         } else {
             None

@@ -4,6 +4,8 @@ DO $connect$ BEGIN
 END $connect$;
 
 GRANT USAGE ON SCHEMA identity, registry TO wamn_system_reader;
+GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(),
+    registry.login_principal(uuid) TO wamn_system_reader;
 GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text),
     identity.has_project_access(uuid,text,text,text) TO wamn_system_reader;
 GRANT SELECT ON registry.integration_type, registry.integration_type_version, registry.auth_type,

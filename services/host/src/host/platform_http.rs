@@ -221,7 +221,6 @@ mod tests {
         let postgres = Arc::new(wamn_plugin::OperationHost::new(
             Arc::clone(&pools),
             Arc::clone(&authorization),
-            None,
             wamn_engine::engine::MEMORY_CAP_BYTES as u64,
             Arc::new(wamn_blobstore::client::ObjectStorage::default()),
         ));

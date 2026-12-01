@@ -2,6 +2,7 @@
 //! OCI and environment tests.
 
 use std::fs;
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -81,7 +82,7 @@ pub fn fixture_registry<R: serde::de::DeserializeOwned>(root: &Path, server: &Se
 #[derive(Debug)]
 pub struct Server {
     pub reference: oci_client::Reference,
-    methods: Arc<Mutex<Vec<Vec<u8>>>>,
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -89,8 +90,8 @@ impl Server {
     pub async fn start(responses: Vec<(u16, Vec<u8>)>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let received = Arc::clone(&methods);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&requests);
         let task = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -106,9 +107,9 @@ impl Server {
                     (200, &b""[..])
                 } else {
                     let method = request.split(|&byte| byte == b' ').next().unwrap();
-                    let mut methods = received.lock().unwrap();
-                    let index = methods.len();
-                    methods.push(method.to_vec());
+                    let mut requests = received.lock().unwrap();
+                    let index = requests.len();
+                    requests.push(method.to_vec());
                     let (status, body) = &responses[index.min(responses.len() - 1)];
                     (*status, body.as_slice())
                 };
@@ -123,19 +124,15 @@ impl Server {
         });
         Self {
             reference: format!("{address}/components:fixture").parse().unwrap(),
-            methods,
+            requests,
             task,
         }
     }
 
-    /// The scripted requests answered so far, not counting `GET /v2/`.
-    pub fn requests(&self) -> usize {
-        self.methods.lock().unwrap().len()
-    }
-
-    /// The methods of the scripted requests, excluding the registry probe.
-    pub fn request_methods(&self) -> Vec<Vec<u8>> {
-        self.methods.lock().unwrap().clone()
+    /// Read the methods in the request log. The log excludes the registry probe.
+    /// The returned view holds the log lock.
+    pub fn requests(&self) -> impl Deref<Target = Vec<Vec<u8>>> + '_ {
+        self.requests.lock().unwrap()
     }
 }
 

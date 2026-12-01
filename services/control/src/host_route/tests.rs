@@ -24,13 +24,14 @@ use wamn_identity::identity::password::issue_invitation;
 use wamn_identity::identity::session_keys::{initialize_session_key, session_jwks};
 use wamn_identity::password::{Password, password_work};
 use wamn_identity::session_exchange::{self, Exchange};
+use wamn_identity::session_token;
 use wamn_identity_protocol::{PlatformComponent, PrincipalId};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{OrgId, name};
 use wamn_test_infrastructure::containers::Postgres;
 use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url};
 
-use wamn_identity_client::{TOKEN_PATH, users::UserClient};
+use wamn_identity_client::users::UserClient;
 
 use crate::project_login::ProjectLogins;
 
@@ -96,8 +97,8 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
          SELECT registry.provision_env('acme', 'dev');
          SELECT registry.provision_env('acme', 'paused');
          UPDATE registry.env SET active = false WHERE org = 'acme' AND env = 'paused';
-         INSERT INTO registry.project_env (org, env, project, secret_name, instance_suffix)
-           SELECT org, env, 'alpha', 'fixture-only', 'a1b2c3d4'
+         INSERT INTO registry.project_env (org, env, project, instance_suffix)
+           SELECT org, env, 'alpha', 'a1b2c3d4'
            FROM registry.env WHERE org = 'acme';
          INSERT INTO identity.principal (id, type, subject, email, display_name) VALUES
            ('00000000-0000-0000-0000-000000000001', 'user', 'admin@example.invalid', 'admin@example.invalid', 'Admin'),
@@ -214,8 +215,8 @@ async fn landing_lists_browser_apps_with_project_access_and_refuses_other_defaul
          SELECT registry.provision_env('acme', 'dev');
          SELECT registry.provision_env('acme', 'qa');
          SELECT registry.provision_env('acme', 'private');
-         INSERT INTO registry.project_env (org, env, project, secret_name, instance_suffix)
-           SELECT org, env, 'stock', 'fixture-only', 'a1b2c3d4'
+         INSERT INTO registry.project_env (org, env, project, instance_suffix)
+           SELECT org, env, 'stock', 'a1b2c3d4'
            FROM registry.env WHERE org = 'acme';
          INSERT INTO identity.principal (id, type, subject, email, display_name)
            VALUES ('00000000-0000-0000-0000-000000000001', 'user', 'member@example.invalid',
@@ -579,7 +580,7 @@ async fn control_sessions(
             Exchange {
                 issuer: identity_issuer,
                 audience: &audience,
-                started_at: session_exchange::unix_seconds().context("current Unix time")?,
+                started_at: session_token::unix_seconds().context("current Unix time")?,
                 envelope: &envelope,
             },
             &work,
@@ -727,11 +728,7 @@ fn unused_identity_client(database: &str, issuer: &str) -> anyhow::Result<UserCl
         .query_pairs()
         .find_map(|(name, value)| (name == "sslrootcert").then_some(value))
         .context("test database trust certificate")?;
-    UserClient::new(
-        issuer,
-        Path::new(certificate.as_ref()),
-        Path::new(TOKEN_PATH),
-    )
+    UserClient::new(issuer, Path::new(certificate.as_ref()))
 }
 
 #[tokio::test]

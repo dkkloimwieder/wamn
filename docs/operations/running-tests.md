@@ -35,8 +35,8 @@ The command then prints one `export` line for each prepared input.
 | Variable | Prepared input |
 | --- | --- |
 | `WAMN_WORKFLOW_SERVICE_COMPONENT` | The release build of the `workflow-service` guest |
-| `WAMN_ROLLBACK_FIXTURE_V1_SOURCE` | The original platform fixture source |
-| `WAMN_ROLLBACK_FIXTURE_V2_SOURCE` | The next healthy release of the platform fixture |
+| `WAMN_ROLLBACK_FIXTURE_SOURCE` | The original platform fixture source |
+| `WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE` | The next healthy release of the platform fixture |
 | `WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE` | The platform fixture release that cannot link on the host |
 | `WAMN_INSTALLED_DIGEST_A_SOURCE` | The platform fixture with the installed-digest version |
 | `WAMN_INSTALLED_DIGEST_B_SOURCE` | The same package and version with an added schema |
@@ -188,7 +188,7 @@ An exact filter that matches no test still passes. Make sure that the result nam
 Shared test helpers live in `wamn-test-infrastructure`, at `test-support/infrastructure/`.
 It is a development dependency only.
 A helper that one crate uses lives in the `tests/common/` directory of that crate.
-For example, the deployment fixture of `app_routes_kind` lives in `tests/journeys/tests/common/`.
+For example, the deployment fixture of `app_routes_kind` lives in `tests/journey-tests/tests/common/`.
 No crate in either workspace defines a `test-util` feature.
 Tests use the production constructors with real inputs. Production code has no test-only constructor.
 

@@ -16,7 +16,7 @@ struct RequestHead {
     headers: Vec<Header>,
 }
 
-use wamn_routes::http_route_data::RouteDefinition;
+use wamn_routes::http_route_data::{PageLimit, PageLimitType, RouteDefinition};
 
 /// Trace context forwarded unchanged to component execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +115,6 @@ struct SchemaInvalid {
     pointer: String,
 }
 
-#[cfg(target_arch = "wasm32")]
 impl SchemaInvalid {
     /// Read the pointer from the refusal.
     #[must_use]
@@ -131,6 +130,60 @@ impl std::fmt::Display for SchemaInvalid {
 }
 
 impl std::error::Error for SchemaInvalid {}
+
+fn validate_read_limits(route: &RouteDefinition, payload: &str) -> Result<(), SchemaInvalid> {
+    let Some(limits) = &route.read_limits else {
+        return Ok(());
+    };
+    let input: Value =
+        serde_json::from_str(payload).map_err(|_| SchemaInvalid::from_refusal(String::new()))?;
+    for (index, request_element) in input.as_array().into_iter().flatten().enumerate() {
+        if let Some(page) = &limits.page_limit
+            && let Some(limit) = request_element.get("limit")
+            && !accepts_page_limit(page, limit)
+        {
+            return Err(SchemaInvalid::from_refusal(format!("/{index}/limit")));
+        }
+        for band in &limits.band_starts {
+            let value = request_element
+                .get("filter")
+                .and_then(|filter| filter.get(&band.field));
+            if (band.required || value.is_some())
+                && value.and_then(|value| value.get("min")).is_none()
+            {
+                let field = band.field.replace('~', "~0").replace('/', "~1");
+                return Err(SchemaInvalid::from_refusal(format!(
+                    "/{index}/filter/{field}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn accepts_page_limit(page: &PageLimit, value: &Value) -> bool {
+    if value.is_null() {
+        return page.nullable;
+    }
+    let value = match page.wire_type {
+        PageLimitType::Integer => value.as_u64(),
+        PageLimitType::DecimalString => value.as_str().and_then(|text| {
+            if !text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                || (text.len() > 1 && text.starts_with('0'))
+            {
+                return None;
+            }
+            text.parse().ok()
+        }),
+    };
+    value.is_some_and(|limit| {
+        page.minimum
+            .is_none_or(|minimum| limit >= u64::from(minimum))
+            && page
+                .maximum
+                .is_none_or(|maximum| limit <= u64::from(maximum))
+    })
+}
 
 /// Incremental request-body source. A read error prevents invocation.
 trait BodyReader {

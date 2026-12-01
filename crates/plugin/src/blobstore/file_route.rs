@@ -33,10 +33,11 @@ use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, Route
 use wamn_app::native_routes::FILE_UNAVAILABLE;
 use wamn_blobstore::client::ObjectStorage;
 use wamn_blobstore::files::{FileStorageError, FileStorageErrorType, StoredFiles};
-use wamn_connection::connection_facts::ConnectionSource;
+use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionSource};
 use wamn_engine::ingress::IngressRouting;
 use wamn_http::native_routes::{error_response, json_response};
 use wamn_identity_protocol::PrincipalId;
+use wamn_package::ComponentConnectionType;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::WamnPostgres;
 
@@ -210,7 +211,8 @@ impl FileRoutes {
                     .find_map(|component| {
                         wamn_app::app_config::binding(release, &component.name, name.as_str())
                             .filter(|binding| {
-                                binding.interface == "wasmcloud:blobstore"
+                                binding.interface
+                                    == ComponentConnectionType::Blobstore.import_package()
                                     && pinned_text
                                         .as_deref()
                                         .is_none_or(|id| id == binding.connection_id)
@@ -243,9 +245,8 @@ impl FileRoutes {
                 answer.fact.status == wamn_connection::connection_memory::ConnectionStatus::Active
             })
             .ok_or_else(|| refused(FileRefusal::BindingRefused, "connection"))?;
-        let generation = &answer.generation;
         // A stored file can use its active connection without a current app declaration.
-        if !matches!(generation.integration_type.as_str(), "gcs" | "s3") {
+        if !matches!(&answer.definition, ConnectionDefinition::Blobstore(_)) {
             return Err(refused(FileRefusal::BindingRefused, "connection"));
         }
         Ok(FileConnection {
@@ -790,7 +791,8 @@ fn principal(
 fn declares_store(app: &AppConfig, alias: &wamn_package::canonical_name::CanonicalName) -> bool {
     app.components.iter().any(|component| {
         wamn_app::app_config::binding(app, &component.name, alias.as_str()).is_some_and(|binding| {
-            binding.interface == "wasmcloud:blobstore" && binding.selector.name() == Some(alias)
+            binding.interface == ComponentConnectionType::Blobstore.import_package()
+                && binding.selector.name() == Some(alias)
         })
     })
 }

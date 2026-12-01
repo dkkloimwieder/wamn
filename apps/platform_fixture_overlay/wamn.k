@@ -3,14 +3,14 @@
 import manifest
 
 manifest.Package {
-    package = {id = "platform_fixture_overlay", version = "2.1.1"}
+    package = {id = "platform_fixture_overlay", version = "2.1.2"}
     # The pin is the contract with the base: its version and the digest of its
     # built component. Nothing here imports the base's wamn.k.
     base_dependencies = {
         base_fixture = {
             package = "platform_fixture"
-            version = "2.1.3"
-            digest = "sha256:3588079595e41391c0e55f3938297f00725e5c374bd04fade07b58915542f685"
+            version = "2.1.5"
+            digest = "sha256:0080071a87929393ea458320391e392ea541484a284fa087182b27a030a673ac"
             operations = ["widget.archive"]
         }
     }

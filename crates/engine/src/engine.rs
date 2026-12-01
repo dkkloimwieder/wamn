@@ -35,12 +35,11 @@ const ALLOWED_POOLING_ENV: [&str; 5] = [
     "WASMTIME_POOLING_TABLE_KEEP_RESIDENT",
 ];
 
-/// Build wasmCloud's native memory budgets from WAMN's two capacity knobs.
+/// Build wasmCloud's native memory budgets from WAMN's capacity limits.
 ///
-/// `max_guest_memory` remains derived from the container limit. Enforce mode
-/// refuses growth beyond that shared budget. WAMN
-/// owns the per-memory ceiling and allocator instance count, which are the two
-/// values it previously installed through a bespoke pooling configuration.
+/// The container limit sets `max_guest_memory`.
+/// Enforce mode refuses growth beyond that shared budget.
+/// WAMN sets the limit for each memory and the allocator's instance count.
 pub fn host_memory_budgets(
     memory_cap_bytes: usize,
     core_instances: u32,

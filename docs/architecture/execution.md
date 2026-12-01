@@ -152,7 +152,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:user/disable@0.10.0` | Takes `principal_id` and disables the principal. Answers `principal_id` and `status: disabled`. Refuses with `user_in_another_org` if another org has an active membership for the user. |
 | `wamn-control:user/activate@0.10.0` | Takes `principal_id` and makes the org membership active. It restores no access. |
 | `wamn-control:user/deactivate@0.10.0` | Takes `principal_id`, removes the member's environment memberships, project roles and org roles in the org, then makes the membership inactive. |
-| `wamn-control:project/list@0.10.0` | Lists the org’s projects as `{name, state}`. `state` comes from the project flag. |
+| `wamn-control:project/list@0.10.0` | Lists the org's projects as `{name, active}`. `active` is a boolean. |
 | `wamn-control:org-admin/grant@0.10.0` | Takes `principal_id` of an active member and writes only the explicit `org-admin` grant. Authorization derives access below it. |
 | `wamn-control:org-admin/revoke@0.10.0` | Takes `principal_id` and removes only `org-admin`. Other explicit grants stay. |
 | `wamn-control:env/list@0.10.0` | Takes `project`. Answers `envs`: environments of the project as `{name, state}`. |
@@ -314,7 +314,7 @@ The entry bounds a page by the declared contract maximum, usually 100, and by th
 The generated typed export validates the remaining input.
 The memory of a read is bounded by the statement's declared limit and the platform ceiling.
 The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_route_data`](../../crates/routes/src/http_route_data.rs) shows the ceiling.
-The test `a_read_above_its_declared_maximum_is_refused` in [`app_routes_kind`](../../tests/journeys/tests/app_routes_kind.rs) shows the refusal.
+The test `a_read_above_its_declared_maximum_is_refused` in [`app_routes_kind`](../../tests/journey-tests/tests/app_routes_kind.rs) shows the refusal.
 The route component invokes the application through the host converter.
 The typed query returns its page. The host retains the read's WAL position for a list ETag.
 Platform endpoints use native handlers. Workflows and edge calls use the shared operation entry.

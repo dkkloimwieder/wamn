@@ -36,9 +36,9 @@ const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 common::journey! {
     async fn failed_rollout_restores_the_serving_replica_set() -> anyhow::Result<()> {
-        let original = rollback_source("WAMN_ROLLBACK_FIXTURE_V1_SOURCE")?;
+        let original = rollback_source("WAMN_ROLLBACK_FIXTURE_SOURCE")?;
         let broken = rollback_source("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE")?;
-        let next = rollback_source("WAMN_ROLLBACK_FIXTURE_V2_SOURCE")?;
+        let next = rollback_source("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE")?;
         let app = App::prepare(&original, FIXTURE).await.context("deploy the original fixture")?;
         let env = &app.env;
         let routes = &app.routes;
@@ -161,9 +161,9 @@ common::journey! {
 
 common::journey! {
     async fn rollback_serves_every_call_through_web() -> anyhow::Result<()> {
-        let v1 = rollback_source("WAMN_ROLLBACK_FIXTURE_V1_SOURCE")?;
-        let v2 = rollback_source("WAMN_ROLLBACK_FIXTURE_V2_SOURCE")?;
-        let mut app = App::prepare(&v1, FIXTURE).await.context("prepare rollback fixture version 1")?;
+        let original_source = rollback_source("WAMN_ROLLBACK_FIXTURE_SOURCE")?;
+        let next_source = rollback_source("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE")?;
+        let mut app = App::prepare(&original_source, FIXTURE).await.context("prepare rollback fixture version 1")?;
         app.routes.client = HttpClient::builder(CALL_DEADLINE).build()?;
         let env = &app.env;
         let routes = &app.routes;
@@ -198,7 +198,7 @@ common::journey! {
         })
         .await?;
 
-        env.deploy(&v2, FIXTURE).await.context("deploy rollback fixture version 2")?;
+        env.deploy(&next_source, FIXTURE).await.context("deploy rollback fixture version 2")?;
         let second = within(OBSERVE_DEADLINE, "read version 2 workload", async {
             component_digests(&workloads.get(&workload).await?)
         })

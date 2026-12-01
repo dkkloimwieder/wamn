@@ -79,7 +79,7 @@ fn service_endpoint(value: &str, route: &str) -> anyhow::Result<Url> {
 
 #[cfg(test)]
 mod tests {
-    use super::users::{UserClient, UserRefused, invitation_body};
+    use super::users::{UserRefused, decode_create_response, invitation_body};
     use super::*;
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -144,7 +144,8 @@ mod tests {
     }
 
     struct HttpsFixture {
-        client: UserClient,
+        http: IdentityHttp,
+        endpoint: Url,
         received: tokio::sync::mpsc::UnboundedReceiver<String>,
         task: tokio::task::JoinHandle<()>,
         directory: PathBuf,
@@ -157,10 +158,7 @@ mod tests {
         }
     }
 
-    async fn https_fixture(
-        server_name: &str,
-        response: impl FnOnce(&str) -> String,
-    ) -> HttpsFixture {
+    async fn https_fixture(server_name: &str, response: String) -> HttpsFixture {
         static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
         let directory = std::env::temp_dir().join(format!(
             "wamn-identity-client-{}-{}",
@@ -209,14 +207,12 @@ mod tests {
         let acceptor = TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint = format!("https://{address}/identity");
-        let client = UserClient::new(
-            &endpoint,
+        let endpoint = Url::parse(&format!("https://{address}/identity")).unwrap();
+        let http = IdentityHttp::new(
             &write_input("ca.pem", &ca.pem()),
             &write_input("token", "fixture-token"),
         )
         .unwrap();
-        let response = response(&endpoint);
         let (sender, received) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -262,7 +258,8 @@ mod tests {
             }
         });
         HttpsFixture {
-            client,
+            http,
+            endpoint,
             received,
             task,
             directory,
@@ -270,7 +267,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_user_request_posts_the_email_and_names_a_refusal() {
+    async fn identity_post_decodes_user_creation_success_and_refusal() {
+        let payload = br#"{"email":"ann@example.test","display_name":"Ann"}"#;
         for (status, body, refused) in [
             (
                 "200 OK",
@@ -283,21 +281,24 @@ mod tests {
                 true,
             ),
         ] {
-            let mut fixture = https_fixture("127.0.0.1", |_| {
-                format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-            })
-            .await;
-            let result = fixture.client.create("ann@example.test", "Ann").await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut fixture = https_fixture("127.0.0.1", reply).await;
+            let response = fixture
+                .http
+                .post(&fixture.endpoint, payload.to_vec())
+                .await
+                .unwrap();
+            let result = decode_create_response(response).await;
             let request = fixture.received.recv().await.unwrap();
-            assert!(request.starts_with("POST /identity/users HTTP/1.1\r\n"));
-            let (_, sent) = request.split_once("\r\n\r\n").unwrap();
-            {
-                let observed = &(serde_json::from_str::<serde_json::Value>(sent).unwrap());
-                assert_eq!(observed["email"], serde_json::json!("ann@example.test"));
-                assert_eq!(observed["display_name"], serde_json::json!("Ann"));
-            };
+            let (headers, sent) = request.split_once("\r\n\r\n").unwrap();
+            let request_line = format!("POST {} HTTP/1.1", fixture.endpoint.path());
+            assert_eq!(headers.lines().next(), Some(request_line.as_str()));
+            assert_eq!(sent.as_bytes(), payload);
             if refused {
-                assert!(result.unwrap_err().downcast_ref::<UserRefused>().is_some());
+                assert!(result.unwrap_err().is::<UserRefused>());
             } else {
                 let reply = result.unwrap();
                 assert_eq!(reply.principal_id, PRINCIPAL.parse().unwrap());

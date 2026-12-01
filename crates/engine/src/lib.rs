@@ -5,8 +5,6 @@
 //! - [`engine`]: the production engine builder, its pooling and host-memory
 //!   budgets, and the socket policy every guest runs under.
 //! - [`lifecycle`]: bounded service shutdown and native liveness supervision.
-//! - [`HostPlugin`]: the plugin trait. It is wash-runtime's trait, re-exported.
-//!   The engine owns no plugin trait of its own.
 //! - [`ingress`]: HTTP authentication from workload configuration.
 //! - [`entry_operation`]: the generated host side of `wamn:operation`, the
 //!   entry-owned operation boundary of the ingress guest. Each host
@@ -43,7 +41,4 @@ pub mod lifecycle;
 pub mod operation;
 mod route_bindings;
 
-pub use engine::{
-    DEFAULT_CORE_INSTANCES, build_engine, build_engine_with_host_memory, host_memory_budgets,
-};
-pub use wash_runtime::plugin::HostPlugin;
+pub use engine::build_engine;

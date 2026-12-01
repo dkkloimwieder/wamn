@@ -15,9 +15,7 @@ describe("Projects and Project", () => {
       const address = new URL(String(url), "http://fixture");
       if (address.pathname.endsWith("/project/list"))
         return new Response(
-          JSON.stringify([
-            { value: { projects: [{ name: "widgets", state: "active" }], next_cursor: null, total: 1 } },
-          ]),
+          JSON.stringify([{ value: { projects: [{ name: "widgets", active: true }], next_cursor: null, total: 1 } }]),
         );
       if (address.pathname.endsWith("/env/list") && !address.searchParams.has("limit"))
         return new Response(JSON.stringify([{ value: { envs: [] } }]));
@@ -65,7 +63,7 @@ describe("Projects and Project", () => {
       if (address.pathname.endsWith("/env/list"))
         return new Response(JSON.stringify([{ value: { envs: [{ name: "dev", state: "active" }] } }]));
       if (address.pathname.endsWith("/project/list"))
-        return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]));
+        return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", active: true }] } }]));
       requests.push(Object.fromEntries([...address.searchParams].map(([name, value]) => [name, JSON.parse(value)])));
       // The browser shows these rows as the server returns them.
       const members = ["Alex", "Blair"].map((name, index) => ({
@@ -135,7 +133,7 @@ describe("Projects and Project", () => {
     const session = identity(true);
     const fetch: typeof globalThis.fetch = async (url, init) =>
       String(url).startsWith("/api/wamn_control/project/list")
-        ? new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]))
+        ? new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", active: true }] } }]))
         : session.fetch(url, init);
     window.history.pushState({}, "", `/${CONTROL}`);
     vi.stubGlobal("fetch", fetch);
@@ -167,9 +165,7 @@ describe("Projects and Project", () => {
           JSON.stringify([{ request_id: body[0].request_id, value: { project: body[0].value.project } }]),
         );
       }
-      return new Response(
-        JSON.stringify([{ value: { projects: projects.map((name) => ({ name, state: "inactive" })) } }]),
-      );
+      return new Response(JSON.stringify([{ value: { projects: projects.map((name) => ({ name, active: false })) } }]));
     };
     window.history.pushState({}, "", `/${CONTROL}/projects`);
     vi.stubGlobal("fetch", fetch);
@@ -229,7 +225,7 @@ describe("Projects and Project", () => {
       const value = String(url).includes("/env/list")
         ? { envs: [{ name: "dev", state: "active" }] }
         : String(url).includes("/project/list")
-          ? { projects: [{ name: "widgets", state: "active" }] }
+          ? { projects: [{ name: "widgets", active: true }] }
           : { members: [] };
       return new Response(JSON.stringify([{ value }]));
     };
@@ -249,7 +245,7 @@ describe("Projects and Project", () => {
       const value = path.endsWith("/env/list")
         ? { envs: [{ name: "envs", state: "inactive" }] }
         : path.endsWith("/project/list")
-          ? { projects: [{ name: "widgets", state: "active" }] }
+          ? { projects: [{ name: "widgets", active: true }] }
           : {
               members: [
                 {
@@ -299,7 +295,7 @@ describe("Project page errors", () => {
             },
           ]),
         );
-      return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", state: "active" }] } }]));
+      return new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", active: true }] } }]));
     };
     renderControl("projects/widgets/members", controlSections, fetch);
     expect(await screen.findByRole("alert")).toBeTruthy();
@@ -479,7 +475,7 @@ describe("project state action", () => {
           );
         }
         const value = path.includes("/project/list")
-          ? { projects: [{ name: "widgets", state }] }
+          ? { projects: [{ name: "widgets", active: state === "active" }] }
           : path.includes("/env/list")
             ? { envs: [] }
             : { members: [] };

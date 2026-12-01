@@ -76,13 +76,47 @@ fn operation_contracts(
 mod tests {
     use std::path::Path;
 
-    use wamn_test_infrastructure::operations::sealed;
+    use wamn_build_output::package_manifest_path;
+    use wamn_package::manifest::OperationOwners;
 
     use super::*;
 
+    fn package_version(
+        package_id: &wamn_package::PackageName,
+    ) -> wamn_package::package_version::PackageVersion {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps")
+            .join(package_id.as_str());
+        let path = package_manifest_path(&root);
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        OperationOwners::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+            .package
+            .version
+    }
+
+    /// Resolve an authored operation reference to its registered operation ID.
+    fn sealed(reference: &str) -> wamn_package::registered_operation::RegisteredOperation {
+        let (prefix, path) = reference
+            .split_once(':')
+            .unwrap_or_else(|| panic!("{reference:?} is not an operation reference"));
+        let package = prefix
+            .replace('-', "_")
+            .parse()
+            .expect("valid package name");
+        let local = path
+            .replace('-', "_")
+            .replace('/', ".")
+            .parse()
+            .expect("valid local operation");
+        wamn_package::operation_token(&package, &package_version(&package), &local)
+            .unwrap_or_else(|error| panic!("seal {reference:?}: {error}"))
+    }
+
     fn fixture_route(reference: &str) -> RouteContract {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_fixture");
-        let bytes = std::fs::read(wamn_build_output::package_manifest_path(&root))
+        let bytes = std::fs::read(package_manifest_path(&root))
             .expect("read the compiled platform fixture");
         let manifest = wamn_component_policy::PackageManifest::from_slice(&bytes)
             .expect("parse the compiled platform fixture");

@@ -11,12 +11,12 @@ pub(crate) async fn record_project_env(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     triple: &Triple,
     target: &str,
-    secret_name: &str,
     candidate: &InstanceSuffix,
     prod: bool,
     disposable: bool,
 ) -> anyhow::Result<InstanceSuffix> {
-    let namespace = deployment::namespace(transaction, &triple.org, &triple.env)
+    // Refuse an unprovisioned environment before recording the project.
+    deployment::namespace(transaction, &triple.org, &triple.env)
         .await?
         .with_context(|| format!("env {}/{} is not provisioned", triple.org, triple.env))?;
     deployment::record_project(transaction, &triple.org, &triple.project)
@@ -42,8 +42,6 @@ pub(crate) async fn record_project_env(
         transaction,
         &deployment::Registration {
             triple,
-            secret_name,
-            secret_namespace: Some(&namespace),
             instance_suffix: candidate,
             prod,
             disposable,

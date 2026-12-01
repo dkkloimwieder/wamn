@@ -145,7 +145,7 @@ mod tests {
             repository(&server).manifest().await.unwrap(),
             Some((body.clone(), bytes_sha256(&body)))
         );
-        assert_eq!(server.requests(), 2);
+        assert_eq!(server.requests().len(), 2);
         assert!(start.elapsed() >= Duration::from_secs(1));
     }
 
@@ -165,14 +165,14 @@ mod tests {
             .await
             .is_err()
         );
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]
     async fn manifest_404_is_absent_without_retry() {
         let server = Server::start(vec![(404, Vec::new())]).await;
         assert!(repository(&server).manifest().await.unwrap().is_none());
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]
@@ -184,7 +184,7 @@ mod tests {
             error.downcast_ref::<OciDistributionError>(),
             Some(OciDistributionError::ServerError { code: 504, .. })
         ));
-        assert_eq!(server.requests(), 4);
+        assert_eq!(server.requests().len(), 4);
         assert!(start.elapsed() >= Duration::from_secs(7));
     }
 
@@ -196,7 +196,7 @@ mod tests {
         ])
         .await;
         assert!(repository(&server).manifest().await.unwrap().is_some());
-        assert_eq!(server.requests(), 2);
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[tokio::test]
@@ -282,7 +282,7 @@ mod tests {
             )
             .await;
             assert_eq!(result.is_ok(), attempts == 2, "status {status}");
-            assert_eq!(server.requests(), attempts, "status {status}");
+            assert_eq!(server.requests().len(), attempts, "status {status}");
         }
         let server = Server::start(vec![(200, b"wrong".to_vec())]).await;
         let repository = repository(&server);
@@ -300,7 +300,7 @@ mod tests {
             .await,
             Err(OciDistributionError::DigestError(_))
         ));
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

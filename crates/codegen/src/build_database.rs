@@ -82,7 +82,7 @@ pub(crate) async fn create_verification_database(server_url: &str) -> Result<Ver
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let url = database_configuration(server_url, &name)?;
+    let url = database_configuration(server_url, &name).await?;
     execute_on_server(
         server_url,
         &format!("CREATE DATABASE {}", escape_identifier(&name)),
@@ -126,7 +126,7 @@ pub(crate) async fn migrate(
             write!(
                 sql,
                 "ALTER DATABASE {} SET search_path TO {}, public",
-                escape_identifier(&identity(database_url)?.1),
+                escape_identifier(&identity(database_url).await?.1),
                 quoted.join(", ")
             )
             .expect("writing to a String cannot fail");

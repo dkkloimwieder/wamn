@@ -41,7 +41,7 @@ function mount(path: string, missing = false) {
       return new Response(JSON.stringify([{ value }]));
     }
     const value = route.endsWith("/project/list")
-      ? { projects: missing ? [] : [{ name: "widgets", state: "active" }] }
+      ? { projects: missing ? [] : [{ name: "widgets", active: true }] }
       : route.endsWith("/user/list")
         ? { users: missing ? [] : [{ ...member, status: "active" }] }
         : route.endsWith("/member/list")

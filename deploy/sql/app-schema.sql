@@ -332,7 +332,8 @@ CREATE TRIGGER wamn_record_history_log
 -- with a null `result`. Completion stores the result, and a refusal deletes
 -- the claim. If the host abandons the call, the committed claim can keep its
 -- null result. A matching retry of an unfinished claim returns `in-progress`
--- through 35 seconds after the claim began. After that, it returns `outcome-unknown`.
+-- until the claim age exceeds the host call limit plus clock skew.
+-- After that, it returns `outcome-unknown`.
 --
 -- The primary key is the operation and the key. `operation` is the contract
 -- operation without its @version, so a retry across a release answers the

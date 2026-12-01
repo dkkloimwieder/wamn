@@ -7,7 +7,8 @@ use sqlx::{Connection as _, Row as _};
 use wamn_kubernetes::deployment_components::PostgresSettings;
 use wamn_registry::instance_suffix::InstanceSuffix;
 use wamn_registry::{
-    AppName, EnvName, OrgId, ProjectId, Triple, configuration::Client, name::valid_connection_name,
+    AppName, EnvName, OrgId, ProjectId, Triple, configuration::Client,
+    name::valid_env_connection_name,
 };
 
 use crate::env::document::Database;
@@ -84,7 +85,7 @@ impl TryFrom<String> for ConnectionReference {
     type Error = ParseConnectionReferenceError;
 
     fn try_from(name: String) -> Result<Self, Self::Error> {
-        if valid_connection_name(&name) {
+        if valid_env_connection_name(&name) {
             Ok(Self(name))
         } else {
             Err(ParseConnectionReferenceError)
@@ -483,7 +484,6 @@ mod tests {
             &mut transaction,
             &triple,
             &document.settings.target,
-            "fixture-secret",
             &instance,
             false,
             false,
@@ -530,7 +530,6 @@ mod tests {
             &mut transaction,
             &triple,
             &document.settings.target,
-            "fixture-secret",
             &"wxyz5678".parse()?,
             false,
             false,

@@ -227,6 +227,7 @@ WAMN stores no generic installation-completion ConfigMaps and has no numbered re
 The database determines whether system initialization completed.
 A repeat preserves initialized system data. Incomplete initialization reports a repair action and does not reset the database.
 If the system baseline is missing from existing state, restore a trusted system database backup before repeating initialization.
+Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
 If the baseline differs, use the matching system artifact. Do not replay bootstrap SQL against that database.
 For a disposable local platform, use the separate cluster rebuild procedure under [cleanup](#cleanup).
 
@@ -390,7 +391,8 @@ To refresh the evidence during a source deploy, set `DATABASE_URL` and pass `--r
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
 Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry file from the kind org setup.
-The CLI and host read `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
+The CLI reads `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
+The host takes one `--oci-ca-path` flag for each PEM file.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
 `wamn publish` uses the existing build output and starts no Job.

@@ -16,6 +16,7 @@ use wamn_identity::password::{
 };
 use wamn_identity::password_requests::{self, Attempt, DeliveryFailure};
 use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction, Session};
+use wamn_identity::session_token;
 use wamn_identity_protocol::{PrincipalId, wire};
 
 use zeroize::Zeroizing;
@@ -92,7 +93,7 @@ pub(super) async fn respond(
             throttled()
         }
         Ok(_permit) => {
-            if let Some(started_at) = session_exchange::unix_seconds() {
+            if let Ok(started_at) = session_token::unix_seconds() {
                 if let Ok(reply) = tokio::time::timeout(
                     REQUEST_TIMEOUT,
                     handle(inner, state, request, started_at, &mut event),
@@ -598,6 +599,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut service = IdentityService::connect(
             IdentityConfig::new(issuer, url.as_str())
+                .await
                 .unwrap()
                 .with_local_mail(scratch.path().join("outbox.jsonl")),
             wamn_key::from_file(&key).unwrap(),
@@ -760,6 +762,7 @@ pub(crate) mod tests {
         let mail_path = scratch.path().join("mail.jsonl");
         let mut service = IdentityService::connect(
             IdentityConfig::new(issuer, url.as_str())
+                .await
                 .unwrap()
                 .with_local_mail(mail_path.clone()),
             wamn_key::from_file(&key).unwrap(),
