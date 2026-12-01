@@ -309,7 +309,8 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
 -- Password enrollment is for user principals only.
--- Password credentials keep stamps and row images. Password tokens keep stamps.
+-- Password credentials keep stamps and row images without hashes.
+-- Password tokens keep stamps.
 -- The identity library serializes enrollment on the principal row and consumes
 -- all outstanding invitations in the same transaction as password creation.
 -- Authorized issuer grants belong to the password endpoint implementation.
@@ -649,13 +650,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
     SELECT org FROM registry.worker_coordinate()
     UNION ALL
     SELECT o.id FROM registry.org o
-    WHERE o.active AND (
-        (starts_with(session_user::text, 'wamn_control_')
-         AND session_user::text = registry.control_login(o.id))
-        OR (starts_with(session_user::text, 'wamn_apply_')
-            AND session_user::text = 'wamn_apply_' || registry.login_hash(
-                'wamn.apply.identity.v0.1', 'org', o.id, 'database', current_database()::text))
-    )
+    WHERE o.active AND starts_with(session_user::text, 'wamn_control_')
+      AND session_user::text = registry.control_login(o.id)
 $$;
 REVOKE ALL ON FUNCTION registry.login_org() FROM PUBLIC;
 
@@ -1102,18 +1098,20 @@ DO $record_history$
 DECLARE source record;
 BEGIN
     FOR source IN
-        SELECT schemaname, tablename FROM pg_catalog.pg_tables
+        SELECT schemaname, tablename, NULL::text AS excluded_column FROM pg_catalog.pg_tables
         WHERE schemaname = 'registry'
         UNION ALL
-        SELECT 'identity', unnest(ARRAY[
-            'principal', 'org_membership', 'org_role', 'project_role',
-            'project_env_membership', 'password_credential'
-        ])
+        SELECT 'identity', relation, excluded_column FROM (VALUES
+            ('principal', NULL), ('org_membership', NULL), ('org_role', NULL),
+            ('project_role', NULL), ('project_env_membership', NULL),
+            ('password_credential', 'password_hash')
+        ) AS relations(relation, excluded_column)
     LOOP
         PERFORM wamn_history.create_history_table(source.schemaname, source.tablename);
         EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
-                       'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited'')',
-                       source.schemaname, source.tablename);
+                       'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited''%s)',
+                       source.schemaname, source.tablename,
+                       ', ' || quote_literal(source.excluded_column));
         IF to_regrole('wamn_platform') IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON %I.%I FROM wamn_platform',
                            source.schemaname, source.tablename || '_history');
