@@ -7,12 +7,14 @@ pub mod http_routes;
 mod serving_manifest;
 
 pub use serving_manifest::{
-    AdmittedServingManifest, MAX_SERVING_MANIFEST_BYTES, RELEASE_MANIFEST_FILE_NAME,
-    RouteAttachment, SERVING_MANIFEST_FORMAT_VERSION, ServedAttachment, ServingComponent,
-    ServingManifest, ServingRelation, ServingRelease, ServingRoute,
-    UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL,
+    AdmittedServingManifest, RELEASE_MANIFEST_FILE_NAME, RouteAttachment,
+    SERVING_MANIFEST_FORMAT_VERSION, ServingComponent, ServingManifest, ServingRelation,
+    ServingRelease, ServingRoute,
 };
 use wamn_package::{INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL, PackageIdentityError, canonical_name};
+
+/// Stable refusal literal for an unsupported serving manifest format.
+const UNSUPPORTED_SERVING_MANIFEST_VERSION_REFUSAL: &str = "unsupported-serving-manifest-version";
 
 /// A catalog identity construction error.
 #[derive(Debug, Clone, PartialEq, Eq)]
