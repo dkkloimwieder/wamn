@@ -219,15 +219,17 @@ async fn render(
     std::fs::write(&platform_file, serde_yaml::to_string(&platform_values)?)?;
     let chart_reference = std::fs::read_to_string(chart.directory().join("chart.ref"))
         .context("read chart.ref of the bundle")?;
-    let resolved = json!({
+    let mut resolved = json!({
         "appChart": chart_reference.trim(),
         "registryEgress": platform_install::registry_egress(&platform_file)?,
+        "apiServer": api_server,
     });
+    platform_install::set_platform_values(&mut resolved);
     let resolved_file = write_json(directory, "platform-resolved.json", &resolved)?;
-    let network_values = write_json(
+    let infrastructure_values = write_json(
         directory,
-        "api-server.json",
-        &json!({"apiServer": api_server}),
+        "infrastructure-resolved.json",
+        &platform_install::infrastructure_values(api_server, true),
     )?;
     let infrastructure = template(
         directory,
@@ -235,7 +237,7 @@ async fn render(
         INFRASTRUCTURE_RELEASE,
         &charts.join("infra"),
         PLATFORM,
-        &[&platform_file, &network_values],
+        &[&platform_file, &infrastructure_values],
         true,
         tally,
     )
@@ -246,7 +248,7 @@ async fn render(
         "wamn",
         &charts.join("platform"),
         PLATFORM,
-        &[&platform_file, &network_values, &resolved_file],
+        &[&platform_file, &resolved_file],
         true,
         tally,
     )
@@ -255,11 +257,15 @@ async fn render(
     // wamn org create: org values from the rendered platform inputs.
     let org: OrgId = ORG.parse()?;
     let inputs = &find(&platform.objects, "ConfigMap", "wamn-org-inputs")?["data"];
-    let sql_config = &find(&infrastructure.objects, "ConfigMap", "wamn-system-sql")?["data"];
+    let sql_config = &find(
+        &infrastructure.objects,
+        "ConfigMap",
+        org_install::SYSTEM_SQL_CONFIG,
+    )?["data"];
     let database: wamn_postgres::database::ConnectionConfig = serde_json::from_str(
         sql_config["database.json"]
             .as_str()
-            .context("wamn-system-sql has no database.json")?,
+            .context("system SQL ConfigMap has no database.json")?,
     )?;
     let default_cpu_millicores = sql_config[env_install::ENV_DEFAULT_CPU_MILLICORES_FILE]
         .as_str()

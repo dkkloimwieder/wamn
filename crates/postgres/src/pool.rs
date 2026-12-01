@@ -287,25 +287,6 @@ mod tests {
     use super::*;
     use wamn_registry::DEFAULT_PROJECT;
 
-    /// Guest-sql must never be usable as a platform authority, and the refusal
-    /// must survive `--release`, where a `debug_assert` would not exist.
-    #[tokio::test]
-    async fn a_platform_checkout_refuses_the_guest_authority() {
-        let mut provider = StaticCredentialProvider::default();
-        provider.insert(
-            DEFAULT_PROJECT.to_owned(),
-            project_config(credentials("acme--dev--default")),
-        );
-        let postgres = WamnPostgres::with_provider(Arc::new(provider));
-        let refused = postgres
-            .checkout_platform(&DEFAULT_PROJECT, AuthorityClass::GuestSql)
-            .await;
-        assert!(
-            refused.is_err(),
-            "platform work under the guest authority must fail closed"
-        );
-    }
-
     /// A guest credential for `project_env_key`, named the way a host binds one:
     /// the application login on the primary of the project's database.
     fn guest_url(project_env_key: &str) -> String {

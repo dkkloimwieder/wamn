@@ -633,22 +633,33 @@ async fn reset_consumes_email_credentials_and_revokes_renewal_but_preserves_pat(
         .is_some()
     );
     let principal_id = sqlx::types::Uuid::from(user);
-    let history: Vec<(sqlx::types::Uuid, String, String)> = sqlx::query_as(
-        "SELECT changed_by, type, operation FROM identity.password_credential_history
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&system.postgres, &system.database)
+            .await
+            .unwrap();
+    let history: Vec<(sqlx::types::Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT changed_by, type, operation,
+             NOT (before ? 'password_hash' OR after ? 'password_hash')
+         FROM identity.password_credential_history
          WHERE row_key = jsonb_build_object('principal_id', $1::uuid)
          ORDER BY position",
     )
     .bind(principal_id)
-    .fetch_all(&mut client)
+    .fetch_all(&mut observer)
     .await
     .unwrap();
     assert!(
         history
             .iter()
-            .map(|(actor, event_type, operation)| (*actor, event_type.as_str(), operation.as_str()))
+            .map(|(actor, event_type, operation, without_hash)| (
+                *actor,
+                event_type.as_str(),
+                operation.as_str(),
+                *without_hash
+            ))
             .eq([
-                (principal_id, "insert", "admin:password-enroll"),
-                (principal_id, "update", "admin:password-reset"),
+                (principal_id, "insert", "admin:password-enroll", true),
+                (principal_id, "update", "admin:password-reset", true),
             ]),
         "{history:?}"
     );

@@ -119,7 +119,7 @@ The NATS reference comes from `deploy/charts/platform/values.yaml`.
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
 
-The tests call `render_platform_with` with the chart defaults. This function runs `helm template`.
+The tests call `render_platform_with` with the chart defaults. This function supplies the fixed Rust values and runs `helm template`.
 `start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.
 The operator Secret holds `operator_include`, the file that identity bootstrap returns.
 Each Certificate Secret holds a new self-signed certificate.
@@ -210,7 +210,6 @@ Each test logs in as the real login.
 The project logins are `wamn_migration`, `wamn_app_login`, `wamn_platform_login` and `wamn_cdc`.
 The system logins are `wamn_identity_issuer_login` and `wamn_pooler_auth`.
 The org login is `wamn_control_<digest>`. The environment worker login is `wamn_apply_env_<digest>`.
-Isolated SQL fixtures also use the org-wide `wamn_apply_<digest>` login.
 CloudNativePG gives these logins a client certificate. The test gives each one a password, because a grant depends on the role and not on the login method.
 
 The tests make sure of these facts for each login:

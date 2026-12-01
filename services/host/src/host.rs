@@ -3,7 +3,7 @@
 //! template renders for `wash host` (charts/runtime-operator).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,6 +40,7 @@ use wamn_identity_client::nats::host_user_credentials;
 use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
 use wamn_plugin::OperationHost;
 use wamn_postgres::WamnPostgres;
+use wamn_registry::configuration::HOST_HTTP_PORT;
 
 #[derive(Debug, Args)]
 pub struct HostArgs {
@@ -86,7 +87,7 @@ pub struct HostArgs {
     pub host_name: Option<String>,
 
     /// Address for the workload HTTP server
-    #[arg(long, default_value = "0.0.0.0:9191")]
+    #[arg(long, default_value_t = SocketAddr::from((Ipv4Addr::UNSPECIFIED, HOST_HTTP_PORT)))]
     pub http_addr: SocketAddr,
 
     /// Address for native readiness and liveness probes.

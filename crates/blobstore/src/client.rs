@@ -15,7 +15,7 @@ use wamn_connection_type::{
 use wamn_storage::client::{self, StoreClient};
 
 use crate::files::{FileStorageError, FileStorageErrorType, StoredFiles};
-use crate::store::{BoundContainer, ConnectionAuthority};
+use crate::store::{BoundContainer, ConnectionAuthority, ContainerObjects};
 
 /// Shares clients by connection identity and active generation.
 pub struct ObjectStorage {
@@ -124,17 +124,19 @@ impl ObjectStorage {
             .as_ref()
             .map_err(|error| anyhow::Error::new(Arc::clone(error)))?;
         let client = self.client(facts, id, answer, bound, source).await?;
-        let container = BoundContainer::new(
-            client.store.clone(),
-            Arc::clone(&bound.container),
-            Arc::clone(&bound.prefix),
-            ConnectionAuthority::Live {
+        let container = BoundContainer {
+            objects: ContainerObjects::new(
+                client.store.clone(),
+                Arc::clone(&bound.container),
+                Arc::clone(&bound.prefix),
+                read_only,
+            ),
+            authority: ConnectionAuthority {
                 facts: Arc::clone(facts),
                 id,
                 generation: answer.fact.active_generation,
             },
-        )
-        .with_read_only(read_only);
+        };
         Ok((container, client, bound))
     }
 
