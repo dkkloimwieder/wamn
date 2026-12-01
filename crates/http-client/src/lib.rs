@@ -10,7 +10,10 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode, header};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::client::legacy::{
+    Client,
+    connect::{HttpConnector, capture_connection},
+};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::time::{Instant, timeout_at};
@@ -282,14 +285,23 @@ impl HttpClient {
 
     async fn send_head(
         &self,
-        request: Request<Bytes>,
+        mut request: Request<Bytes>,
         deadline: Instant,
     ) -> Result<Response<Incoming>, HttpError> {
         if self.0.https_only && request.uri().scheme_str() != Some("https") {
             return Err(HttpError::input());
         }
-        within(deadline, self.0.transport.request(request.map(Full::new)))
-            .await?
+        let connection = capture_connection(&mut request);
+        timeout_at(deadline, self.0.transport.request(request.map(Full::new)))
+            .await
+            .map_err(|source| {
+                let step = if connection.connection_metadata().is_some() {
+                    "waiting for response headers"
+                } else {
+                    "connecting (DNS, TCP, or TLS)"
+                };
+                HttpError::new(ErrorType::Timeout(step), source)
+            })?
             .map_err(|source| {
                 HttpError::new(
                     if source.is_connect() {
@@ -406,7 +418,7 @@ impl HttpResponse {
     /// Read the next data frame within the original deadline.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
         loop {
-            match within(self.deadline, self.body.frame()).await? {
+            match read_body_within(self.deadline, self.body.frame()).await? {
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
                         return Ok(Some(data));
@@ -430,7 +442,7 @@ impl HttpResponse {
                 std::io::Error::other("HTTP response body limit exceeded"),
             ));
         }
-        let body = within(self.deadline, Limited::new(self.body, limit).collect())
+        let body = read_body_within(self.deadline, Limited::new(self.body, limit).collect())
             .await?
             .map_err(|source| HttpError::new(ErrorType::Body, source))?
             .to_bytes();
@@ -443,7 +455,7 @@ enum ErrorType {
     Input,
     Connect,
     Transport,
-    Timeout,
+    Timeout(&'static str),
     Body,
 }
 
@@ -471,7 +483,10 @@ impl HttpError {
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HTTP {:?} failure", self.type_)
+        match self.type_ {
+            ErrorType::Timeout(step) => write!(f, "HTTP timed out while {step}"),
+            type_ => write!(f, "HTTP {type_:?} failure"),
+        }
     }
 }
 impl StdError for HttpError {
@@ -480,8 +495,11 @@ impl StdError for HttpError {
     }
 }
 
-async fn within<T>(deadline: Instant, future: impl Future<Output = T>) -> Result<T, HttpError> {
+async fn read_body_within<T>(
+    deadline: Instant,
+    future: impl Future<Output = T>,
+) -> Result<T, HttpError> {
     timeout_at(deadline, future)
         .await
-        .map_err(|source| HttpError::new(ErrorType::Timeout, source))
+        .map_err(|source| HttpError::new(ErrorType::Timeout("reading the response body"), source))
 }

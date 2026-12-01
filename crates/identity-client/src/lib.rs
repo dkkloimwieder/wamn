@@ -53,8 +53,23 @@ impl IdentityHttp {
             .body(body)
             .send()
             .await
-            .context("identity HTTPS request failed")
+            .with_context(|| {
+                format!(
+                    "identity HTTPS request to {} failed",
+                    endpoint_address(endpoint)
+                )
+            })
     }
+}
+
+fn endpoint_address(endpoint: &Url) -> String {
+    format!(
+        "{}://{}:{}{}",
+        endpoint.scheme(),
+        endpoint.host_str().unwrap_or_default(),
+        endpoint.port().unwrap_or(443),
+        endpoint.path(),
+    )
 }
 
 fn service_endpoint(value: &str, route: &str) -> anyhow::Result<Url> {
@@ -291,7 +306,7 @@ mod tests {
                 .post(&fixture.endpoint, payload.to_vec())
                 .await
                 .unwrap();
-            let result = decode_create_response(response).await;
+            let result = decode_create_response(response, &fixture.endpoint).await;
             let request = fixture.received.recv().await.unwrap();
             let (headers, sent) = request.split_once("\r\n\r\n").unwrap();
             let request_line = format!("POST {} HTTP/1.1", fixture.endpoint.path());

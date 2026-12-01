@@ -12,7 +12,7 @@ use wamn_identity_protocol::nats::{
 };
 use wamn_identity_protocol::wire::{IdentityRefusalCode, RefusalBody};
 
-use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
+use super::{IdentityHttp, TOKEN_PATH, endpoint_address, service_endpoint};
 
 const MAX_RESPONSE_BYTES: usize = 8192;
 
@@ -92,7 +92,12 @@ async fn post<T: DeserializeOwned>(
         "identity NATS request failed: {status}"
     );
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.with_context(|| {
+        format!(
+            "read identity NATS reply from {}",
+            endpoint_address(endpoint)
+        )
+    })? {
         anyhow::ensure!(
             chunk.len() <= MAX_RESPONSE_BYTES - body.len(),
             "identity NATS response exceeds the size limit"
