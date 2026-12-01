@@ -9,7 +9,7 @@ use wamn_envelope::encryption::Envelope;
 use wamn_identity_protocol::nats::{SignUser, UserPurpose};
 use wamn_registry::{EnvName, OrgId};
 
-use crate::workload_identity;
+use crate::{session_token, workload_identity};
 
 use super::nats_store;
 
@@ -208,7 +208,8 @@ pub async fn env_user(
         if !workload_identity::user_allowed(&mapping, account, request, project_active) {
             return Err(Error::scope_refused());
         }
-        let issued_at = nats::unix_seconds()?;
+        let issued_at = session_token::unix_seconds()
+            .map_err(|source| Error::new("read NATS signing time", source))?;
         let job_user = matches!(
             request.purpose,
             UserPurpose::StreamAdmin | UserPurpose::Recovery { .. }

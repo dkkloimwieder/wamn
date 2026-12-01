@@ -853,8 +853,17 @@ pub struct ProjectAdminGrantResult {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectListResultProject {
+    #[schemars(with = "String")]
+    pub name: wamn_registry::ProjectId,
+    #[schemars(title = "State")]
+    pub active: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectListResult {
-    pub projects: Vec<EnvListResultEnv>,
+    pub projects: Vec<ProjectListResultProject>,
     #[schemars(schema_with = "nullable::<String>")]
     pub next_cursor: Option<String>,
     #[schemars(schema_with = "nullable::<i32>")]

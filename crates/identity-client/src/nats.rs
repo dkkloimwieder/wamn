@@ -4,13 +4,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hyper::StatusCode;
-use serde::{
-    Deserialize, Serialize,
-    de::{
-        DeserializeOwned,
-        value::{Error as ValueError, StrDeserializer},
-    },
-};
+use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 use wamn_identity_protocol::nats::{
     Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
@@ -37,9 +31,9 @@ impl std::fmt::Debug for NatsClient {
 
 impl NatsClient {
     /// Use the worker service account token file and identity server CA.
-    pub fn new(endpoint: &str, ca: &Path, token: &Path) -> anyhow::Result<Self> {
+    pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
         Ok(Self {
-            http: IdentityHttp::new(ca, token)?,
+            http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
             accounts: service_endpoint(endpoint, ENSURE_ACCOUNT_PATH.trim_start_matches('/'))?,
             users: service_endpoint(endpoint, SIGN_USER_PATH.trim_start_matches('/'))?,
         })
@@ -106,11 +100,11 @@ async fn post<T: DeserializeOwned>(
         body.extend_from_slice(&chunk);
     }
     if status == StatusCode::CONFLICT {
-        if let Ok(RefusalBody { error }) = serde_json::from_slice::<RefusalBody<String>>(&body) {
-            let code = IdentityRefusalCode::deserialize(StrDeserializer::<ValueError>::new(&error));
-            if matches!(code, Ok(IdentityRefusalCode::NatsLimitsConflict)) {
-                return Err(anyhow::Error::msg(error));
-            }
+        if let Ok(RefusalBody {
+            error: IdentityRefusalCode::NatsLimitsConflict,
+        }) = serde_json::from_slice::<RefusalBody>(&body)
+        {
+            anyhow::bail!("NATS environment limits conflict with usage or store capacity");
         }
         anyhow::bail!("identity NATS request failed: {status}");
     }

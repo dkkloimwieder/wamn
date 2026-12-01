@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use wamn_broker::nats::{CREDENTIALS_KEY, credentials_inbox};
-use wamn_identity_client::{IDENTITY_CA, TOKEN_PATH, nats::NatsClient};
+use wamn_identity_client::{IDENTITY_CA, nats::NatsClient};
 use wamn_identity_protocol::nats::{ENV_USERS, EnsureAccount, SignUser, UserPurpose, UserRefusal};
 use wamn_registry::{EnvName, OrgId, Triple, name};
 use zeroize::Zeroizing;
@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use super::Platform;
 
 fn identity_client(issuer: &str) -> anyhow::Result<NatsClient> {
-    NatsClient::new(issuer, Path::new(IDENTITY_CA), Path::new(TOKEN_PATH))
+    NatsClient::new(issuer, Path::new(IDENTITY_CA))
 }
 
 pub(super) async fn configure(

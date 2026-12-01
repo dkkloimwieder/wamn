@@ -278,14 +278,14 @@ async fn password_candidate(
     client: &mut Client,
     email: &str,
 ) -> Result<Option<PasswordCandidate>, PasswordError> {
-    let row = sqlx::query("SELECT p.id, p.type, p.active, c.password_hash FROM identity.principal p LEFT JOIN identity.password_credential c ON c.principal_id = p.id WHERE p.email = $1 AND p.type = 'user'")
+    let row = sqlx::query("SELECT p.id, p.active, c.password_hash FROM identity.principal p LEFT JOIN identity.password_credential c ON c.principal_id = p.id WHERE p.email = $1 AND p.type = 'user'")
         .bind(email)
         .fetch_optional(client)
         .await
         .map_err(|source| database(&source))?;
     Ok(row.map(|row| PasswordCandidate {
-        hash: row.get(3),
-        active: row.get(2),
+        hash: row.get(2),
+        active: row.get(1),
         principal: decode_principal(&row),
     }))
 }

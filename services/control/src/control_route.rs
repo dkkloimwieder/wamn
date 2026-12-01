@@ -41,8 +41,8 @@ use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
     DeclaredRefusal, EnvListResult, EnvListResultEnv, EnvListResultEnvState, MemberGrantResult,
     MemberListResult, MemberListResultMember, OrgAdminGrantResult, ProjectAdminGrantResult,
-    ProjectCreated, ProjectListResult, ProjectStatus, UserAccessRequest, UserActivateResult,
-    UserListResult,
+    ProjectCreated, ProjectListResult, ProjectListResultProject, ProjectStatus, UserAccessRequest,
+    UserActivateResult, UserListResult,
 };
 use wamn_routes::{HostAttachment, HostRouteContract};
 mod connection_test;
@@ -449,8 +449,11 @@ impl ControlRoutes<'_> {
                     .answer(ProjectListResult {
                         projects: projects
                             .into_iter()
-                            .map(|row| list_name(row.name.to_string(), &row.state))
-                            .collect::<anyhow::Result<_>>()?,
+                            .map(|row| ProjectListResultProject {
+                                name: row.name,
+                                active: row.active,
+                            })
+                            .collect(),
                         next_cursor,
                         total,
                     })

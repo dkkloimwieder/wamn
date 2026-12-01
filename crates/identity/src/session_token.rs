@@ -1,9 +1,8 @@
 //! RFC 9068 access-token claims and signing.
 
 use std::{
-    fmt,
-    num::TryFromIntError,
-    time::{SystemTime, SystemTimeError, UNIX_EPOCH},
+    fmt, io,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use wamn_identity_protocol::records::{AccessTokenClaims, WEB_CLIENT_ID};
@@ -90,19 +89,18 @@ pub fn sign_session_token(
     Ok(IssuedSessionToken { token, claims })
 }
 
-#[derive(Debug)]
-pub(crate) enum UnixTimeError {
-    BeforeEpoch(SystemTimeError),
-    OutOfRange(TryFromIntError),
-}
-
-pub(crate) fn unix_seconds() -> Result<i64, UnixTimeError> {
+/// Read the current Unix time in whole seconds.
+///
+/// # Errors
+///
+/// Returns an error if the time precedes the Unix epoch or exceeds `i64`.
+pub fn unix_seconds() -> io::Result<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(UnixTimeError::BeforeEpoch)?
+        .map_err(io::Error::other)?
         .as_secs()
         .try_into()
-        .map_err(UnixTimeError::OutOfRange)
+        .map_err(io::Error::other)
 }
 
 fn refused() -> IdentityError {

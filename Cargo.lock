@@ -6959,7 +6959,6 @@ dependencies = [
  "ring",
  "serde",
  "subtle",
- "url",
  "uuid",
  "wamn-digest",
  "wamn-principal",
@@ -7001,6 +7000,7 @@ dependencies = [
  "wamn-kubernetes-client",
  "wamn-postgres",
  "wamn-registry",
+ "wamn-role",
  "wamn-test-infrastructure",
  "zeroize",
 ]
