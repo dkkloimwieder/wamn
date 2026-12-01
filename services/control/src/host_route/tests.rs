@@ -97,8 +97,8 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
          SELECT registry.provision_env('acme', 'dev');
          SELECT registry.provision_env('acme', 'paused');
          UPDATE registry.env SET active = false WHERE org = 'acme' AND env = 'paused';
-         INSERT INTO registry.project_env (org, env, project, secret_name, instance_suffix)
-           SELECT org, env, 'alpha', 'fixture-only', 'a1b2c3d4'
+         INSERT INTO registry.project_env (org, env, project, instance_suffix)
+           SELECT org, env, 'alpha', 'a1b2c3d4'
            FROM registry.env WHERE org = 'acme';
          INSERT INTO identity.principal (id, type, subject, email, display_name) VALUES
            ('00000000-0000-0000-0000-000000000001', 'user', 'admin@example.invalid', 'admin@example.invalid', 'Admin'),
@@ -215,8 +215,8 @@ async fn landing_lists_browser_apps_with_project_access_and_refuses_other_defaul
          SELECT registry.provision_env('acme', 'dev');
          SELECT registry.provision_env('acme', 'qa');
          SELECT registry.provision_env('acme', 'private');
-         INSERT INTO registry.project_env (org, env, project, secret_name, instance_suffix)
-           SELECT org, env, 'stock', 'fixture-only', 'a1b2c3d4'
+         INSERT INTO registry.project_env (org, env, project, instance_suffix)
+           SELECT org, env, 'stock', 'a1b2c3d4'
            FROM registry.env WHERE org = 'acme';
          INSERT INTO identity.principal (id, type, subject, email, display_name)
            VALUES ('00000000-0000-0000-0000-000000000001', 'user', 'member@example.invalid',

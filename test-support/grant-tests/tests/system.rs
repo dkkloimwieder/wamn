@@ -410,7 +410,7 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
         ),
         Seed::new(
             "registry.project_env",
-            &at_target(&[("secret_name", "database"), ("instance_suffix", "a1b2c3d4")]),
+            &at_target(&[("instance_suffix", "a1b2c3d4")]),
         ),
         Seed::new(
             "identity.project_env_membership",

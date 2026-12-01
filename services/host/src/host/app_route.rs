@@ -391,8 +391,8 @@ impl AppRoutes<'_> {
         .await?
     }
 
-    /// Each operation the release serves and each stored permission of the
-    /// role: whether the role holds it and whether a role can take it (§4.6).
+    /// List the operations that the release serves and the role's stored permissions.
+    /// Show which permissions the role holds and which operations a grant can name.
     fn permission_list(
         &self,
         role: &str,

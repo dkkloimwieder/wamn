@@ -27,7 +27,7 @@ async fn seed_org_project_env(connection: &mut sqlx::PgConnection) -> anyhow::Re
         "INSERT INTO registry.org(id) VALUES ('fill'); \
          INSERT INTO registry.project(org,id) VALUES ('fill','fixture'); \
          SELECT registry.provision_env('fill','dev'); \
-         INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix) VALUES ('fill','fixture','dev','s1','aaaaaaa1');",
+         INSERT INTO registry.project_env (org,project,env,instance_suffix) VALUES ('fill','fixture','dev','aaaaaaa1');",
     )
     .execute(&mut *tx)
     .await?;

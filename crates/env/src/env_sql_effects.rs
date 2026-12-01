@@ -29,7 +29,7 @@ use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction as provision_project_env;
 use wamn_registry::{
     AppName, EnvName, OrgId, ProjectEnvKey, ProjectId, Triple, instance_suffix::InstanceSuffix,
-    name, platform_domain::PlatformDomain,
+    platform_domain::PlatformDomain,
 };
 use wamn_workflow_graph::WorkflowGraph;
 
@@ -616,11 +616,6 @@ async fn reserve_project(
         transaction,
         &document.triple(),
         &document.settings.target,
-        &name::project_env_secret_name(
-            &document.settings.org,
-            &document.settings.project,
-            &document.settings.env,
-        ),
         &instance,
         prod,
         disposable,

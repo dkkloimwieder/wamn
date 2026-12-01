@@ -12,10 +12,18 @@ use wamn_postgres::grant_identity_surface_sql;
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_registry::platform_domain::PlatformDomain;
 
-use crate::{CONTROL_PORTABLE_STORE_SQL, apply::apply_grants_sql, sql, system_schema_sql};
+use crate::{
+    CONTROL_PORTABLE_STORE_SQL,
+    apply::{APPLY_AUTHORIZATION_GRANTS_SQL, apply_grants_sql},
+    sql, system_schema_sql,
+};
 
+const CONTROL_GRANTS_SQL: &str = include_str!("../../../deploy/sql/control-grants.sql");
+const IDENTITY_ISSUER_BOOTSTRAP_GRANTS_SQL: &str =
+    include_str!("../../../deploy/sql/identity-issuer-bootstrap-grants.sql");
 const IDENTITY_ISSUER_GRANTS_SQL: &str =
     include_str!("../../../deploy/sql/identity-issuer-grants.sql");
+const SYSTEM_OWNER_GRANTS_SQL: &str = include_str!("../../../deploy/sql/system-owner-grants.sql");
 const SYSTEM_READER_GRANTS_SQL: &str = include_str!("../../../deploy/sql/system-reader-grants.sql");
 
 /// Inputs of one `provision-system` run.
@@ -245,7 +253,14 @@ pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
                 .await
                 .map(drop)
                 .context("assume the control owner")?;
-            for stage in [system_schema_sql(), CONTROL_PORTABLE_STORE_SQL] {
+            for stage in [
+                system_schema_sql(),
+                CONTROL_PORTABLE_STORE_SQL,
+                CONTROL_GRANTS_SQL,
+                SYSTEM_OWNER_GRANTS_SQL,
+                IDENTITY_ISSUER_BOOTSTRAP_GRANTS_SQL,
+                APPLY_AUTHORIZATION_GRANTS_SQL,
+            ] {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(stage))
                     .execute(&mut *admin)
                     .await

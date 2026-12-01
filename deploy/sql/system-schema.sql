@@ -480,12 +480,6 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
-DO $identity_issuer_grants$ BEGIN
-    IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION platform.prune_tx_identity() TO wamn_identity_issuer;
-    END IF;
-END $identity_issuer_grants$;
-
 CREATE TABLE identity.session_signing_state (
     issuer     text PRIMARY KEY CHECK (btrim(issuer) <> ''),
     active_kid uuid,
@@ -504,9 +498,6 @@ CREATE TRIGGER wamn_record_history_stamp
 -- ---------------------------------------------------------------------------
 -- `registry.project_env` records each provisioned database by org, project,
 -- and environment. `env` is a validated slug.
---
--- `secret_name` and `secret_namespace` identify the ConfigMap with connection
--- details. Separate Kubernetes Secrets hold the credentials for each login.
 --
 -- `instance_suffix` identifies one provisioning of the triple. Physical
 -- names include the suffix so a new provisioning uses new resources.
@@ -826,10 +817,6 @@ BEGIN
     IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
         CREATE POLICY issuer_append ON identity.authentication_event
             FOR INSERT TO wamn_identity_issuer WITH CHECK (true);
-        GRANT INSERT (event_type, outcome, principal_id, attempted_email,
-                      ip_address, ip_source, peer_ip_address, org, failure_summary,
-                      login_id, session_jti, workload)
-            ON identity.authentication_event TO wamn_identity_issuer;
     END IF;
 END
 $authentication_event$;
@@ -838,8 +825,6 @@ CREATE TABLE registry.project_env (
     org              text NOT NULL,
     env              text NOT NULL,
     project          text NOT NULL,
-    secret_name      text NOT NULL,
-    secret_namespace text,
     instance_suffix  text NOT NULL,
     active boolean NOT NULL DEFAULT true,
     schema_mode text CHECK (schema_mode IN ('reset', 'migrate')),
@@ -874,13 +859,6 @@ CREATE TABLE identity.nats_user (
     FOREIGN KEY (org, env) REFERENCES registry.env (org, env) ON DELETE RESTRICT,
     FOREIGN KEY (org, env, project) REFERENCES registry.project_env (org, env, project) ON DELETE RESTRICT
 );
-DO $nats_user_grants$ BEGIN
-    IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
-        GRANT SELECT, INSERT ON identity.nats_user TO wamn_identity_issuer;
-        GRANT UPDATE (issued_at, revoked_at) ON identity.nats_user TO wamn_identity_issuer;
-    END IF;
-END $nats_user_grants$;
-
 -- Applied settings belong to the project deployment.
 -- Helm revisions record deployment attempts and supply rollback history.
 CREATE TABLE registry.env_app (
@@ -1139,12 +1117,6 @@ END $$;
 
 ALTER FUNCTION registry.configure_integration_type(text,text,jsonb) OWNER TO wamn_system;
 REVOKE ALL ON FUNCTION registry.configure_integration_type(text,text,jsonb) FROM PUBLIC;
-DO $integration_type_acl$ BEGIN
-    IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT USAGE ON SCHEMA registry TO wamn_control;
-        GRANT EXECUTE ON FUNCTION registry.configure_integration_type(text,text,jsonb) TO wamn_control;
-    END IF;
-END $integration_type_acl$;
 
 CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON identity.password_attempt
@@ -1348,15 +1320,6 @@ DO $meta$ BEGIN
   INSERT INTO registry.meta DEFAULT VALUES;
 END $meta$;
 
-DO $control_surface$ BEGIN
-  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'wamn_control') THEN
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_control', current_database());
-    REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; REVOKE ALL PRIVILEGES ON SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; GRANT USAGE ON SCHEMA "identity", "registry" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_role" TO "wamn_control"; GRANT SELECT ON TABLE "identity"."password_login" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE ON TABLE "identity"."principal" TO "wamn_control"; GRANT SELECT (platform_domain) ON registry.meta TO wamn_control; GRANT SELECT ON registry.integration_type, registry.integration_type_version, registry.integration_type_auth, registry.auth_type TO wamn_control; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_env_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_role" TO "wamn_control"; GRANT SELECT ON TABLE "registry"."project_env", "registry"."env_app", "registry"."env_app_connection", "registry"."env_integration", "registry"."target" TO "wamn_control"; GRANT SELECT, INSERT ON TABLE "registry"."project" TO "wamn_control"; GRANT UPDATE ("active") ON TABLE "registry"."env", "registry"."project" TO "wamn_control";
-    GRANT SELECT (id, active) ON registry.org TO wamn_control;
-    GRANT SELECT ON identity.project_authority_version TO wamn_control;
-  END IF;
-END $control_surface$;
-
 CREATE FUNCTION registry.login_principal(principal uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
     SELECT EXISTS (SELECT FROM identity.org_membership m WHERE m.principal_id=principal AND m.org=registry.login_org())
@@ -1369,13 +1332,6 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
     FROM identity.org_membership m WHERE m.principal_id = principal
 $$;
 REVOKE ALL ON FUNCTION identity.principal_in_login_org_only(uuid) FROM PUBLIC;
-
-DO $identity_membership_read$ BEGIN
-    IF to_regrole('wamn_system_reader') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(),
-            registry.login_principal(uuid) TO wamn_system_reader;
-    END IF;
-END $identity_membership_read$;
 
 DO $control_security$
 DECLARE
@@ -1436,15 +1392,6 @@ BEGIN
                         org_login);
     EXECUTE format('CREATE POLICY login_org ON identity.password_login FOR ALL
                     USING (%s) WITH CHECK (%s)', predicate, predicate);
-
-    IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION registry.control_login(text), registry.login_org(),
-            registry.login_env(), registry.login_principal(uuid),
-            identity.principal_in_login_org_only(uuid) TO wamn_control;
-        GRANT SELECT ON registry.env TO wamn_control;
-        GRANT USAGE ON SCHEMA provisioning TO wamn_control;
-        GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wamn_control;
-    END IF;
 END
 $control_security$;
 
@@ -1498,16 +1445,3 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
     AND identity.project_access_grant(principal,org_id,env_name,project_id)
 $$;
 REVOKE ALL ON FUNCTION identity.has_project_access(uuid,text,text,text) FROM PUBLIC;
-DO $authority_grants$
-DECLARE reader text;
-BEGIN
-    FOREACH reader IN ARRAY ARRAY['wamn_control','wamn_system','wamn_apply'] LOOP
-        IF to_regrole(reader) IS NOT NULL THEN
-            EXECUTE format('GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text), identity.has_project_access(uuid,text,text,text) TO %I',reader);
-        END IF;
-    END LOOP;
-    IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
-            identity.project_access_grant(uuid,text,text,text) TO wamn_control;
-    END IF;
-END $authority_grants$;

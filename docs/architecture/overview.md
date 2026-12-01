@@ -175,7 +175,7 @@ The hierarchy is org, environment, project, application.
 `wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` defines `ConnectionFact` and reads those records for the host.
 `registry.env` stores each environment's active flag, disposable setting, target, readiness budget, drain bound, and project fact cache lifetime.
 `registry.project` holds org-level project definitions.
-`registry.project_env` records whether a project deployment is active, along with its database Secret and instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.
+`registry.project_env` records whether a project deployment is active and stores its instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.
 Applications are releases under those project deployments.
 `registry.env_app` stores each app's active flag and client pin.
 Web uses the Namespace labels and name to derive each app's public host.

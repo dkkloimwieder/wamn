@@ -1,4 +1,4 @@
--- Apply reads and writes system declarations through this exact surface.
+-- Grant apply access during finalization.
 DO $apply_connect$ BEGIN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_apply', current_database());
 END $apply_connect$;
@@ -10,9 +10,8 @@ GRANT SELECT ON registry.org, registry.project_env,
 GRANT SELECT ON registry.integration_type, registry.integration_type_version TO wamn_apply;
 GRANT SELECT (platform_domain) ON registry.meta TO wamn_apply;
 GRANT SELECT (org, id, active), INSERT (org, id) ON registry.project TO wamn_apply;
-GRANT INSERT (org, env, project, secret_name, secret_namespace, instance_suffix) ON registry.project_env TO wamn_apply;
-GRANT UPDATE (secret_name, secret_namespace, instance_suffix, active, schema_mode, applied)
-    ON registry.project_env TO wamn_apply;
+GRANT INSERT (org, env, project, instance_suffix) ON registry.project_env TO wamn_apply;
+GRANT UPDATE (instance_suffix, active, schema_mode, applied) ON registry.project_env TO wamn_apply;
 GRANT SELECT, INSERT, UPDATE ON registry.env_app TO wamn_apply;
 GRANT SELECT, INSERT, UPDATE, DELETE ON registry.env_app_connection, registry.env_integration
     TO wamn_apply;
@@ -33,6 +32,5 @@ GRANT UPDATE (disposable, target_id, readiness_budget_seconds, drain_bound_secon
 GRANT USAGE ON SCHEMA provisioning TO wamn_apply;
 GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wamn_apply;
 
-GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text), identity.has_project_access(uuid,text,text,text) TO wamn_apply;
 GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
     identity.project_access_grant(uuid,text,text,text) TO wamn_apply;

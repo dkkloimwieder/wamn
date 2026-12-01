@@ -11,6 +11,7 @@ use wit_bindgen::rt::async_support::{
 use super::{
     AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse, OperationRequest,
     ProviderError, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
+    validate_read_limits,
 };
 
 #[path = "entry.rs"]
@@ -70,7 +71,7 @@ impl Backend for GuestBackend {
         route: &RouteDefinition,
         payload: &str,
     ) -> Result<(), SchemaInvalid> {
-        entry::validate_read_limits(route, payload)
+        validate_read_limits(route, payload)
     }
     async fn invoke(
         &mut self,
