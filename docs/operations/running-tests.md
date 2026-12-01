@@ -35,8 +35,8 @@ The command then prints one `export` line for each prepared input.
 | Variable | Prepared input |
 | --- | --- |
 | `WAMN_WORKFLOW_SERVICE_COMPONENT` | The release build of the `workflow-service` guest |
-| `WAMN_ROLLBACK_FIXTURE_V1_SOURCE` | The original platform fixture source |
-| `WAMN_ROLLBACK_FIXTURE_V2_SOURCE` | The next healthy release of the platform fixture |
+| `WAMN_ROLLBACK_FIXTURE_SOURCE` | The original platform fixture source |
+| `WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE` | The next healthy release of the platform fixture |
 | `WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE` | The platform fixture release that cannot link on the host |
 | `WAMN_INSTALLED_DIGEST_A_SOURCE` | The platform fixture with the installed-digest version |
 | `WAMN_INSTALLED_DIGEST_B_SOURCE` | The same package and version with an added schema |

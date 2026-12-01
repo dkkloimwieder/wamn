@@ -2,12 +2,9 @@
 //!
 //! MVP outcome: test coverage.
 
-pub mod collector;
 pub mod containers;
 pub mod database;
-pub mod fixture_digest;
 pub mod helm;
 pub mod identity;
-pub mod operations;
 pub mod publish;
 pub mod record_history;

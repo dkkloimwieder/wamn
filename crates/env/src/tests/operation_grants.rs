@@ -7,6 +7,8 @@ use wamn_postgres::bind_platform_principal_sql;
 use wamn_principal::PlatformComponent;
 use wamn_release::package_source::PackageRoot;
 
+use super::fixture_digest::fixture_artifact_digest;
+
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::Result<()> {
@@ -32,8 +34,7 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
                 "models": {}, "connections": {}, "components": {}
             }))?,
         )?;
-        let artifact_digest =
-            wamn_test_infrastructure::fixture_digest::fixture_artifact_digest(&path)?;
+        let artifact_digest = fixture_artifact_digest(&path)?;
         apply_package(ApplyPackageRequest {
             package: PackageRoot {
                 path,

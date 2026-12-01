@@ -9,6 +9,8 @@ use crate::apply_package::{self, ApplyPackageRequest};
 use wamn_build_output::COMPILED_MANIFEST;
 use wamn_release::package_source::PackageRoot;
 
+use super::fixture_digest::fixture_artifact_digest;
+
 const SCHEMA: &str = "record_retention";
 const PACKAGE_ID: &str = "record_retention_fixture";
 /// The test principal that the fixture writes bind.
@@ -126,9 +128,7 @@ fn write_package(root: &Path) {
 async fn apply(url: &str, migration: &str, package: &Path) -> anyhow::Result<()> {
     let package = PackageRoot {
         path: package.to_path_buf(),
-        artifact_digest: Some(
-            wamn_test_infrastructure::fixture_digest::fixture_artifact_digest(package)?,
-        ),
+        artifact_digest: Some(fixture_artifact_digest(package)?),
     };
     apply_package::apply_package(ApplyPackageRequest {
         migration_database_url: migration.to_owned(),

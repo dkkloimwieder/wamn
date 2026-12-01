@@ -663,7 +663,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
         let (second, _) = pull_web(&registry, &packed.digest).await.unwrap();
         assert_eq!(first, second);
 
-        let methods = server.request_methods();
+        let methods = server.requests();
         assert!(!methods.is_empty());
         assert!(
             methods
@@ -739,7 +739,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
                 .parse::<wamn_digest::Digest>()
                 .unwrap()
         );
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]
@@ -762,6 +762,6 @@ fs.copyFileSync('index.html', dist + '/index.html');
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 }

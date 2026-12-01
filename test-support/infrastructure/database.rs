@@ -72,8 +72,7 @@ struct Managed {
     roles: Vec<ManagedRole>,
 }
 
-/// A CloudNativePG managed role. An unknown field fails the parse, so the
-/// stand-in never drops an attribute that the chart declares.
+/// A CloudNativePG managed role. The parser rejects unknown fields.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[expect(
@@ -179,7 +178,9 @@ fn render(
     .map_err(Into::into)
 }
 
-/// The SQL that CloudNativePG runs for one managed role.
+/// Create a managed role in the test database.
+/// The stand-in has no client certificates. It gives every login the shared
+/// test password, including roles with `disablePassword` set to `true`.
 fn managed_role_sql(role: &ManagedRole) -> Result<String> {
     let flag = |enabled: bool, on: &'static str, off: &'static str| if enabled { on } else { off };
     let mut sql = format!(

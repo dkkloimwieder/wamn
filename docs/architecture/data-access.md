@@ -224,7 +224,7 @@ The compiler derives sealed identities from the package and base declarations.
 Publication, admission and clients read those compiled facts.
 Workflow nodes name a sibling and export in the application's workload.
 A web page keys `onOpen` and `onFill` by the operation reference.
-A test reads sealed identities through `wamn_test_infrastructure::operations`.
+Release tests use the version in the compiled package manifest to resolve an operation reference.
 
 The manifest member `routes` sets how a generated route is published:
 
@@ -305,7 +305,7 @@ A matching schema alone does not establish operation or business compatibility.
 
 ## Inputs, queries, and transactions
 
-No network call runs while a database transaction is open: no mail send, HTTP request, Kubernetes API call or NATS request. Code makes such a call before the transaction begins or after it ends. The rule keeps row locks and pooled connections short, and it keeps a failed or slow remote call from deciding a commit. [Owner rule](../plan/review-restructure.md#fixed-constraints)
+Code sends mail and makes HTTP, Kubernetes API, and NATS requests before a database transaction begins or after it ends. This rule applies to all network calls. It limits the time that code holds row locks and pooled connections. It also prevents slow or failed calls from deciding a commit.
 
 Create input omits server-owned identity, generated, revision, and audit fields.
 Omission lets the declared database default apply, while explicit null requires a nullable writable field.
@@ -613,11 +613,11 @@ Guest numbering SQL resolves the sequence through the protected transaction iden
 The counter-set host route validates the requested application against the release and resolves its sequence id.
 Both use the host operation transaction. PostgreSQL privileges and row policies govern the SQL.
 
-- `per=`: look up `(counter, key_value)` with no lock — mappings are immutable, so a hit is safe to render. On a miss, `assign_counter(sequence, counter, key_value)` takes a per-key `pg_advisory_xact_lock`, looks again, and returns the existing mapping or allocates from the `''` allocator and inserts the key row with that value. Two concurrent misses for one key allocate once, so `per=` has no gaps. The first line of a batch pays the allocator lock; every later line pays only its own counter (owner ruling 2026-10-23).
+- `per=` looks up `(counter, key_value)` without a lock because mappings never change. On a miss, `assign_counter(sequence, counter, key_value)` takes a `pg_advisory_xact_lock` for that key and looks again. The function returns the existing mapping or takes the next value from the `''` allocator and inserts the key row. Two concurrent misses for one key allocate once, so `per=` has no gaps. The first line of a batch takes the allocator lock. Each later line takes only its own counter lock.
 
 - Name-order locking within one call means two patterns on one sequence cannot deadlock each other. Two operations that insert into two models in opposite order can still deadlock on two sequences; Postgres detects it and one retries. The plugin guarantees no more than that.
 
-- `sequences`: name plus default pattern. Env apply creates the `number_sequence` row when absent and never overwrites an existing pattern; after that the admin owns the pattern. A sequence is independent of the records: it needs no model field and no declared caller, and its keys need not be fields of any model (owner ruling 2026-10-24).
+- `sequences` defines a name and a default pattern. Environment apply creates the `number_sequence` row if it is absent. The admin owns the pattern after creation, and environment apply keeps it. A sequence needs no model field or declared caller. Its keys can use values from outside the model.
 
 - Every sequence a package declares is callable from any of its commands (`sequences::<name>::next` and `peek`). No build refusal depends on whether a field or a command uses it.
 
@@ -983,7 +983,7 @@ Calls that name a binding require its registry row for the org, project, environ
 The host also requires a component in the application's packages to declare that blobstore alias.
 Binding changes do not restart release hosts.
 
-C4 covers GCS and S3. C10 owns disk stores and eviction.
+File stores use Google Cloud Storage (GCS) or S3.
 Each mutation requires a write binding. Native host code transfers bytes, and guest operations carry only `file_id`.
 No file byte transfer changes WIT.
 

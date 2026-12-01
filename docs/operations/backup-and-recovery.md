@@ -18,6 +18,27 @@ The named Secret must be present in the project's environment namespace with key
 Make sure that network policy allows the database Pods to reach the backup endpoint.
 Clusters share the bucket. Each project generation uses its own prefix at `s3://<bucket>/wal/<cluster>`.
 
+## Recover authority after a system database restore
+
+A backup can restore `identity.project_authority_version` to older values. Project databases skip authority changes with versions older than those they store.
+
+Before you restore the system database, pause application traffic in each affected environment.
+After the system database restore, keep control stopped while you clear the project authority versions.
+
+1. Connect to each project database as its owner, `wamn_migration`.
+2. Delete all rows from the authority version table in each project database.
+
+   ```sql
+   DELETE FROM platform.user_authority_version;
+   ```
+
+3. Start control with access for the operator only.
+4. Run `wamn env apply --env env.yaml` for each affected environment.
+5. When all environment apply commands succeed, reopen control to normal traffic.
+6. Resume application traffic.
+
+Environment apply fills the project version tables from the restored system database.
+
 ## Restore to a separate Cluster
 
 CloudNativePG loads a base backup and replays WAL to the time you choose.
