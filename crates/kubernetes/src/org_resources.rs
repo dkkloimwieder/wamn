@@ -21,7 +21,11 @@ const REVISION: &str = "deployment.kubernetes.io/revision";
 /// Return whether Helm release storage can be queried in the namespace.
 pub async fn namespace_exists(target: &Target, name: &str) -> anyhow::Result<bool> {
     let namespaces = Api::<Namespace>::all(target.client.client());
-    let namespace = namespaces.get_opt(name).await?;
+    let namespace = tokio::time::timeout(
+        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
+        namespaces.get_opt(name),
+    )
+    .await??;
     Ok(namespace.is_some())
 }
 
