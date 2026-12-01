@@ -7041,7 +7041,6 @@ dependencies = [
  "wamn-platform-install",
  "wamn-registry",
  "wamn-routes",
- "wamn-test-infrastructure",
 ]
 
 [[package]]

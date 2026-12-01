@@ -1,5 +1,6 @@
 //! The journey Pooler endpoints and their TLS-verified tenant logins.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,24 +12,33 @@ use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use wamn_platform_install::{
-    org::SYSTEM_DATABASE_CA,
-    provision_org::{APPLY_SECRET, CONTROL_SECRET},
-};
+use wamn_platform_install::org::SYSTEM_DATABASE_CA;
 
 use super::super::{host::ready, request::until};
 use super::{PLATFORM, PortForward, SYSTEM_DATABASE};
 
-pub(crate) const CONTROL: &str = "control";
-pub(crate) const APPLY: &str = "apply";
-pub(crate) const APPLY_TRANSACTION: &str = "apply-transaction";
+pub(crate) const CONTROL: &str = "controlDatabaseHost";
+pub(crate) const APPLY_TRANSACTION: &str = "applyTransactionDatabaseHost";
 const POSTGRES_PORT: u16 = 5432;
 const READY_DEADLINE: Duration = Duration::from_secs(60);
 
-pub(crate) async fn ready_pooler(pods: &Api<Pod>, family: &str) -> anyhow::Result<String> {
-    let name = format!("wamn-pg-{family}");
+pub(crate) async fn pooler_hosts(
+    client: &kube::Client,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let inputs = Api::<ConfigMap>::namespaced(client.clone(), PLATFORM);
+    let inputs = timeout(READY_DEADLINE, inputs.get("wamn-org-inputs"))
+        .await
+        .context("read wamn-org-inputs within the Pooler deadline")??;
+    let mut hosts = inputs.data.context("wamn-org-inputs has no data")?;
+    hosts.retain(|key, _| key.ends_with("DatabaseHost"));
+    ensure!(!hosts.is_empty(), "wamn-org-inputs has no database hosts");
+    Ok(hosts)
+}
+
+pub(crate) async fn ready_pooler(pods: &Api<Pod>, host: &str) -> anyhow::Result<String> {
+    let (name, _) = host.split_once('.').context("Pooler Service DNS name")?;
     let selector = ListParams::default().labels(&format!("cnpg.io/poolerName={name}"));
-    let waiting = format!("find a ready pod for {PLATFORM}/{name}");
+    let waiting = format!("find a ready pod for {host}");
     timeout(
         READY_DEADLINE,
         until(READY_DEADLINE, &waiting, || async {
@@ -49,7 +59,6 @@ pub(crate) async fn ready_pooler(pods: &Api<Pod>, family: &str) -> anyhow::Resul
 pub(crate) struct Pooler {
     port: u16,
     socket_dir: PathBuf,
-    family: &'static str,
     _relay: JoinSet<()>,
     _forward: PortForward,
 }
@@ -58,7 +67,6 @@ impl Pooler {
     pub(crate) async fn start(
         pods: Api<Pod>,
         pod: &str,
-        family: &'static str,
         socket_dir: &Path,
     ) -> anyhow::Result<Self> {
         let forward = PortForward::start(pods, pod, POSTGRES_PORT).await?;
@@ -88,7 +96,6 @@ impl Pooler {
         Ok(Self {
             port: address.port(),
             socket_dir: socket_dir.to_owned(),
-            family,
             _relay: relay,
             _forward: forward,
         })
@@ -98,13 +105,9 @@ impl Pooler {
         &self,
         client: &kube::Client,
         namespace: &str,
+        secret: &str,
+        host: &str,
     ) -> anyhow::Result<PgConnectOptions> {
-        let family = self.family;
-        let secret = if family == CONTROL {
-            CONTROL_SECRET
-        } else {
-            APPLY_SECRET
-        };
         let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
         let roots = Api::<ConfigMap>::namespaced(client.clone(), namespace);
         let (login, ca) = tokio::try_join!(secrets.get(secret), roots.get(SYSTEM_DATABASE_CA))
@@ -127,7 +130,7 @@ impl Pooler {
             "empty Pooler login or CA in {namespace}/{secret}"
         );
         Ok(PgConnectOptions::new_without_pgpass()
-            .host(&format!("wamn-pg-{family}.{PLATFORM}.svc.cluster.local"))
+            .host(host)
             .port(self.port)
             .socket(&self.socket_dir)
             .database(SYSTEM_DATABASE)
