@@ -5,10 +5,7 @@ use clap::Args;
 use serde_json::json;
 use std::path::PathBuf;
 use wamn_build::source_build::SourceBuilder;
-use wamn_env::env::{
-    self,
-    document::{EnvDocument, EnvFile},
-};
+use wamn_env::env::document::{EnvDocument, EnvFile};
 use wamn_registry::AppName;
 
 use crate::build_verbs::RefreshDescribeArgs;
@@ -61,23 +58,18 @@ pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> an
     let document = EnvFile::compile(&args.env)?.into_app(&args.app)?;
     let digest = match args.package {
         Some(package) => {
-            let selected = env::analyse::select_app(&document, Some(&args.app))?;
             let database_url = std::env::var("DATABASE_URL").ok();
             let describe = args.describe.mode(database_url.as_deref(), false)?;
             let (registry, component_base) =
                 crate::package_verbs::package_registry(registry_auth_file)?;
-            let published = wamn_build::source_deploy::publish_from_env(
-                &SourceBuilder {
-                    describe: Ok(describe),
-                },
+            wamn_build::source_deploy::publish_from_env(
+                &SourceBuilder { describe },
                 &crate::package_verbs::package_publisher(),
                 &registry,
                 &component_base,
-                &selected,
                 &package,
             )
-            .await?;
-            published.1
+            .await?
         }
         None => args
             .release

@@ -1,47 +1,53 @@
 //! Project database identities and authority projection
 //! (docs/architecture/overview.md#organization-membership-and-administration).
 //!
-//! System writers commit authority before projection. Control routes hold the
-//! membership lock across project writes. Bulk reconciliation releases the
-//! locks before it starts the project transaction.
+//! System reads release membership locks before the project transaction.
+//! The project transaction skips authority older than its stored version.
 
 pub mod service;
 
 mod user;
 pub use user::{disable_connection_services, write_user};
 
+use sqlx::types::Uuid;
 use wamn_authentication::administration::{
-    AppTarget, AppUser, ProjectAuthority, project_administration, read_project_authority,
+    AppUser, VersionedProjectAuthority, project_administration,
 };
 use wamn_identity_protocol::PrincipalId;
 
-use wamn_authentication::identity_error::IdentityError;
-
-/// Rebuild one principal's application authority from a locked system transaction.
-/// Loss of access disables the retained user and removes its role assignments.
-/// The caller locks membership before opening the application transaction and
-/// commits the application transaction before ending the system transaction.
-pub async fn project_authority(
-    system: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    target: &mut sqlx::PgConnection,
-    coordinate: AppTarget<'_>,
-    principal: &PrincipalId,
-    issuer: &str,
-) -> Result<(), IdentityError> {
-    crate::identity::org::lock_membership(system, principal, coordinate.org).await?;
-    let authority = read_project_authority(system, coordinate, principal).await?;
-    write_project_authority(target, principal, issuer, authority.as_ref()).await
-}
+use wamn_authentication::identity_error::{IdentityError, database_error};
 
 /// Write the user's authority in the caller's project transaction.
 /// If access is absent, disable the user and remove its role assignments.
 pub async fn write_project_authority(
-    target: &mut sqlx::PgConnection,
+    target: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal: &PrincipalId,
     issuer: &str,
-    authority: Option<&ProjectAuthority>,
+    snapshot: &VersionedProjectAuthority,
 ) -> Result<(), IdentityError> {
-    let Some(authority) = authority else {
+    let id = Uuid::from(*principal);
+    sqlx::query(
+        "INSERT INTO platform.user_authority_version AS stored (principal_id, version) VALUES ($1, $2)
+         ON CONFLICT (principal_id) DO UPDATE SET version = EXCLUDED.version
+         WHERE stored.version < EXCLUDED.version",
+    )
+    .bind(id)
+    .bind(snapshot.version)
+    .execute(&mut **target)
+    .await
+    .map_err(|error| database_error(&error))?;
+    // The upsert locks the row even when it skips the update.
+    let version: i64 = sqlx::query_scalar(
+        "SELECT version FROM platform.user_authority_version WHERE principal_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut **target)
+    .await
+    .map_err(|error| database_error(&error))?;
+    if version != snapshot.version {
+        return Ok(());
+    }
+    let Some(authority) = &snapshot.authority else {
         return user::disable_project_user(target, principal).await;
     };
     let user = AppUser {

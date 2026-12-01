@@ -19,9 +19,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 wit-bindgen.workspace = true
 
-[dev-dependencies]
-wamn-jsonata.workspace = true
-
 [lib]
 crate-type = ["cdylib"]
 test = true

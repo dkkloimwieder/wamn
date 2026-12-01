@@ -715,3 +715,72 @@ fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .and_then(|mut file| file.write_all(bytes))
         .with_context(|| format!("write {}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BTreeMap, MIGRATIONS_TITLE, PACKAGE_ID_ANNOTATION, PACKAGE_TAR_MEDIA_TYPE,
+        PACKAGE_VERSION_ANNOTATION, PackageManifest, PackedLayer, PulledPackage, pack_layers,
+        tar_layer, unpack_artifact,
+    };
+
+    fn package(paths: &[&str]) -> (PackageManifest, PulledPackage) {
+        let document = br#"{
+            "package": {"id": "example", "version": "1.2.3"},
+            "models": {},
+            "connections": {},
+            "components": {},
+            "deploy": {"routes": {}}
+        }"#;
+        let manifest = PackageManifest::from_slice(document).unwrap();
+        let migrations = PackedLayer {
+            media_type: PACKAGE_TAR_MEDIA_TYPE.to_owned(),
+            annotations: BTreeMap::new(),
+            bytes: tar_layer(
+                MIGRATIONS_TITLE,
+                paths.iter().map(|path| (path, b"SELECT 1;")),
+            )
+            .unwrap(),
+        };
+        let packed = pack_layers(document.to_vec(), migrations).unwrap();
+        let pulled = PulledPackage {
+            digest: packed.digest,
+            layers: packed.layers,
+            annotations: BTreeMap::from([
+                (
+                    PACKAGE_ID_ANNOTATION.to_owned(),
+                    manifest.package.id.to_string(),
+                ),
+                (
+                    PACKAGE_VERSION_ANNOTATION.to_owned(),
+                    manifest.package.version.to_string(),
+                ),
+            ]),
+        };
+        (manifest, pulled)
+    }
+
+    #[test]
+    fn unpack_refuses_either_mismatched_identity_annotation() {
+        let (manifest, mut pulled) = package(&["migrations/1_initial.sql"]);
+        assert!(unpack_artifact(&manifest, &pulled).is_ok());
+        for (annotation, wrong) in [
+            (PACKAGE_ID_ANNOTATION, "other"),
+            (PACKAGE_VERSION_ANNOTATION, "1.2.4"),
+        ] {
+            let value = pulled.annotations.get_mut(annotation).unwrap();
+            let original = std::mem::replace(value, wrong.to_owned());
+            assert!(unpack_artifact(&manifest, &pulled).is_err(), "{annotation}");
+            pulled.annotations.insert(annotation.to_owned(), original);
+        }
+    }
+
+    #[test]
+    fn unpack_refuses_nested_and_duplicate_migrations() {
+        let direct = "migrations/1_initial.sql";
+        for path in ["migrations/nested/1_initial.sql", direct] {
+            let (manifest, pulled) = package(&[direct, path]);
+            assert!(unpack_artifact(&manifest, &pulled).is_err(), "{path}");
+        }
+    }
+}

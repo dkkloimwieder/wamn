@@ -293,10 +293,11 @@ async fn drain_frames<I: ReplicationInput>(
                         messages: Vec::new(),
                         acks: Vec::new(),
                         tally: PublishTally::default(),
-                        first_attempt: None,
+                        first_failure: None,
                         retries: 0,
                         retry_delay: Duration::from_millis(500),
-                        stalled: false,
+                        batch_stalled: false,
+                        settled_stall_time: None,
                     },
                     next_ordinal: 0,
                     excluded_by_relation: BTreeMap::new(),
@@ -511,14 +512,12 @@ async fn commit_transaction<P: EventPublisher>(
     merge_relation_counts(&mut summary.excluded_by_relation, txn.excluded_by_relation);
     input.confirm(end_lsn);
     summary.commits += 1;
-    if txn.publish.stalled
-        && let Some(first_attempt) = txn.publish.first_attempt
-    {
+    if let Some(stall_time) = txn.publish.settled_stall_time {
         tracing::info!(
             target: "wamn::event_reader",
             event = "CDC_PUBLISH_RECOVERED",
             publish_retries = txn.publish.retries,
-            publish_stall_seconds = first_attempt.elapsed().as_secs(),
+            publish_stall_seconds = stall_time.as_secs(),
             "JetStream publish recovered"
         );
     }
@@ -684,10 +683,11 @@ struct PublishState<Ack> {
     messages: Vec<PreparedMsg>,
     acks: Vec<Ack>,
     tally: PublishTally,
-    first_attempt: Option<Instant>,
+    first_failure: Option<Instant>,
     retries: u64,
     retry_delay: Duration,
-    stalled: bool,
+    batch_stalled: bool,
+    settled_stall_time: Option<Duration>,
 }
 
 /// Counts folded into the session summary after the transaction settles.
@@ -706,7 +706,7 @@ enum StallLevel {
     Stalled,
 }
 
-/// Classify a retry by how long this transaction has held the LSN.
+/// Classify a retry by the time since publishing first failed for this batch.
 fn stall_level(stall: Duration, threshold: Duration) -> StallLevel {
     if stall >= threshold {
         StallLevel::Stalled
@@ -736,7 +736,6 @@ async fn publish_rows<P: EventPublisher>(
     if state.messages.is_empty() {
         return Ok(ControlFlow::Continue(()));
     }
-    let first_attempt = *state.first_attempt.get_or_insert_with(Instant::now);
     let mut first_unacked = 0;
     loop {
         match publish_pass(publisher, is_stopping, state, &mut first_unacked, settle).await {
@@ -755,7 +754,8 @@ async fn publish_rows<P: EventPublisher>(
                     });
                 }
                 state.retries += 1;
-                let stall = first_attempt.elapsed();
+                let first_failure = state.first_failure.get_or_insert_with(Instant::now);
+                let stall = first_failure.elapsed();
                 let subject = state.messages[first_unacked].subject.as_str();
                 let id = state.messages[first_unacked].id.as_str();
                 match stall_level(stall, stall_threshold) {
@@ -769,7 +769,7 @@ async fn publish_rows<P: EventPublisher>(
                         "publish unacked — holding the LSN; retrying from the first unacked row"
                     ),
                     StallLevel::Stalled => {
-                        state.stalled = true;
+                        state.batch_stalled = true;
                         tracing::error!(
                             target: "wamn::event_reader",
                             event = "CDC_PUBLISH_STALLED",
@@ -837,6 +837,12 @@ async fn publish_pass<P: EventPublisher>(
         }
     }
     state.messages.clear();
+    if let Some(first_failure) = state.first_failure.take()
+        && std::mem::take(&mut state.batch_stalled)
+    {
+        state.settled_stall_time =
+            Some(state.settled_stall_time.unwrap_or_default() + first_failure.elapsed());
+    }
     PassOutcome::Complete
 }
 
@@ -847,12 +853,13 @@ mod tests {
     use std::future::{poll_fn, ready};
     use std::pin::pin;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::task::{Context, Poll, Waker};
 
     struct Input<'a> {
         frames: VecDeque<ReplicationFrame<RowImage>>,
         confirmed: &'a AtomicU64,
+        commit_ready: Option<&'a AtomicBool>,
     }
 
     impl ReplicationInput for Input<'_> {
@@ -862,7 +869,14 @@ mod tests {
             &mut self,
         ) -> impl Future<Output = Result<Option<ReplicationFrame<Self::Row>>, SessionFailure>> + Send
         {
-            ready(Ok(self.frames.pop_front()))
+            poll_fn(|_| {
+                if matches!(self.frames.front(), Some(ReplicationFrame::Commit { .. }))
+                    && self.commit_ready.is_some_and(|ready| !ready.load(Relaxed))
+                {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(self.frames.pop_front()))
+            })
         }
 
         fn relation_classification(
@@ -902,10 +916,17 @@ mod tests {
 
     #[derive(Default)]
     struct Publisher {
-        sent: Mutex<Vec<u64>>,
+        sent: Mutex<Vec<SentRow>>,
+        settled: AtomicUsize,
+        retry_ordinal: Option<u64>,
         last_failed: AtomicBool,
         last_ready: AtomicBool,
         refuse_payload: bool,
+    }
+
+    struct SentRow {
+        ordinal: u64,
+        causation: Option<Causation>,
     }
 
     const PAYLOAD_LIMIT: usize = 1024 * 1024;
@@ -925,11 +946,15 @@ mod tests {
             &self,
             _: &str,
             id: &str,
-            _: &Bytes,
+            payload: &Bytes,
         ) -> impl Future<Output = anyhow::Result<Self::Ack>> + Send {
             let (_, ordinal) = id.rsplit_once(':').unwrap();
             let ordinal = ordinal.parse().unwrap();
-            self.sent.lock().unwrap().push(ordinal);
+            let SourceEvent::Cdc(event) = SourceEvent::decode(payload).unwrap();
+            self.sent.lock().unwrap().push(SentRow {
+                ordinal,
+                causation: event.causation,
+            });
             ready(if self.refuse_payload {
                 Err(anyhow::anyhow!("payload refused"))
             } else {
@@ -938,7 +963,7 @@ mod tests {
         }
 
         async fn settle(&self, ack: Self::Ack) -> anyhow::Result<bool> {
-            if ack == 1 {
+            if self.retry_ordinal == Some(ack) {
                 anyhow::ensure!(self.last_failed.swap(true, Relaxed), "ack unavailable");
                 poll_fn(|_| {
                     if self.last_ready.load(Relaxed) {
@@ -949,15 +974,13 @@ mod tests {
                 })
                 .await;
             }
+            self.settled.fetch_add(1, Relaxed);
             Ok(false)
         }
     }
 
-    #[test]
-    fn confirmation_waits_for_every_ack_and_retry_resumes_at_first_unacked_row() {
-        let confirmed = AtomicU64::new(1);
-        let commit_end = 42;
-        let row = || ReplicationFrame::Row {
+    fn row() -> ReplicationFrame<RowImage> {
+        ReplicationFrame::Row {
             op: Op::Insert,
             schema: "orders".into(),
             table: "orders".into(),
@@ -966,34 +989,60 @@ mod tests {
             new: Some(RowImage::new()),
             replica_key: Arc::default(),
             unavailable: Vec::new(),
-        };
-        let mut input = Input {
-            frames: [
-                ReplicationFrame::Begin {
-                    txid: 1,
-                    commit_ts: chrono::DateTime::UNIX_EPOCH,
-                    commit_lsn: 41,
-                },
-                row(),
-                ReplicationFrame::Keepalive { wal_end: 35 },
-                row(),
-                ReplicationFrame::Commit {
-                    commit_lsn: 41,
-                    end_lsn: commit_end,
-                },
-            ]
-            .into(),
-            confirmed: &confirmed,
-        };
-        let config = ReaderConfig {
+        }
+    }
+
+    fn begin(commit_lsn: u64) -> ReplicationFrame<RowImage> {
+        ReplicationFrame::Begin {
+            txid: 1,
+            commit_ts: chrono::DateTime::UNIX_EPOCH,
+            commit_lsn,
+        }
+    }
+
+    fn reader_config() -> ReaderConfig {
+        ReaderConfig {
             target: Triple::new(
                 "acme".parse().unwrap(),
                 "dev".parse().unwrap(),
                 "orders".parse().unwrap(),
             ),
             stall_threshold: Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn confirmation_waits_for_every_ack_and_retry_resumes_at_first_unacked_row() {
+        assert_confirmation_after_retry(2, 0);
+        assert_confirmation_after_retry(MAX_IN_FLIGHT + 1, MAX_IN_FLIGHT);
+    }
+
+    fn assert_confirmation_after_retry(row_count: usize, settled_before_commit: usize) {
+        let confirmed = AtomicU64::new(1);
+        let commit_ready = AtomicBool::new(false);
+        let commit_end = 42;
+        let last_ordinal = (row_count - 1) as u64;
+        let mut input = Input {
+            frames: [
+                begin(41),
+                row(),
+                ReplicationFrame::Keepalive { wal_end: 35 },
+            ]
+            .into_iter()
+            .chain((1..row_count).map(|_| row()))
+            .chain([ReplicationFrame::Commit {
+                commit_lsn: 41,
+                end_lsn: commit_end,
+            }])
+            .collect(),
+            confirmed: &confirmed,
+            commit_ready: Some(&commit_ready),
         };
-        let publisher = Publisher::default();
+        let config = reader_config();
+        let publisher = Publisher {
+            retry_ordinal: Some(last_ordinal),
+            ..Publisher::default()
+        };
         let retry = async |_| {
             assert_eq!(confirmed.load(Relaxed), 1);
             false
@@ -1001,7 +1050,29 @@ mod tests {
         let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
         let mut context = Context::from_waker(Waker::noop());
         assert!(reader.as_mut().poll(&mut context).is_pending());
-        assert_eq!(*publisher.sent.lock().unwrap(), [0, 1, 1]);
+        assert_eq!(publisher.settled.load(Relaxed), settled_before_commit);
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.ordinal)
+                .eq(0..=last_ordinal)
+        );
+        assert_eq!(confirmed.load(Relaxed), 1);
+
+        commit_ready.store(true, Relaxed);
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.ordinal)
+                .eq((0..=last_ordinal).chain([last_ordinal]))
+        );
         assert_eq!(confirmed.load(Relaxed), 1);
 
         publisher.last_ready.store(true, Relaxed);
@@ -1012,11 +1083,75 @@ mod tests {
         assert_eq!(confirmed.load(Relaxed), commit_end);
     }
 
+    #[test]
+    fn mismatched_commit_reopens_without_confirmation() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: [
+                begin(40),
+                ReplicationFrame::Commit {
+                    commit_lsn: 41,
+                    end_lsn: 42,
+                },
+            ]
+            .into(),
+            confirmed: &confirmed,
+            commit_ready: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher::default();
+        let retry = async |_| panic!("a mismatched commit cannot be retried");
+        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
+            panic!("a mismatched commit must end the session");
+        };
+        assert_eq!(outcome.result.unwrap_err().fate, SessionFate::Reopen);
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn late_causation_does_not_stamp_later_rows() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: [
+                begin(41),
+                row(),
+                ReplicationFrame::Message {
+                    flags: 1,
+                    prefix: "wamn.causation".into(),
+                    content: Bytes::from_static(br#"{"run":"parent","root":"root","depth":3}"#),
+                },
+                row(),
+                ReplicationFrame::Commit {
+                    commit_lsn: 41,
+                    end_lsn: 42,
+                },
+            ]
+            .into(),
+            confirmed: &confirmed,
+            commit_ready: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher::default();
+        let retry = async |_| panic!("publishing must succeed");
+        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
+            panic!("the reader must finish");
+        };
+        outcome.result.unwrap();
+        let sent = publisher.sent.lock().unwrap();
+        let later_row = sent.iter().find(|row| row.ordinal == 1).unwrap();
+        assert!(later_row.causation.is_none());
+    }
+
     fn prepare_test_message(envelope: Envelope, replica_key: &[Arc<str>]) -> PreparedMsg {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: VecDeque::new(),
             confirmed: &confirmed,
+            commit_ready: None,
         };
         let mut prepared = pin!(prepare_message(
             &mut input,
@@ -1143,15 +1278,9 @@ mod tests {
                 ]
                 .into(),
                 confirmed: &confirmed,
+                commit_ready: None,
             };
-            let config = ReaderConfig {
-                target: Triple::new(
-                    "acme".parse().unwrap(),
-                    "dev".parse().unwrap(),
-                    "orders".parse().unwrap(),
-                ),
-                stall_threshold: Duration::from_secs(30),
-            };
+            let config = reader_config();
             let publisher = Publisher {
                 refuse_payload,
                 ..Publisher::default()
@@ -1166,7 +1295,7 @@ mod tests {
             assert_eq!(confirmed.load(Relaxed), 1);
             let sent = publisher.sent.lock().unwrap();
             if refuse_payload {
-                assert_eq!(*sent, [0]);
+                assert!(sent.iter().map(|row| row.ordinal).eq([0]));
             } else {
                 assert!(sent.is_empty());
             }

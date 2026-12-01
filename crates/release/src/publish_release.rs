@@ -73,10 +73,6 @@ impl PublishManifestError {
         }
     }
 
-    pub const fn error_type(&self) -> PublishManifestErrorType {
-        self.type_
-    }
-
     pub fn detail(&self) -> &str {
         &self.detail
     }
@@ -533,10 +529,7 @@ mod tests {
         ])
         .expect_err("one attachment identity cannot have two package owners");
 
-        assert_eq!(
-            error.error_type(),
-            PublishManifestErrorType::DuplicateAttachmentId
-        );
+        assert_eq!(error.type_, PublishManifestErrorType::DuplicateAttachmentId);
     }
 
     #[test]
@@ -570,7 +563,7 @@ mod tests {
         let error = resolve_owned_route_methods(authored, &contracts)
             .expect_err("canonical route collisions remain refused after package merging");
 
-        assert_eq!(error.error_type(), PublishManifestErrorType::Document);
+        assert_eq!(error.type_, PublishManifestErrorType::Document);
     }
 
     #[test]
@@ -619,10 +612,7 @@ mod tests {
         );
         let package_host = resolve_owned_route_methods(package_authored, &contracts)
             .expect_err("package content cannot author a hostname");
-        assert_eq!(
-            package_host.error_type(),
-            PublishManifestErrorType::Document
-        );
+        assert_eq!(package_host.type_, PublishManifestErrorType::Document);
 
         let mut extra_route_field = authored;
         extra_route_field
@@ -636,7 +626,7 @@ mod tests {
         );
         let extra = resolve_owned_route_methods(extra_route_field, &contracts)
             .expect_err("package route schema admits only a path");
-        assert_eq!(extra.error_type(), PublishManifestErrorType::Document);
+        assert_eq!(extra.type_, PublishManifestErrorType::Document);
     }
 
     #[test]
@@ -720,10 +710,7 @@ mod tests {
 
         let unknown = resolve_owned_route_methods(authored.clone(), &BTreeMap::new())
             .expect_err("a route to an operation with no contract type refuses");
-        assert_eq!(
-            unknown.error_type(),
-            PublishManifestErrorType::PackageManifest
-        );
+        assert_eq!(unknown.type_, PublishManifestErrorType::PackageManifest);
 
         let mut authored_method = authored;
         let get = authored_method
@@ -733,7 +720,7 @@ mod tests {
         refresh_definition_hash(get);
         let refusal = resolve_owned_route_methods(authored_method, &types)
             .expect_err("an authored method refuses");
-        assert_eq!(refusal.error_type(), PublishManifestErrorType::Document);
+        assert_eq!(refusal.type_, PublishManifestErrorType::Document);
     }
 
     #[test]

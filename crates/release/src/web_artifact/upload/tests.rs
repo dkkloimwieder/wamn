@@ -3,9 +3,10 @@ use std::path::Path;
 use futures_util::TryStreamExt as _;
 use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
-use wamn_release::web_artifact::upload::{upload_platform_ui_to_store, upload_web_to_store};
-use wamn_release::web_artifact::{pack_web_artifact, platform_ui::pack};
 use wamn_test_infrastructure::publish::{Server, artifact_fixture, fixture_registry};
+
+use super::{upload_platform_ui_to_store, upload_web_to_store};
+use crate::web_artifact::{pack_web_artifact, platform_ui::pack};
 
 #[tokio::test]
 async fn missing_corrupt_and_app_artifacts_write_nothing() {

@@ -8,7 +8,7 @@
 -- Project provisioning applies this schema after deploy/sql/catalog-schema.sql.
 -- The restricted wamn_app role must already exist.
 --
--- RECORD HISTORY: every table carries created_at, created_by, updated_at, and
+-- RECORD HISTORY: each stamped table carries created_at, created_by, updated_at, and
 -- updated_by as NOT NULL columns, and a wamn_record_history_stamp trigger that calls
 -- wamn_history.stamp_row(). An applier installs the record history schema
 -- first. The catalog bootstrap includes it, so an applier that applies the catalog
@@ -140,6 +140,12 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 GRANT SELECT ON platform."user" TO wamn_app;
+
+-- Retain the projection version even when there is no user row.
+CREATE TABLE platform.user_authority_version (
+    principal_id uuid PRIMARY KEY,
+    version bigint NOT NULL CHECK (version >= 0)
+);
 
 -- The platform login reads and writes PATs. It reads their history.
 CREATE TABLE platform.pat (

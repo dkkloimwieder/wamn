@@ -137,7 +137,8 @@ async fn bootstrap_is_atomic_and_uses_database_facts() {
                 OR schemaname = 'identity' AND NOT starts_with(tablename::text, 'authentication_event')
                    AND tablename NOT IN (
                     'session_key', 'nats_key', 'nats_user', 'password_login', 'password_token',
-                    'password_attempt', 'renewal_credential', 'session_signing_state'
+                    'password_attempt', 'renewal_credential', 'session_signing_state',
+                    'project_authority_version'
                 )) <> EXISTS (
                SELECT FROM pg_trigger
                WHERE tgrelid = to_regclass(format('%I.%I', schemaname, tablename))
