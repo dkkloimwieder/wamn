@@ -77,6 +77,18 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
         }
     }
     add_dependents(root, &workspaces, &mut selected)?;
+    // The edge digest test reads the prepared guest outside Cargo's dependency graph.
+    let device = root.join("apps/edge_device/component/Cargo.toml");
+    if selected.contains_key(device.as_path()) {
+        let edge = members
+            .iter()
+            .flatten()
+            .find(|package| package.name == "wamn-edge")
+            .context("missing wamn-edge package")?;
+        selected
+            .entry(edge.manifest_path.as_std_path())
+            .or_insert_with(|| reason("test input", root, &device));
+    }
     for (manifest, mut packages) in MANIFESTS.into_iter().zip(members) {
         packages.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         for package in packages {
