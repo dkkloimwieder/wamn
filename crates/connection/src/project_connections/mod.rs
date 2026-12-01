@@ -14,7 +14,6 @@ use anyhow::Context as _;
 use sqlx::{Connection as _, Postgres, Transaction};
 use uuid::Uuid;
 use wamn_envelope::encryption::Envelope;
-use wamn_identity_protocol::AuthorityClass;
 use wamn_registry::ProjectId;
 
 use wamn_postgres::{ConnectionGuard, ExecutorOpenError, WamnPostgres, open_executor_read};
@@ -60,10 +59,7 @@ impl ProjectDatabase<'_> {
     }
 
     async fn platform_connection(&self) -> anyhow::Result<ConnectionGuard> {
-        let (connection, _) = self
-            .pools
-            .checkout_platform(self.project, AuthorityClass::Platform)
-            .await?;
+        let (connection, _) = self.pools.checkout_platform(self.project).await?;
         Ok(ConnectionGuard::new(
             connection,
             Arc::clone(self.pools.destroyed_connections()),

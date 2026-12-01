@@ -41,7 +41,7 @@ pub async fn prepare_administration(
     operation: &CanonicalName,
 ) -> anyhow::Result<(ConnectionGuard, BoundIdentity)> {
     let (connection, policy) = postgres
-        .checkout_platform(project, AuthorityClass::Platform)
+        .checkout_platform(project)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let connection = ConnectionGuard::new(connection, Arc::clone(postgres.destroyed_connections()));

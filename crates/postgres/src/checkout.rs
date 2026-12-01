@@ -25,7 +25,6 @@ enum CheckoutErrorType {
     CredentialIdentity,
     PoolBuild,
     PoolAcquire,
-    InvalidPlatformAuthority,
 }
 
 impl CheckoutError {
@@ -204,35 +203,14 @@ impl WamnPostgres {
             .await
     }
 
-    /// acquire a connection reserved for host-owned platform work.
+    /// Acquire a connection reserved for host-owned platform work.
     ///
-    /// The class must be [`AuthorityClass::Platform`].
-    /// `project_env_key` is deliberately absent: platform credentials are bound to the
-    /// project environment, not to a project. The remaining relation with a
-    /// settable identity is `wamn_run.run_queue`. The host injects that identity,
-    /// and the guest cannot reach the relation.
+    /// Checkout uses [`AuthorityClass::Platform`] without a project environment key.
     pub async fn checkout_platform(
         &self,
         project: &wamn_registry::ProjectId,
-        class: AuthorityClass,
     ) -> Result<(Object, Arc<ProjectPool>), CheckoutError> {
-        // A HARD refusal, not a debug_assert: a debug_assert compiles out of
-        // release, so the one build where this matters would be the build
-        // without the test. Guest-sql is not a platform authority, and a
-        // caller asking for platform work under it is a bug that must fail
-        // closed rather than quietly draw a guest credential for host work.
-        if class == AuthorityClass::GuestSql {
-            tracing::error!(
-                project = %project,
-                "wamn:postgres: guest-sql is not a platform authority; refusing the checkout"
-            );
-            return Err(CheckoutError::new(
-                CheckoutErrorType::InvalidPlatformAuthority,
-                project,
-                class,
-                None,
-            ));
-        }
-        self.checkout_class(class, project, None).await
+        self.checkout_class(AuthorityClass::Platform, project, None)
+            .await
     }
 }
