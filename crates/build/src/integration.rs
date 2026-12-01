@@ -1,7 +1,6 @@
 //! Build and publish WebAssembly integration artifacts.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context as _, ensure};
 use serde_json::json;
@@ -17,67 +16,6 @@ use wamn_registry::integration_code::IntegrationCode;
 use wasmparser::{Parser, Payload, Validator};
 
 use crate::build_component;
-
-fn source_files(
-    root: &Path,
-    directory: &Path,
-    files: &mut BTreeMap<String, Digest>,
-) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        if matches!(entry.file_name().to_str(), Some("target" | ".git")) {
-            continue;
-        }
-        let type_ = entry.file_type()?;
-        ensure!(
-            !type_.is_symlink(),
-            "integration source contains a symbolic link: {}",
-            path.display()
-        );
-        if type_.is_dir() {
-            source_files(root, &path, files)?;
-        } else if type_.is_file() {
-            files.insert(
-                path.strip_prefix(root)?.to_string_lossy().into_owned(),
-                bytes_sha256(&std::fs::read(path)?),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn source_digest(root: &Path) -> anyhow::Result<Digest> {
-    let mut files = BTreeMap::new();
-    source_files(root, root, &mut files)?;
-    let output = std::process::Command::new("cargo")
-        .args([
-            "locate-project",
-            "--workspace",
-            "--message-format",
-            "plain",
-            "--manifest-path",
-        ])
-        .arg(root.join("Cargo.toml"))
-        .output()
-        .context("resolve integration workspace")?;
-    ensure!(
-        output.status.success(),
-        "resolve integration workspace: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let manifest = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
-    let workspace = manifest
-        .parent()
-        .context("integration workspace directory")?;
-    for name in ["Cargo.toml", "Cargo.lock"] {
-        files.insert(
-            format!("workspace/{name}"),
-            bytes_sha256(&std::fs::read(workspace.join(name))?),
-        );
-    }
-    Ok(bytes_sha256(&canonical_json_bytes(&json!(files))))
-}
 
 /// A built integration ready for publication by its manifest digest.
 #[derive(Debug)]
@@ -137,8 +75,7 @@ impl BuiltIntegration {
 ///
 /// # Errors
 ///
-/// Returns an error if the source changes during the build, the build fails,
-/// or the component fails admission.
+/// Returns an error if the build fails or the component fails admission.
 pub async fn build(repository: &Path, code: IntegrationCode) -> anyhow::Result<BuiltIntegration> {
     let repository = repository.canonicalize()?;
     let guest = repository.join("apps/guests").join(code.as_str());
@@ -150,15 +87,14 @@ pub async fn build(repository: &Path, code: IntegrationCode) -> anyhow::Result<B
     let root = source
         .canonicalize()
         .with_context(|| format!("find integration {code}"))?;
-    let inputs = source_digest(&root)?;
     let component_path = build_component(&repository, &root.join("Cargo.toml")).await?;
     let component = std::fs::read(component_path)?;
     validate_imports(&component, &code)?;
-    ensure!(
-        inputs == source_digest(&root)?,
-        "integration sources changed during the build"
-    );
-    let (config, manifest) = encode_artifact(&code, inputs, &component);
+    let config = canonical_json_bytes(&json!({
+        "code": code,
+        "runtime_type": RuntimeType::Wasm,
+    }));
+    let manifest = encode_manifest(&config, &component);
     let digest = bytes_sha256(&manifest);
     Ok(BuiltIntegration {
         code,
@@ -200,20 +136,6 @@ fn validate_imports(bytes: &[u8], code: &IntegrationCode) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn encode_artifact(
-    code: &IntegrationCode,
-    source_digest: Digest,
-    component: &[u8],
-) -> (Vec<u8>, Vec<u8>) {
-    let config = canonical_json_bytes(&json!({
-        "code": code,
-        "runtime_type": RuntimeType::Wasm,
-        "source_digest": source_digest,
-    }));
-    let manifest = encode_manifest(&config, component);
-    (config, manifest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,32 +160,19 @@ mod tests {
         checkout
     }
 
-    async fn compile_fixture(checkout: &Path) -> Vec<u8> {
-        let manifest = checkout.join(FIXTURE_PATH).join("Cargo.toml");
-        let file = build_component(checkout, &manifest).await.unwrap();
-        fs::read(file).unwrap()
-    }
-
     #[tokio::test]
-    async fn build_digest_tracks_source_bytes_and_survives_another_checkout() {
+    async fn build_produces_the_same_artifact_in_two_checkouts() {
         let first = fixture();
         let second = fixture();
-        let first_component = compile_fixture(first.path()).await;
-        let second_component = compile_fixture(second.path()).await;
+        let first = build(first.path(), "fixture".parse().unwrap())
+            .await
+            .unwrap();
+        let second = build(second.path(), "fixture".parse().unwrap())
+            .await
+            .unwrap();
 
-        let code = "fixture".parse().unwrap();
-        let digest = |checkout: &Path, component: &[u8]| {
-            let inputs = source_digest(&checkout.join(FIXTURE_PATH)).unwrap();
-            let (_, manifest) = encode_artifact(&code, inputs, component);
-            bytes_sha256(&manifest)
-        };
-
-        let original = digest(first.path(), &first_component);
-        assert_eq!(original, digest(second.path(), &second_component));
-
-        let source = first.path().join(FIXTURE_PATH).join("src/lib.rs");
-        let bytes = fs::read_to_string(&source).unwrap();
-        fs::write(source, format!("{bytes}\n// A source-only edit.\n")).unwrap();
-        assert_ne!(original, digest(first.path(), &first_component));
+        assert_eq!(first.digest(), second.digest());
+        let config: serde_json::Value = serde_json::from_slice(&first.config).unwrap();
+        assert_eq!(config, json!({ "code": "fixture", "runtime_type": "wasm" }));
     }
 }
