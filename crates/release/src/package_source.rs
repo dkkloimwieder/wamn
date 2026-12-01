@@ -96,3 +96,32 @@ pub(super) fn read_migrations(root: &Path) -> anyhow::Result<Vec<MigrationSource
     migrations.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(migrations)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::{MigrationSource, read_migrations};
+
+    #[test]
+    fn read_migrations_skips_subdirectories_and_refuses_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("migrations");
+        let nested = directory.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("2_nested.sql"), b"SELECT 2;").unwrap();
+        let direct = directory.join("1_initial.sql");
+        std::fs::write(&direct, b"SELECT 1;").unwrap();
+
+        assert_eq!(
+            read_migrations(root.path()).unwrap(),
+            [MigrationSource {
+                relative_path: "migrations/1_initial.sql".to_owned(),
+                bytes: b"SELECT 1;".to_vec(),
+            }]
+        );
+
+        symlink(&direct, directory.join("3_link.sql")).unwrap();
+        assert!(read_migrations(root.path()).is_err());
+    }
+}

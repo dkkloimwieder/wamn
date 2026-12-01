@@ -182,7 +182,7 @@ fn present_string<'de, D: serde::Deserializer<'de>>(
 /// An explicit empty entry, `{"auths":{"<registry>":{}}}`, returns `None` for
 /// anonymous access. A missing or partial entry is refused. The registry key
 /// must equal the authority used by artifact references.
-pub fn read_registry_credentials(
+pub(super) fn read_registry_credentials(
     path: &Path,
     registry: &str,
 ) -> Result<Option<RegistryCredentials>, RegistryCredentialsError> {
@@ -261,3 +261,6 @@ pub async fn read_metadata_registry_credentials(
         password: token.as_ref().into(),
     })
 }
+
+#[cfg(test)]
+mod tests;

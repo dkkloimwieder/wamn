@@ -8,7 +8,6 @@ use anyhow::{Context as _, bail, ensure};
 use std::path::{Path, PathBuf};
 use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint};
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
-use wamn_oci::package_artifact::registry_credentials::read_registry_credentials;
 use wamn_oci::package_artifact::{
     EMPTY_CONFIG, PackageRegistry, Repository, SingleLayerError, artifact_layer,
     encode_artifact_manifest,
@@ -333,16 +332,12 @@ pub async fn push_web_artifact(
     packed: &PackedWebArtifact,
     registry: &PackageRegistry,
 ) -> Result<PushedWebArtifact, WebArtifactError> {
-    let repository = (|| {
-        let base = wamn_oci_reference::parse_component_artifact_base(&registry.artifact_base)?;
-        let credentials = read_registry_credentials(&registry.registry_auth_file, base.registry())?;
-        Repository::with_credentials(registry, &packed.tag, credentials)
-    })()
-    .map_err(|source| WebArtifactError {
-        type_: WebArtifactErrorType::Push,
-        context: format!("{}:{}", registry.artifact_base, packed.tag),
-        source,
-    })?;
+    let repository =
+        Repository::open(registry, &packed.tag).map_err(|source| WebArtifactError {
+            type_: WebArtifactErrorType::Push,
+            context: format!("{}:{}", registry.artifact_base, packed.tag),
+            source,
+        })?;
     push_archive(packed, &repository).await
 }
 
