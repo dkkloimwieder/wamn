@@ -18,10 +18,6 @@ pub mod release_chart;
 pub(crate) mod sql;
 pub mod worker_mounts;
 
-#[cfg(test)]
-#[path = "../tests/common/database.rs"]
-mod test_database;
-
 /// Core control-database schema, applied first by a fresh bootstrap.
 ///
 /// It installs record history before identity and registry storage.

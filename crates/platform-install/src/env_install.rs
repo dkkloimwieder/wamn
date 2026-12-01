@@ -405,9 +405,9 @@ pub(crate) struct Quota {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, SecretRef};
 
     use super::*;
-    use crate::test_database::system_database;
 
     #[test]
     fn env_names_leave_room_for_helm_and_a_project_database() -> anyhow::Result<()> {
@@ -422,7 +422,19 @@ mod tests {
     fn env_sql_uses_the_platform_job() -> anyhow::Result<()> {
         let org: OrgId = "acme".parse()?;
         let env = "dev".parse()?;
-        let database = system_database()?;
+        let credentials = SecretRef {
+            namespace: PLATFORM.into(),
+            name: "database-login".into(),
+        };
+        let database = ConnectionConfig {
+            host: "database".into(),
+            port: 5432,
+            database: "system".into(),
+            username: "postgres".parse()?,
+            credential_root: DATABASE_DIR.into(),
+            server_ca: credentials.clone(),
+            credentials,
+        };
         let image = "registry.example/control";
         let record_job = env_provision_job(&org, &env, true, image, &database, EnvSqlStep::Record);
         let record_pod = &record_job["spec"]["template"]["spec"];
