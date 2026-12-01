@@ -76,7 +76,7 @@ pub async fn configure(
             }
             // Keep the lifecycle lock, but finish the Helm call before opening the SQL transaction.
             host_values["drainBoundSeconds"] = drain_bound_seconds.into();
-            resources::upgrade_host(platform, org, env, &host_values).await?;
+            super::release::upgrade_host(platform, org, env, &host_values).await?;
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction =
                 wamn_postgres::provisioning_transaction::provisioning_transaction(&mut connection)
@@ -166,14 +166,7 @@ async fn configure_project(
     let namespace = helm::org_release_namespace(&platform.cluster.namespace);
     helm::recover_pending(&platform.cluster, &namespace, &release, Wait::None).await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
-    super::release::submit_project(
-        &platform.cluster,
-        &platform.chart,
-        &namespace,
-        &release,
-        &values,
-    )
-    .await?;
+    super::release::submit_project(platform, &namespace, &release, &values).await?;
     // Wait for the database before preparing the replication slot.
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
     if unconfigured {

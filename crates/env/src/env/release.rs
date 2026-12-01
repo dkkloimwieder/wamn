@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
-use std::{path::Path, pin::Pin, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use wamn_kubernetes::{
     Target,
@@ -10,7 +10,7 @@ use wamn_kubernetes::{
 };
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::database::{ConnectionConfig, connection_for};
-use wamn_registry::{Triple, instance_suffix::InstanceSuffix, name};
+use wamn_registry::{EnvName, OrgId, Triple, instance_suffix::InstanceSuffix, name};
 
 use super::{Platform, chart_values::project_values};
 use crate::{
@@ -18,33 +18,32 @@ use crate::{
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
 
-/// Recover the host release and prepare one upgrade that waits for readiness.
-pub(super) async fn prepare_host_upgrade<'a>(
-    target: &'a Target,
-    chart: &Path,
-    name: String,
+/// Recover and upgrade the host release, then wait for readiness.
+pub(super) async fn upgrade_host(
+    platform: &Platform,
+    org: &OrgId,
+    env: &EnvName,
     values: &Value,
-) -> anyhow::Result<Upgrade<'a>> {
+) -> anyhow::Result<()> {
+    let target = &platform.cluster;
+    let name = name::env_host_name(org, env);
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("values.yaml");
     std::fs::write(&path, serde_json::to_vec(values)?)?;
-    let chart = chart.join("platform/env");
+    let chart = platform.chart_directory()?.join("platform/env");
     let namespace = helm::org_release_namespace(&target.namespace);
     helm::recover_pending(target, &namespace, &name, Wait::Watcher).await?;
-    Ok(Box::pin(async move {
-        let _directory = directory;
-        helm::upgrade(
-            target,
-            &namespace,
-            &chart,
-            &name,
-            &[&path],
-            Wait::Watcher,
-            Install::SkipCrds,
-        )
-        .await
-        .with_context(|| format!("upgrade environment host {name}"))
-    }))
+    helm::upgrade(
+        target,
+        &namespace,
+        &chart,
+        &name,
+        &[&path],
+        Wait::Watcher,
+        Install::SkipCrds,
+    )
+    .await
+    .with_context(|| format!("upgrade environment host {name}"))
 }
 
 /// Upgrade one application after release recovery, SQL and workflow checks.
@@ -84,8 +83,7 @@ pub(super) async fn apply_app(
 }
 
 pub(super) async fn submit_project(
-    target: &Target,
-    chart: &Path,
+    platform: &Platform,
     namespace: &str,
     name: &str,
     values: &Value,
@@ -94,9 +92,9 @@ pub(super) async fn submit_project(
     let path = directory.path().join("values.yaml");
     std::fs::write(&path, serde_json::to_vec(values)?)?;
     helm::upgrade(
-        target,
+        &platform.cluster,
         namespace,
-        &chart.join("platform/project"),
+        &platform.chart_directory()?.join("platform/project"),
         name,
         &[&path],
         Wait::None,
@@ -143,11 +141,8 @@ pub(super) async fn update_capture(
         apps.iter(),
     )?;
     values["cdcReader"]["pause"] = paused.into();
-    submit_project(target, &platform.chart, &namespace, &release, &values).await
+    submit_project(platform, &namespace, &release, &values).await
 }
-
-/// The pending host upgrade after preparation completes.
-pub(super) type Upgrade<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
 pub(super) async fn wait_database(
     target: &Target,
@@ -192,7 +187,7 @@ pub(super) async fn delete_reader(
         )?;
         values["cdcReader"]["pause"] = true.into();
         values["publication"]["reclaimPolicy"] = "delete".into();
-        submit_project(target, &platform.chart, &namespace, release, &values).await?;
+        submit_project(platform, &namespace, release, &values).await?;
     }
     target.wait_reader_stopped(triple).await
 }

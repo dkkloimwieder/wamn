@@ -5,7 +5,7 @@ use super::super::{
     document::{EnvDocument, SchemaMode},
 };
 use crate::env_sql_effects;
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_package::package_schema::{AppliedPackage, PackageDirectory};
@@ -79,6 +79,11 @@ pub async fn plan(
     state: &State,
 ) -> anyhow::Result<Diff> {
     analyse::select_app(document, Some(app))?;
+    let mode = document
+        .settings
+        .schema
+        .mode
+        .context("applied configuration has no schema mode")?;
     let mut migration_reader = env_sql_effects::package_migrations(&state.database_url).await?;
     let mut packages = BTreeMap::new();
     let mut reset_sources = state
@@ -134,7 +139,7 @@ pub async fn plan(
     Ok(Diff {
         app: app.clone(),
         release,
-        mode: document.schema_mode(),
+        mode,
         packages,
         reset_sources,
         affected_apps,

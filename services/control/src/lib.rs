@@ -130,9 +130,9 @@ impl Configuration {
         Ok(Platform {
             system_database_url: database.to_json()?,
             system_transaction_url: self.apply_transaction_database(database)?,
-            database_files: Arc::new(database_files),
+            database_files,
             cluster: Arc::new(wamn_kubernetes::Target::in_cluster(namespace)?),
-            chart: self.chart.clone(),
+            chart_reference: self.chart.clone(),
             selected_chart: None,
             pod_registry: self.pod_registry.clone(),
             packages: std::sync::Arc::new(wamn_release::deploy_packages::DeployPackages {
