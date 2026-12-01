@@ -29,7 +29,6 @@ mod kcl;
 mod key;
 mod materialize;
 mod openapi;
-mod publication;
 mod sql;
 mod sql_analysis;
 mod sql_quote;
@@ -37,3 +36,10 @@ mod sql_quote;
 mod history;
 
 pub mod migrations;
+
+#[cfg(test)]
+#[path = "../tests/internal/connection_declarations.rs"]
+mod connection_declarations_tests;
+#[cfg(test)]
+#[path = "../tests/internal/manifest_authoring.rs"]
+mod manifest_authoring_tests;

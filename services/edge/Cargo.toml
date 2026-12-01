@@ -60,7 +60,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tempfile.workspace = true
 wat = "=1.254.2"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
-# The device tests use a pseudo-terminal. The device test stops the child with SIGINT.
+# The device tests use a pseudo-terminal. The device test stops the child with SIGTERM.
 rustix = { workspace = true, features = ["process", "pty"] }
 # The forward test serves an HTTPS platform with its own certificate authority.
 rcgen = { workspace = true }

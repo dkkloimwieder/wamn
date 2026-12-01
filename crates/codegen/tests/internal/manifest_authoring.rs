@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wamn_build_output::COMPILED_MANIFEST_NAME;
-use wamn_codegen::build::prepare_source;
 use wamn_component_policy::PackageManifest;
+
+use crate::build::{apply_statement_types, prepare_source};
 
 struct Package(PathBuf);
 
@@ -56,7 +57,10 @@ interface archive {
 
     fn compile(&self) -> anyhow::Result<PackageManifest> {
         let source = prepare_source(self.root())?;
-        let manifest = source.describe_manifest(&std::collections::BTreeMap::new())?;
+        let manifest = apply_statement_types(
+            source.manifest().clone(),
+            &std::collections::BTreeMap::new(),
+        )?;
         manifest.refuse_authored_stamps()?;
         manifest.validate()?;
         Ok(manifest)

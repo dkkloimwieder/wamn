@@ -56,6 +56,12 @@ pub(crate) struct ValidatedAction<'a> {
     delete_mode: Option<DeleteMode>,
 }
 
+#[derive(Debug)]
+pub(super) struct ValidatedManifest<'a> {
+    pub models: BTreeMap<SourceName, ValidatedModel<'a>>,
+    pub sequence_patterns: BTreeMap<&'a SourceName, wamn_number_pattern::Pattern>,
+}
+
 impl<'a> ValidatedAction<'a> {
     pub fn revision(&self) -> Result<&'a Column, GenerateError> {
         self.revision.ok_or_else(|| {
@@ -79,7 +85,7 @@ impl<'a> ValidatedAction<'a> {
 pub(super) fn validate<'a>(
     input: &GenerationInput<'a, '_>,
     manifest: &'a PackageManifest,
-) -> Result<BTreeMap<SourceName, ValidatedModel<'a>>, GenerateError> {
+) -> Result<ValidatedManifest<'a>, GenerateError> {
     let models = manifest
         .models
         .iter()
@@ -87,7 +93,7 @@ pub(super) fn validate<'a>(
             validate_model(input.catalog, manifest, name, model).map(|model| (name.clone(), model))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    super::numbering::validate_numbering(&models, manifest)?;
+    let sequence_patterns = super::numbering::validate_numbering(&models, manifest)?;
     for (relation_name, relation) in &manifest.internal_relations {
         if input
             .catalog
@@ -118,7 +124,10 @@ pub(super) fn validate<'a>(
     for (operation_name, operation) in &manifest.custom_operations {
         validate_custom_operation_sql(input.catalog, manifest, operation_name, operation)?;
     }
-    Ok(models)
+    Ok(ValidatedManifest {
+        models,
+        sequence_patterns,
+    })
 }
 
 fn validate_model<'a>(

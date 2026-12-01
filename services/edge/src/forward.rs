@@ -56,7 +56,7 @@ const LAST_BACKOFF: Duration = Duration::from_mins(15);
 /// The samples that one pass reads from the store.
 const PASS_SIZE: u32 = 16;
 /// The limit on retryable replies for a sample.
-const SAMPLE_ATTEMPT_LIMIT: u32 = 20;
+pub(super) const SAMPLE_ATTEMPT_LIMIT: u32 = 20;
 /// The most bytes of a platform answer that a refusal keeps.
 const REASON_BYTES: usize = 1024;
 

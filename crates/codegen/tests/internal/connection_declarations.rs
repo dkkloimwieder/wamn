@@ -3,6 +3,8 @@ use serde_json::json;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::ConnectionMode;
 
+use crate::build::{apply_statement_types, prepare_source};
+
 fn manifest() -> serde_json::Value {
     json!({"package":{"id":"fixture","version":"1.0.0"},
         "models":{},"components":{"fixture":{}},
@@ -121,8 +123,11 @@ manifest.Package {{
             ),
         )
         .unwrap();
-        let compiled = wamn_codegen::build::prepare_source(&directory).and_then(|source| {
-            let manifest = source.describe_manifest(&std::collections::BTreeMap::new())?;
+        let compiled = prepare_source(&directory).and_then(|source| {
+            let manifest = apply_statement_types(
+                source.manifest().clone(),
+                &std::collections::BTreeMap::new(),
+            )?;
             manifest.refuse_authored_stamps()?;
             manifest.validate()?;
             Ok(manifest)
