@@ -1,7 +1,7 @@
-//! The workflow behaviour that exists today, through `wamn workflow author|enable|run`.
+//! Exercise workflows through `wamn workflow author|enable|run`.
 //!
-//! The graphs are written by hand and call the application's own exports: the cloud
-//! deploy offers no palette sibling, so no graph maps an entry's output (Epic 15 C16, G3).
+//! The graphs call the application's exports. The deployment provides no palette
+//! sibling to map an entry's output.
 
 mod common;
 
@@ -105,8 +105,8 @@ async fn runs(database: &mut common::Observed, id: &str) -> anyhow::Result<Vec<(
 }
 
 common::journey! {
-    /// W1 to W5: a Request graph that reads runs inline, one that writes runs durably, Run
-    /// now admits a run, a minute Schedule admits a run, and a Data change admits a run.
+    /// Read requests run inline, and write requests run durably. Run now,
+    /// Schedule, and Data change each admit a run.
     async fn each_trigger_runs_its_workflow() -> anyhow::Result<()> {
         let source = fixture();
         let app = App::prepare(&source, APP).await?;
@@ -162,28 +162,29 @@ common::journey! {
         let (status, body) = workflows.request("/inline", &json!([{}])).await?;
         ensure!(
             status == 200 && body.is_array(),
-            "W1 answers its read: {status} {body}"
+            "the inline request returns its read result: {status} {body}"
         );
         let rows = runs(&mut database, "inline").await?;
         ensure!(
             rows.is_empty(),
-            "W1 runs inline and writes no run row: {rows:?}"
+            "the inline request writes no run row: {rows:?}"
         );
 
-        let (status, body) = workflows.request("/durable", &issue("w2")).await?;
+        let (status, body) = workflows.request("/durable", &issue("durable-request")).await?;
         ensure!(
             status == 200 && body[0]["value"]["bare"].is_string(),
-            "W2 answers the command's result: {status} {body}"
+            "the durable request returns the command result: {status} {body}"
         );
         let rows = runs(&mut database, "durable").await?;
         ensure!(
             rows.iter()
                 .map(|(source, _)| source.as_str())
                 .eq(["request"]),
-            "W2 runs durably with one request run row: {rows:?}"
+            "the durable request writes one run row: {rows:?}"
         );
 
-        let input = workflows.file("run-now.json", &issue("w3"))?;
+        let manual_key = "manual-run";
+        let input = workflows.file("run-now.json", &issue(manual_key))?;
         let run = workflows
             .wamn(&[
                 "run",
@@ -192,13 +193,13 @@ common::journey! {
                 "--run-as",
                 "admin",
                 "--idempotency-key",
-                "w3",
+                manual_key,
                 "--input",
                 &input,
             ])
             .await?;
         let run = run.trim();
-        let (source, status) = request::until(RUN_DEADLINE, &format!("W3 run {run} ends"), async || {
+        let (source, status) = request::until(RUN_DEADLINE, &format!("manual run {run} ends"), async || {
             let row: Option<(String, String)> = sqlx::query_as(
                 "SELECT trigger_source, status FROM wamn_run.run WHERE run_id::text = $1",
             )
@@ -209,10 +210,10 @@ common::journey! {
         }).await?;
         ensure!(
             source == "manual" && status == "completed",
-            "W3 run {run}: {source} {status}"
+            "manual run {run}: {source} {status}"
         );
 
-        let key = format!("w5-{}", uuid::Uuid::new_v4().simple());
+        let key = format!("data-change-{}", uuid::Uuid::new_v4().simple());
         app
             .routes
             .post(
