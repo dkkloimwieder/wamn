@@ -10,6 +10,9 @@ use sqlx::{
     postgres::{PgConnectOptions, PgSslMode},
 };
 
+use tokio::net::lookup_host;
+use tokio::time::{Instant, timeout_at};
+
 use crate::database::{ConnectionConfig, credential_directory};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -188,12 +191,25 @@ pub async fn connect_options<'a>(
 pub async fn connect<'a>(
     input: impl Into<ConnectionInput<'a>>,
 ) -> anyhow::Result<sqlx::PgConnection> {
-    tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let options = connect_options(input).await?;
-        Ok(sqlx::PgConnection::connect_with(&options).await?)
-    })
-    .await
-    .context("database connect timed out")?
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let options = timeout_at(deadline, connect_options(input))
+        .await
+        .with_context(|| {
+            format!("database connection options timed out after {CONNECT_TIMEOUT:?}")
+        })??;
+    let host = options.get_host();
+    let port = options.get_port();
+    if options.get_socket().is_none() && !host.starts_with('/') {
+        // SQLx reports a failed lookup.
+        let _ = timeout_at(deadline, lookup_host((host, port)))
+            .await
+            .with_context(|| {
+                format!("database name lookup of {host}:{port} timed out after {CONNECT_TIMEOUT:?}")
+            })?;
+    }
+    Ok(timeout_at(deadline, sqlx::PgConnection::connect_with(&options))
+        .await
+        .with_context(|| format!("database connect and login to {host}:{port} timed out after {CONNECT_TIMEOUT:?}"))??)
 }
 
 /// Construct one initially idle pool for a role and database.

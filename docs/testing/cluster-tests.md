@@ -27,7 +27,7 @@ Run one cluster case by its exact name. [Run one ignored test](../operations/run
 A cluster case reads each `env:` input with `std::env::var`. A missing variable fails the case with the error `environment variable not found`.
 The error does not name the variable. Compare the marker of the case with the variables that you set.
 Read the result in the Cargo test output.
-If `WAMN_RESULTS` names a directory, a failed journey saves evidence there before cleanup. [Capture a run](../operations/running-tests.md#capture-a-run)
+If `WAMN_RESULTS` names a directory, the suite saves evidence for journey failures and cleanup failures. [Capture a run](../operations/running-tests.md#capture-a-run)
 Use the case's declared finite step, retry, and timeout limits.
 Inspect the runner's cleanup result after success, failure, or handled interruption.
 Record unresolved owned resources as incomplete cleanup.

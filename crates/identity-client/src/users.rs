@@ -13,7 +13,7 @@ use wamn_identity_protocol::wire::{
     IdentityRefusalCode, PrincipalRequest, RefusalBody, UserRequest, UserResponse,
 };
 
-use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
+use super::{IdentityHttp, TOKEN_PATH, endpoint_address, service_endpoint};
 
 const MAX_USER_RESPONSE_BYTES: usize = 4096;
 
@@ -67,7 +67,7 @@ impl UserClient {
                 })?,
             )
             .await?;
-        decode_create_response(response).await
+        decode_create_response(response, &self.create).await
     }
 
     /// Ask identity to mail an invitation to the user's stored address.
@@ -82,7 +82,7 @@ impl UserClient {
             "identity did not accept the invitation for delivery: {status}"
         );
         // Drain the bounded response so the HTTPS connection can be reused.
-        read_response(response).await?;
+        read_response(response, &self.invite).await?;
         Ok(())
     }
 
@@ -94,7 +94,7 @@ impl UserClient {
             status == StatusCode::NO_CONTENT,
             "identity did not refresh the NATS account: {status}"
         );
-        read_response(response).await?;
+        read_response(response, &self.refresh_nats).await?;
         Ok(())
     }
 
@@ -110,7 +110,7 @@ impl UserClient {
             )
             .await?;
         let status = response.status();
-        let body = read_response(response).await?;
+        let body = read_response(response, &self.disable).await?;
         let refusal = serde_json::from_slice::<RefusalBody>(&body).ok();
         match (status, refusal.map(|body| body.error)) {
             (StatusCode::NO_CONTENT, _) => Ok(DisableOutcome::Disabled),
@@ -125,9 +125,12 @@ impl UserClient {
     }
 }
 
-pub(super) async fn decode_create_response(response: HttpResponse) -> anyhow::Result<UserResponse> {
+pub(super) async fn decode_create_response(
+    response: HttpResponse,
+    endpoint: &Url,
+) -> anyhow::Result<UserResponse> {
     let status = response.status();
-    let body = read_response(response).await?;
+    let body = read_response(response, endpoint).await?;
     if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
         && let Ok(refusal) = serde_json::from_slice::<RefusalBody<String>>(&body)
     {
@@ -150,13 +153,14 @@ pub(super) fn invitation_body(principal_id: &PrincipalId) -> anyhow::Result<Vec<
     })
 }
 
-async fn read_response(mut response: HttpResponse) -> anyhow::Result<Vec<u8>> {
+async fn read_response(mut response: HttpResponse, endpoint: &Url) -> anyhow::Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("read identity user management reply")?
-    {
+    while let Some(chunk) = response.chunk().await.with_context(|| {
+        format!(
+            "read identity user management reply from {}",
+            endpoint_address(endpoint)
+        )
+    })? {
         anyhow::ensure!(
             chunk.len() <= MAX_USER_RESPONSE_BYTES - body.len(),
             "identity user management reply exceeds the size limit"

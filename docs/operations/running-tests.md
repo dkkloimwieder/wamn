@@ -317,7 +317,9 @@ The pull Secrets contain empty entries for the publishing and pod addresses.
 Then it provisions the environment with `wamn env create` and applies it with `wamn env apply`.
 At most 4 tests hold an org at one time.
 At the end of a test, `wamn env deactivate-project` tears down its project deployment and retains its data for recovery.
-If capture is enabled and a test fails, the suite saves evidence before it deactivates the project deployment.
+The suite runs all cleanup commands. A cleanup error makes the journey fail even when evidence capture is off.
+If the journey already failed, the suite keeps its original failure and reports the cleanup failure in the test output.
+If capture is enabled, the suite saves evidence before cleanup for a failed journey and after cleanup if only cleanup fails.
 The org stays.
 
 The `nats_outage` target stops the platform NATS server, so it must run alone.
@@ -390,10 +392,10 @@ For a command that needs a result directory, create a temporary one:
 export WAMN_RESULTS="$(mktemp -d)"
 ```
 
-When a journey returns an error or panics, it creates its own folder under `WAMN_RESULTS`.
+The suite creates a folder under `WAMN_RESULTS` for each journey that returns an error, panics, or fails cleanup.
 It records pod logs, including the previous logs of restarted containers, and Kubernetes events.
 It also records WorkloadDeployment, WorkloadReplicaSet and CloudNativePG Cluster status.
-The capture covers the org, environment, project and platform namespaces.
+The capture covers the org, environment and project namespaces, plus `platform` and `kube-system`.
 Helm history contains revision, time, state, chart and app version.
 Helm status contains release name, namespace, revision, state and deployment times.
 The capture omits Helm notes, values, manifests and Kubernetes Secret data.

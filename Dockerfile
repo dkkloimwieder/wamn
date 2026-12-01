@@ -80,6 +80,8 @@ FROM debian:trixie-slim AS edge-web
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build-edge-web /native-output/wamn-web /usr/local/bin/wamn-web
 ENV HOME=/tmp
+# Retry a lost DNS reply after one second. Try full names before adding search suffixes.
+ENV RES_OPTIONS="ndots:1 timeout:1 attempts:5"
 ENTRYPOINT ["/usr/local/bin/wamn-web"]
 
 # ---- combined HTTP and durable-queue host image ----------------------------
@@ -90,6 +92,8 @@ COPY --from=build-native /native-output/wamn-cdc-reader /usr/local/bin/wamn-cdc-
 # wash-runtime runs this helper for a registry listed under credHelpers in config.json.
 COPY --from=build-native /native-output/docker-credential-wamn /usr/local/bin/docker-credential-wamn
 ENV HOME=/tmp
+# Retry a lost DNS reply after one second. Try full names before adding search suffixes.
+ENV RES_OPTIONS="ndots:1 timeout:1 attempts:5"
 ENTRYPOINT ["/usr/local/bin/wamn-host"]
 
 # Workers use the prepared charts included in the selected image.
@@ -106,6 +110,8 @@ RUN tar -xzf /tmp/helm.tgz -C /usr/local/bin --strip-components=1 linux-amd64/he
 COPY --from=build-native /native-output/docker-credential-wamn /usr/local/bin/docker-credential-wamn
 COPY --from=control-deploy /build/deploy /usr/local/share/wamn/deploy
 ENV HOME=/tmp
+# Retry a lost DNS reply after one second. Try full names before adding search suffixes.
+ENV RES_OPTIONS="ndots:1 timeout:1 attempts:5"
 
 # ---- native org control service and its operation worker -----------------
 FROM control-base AS control
@@ -117,6 +123,8 @@ FROM debian:trixie-slim AS identity
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build-native /native-output/wamn-identity /usr/local/bin/wamn-identity
 ENV HOME=/tmp
+# Retry a lost DNS reply after one second. Try full names before adding search suffixes.
+ENV RES_OPTIONS="ndots:1 timeout:1 attempts:5"
 ENTRYPOINT ["/usr/local/bin/wamn-identity"]
 
 # ---- Stripped aarch64 binary for the edge device ----------------------------
