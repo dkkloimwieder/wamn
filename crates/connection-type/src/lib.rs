@@ -432,25 +432,38 @@ mod tests {
             let mut extra = definition.clone();
             extra["unused"] = "unused".into();
             assert!(BlobstoreDefinition::parse_for(&extra, &integration).is_err());
-            for origin in [
-                "cdn.example.com",
-                "https://cdn.example.com",
-                "http://localhost:9000/",
-            ] {
-                definition["cdn_host"] = origin.into();
-                BlobstoreDefinition::parse_for(&definition, &integration).unwrap();
-            }
-            for origin in [
-                serde_json::json!(null),
-                serde_json::json!(42),
-                serde_json::json!(""),
-                serde_json::json!("https://cdn.example.com/path"),
-                serde_json::json!("https://user:pass@cdn.example.com"),
-                serde_json::json!("https://cdn.example.com?query"),
-                serde_json::json!("ftp://cdn.example.com"),
-            ] {
-                definition["cdn_host"] = origin;
-                assert!(BlobstoreDefinition::parse_for(&definition, &integration).is_err());
+            for field in ["cdn_host", "endpoint"] {
+                if field == "endpoint" && name != "s3" {
+                    continue;
+                }
+                let mut with_origin = definition.clone();
+                with_origin[field] = "storage.example.com".into();
+                assert_eq!(
+                    BlobstoreDefinition::parse_for(&with_origin, &integration).is_ok(),
+                    field == "cdn_host",
+                    "{name} {field} without a scheme"
+                );
+                for origin in ["https://storage.example.com", "http://localhost:9000/"] {
+                    with_origin[field] = origin.into();
+                    BlobstoreDefinition::parse_for(&with_origin, &integration).unwrap();
+                }
+                for origin in [
+                    serde_json::json!(null),
+                    serde_json::json!(42),
+                    serde_json::json!(""),
+                    serde_json::json!("https://storage.example.com/path"),
+                    serde_json::json!("https://user@storage.example.com"),
+                    serde_json::json!("https://storage.example.com?query"),
+                    serde_json::json!("https://storage.example.com#fragment"),
+                    serde_json::json!("ftp://storage.example.com"),
+                ] {
+                    with_origin[field] = origin;
+                    assert!(
+                        BlobstoreDefinition::parse_for(&with_origin, &integration).is_err(),
+                        "{name} {field} accepted {}",
+                        with_origin[field]
+                    );
+                }
             }
         }
     }

@@ -172,40 +172,38 @@ pub fn deployment_routes(
             .with_context(|| {
                 format!("attachment {id} names an operation that no admitted component exports")
             })?;
-        let policy = wamn_package::parse_attachment_auth_policy(&attachment.auth_policy)
-            .with_context(|| format!("attachment {id} has an invalid auth policy"))?;
-        if policy.has_no_caller() {
-            refuse_anonymous_reach(&id, export, operation.as_str())?;
-        }
         let contract = contracts
             .get(&(attachment.package_id.clone(), operation.clone()))
             .with_context(|| format!("attachment {id} names no compiled operation contract"))?;
-        let signs_files = wamn_component_policy::signed_file_reads(export)
-            .with_context(|| format!("attachment {id} has invalid signed file results"))?
-            .is_some();
+        let signs_files =
+            wamn_component_policy::signed_file_reads(export).map(|reads| reads.is_some());
+        let (policy, route) = route_definition(
+            &id,
+            &attachment.definition,
+            &attachment.auth_policy,
+            operation,
+            contract.type_,
+            contract
+                .reads()
+                .iter()
+                .map(|(schema, relation)| (schema.as_str(), relation.as_str())),
+            contract.revision(),
+            contract.idempotency.as_deref(),
+            matches!(signs_files, Ok(true)),
+            digest,
+            operation_deadline_ms,
+        )
+        .with_context(|| format!("attachment {id} has an invalid auth policy"))?;
+        if policy.has_no_caller() {
+            refuse_anonymous_reach(&id, export, operation.as_str())?;
+        }
+        signs_files.with_context(|| format!("attachment {id} has invalid signed file results"))?;
         ensure!(
             contract.type_ != OperationType::EventHandler,
             "attachment {id} names an event handler"
         );
         routes.push(
-            route_definition(
-                &id,
-                &attachment.definition,
-                &attachment.auth_policy,
-                &policy,
-                operation,
-                contract.type_,
-                contract
-                    .reads()
-                    .iter()
-                    .map(|(schema, relation)| (schema.as_str(), relation.as_str())),
-                contract.revision(),
-                contract.idempotency.as_deref(),
-                signs_files,
-                digest,
-                operation_deadline_ms,
-            )
-            .with_context(|| format!("attachment {id} has an invalid route definition"))?,
+            route.with_context(|| format!("attachment {id} has an invalid route definition"))?,
         );
     }
     Ok(routes)

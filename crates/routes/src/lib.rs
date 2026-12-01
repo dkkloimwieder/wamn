@@ -7,7 +7,6 @@ use wamn_registry::AppName;
 pub mod exposure;
 mod host_route;
 pub mod host_wire;
-#[path = "http_route_data/mod.rs"]
 pub mod http_route_data;
 pub mod read_query;
 #[cfg(test)]
@@ -16,8 +15,8 @@ mod route_identity;
 
 pub use host_route::{
     HostAttachment, HostOperation, HostRoute, HostRouteAuthority, HostRouteContract, HostRouteSet,
-    host_operations, host_route_package, host_route_path_prefix, host_route_version,
-    is_granted_host_route_operation, is_host_route_operation,
+    host_operations, host_route_path_prefix, is_granted_host_route_operation,
+    is_host_route_operation,
 };
 pub use route_identity::{route_attachment_id, route_path};
 

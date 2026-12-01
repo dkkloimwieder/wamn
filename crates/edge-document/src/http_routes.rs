@@ -29,11 +29,10 @@ pub fn route_data(
             .map_err(|error| CatalogIdentityError::InvalidDefinition {
                 message: format!("attachment {id} has invalid signed file results: {error}"),
             })?;
-        let definition = route_definition(
+        let (_, definition) = route_definition(
             id,
             &attachment.definition,
             &attachment.auth_policy,
-            &release.auth_policies[id],
             &operation.operation,
             operation.type_,
             operation
@@ -45,7 +44,10 @@ pub fn route_data(
             signs_files,
             release.digest(),
             operation_deadline_ms,
-        );
+        )
+        .ok_or_else(|| CatalogIdentityError::InvalidAttachmentAuthPolicy {
+            attachment_id: id.clone(),
+        })?;
         if let Some(definition) = definition {
             routes.push(definition);
         } else if matches!(

@@ -50,16 +50,10 @@ use wamn_package::{CONTROL_PACKAGE_ID, operation_token_from_wit_name, sealed_ope
 const PACKAGE: &str = CONTROL_PACKAGE_ID;
 const VERSION: &str = "0.10.0";
 const PATH_PREFIX: &str = "/wamn_control/";
-static PACKAGE_WIT_NAME: LazyLock<String> =
-    LazyLock::new(|| host_route_package().replace('_', "-"));
-
-/// The package of every host route. No application package has this id.
-pub const fn host_route_package() -> &'static str {
-    PACKAGE
-}
+static PACKAGE_WIT_NAME: LazyLock<String> = LazyLock::new(|| PACKAGE.replace('_', "-"));
 
 /// The authored version of the host route contract.
-pub fn host_route_version() -> &'static wamn_package::package_version::PackageVersion {
+fn host_route_version() -> &'static wamn_package::package_version::PackageVersion {
     static PARSED_VERSION: LazyLock<wamn_package::package_version::PackageVersion> =
         LazyLock::new(|| VERSION.parse().expect("fixed native package version"));
     &PARSED_VERSION

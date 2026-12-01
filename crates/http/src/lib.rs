@@ -517,6 +517,103 @@ mod tests {
     mod outside_call_tests;
 
     #[test]
+    fn credential_validation_distinguishes_parameters_from_material() {
+        use CredentialValidationError::{Credential, Parameters};
+        use serde_json::json;
+
+        // This PEM contains only the RSA version field.
+        let unsigned_jwt_pem =
+            "-----BEGIN RSA PRIVATE KEY-----\nMAMCAQA=\n-----END RSA PRIVATE KEY-----\n";
+        jsonwebtoken::EncodingKey::from_rsa_pem(unsigned_jwt_pem.as_bytes())
+            .expect("the PEM fixture parses before signing");
+        let unsigned_jwt_material = json!({"private_key": unsigned_jwt_pem}).to_string();
+
+        for (auth_type, parameters, valid_parameters, invalid_material) in [
+            (
+                "api_key",
+                json!({"in": "header", "name": "host"}),
+                json!({"in": "header", "name": "x-api-key"}),
+                r#"{"key":"\n"}"#,
+            ),
+            (
+                "api_key",
+                json!({"in": "path", "name": "key"}),
+                json!({"in": "query", "name": "key"}),
+                r#"{"key":""}"#,
+            ),
+            (
+                "hmac",
+                json!({"algorithm": "sha1", "header": "x-signature"}),
+                json!({"algorithm": "sha256", "header": "x-signature"}),
+                r#"{"secret":""}"#,
+            ),
+            (
+                "aws_sigv4",
+                json!({"region": "region\n", "service": "s3"}),
+                json!({"region": "us-east-1", "service": "s3"}),
+                r#"{"access_key_id":"\n","secret_access_key":" "}"#,
+            ),
+            (
+                "oauth2_client_credentials",
+                json!({"client_id": "client", "token_url": "/token", "scopes": []}),
+                json!({"client_id": "client", "token_url": "https://oauth.example/token", "scopes": []}),
+                r#"{"client_secret":""}"#,
+            ),
+            (
+                "oauth2_authorization_code",
+                json!({
+                    "client_id": "client",
+                    "authorize_url": "https://oauth.example/authorize",
+                    "token_url": "/token",
+                    "scopes": [],
+                }),
+                json!({
+                    "client_id": "client",
+                    "authorize_url": "https://oauth.example/authorize",
+                    "token_url": "https://oauth.example/token",
+                    "scopes": [],
+                }),
+                r#"{"client_secret":""}"#,
+            ),
+            (
+                "oauth2_client_credentials_jwt",
+                json!({"client_id": "client", "token_url": "/token", "key_id": "test", "algorithm": "RS256"}),
+                json!({"client_id": "client", "token_url": "https://oauth.example/token", "key_id": "test", "algorithm": "RS256"}),
+                unsigned_jwt_material.as_str(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_credential(auth_type, Some(&parameters), None),
+                    Err(Parameters)
+                ),
+                "{auth_type} parameters"
+            );
+            assert!(
+                matches!(
+                    validate_credential(auth_type, Some(&valid_parameters), Some(invalid_material)),
+                    Err(Credential)
+                ),
+                "{auth_type} material"
+            );
+        }
+
+        for auth_type in ["none", "http_basic"] {
+            assert!(
+                validate_credential(auth_type, None, None).is_ok(),
+                "{auth_type}"
+            );
+            assert!(
+                matches!(
+                    validate_credential(auth_type, None, Some("{}")),
+                    Err(Credential)
+                ),
+                "{auth_type} material"
+            );
+        }
+    }
+
+    #[test]
     fn guest_headers_cannot_supply_transport_or_proxy_authority() {
         for name in [
             "idempotency-key",
