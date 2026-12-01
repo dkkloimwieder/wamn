@@ -14,11 +14,51 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use serde_json::{Value, json};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::{Layer, layer::SubscriberExt as _};
-use wamn_digest::bytes_sha256;
-use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
+use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
+use wamn_edge_document::edge_bundle::{BUNDLE_FILE_NAME, EdgeBundle, EdgeGrants, GRANTS_FILE_NAME};
+use wamn_edge_document::{RELEASE_MANIFEST_FILE_NAME, ServingManifest};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge-device");
 const ROUTE_HOST: &str = "edge.localhost";
+
+fn copy_unregistered_bundle(directory: &Path) -> Digest {
+    for entry in std::fs::read_dir(FIXTURE).expect("read the fixture directory") {
+        let entry = entry.expect("read a fixture entry");
+        std::fs::copy(entry.path(), directory.join(entry.file_name()))
+            .expect("copy a fixture file");
+    }
+
+    let manifest_path = directory.join(RELEASE_MANIFEST_FILE_NAME);
+    let bytes = std::fs::read(&manifest_path).expect("read the copied manifest");
+    let mut manifest: ServingManifest = serde_json::from_slice(&bytes).expect("parse the manifest");
+    for attachment in manifest.attachments.values_mut() {
+        attachment.registered_operation = None;
+    }
+    manifest.components = std::mem::take(&mut manifest.components)
+        .into_iter()
+        .map(|mut component| {
+            for operation in component.descriptor.operations.values_mut() {
+                operation.registered_operation = None;
+                operation.committed_result_schema = None;
+            }
+            component
+        })
+        .collect();
+    let manifest = manifest.canonical_bytes();
+    std::fs::write(manifest_path, &manifest).expect("write the unregistered manifest");
+
+    let grants = canonical_json_bytes(&json!(EdgeGrants::default()));
+    std::fs::write(directory.join(GRANTS_FILE_NAME), &grants).expect("write the empty grants");
+
+    let bundle_path = directory.join(BUNDLE_FILE_NAME);
+    let bytes = std::fs::read(&bundle_path).expect("read the copied bundle");
+    let mut bundle: EdgeBundle = serde_json::from_slice(&bytes).expect("parse the bundle");
+    bundle.manifest = bytes_sha256(&manifest);
+    bundle.grants = bytes_sha256(&grants);
+    let bundle = canonical_json_bytes(&json!(bundle));
+    std::fs::write(bundle_path, &bundle).expect("write the unregistered bundle");
+    bytes_sha256(&bundle)
+}
 
 #[derive(Default)]
 struct Observed {
@@ -72,8 +112,7 @@ async fn an_anonymous_write_replays_without_calling_the_guest_twice() {
 
     let directory = tempfile::tempdir().expect("create the edge run directory");
     let config = directory.path().join("edge.toml");
-    let bundle = std::fs::read(Path::new(FIXTURE).join(BUNDLE_FILE_NAME)).expect("read the bundle");
-    let digest = bytes_sha256(&bundle);
+    let digest = copy_unregistered_bundle(directory.path());
     std::fs::write(
         &config,
         format!(
@@ -84,7 +123,7 @@ project = "plant"
 env = "edge"
 
 [release]
-dir = "{FIXTURE}"
+dir = "{dir}"
 digest = "{digest}"
 
 [store]
@@ -94,6 +133,7 @@ db = "{db}"
 route_host = "{ROUTE_HOST}"
 listen = "127.0.0.1:0"
 "#,
+            dir = directory.path().display(),
             db = directory.path().join("edge.db").display(),
         ),
     )
