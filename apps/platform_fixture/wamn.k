@@ -5,7 +5,7 @@ import manifest
 _schema = "inventory"
 
 manifest.Package {
-    package = {id = "platform_fixture", version = "2.1.3"}
+    package = {id = "platform_fixture", version = "2.1.5"}
     sequences = {
         label = {pattern = "L-{seq:n}"}
         record_label = {pattern = "{field:stock_id}-G{seq:n,reset=stock_id,width=4}"}

@@ -217,7 +217,7 @@ Package-local publication JSON is not an input.
 ### Operation references
 
 The package version is authored once, as `package.version` in `wamn.k`.
-A sealed operation id is `<package>:<interface>/<operation>@<version>`, for example `platform-fixture:widget/list@2.1.3`.
+A sealed operation id is `<package>:<interface>/<operation>@<version>`, for example `platform-fixture:widget/list@2.1.5`.
 WIT packages, component worlds, contracts, the files under `generated/`, the clients, grants and the statement sets of the host carry the sealed id.
 
 The compiler derives sealed identities from the package and base declarations.
