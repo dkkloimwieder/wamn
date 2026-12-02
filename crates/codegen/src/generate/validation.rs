@@ -220,7 +220,7 @@ fn validate_model<'a>(
         .operations
         .iter()
         .map(|(action, operation)| {
-            validate_operation(model_name, model, table, *action, operation)
+            validate_operation(model_name, model, table, key, *action, operation)
                 .map(|operation| (*action, operation))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
@@ -289,9 +289,16 @@ fn validate_field_sets(
     let mut seen = BTreeSet::new();
     for field in &model.server_owned_fields {
         if field == "id" && !crate::key::database_generated(table) {
+            let reason = if column(table, ID_FIELD)
+                .is_some_and(|id| id.column_type() == SqlValueType::Text)
+            {
+                ". A command creates the row and assigns its id."
+            } else {
+                "; id is client-generated"
+            };
             return Err(GenerateError::new(
                 GenerateErrorType::InvalidModel,
-                format!("{model_name} lists id in server_owned_fields; id is client-generated"),
+                format!("{model_name} lists id in server_owned_fields{reason}"),
             ));
         }
         validate_field(table, model_name, field)?;
@@ -388,10 +395,18 @@ fn validate_operation<'a>(
     model_name: &SourceName,
     model: &ModelDeclaration,
     table: &'a Table,
+    key: Option<KeyType>,
     action: CrudAction,
     operation: &'a OperationDeclaration,
 ) -> Result<ValidatedAction<'a>, GenerateError> {
     let context = format!("{model_name}.{}", action.as_str());
+    if action == CrudAction::Create && key == Some(KeyType::Text) {
+        return Err(GenerateError::for_object(
+            GenerateErrorType::InvalidOperation,
+            format!("{context} cannot be generated for a text primary key"),
+            context,
+        ));
+    }
     if let Some(display_field) = &operation.display_field {
         if action != CrudAction::Query {
             return Err(GenerateError::new(

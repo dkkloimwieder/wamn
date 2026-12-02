@@ -16,6 +16,7 @@ pub(crate) enum KeyType {
     Uuid,
     Int32,
     Int64,
+    Text,
 }
 
 impl KeyType {
@@ -24,6 +25,7 @@ impl KeyType {
             Self::Uuid => SqlValueType::Uuid,
             Self::Int32 => SqlValueType::Int32,
             Self::Int64 => SqlValueType::Int64,
+            Self::Text => SqlValueType::Text,
         }
     }
 }
@@ -68,10 +70,11 @@ pub(crate) fn key_type(table: &Table) -> Result<KeyType, GenerateError> {
         SqlValueType::Uuid => Ok(KeyType::Uuid),
         SqlValueType::Int32 => Ok(KeyType::Int32),
         SqlValueType::Int64 => Ok(KeyType::Int64),
+        SqlValueType::Text => Ok(KeyType::Text),
         ty => Err(GenerateError::for_object(
             GenerateErrorType::InvalidModel,
             format!(
-                "{relation}.id has unsupported primary key type {}; generated operations support uuid, int4, or int8",
+                "{relation}.id has unsupported primary key type {}; generated operations support uuid, int4, int8, or text",
                 ty.as_str()
             ),
             format!("{relation}.id"),

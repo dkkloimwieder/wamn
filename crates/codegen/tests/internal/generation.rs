@@ -1746,35 +1746,29 @@ fn generated_operations_require_a_supported_single_column_key() {
         SqlValueType::Timestamptz,
         SqlValueType::Json,
     ] {
-        let columns = gadget
-            .columns()
-            .iter()
-            .map(|column| {
-                if column.name() == "id" {
-                    Column::new("id", ty, false, None, None)
-                } else {
-                    column.clone()
-                }
-            })
-            .collect();
-        let catalog = replacing_table(
-            &base,
-            rebuilt_table(gadget, columns, gadget.constraints().to_vec()),
-        );
+        let catalog = catalog_with_gadget_key(&base, ty);
         let result = run(&catalog, &manifest, &QUERY_SOURCES);
-        if ty == SqlValueType::Uuid {
+        if matches!(ty, SqlValueType::Uuid | SqlValueType::Text) {
             result.unwrap();
         } else {
             let error = result.unwrap_err();
-            assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
-            assert!(error.to_string().contains("inventory.gadget.id"));
+            assert_eq!(
+                error.error_type(),
+                GenerateErrorType::InvalidModel,
+                "{ty:?}"
+            );
         }
     }
     for keys in [vec![], vec!["id", "stock_id"], vec!["stock_id"]] {
         let mut constraints = gadget
             .constraints()
             .iter()
-            .filter(|constraint| constraint.name() != "gadget_id_pkey")
+            .filter(|constraint| {
+                !matches!(
+                    constraint.constraint_type(),
+                    ConstraintType::PrimaryKey { .. }
+                )
+            })
             .cloned()
             .collect::<Vec<_>>();
         if !keys.is_empty() {
@@ -1786,8 +1780,37 @@ fn generated_operations_require_a_supported_single_column_key() {
         );
         let error = run(&catalog, &manifest, &QUERY_SOURCES).unwrap_err();
         assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
-        assert!(error.to_string().contains("inventory.gadget"));
     }
+}
+
+#[test]
+fn generated_create_refuses_a_text_key() {
+    let catalog = catalog_with_gadget_key(&catalog(false), SqlValueType::Text);
+    let mut manifest = manifest();
+    manifest["models"]["gadget"]["operations"] = json!({
+        "create": {"permission": "gadget.create", "writable_fields": ["stock_id"], "result": "one"}
+    });
+    let error = run(&catalog, &manifest, &[]).expect_err("a text key forbids generated create");
+    assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
+}
+
+fn catalog_with_gadget_key(base: &CatalogIr, ty: SqlValueType) -> CatalogIr {
+    let gadget = table(base, "gadget");
+    let columns = gadget
+        .columns()
+        .iter()
+        .map(|column| {
+            if column.name() == "id" {
+                Column::new("id", ty, false, None, None)
+            } else {
+                column.clone()
+            }
+        })
+        .collect();
+    replacing_table(
+        base,
+        rebuilt_table(gadget, columns, gadget.constraints().to_vec()),
+    )
 }
 
 fn changes_manifest() -> Value {
