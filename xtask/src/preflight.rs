@@ -709,7 +709,7 @@ async fn template(
             leading_zero_numbers_as_strings: true,
         },
     )
-    .map_err(|error| wamn_kubernetes::helm::ManifestDecodeError::from(&error))
+    .map_err(wamn_kubernetes::helm::InvalidManifest::from)
     .with_context(|| format!("parse the {label} render"))?;
     objects.retain(|object| !object.is_null());
     for object in &mut objects {
