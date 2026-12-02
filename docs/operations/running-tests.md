@@ -118,7 +118,7 @@ At compile time, the helpers read the same image references as the charts.
 The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f`
-- NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
+- NATS: `nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a`
 
 The tests call `render_platform_with` with the chart defaults. This function supplies the fixed Rust values and runs `helm template`.
 `start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.

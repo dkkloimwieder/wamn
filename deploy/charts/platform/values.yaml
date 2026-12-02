@@ -105,7 +105,7 @@ nats:
         path: /spec/initContainers
         value:
           - name: wait-for-operator
-            image: nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
+            image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
             resources:
               requests: {cpu: 100m, memory: 256Mi}
               limits: {memory: 2Gi}
@@ -166,7 +166,7 @@ nats:
         - /dev/null
         - http://127.0.0.1:8222/healthz?js-enabled-only=true
     image:
-      fullImageName: nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
+      fullImageName: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
     resources:
       requests:
         cpu: 200m
