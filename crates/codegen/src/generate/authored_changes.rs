@@ -1,4 +1,4 @@
-//! Authored feeding reads use the generated snapshot and cursor contract.
+//! Authored reads with changes use the generated snapshot and cursor contract.
 
 use proc_macro2::Literal;
 use quote::quote;
@@ -8,7 +8,7 @@ use wamn_scalar::SqlValueType;
 use super::rust::projected_rust_type;
 use super::rust_source::{insert_rust, rust_ident};
 use super::{CatalogIr, PAGE_LIMIT, sql};
-use crate::feed::refusal;
+use crate::changes::refusal;
 use wamn_package::local_operation::LocalOperation;
 use wamn_package::manifest::{
     CustomOperationDeclaration, CustomOperationResultDeclaration, ManifestError as GenerateError,
@@ -27,7 +27,7 @@ fn value(
 }
 
 #[derive(Debug)]
-pub(super) struct PreparedFeed<'a> {
+pub(super) struct PreparedChanges<'a> {
     pub sql: CustomOperationDeclaration,
     statement: &'a StaticSqlStatementDeclaration,
     key: &'a StaticSqlValueDeclaration,
@@ -39,14 +39,14 @@ pub(super) fn prepare_sql<'a>(
     catalog: &CatalogIr,
     name: &LocalOperation,
     operation: &'a CustomOperationDeclaration,
-) -> Result<Option<PreparedFeed<'a>>, GenerateError> {
-    if operation.feed != Some(true) {
+) -> Result<Option<PreparedChanges<'a>>, GenerateError> {
+    if operation.changes != Some(true) {
         return Ok(None);
     }
     let source = operation
-        .feed_source
+        .changes_source
         .as_ref()
-        .ok_or_else(|| refusal(name, "missing feed source"))?;
+        .ok_or_else(|| refusal(name, "missing changes source"))?;
     let mut statements = operation.statements.values();
     let (Some(statement), None) = (statements.next(), statements.next()) else {
         return Err(refusal(name, "expected one authored statement"));
@@ -54,14 +54,14 @@ pub(super) fn prepare_sql<'a>(
     let bytes = corpus.get(&statement.path).ok_or_else(|| {
         GenerateError::for_path(
             ManifestErrorType::MissingAuthoredSql,
-            format!("{name} feed statement is absent from the SQL corpus"),
+            format!("{name} changes statement is absent from the SQL corpus"),
             statement.path.as_str(),
         )
     })?;
     let text = std::str::from_utf8(bytes).map_err(|source| {
         GenerateError::with_source(
             ManifestErrorType::InvalidOperation,
-            format!("{name} feed statement {} is not UTF-8", statement.path),
+            format!("{name} changes statement {} is not UTF-8", statement.path),
             source,
         )
     })?;
@@ -84,8 +84,8 @@ pub(super) fn prepare_sql<'a>(
         .ok_or_else(|| refusal(name, format!("statement has no column for key {key_name}")))?;
     let key_type = key.ty;
     let stem = custom_artifact_stem(name);
-    let page_path = format!("generated/sql/{stem}/feed_page.sql");
-    let changes_path = format!("generated/sql/{stem}/feed_changes.sql");
+    let page_path = format!("generated/sql/{stem}/changes_page.sql");
+    let changes_path = format!("generated/sql/{stem}/read_changes.sql");
     for (path, text) in [
         (&page_path, sql::authored_page(text, &fields)),
         (
@@ -110,13 +110,13 @@ pub(super) fn prepare_sql<'a>(
         .map(|field| value(field.name.clone(), field.ty, true))
         .collect::<Vec<_>>();
     prepared.statements.insert(
-        "feed_page".parse().expect("fixed identifier"),
+        "changes_page".parse().expect("fixed identifier"),
         StaticSqlStatementDeclaration {
             path: page_path,
             fetch: StaticSqlFetch::BoundedList,
             parameters: statement.parameters.clone(),
             row: std::iter::once(value(
-                "feed_cursor".parse().expect("fixed identifier"),
+                "changes_cursor".parse().expect("fixed identifier"),
                 SqlValueType::Int64,
                 true,
             ))
@@ -125,7 +125,7 @@ pub(super) fn prepare_sql<'a>(
         },
     );
     prepared.statements.insert(
-        "feed_changes".parse().expect("fixed identifier"),
+        "read_changes".parse().expect("fixed identifier"),
         StaticSqlStatementDeclaration {
             path: changes_path,
             fetch: StaticSqlFetch::BoundedList,
@@ -145,7 +145,7 @@ pub(super) fn prepare_sql<'a>(
                         true,
                     ),
                     value(
-                        "feed_limit".parse().expect("fixed identifier"),
+                        "changes_limit".parse().expect("fixed identifier"),
                         SqlValueType::Int64,
                         false,
                     ),
@@ -153,7 +153,7 @@ pub(super) fn prepare_sql<'a>(
                 .collect(),
             row: [
                 value(
-                    "feed_end".parse().expect("fixed identifier"),
+                    "changes_end".parse().expect("fixed identifier"),
                     SqlValueType::Int64,
                     true,
                 ),
@@ -183,7 +183,7 @@ pub(super) fn prepare_sql<'a>(
             .collect(),
         },
     );
-    Ok(Some(PreparedFeed {
+    Ok(Some(PreparedChanges {
         sql: prepared,
         statement,
         key,
@@ -197,37 +197,37 @@ pub(super) fn emit(
     operation_name: (&str, &str),
     compiled: &super::operations::CustomDescription<'_>,
 ) -> Result<(), GenerateError> {
-    let Some(feed) = compiled.feed else {
+    let Some(changes) = compiled.changes else {
         return Ok(());
     };
     let result = compiled
         .result
         .as_deref()
         .ok_or_else(|| refusal(name, "missing compiled result"))?;
-    emit_data(files, &manifest.package, name, feed, result)?;
+    emit_data(files, &manifest.package, name, changes, result)?;
     emit_component(
         files,
         &manifest.package.id,
         name,
         operation_name,
-        feed,
+        changes,
         result,
     )
 }
 
-const HEADER: &str = "// @generated from the authored feed; do not edit.\n";
+const HEADER: &str = "// @generated from the authored changes; do not edit.\n";
 
 fn emit_data(
     files: &mut BTreeMap<String, Vec<u8>>,
     package: &wamn_package::manifest::PackageIdentity,
     name: &LocalOperation,
-    feed: &PreparedFeed<'_>,
+    changes: &PreparedChanges<'_>,
     result: &CustomOperationResultDeclaration,
 ) -> Result<(), GenerateError> {
     let stem = custom_artifact_stem(name);
-    let statement = feed.statement;
-    let key = rust_ident(feed.key.name.as_str());
-    let id_type = super::data::cursor_key_type(feed.key.ty);
+    let statement = changes.statement;
+    let key = rust_ident(changes.key.name.as_str());
+    let id_type = super::data::cursor_key_type(changes.key.ty);
     let permission = wamn_package::manifest::canonical_operation_identity(package, name)?;
     let query = name.as_str();
     let permission_text = permission.as_str();
@@ -296,7 +296,7 @@ fn emit_data(
     let columns = super::data::change_columns();
     let include = format!("../wamn/{stem}.rs");
     let source = quote! {
-        use wamn_guest::data_access::feed;
+        use wamn_guest::data_access::changes;
         use wamn_guest::postgres_statements::Connection;
         use super::error::{Constraints, Error};
         /// The statement accessors of the authored read.
@@ -308,24 +308,24 @@ fn emit_data(
         #[derive(Debug)]
         pub struct Input { #(#input_fields)* }
         #[derive(Debug)]
-        pub struct FeedInput { pub cursor: Option<String>, pub limit: i64 }
+        pub struct ChangesInput { pub cursor: Option<String>, pub limit: i64 }
         #[derive(Debug)]
-        pub enum Output { Page { rows: Vec<Row>, cursor: String }, Changes(feed::id::Changes<Row, #id_type>) }
+        pub enum Output { Page { rows: Vec<Row>, cursor: String }, Changes(changes::id::Changes<Row, #id_type>) }
         /// Run the authored page or its changes in one statement.
         ///
         /// # Errors
         ///
         /// The operation contract refusal.
-        pub async fn read(connection: &mut Connection, #input: Input, part: Option<FeedInput>) -> Result<Output, Error> {
+        pub async fn read(connection: &mut Connection, #input: Input, part: Option<ChangesInput>) -> Result<Output, Error> {
             #(#binds)*
             let refusal = |error| Error::from_statement(&error, &Constraints::NONE, PERMISSION);
             if let Some(part) = part {
-                let (transaction, after) = feed::position::<#id_type>(QUERY, part.cursor.as_deref())?;
-                let rows = sql::feed_changes(connection, #args transaction, after, part.limit + 1).await.map_err(refusal)?;
-                return feed::changes(QUERY, part.cursor.as_deref(), part.limit, rows, #columns, #live_row).map(Output::Changes);
+                let (transaction, after) = changes::position::<#id_type>(QUERY, part.cursor.as_deref())?;
+                let rows = sql::read_changes(connection, #args transaction, after, part.limit + 1).await.map_err(refusal)?;
+                return changes::changes(QUERY, part.cursor.as_deref(), part.limit, rows, #columns, #live_row).map(Output::Changes);
             }
-            let rows = sql::feed_page(connection, #args).await.map_err(refusal)?;
-            let (cursor, result) = feed::page::<_, _, #id_type>(QUERY, rows, |row| row.feed_cursor, #live_row)?;
+            let rows = sql::changes_page(connection, #args).await.map_err(refusal)?;
+            let (cursor, result) = changes::page::<_, _, #id_type>(QUERY, rows, |row| row.changes_cursor, #live_row)?;
             Ok(Output::Page { rows: result, cursor })
         }
     };
@@ -337,7 +337,7 @@ fn emit_component(
     namespace: &wamn_package::PackageName,
     name: &LocalOperation,
     (group, local): (&str, &str),
-    feed: &PreparedFeed<'_>,
+    changes: &PreparedChanges<'_>,
     result: &CustomOperationResultDeclaration,
 ) -> Result<(), GenerateError> {
     let default_limit = Literal::u32_unsuffixed(PAGE_LIMIT.default);
@@ -352,10 +352,10 @@ fn emit_component(
     let result = rust_ident(&[&ty, "Result"].concat());
     let error = rust_ident(&[&ty, "Error"].concat());
     let page = rust_ident(&[&ty, "Page"].concat());
-    let changes = rust_ident(&[&ty, "Changes"].concat());
+    let changes_result = rust_ident(&[&ty, "Changes"].concat());
     let change = rust_ident(&[&ty, "Change"].concat());
     let row = rust_ident(&[&ty, "Row"].concat());
-    let inputs = feed.statement.parameters.iter().map(|field| {
+    let inputs = changes.statement.parameters.iter().map(|field| {
         let name = rust_ident(field.name.as_str());
         let value = match (field.ty, field.nullable) {
             (SqlValueType::Json, true) => quote!(request.#name.map(|value| value.encoded_json)),
@@ -364,7 +364,7 @@ fn emit_component(
         };
         quote!(#name: #value,)
     });
-    let id = if feed.key.ty == SqlValueType::Uuid {
+    let id = if changes.key.ty == SqlValueType::Uuid {
         quote!(change.id.0)
     } else {
         quote!(change.id)
@@ -397,11 +397,11 @@ fn emit_component(
         pub(crate) mod operation { use super::contract; include!(#include); }
         pub(crate) async fn handle(connection: &mut Connection, request: contract::#request) -> Result<contract::#result, contract::#error> {
             let input = model::Input { #(#inputs)* };
-            let part = request.feed.map(|part| model::FeedInput { cursor: part.cursor, limit: i64::from(part.limit.unwrap_or(#default_limit)) });
+            let part = request.changes.map(|part| model::ChangesInput { cursor: part.cursor, limit: i64::from(part.limit.unwrap_or(#default_limit)) });
             let output = model::read(connection, input, part).await.map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))?;
             Ok(match output {
                 model::Output::Page { rows, cursor } => contract::#result::Page(contract::#page { item: #page_rows, next_cursor: None, cursor }),
-                model::Output::Changes(changes) => contract::#result::Changes(contract::#changes { rows: #change_rows, next_cursor: changes.next_cursor, complete: changes.complete }),
+                model::Output::Changes(changes) => contract::#result::Changes(contract::#changes_result { rows: #change_rows, next_cursor: changes.next_cursor, complete: changes.complete }),
             })
         }
         operation::export_operation!(crate::Component, contract, crate::wamn::node::types, Connection::new(), handle, operation);

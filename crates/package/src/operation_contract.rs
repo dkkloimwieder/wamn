@@ -36,7 +36,7 @@ pub struct InputDeclaration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<PageLimitInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub feed: Option<FeedInput>,
+    pub changes: Option<ChangesInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation_order: Option<[String; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,13 +220,13 @@ pub struct PageLimitInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FeedInput {
-    pub cursor: FeedCursorInput,
+pub struct ChangesInput {
+    pub cursor: ChangesCursorInput,
     pub limit: PageLimitInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FeedCursorInput {
+pub struct ChangesCursorInput {
     pub encoding: String,
     pub opaque: bool,
     pub invalid: String,

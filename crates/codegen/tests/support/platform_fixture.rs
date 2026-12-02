@@ -334,7 +334,7 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
         counter,
         small_counter,
     ];
-    for name in ["feed_order", "feed_item"] {
+    for name in ["changes_order", "changes_item"] {
         tables.push(Table::new(
             "inventory",
             name,
@@ -348,7 +348,7 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
     }
     tables.push(Table::new(
         "inventory",
-        "feed_line",
+        "changes_line",
         vec![
             Column::new("id", SqlValueType::Uuid, false, None, None),
             Column::new("order_id", SqlValueType::Uuid, true, None, None),
@@ -363,21 +363,21 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
             ),
         ],
         vec![
-            Constraint::primary_key("feed_line_id_pkey", ["id"]).unwrap(),
+            Constraint::primary_key("changes_line_id_pkey", ["id"]).unwrap(),
             Constraint::foreign_key(
-                "feed_line_order_id_fkey",
+                "changes_line_order_id_fkey",
                 vec![ForeignKeyColumn::new("order_id", "id")],
                 "inventory",
-                "feed_order",
+                "changes_order",
                 ForeignKeyAction::NoAction,
                 ForeignKeyAction::SetNull,
             )
             .unwrap(),
             Constraint::foreign_key(
-                "feed_line_item_id_fkey",
+                "changes_line_item_id_fkey",
                 vec![ForeignKeyColumn::new("item_id", "id")],
                 "inventory",
-                "feed_item",
+                "changes_item",
                 ForeignKeyAction::NoAction,
                 ForeignKeyAction::SetNull,
             )
@@ -387,7 +387,7 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
             .into_iter()
             .map(|field| {
                 Index::new(
-                    format!("feed_line_{field}_idx"),
+                    format!("changes_line_{field}_idx"),
                     vec![IndexColumn::new(field, IndexDirection::Asc)],
                 )
                 .unwrap()
@@ -395,13 +395,13 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
             .collect(),
     ));
     let columns = [
-        ("id", "feed_line", "id", SqlValueType::Uuid),
-        ("order_id", "feed_line", "order_id", SqlValueType::Uuid),
-        ("item_id", "feed_line", "item_id", SqlValueType::Uuid),
-        ("label", "feed_line", "label", SqlValueType::Text),
-        ("enabled", "feed_line", "enabled", SqlValueType::Boolean),
-        ("order_label", "feed_order", "label", SqlValueType::Text),
-        ("item_label", "feed_item", "label", SqlValueType::Text),
+        ("id", "changes_line", "id", SqlValueType::Uuid),
+        ("order_id", "changes_line", "order_id", SqlValueType::Uuid),
+        ("item_id", "changes_line", "item_id", SqlValueType::Uuid),
+        ("label", "changes_line", "label", SqlValueType::Text),
+        ("enabled", "changes_line", "enabled", SqlValueType::Boolean),
+        ("order_label", "changes_order", "label", SqlValueType::Text),
+        ("item_label", "changes_item", "label", SqlValueType::Text),
     ]
     .into_iter()
     .map(|(name, table, field, ty)| {
@@ -412,7 +412,7 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
         })
     })
     .collect();
-    CatalogIr::new(tables).with_views(vec![View::new("inventory", "feed_screen", columns, ["feed_line", "feed_order", "feed_item"].into_iter().map(|name| ViewBaseTable::new("inventory", name)).collect()).with_definition("SELECT line.id, line.order_id, line.item_id, line.label, line.enabled, orders.label AS order_label, item.label AS item_label FROM inventory.feed_line AS line JOIN inventory.feed_order AS orders ON orders.id = line.order_id JOIN inventory.feed_item AS item ON item.id = line.item_id".into(), false)])
+    CatalogIr::new(tables).with_views(vec![View::new("inventory", "changes_screen", columns, ["changes_line", "changes_order", "changes_item"].into_iter().map(|name| ViewBaseTable::new("inventory", name)).collect()).with_definition("SELECT line.id, line.order_id, line.item_id, line.label, line.enabled, orders.label AS order_label, item.label AS item_label FROM inventory.changes_line AS line JOIN inventory.changes_order AS orders ON orders.id = line.order_id JOIN inventory.changes_item AS item ON item.id = line.item_id".into(), false)])
 }
 
 /// The name of [`unread_table`].

@@ -234,7 +234,7 @@ async fn post(paths: &Routes, path: &str, body: &Value) -> anyhow::Result<Value>
 }
 
 common::journey! {
-    async fn a_role_without_the_list_permission_is_refused_the_feed() -> anyhow::Result<()> {
+    async fn a_role_needs_the_list_permission_to_read_changes() -> anyhow::Result<()> {
         let app = fixture(FIXTURE_PACKAGE, FIXTURE).await?;
         let paths = &app.routes;
         let caller = app.caller().to_string();
@@ -257,10 +257,10 @@ common::journey! {
         .await?;
         let path = "/widget/query";
         let (list, list_body) = get(paths, path, &json!([{}])).await?;
-        let (feed, feed_body) = get(paths, path, &json!([{"feed": {"cursor": "d2lkZ2V0OjE"}}])).await?;
+        let (changes, changes_body) = get(paths, path, &json!([{"changes": {"cursor": "d2lkZ2V0OjE"}}])).await?;
         anyhow::ensure!(
-            list == 403 && feed == 403 && list_body == feed_body,
-            "the list and its feed are refused alike: {list} {list_body} / {feed} {feed_body}"
+            list == 403 && changes == 403 && list_body == changes_body,
+            "the list and its changes are refused alike: {list} {list_body} / {changes} {changes_body}"
         );
         Ok(())
     }

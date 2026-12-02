@@ -255,19 +255,19 @@ fn projection_view_workspace(name: &str) -> TempDir {
     workspace
 }
 
-fn authored_feed_workspace(name: &str, definition: &str) -> TempDir {
+fn authored_changes_workspace(name: &str, definition: &str) -> TempDir {
     let workspace = fixture_workspace(name);
     edit_manifest(
         &workspace,
         "\"widget.list\" = manifest.Projection(\"widget.list\") {",
-        "\"widget.list\" = manifest.Projection(\"widget.list\") {\n            feed = True",
+        "\"widget.list\" = manifest.Projection(\"widget.list\") {\n            changes = True",
     );
     edit_manifest(
         &workspace,
         "audit_log = {columns = [\"created_at\"]}",
         "audit_log = {columns = [\"created_at\"], retention = \"P30D\"}",
     );
-    fs::write(fixture_package(&workspace).join("migrations/0002_feed.sql"), format!(
+    fs::write(fixture_package(&workspace).join("migrations/0002_changes.sql"), format!(
         "ALTER TABLE inventory.widget ADD COLUMN tag_id uuid CONSTRAINT widget_tag_id_fkey REFERENCES inventory.widget_tag(id);\n\
          CREATE VIEW inventory.widget_screen AS {definition};\n"
     )).unwrap();
@@ -285,7 +285,7 @@ const ORDER_LINE_VIEW: &str = "SELECT line.id, line.code, line.edit_version,
     JOIN inventory.widget_maker AS orders ON orders.id = line.maker_id
     JOIN inventory.widget_tag AS items ON items.id = line.tag_id";
 
-async fn authored_feed_build(database: &url::Url, workspace: &TempDir) -> anyhow::Result<()> {
+async fn authored_changes_build(database: &url::Url, workspace: &TempDir) -> anyhow::Result<()> {
     let output_root = workspace.path().join("target/wamn");
     generate(&BuildRequest::new(
         &fixture_package(workspace),
@@ -298,12 +298,12 @@ async fn authored_feed_build(database: &url::Url, workspace: &TempDir) -> anyhow
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn authored_feed_refuses_a_one_to_many_view_without_grouping() {
+async fn authored_changes_refuses_a_one_to_many_view_without_grouping() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
-    let workspace = authored_feed_workspace("feed-many", "SELECT orders.id, orders.name AS code,
+    let workspace = authored_changes_workspace("changes-many", "SELECT orders.id, orders.name AS code,
         orders.edit_version::int4 AS edit_version, to_jsonb(orders) AS attributes
         FROM inventory.widget_maker AS orders JOIN inventory.widget AS line ON line.maker_id = orders.id");
     edit_manifest(
@@ -311,28 +311,28 @@ async fn authored_feed_refuses_a_one_to_many_view_without_grouping() {
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"id\"], \"display_field\" = \"code\"}",
         "lists = {model = \"widget_maker\", key_field = \"id\", display_field = \"code\"}",
     );
-    authored_feed_build(&database, &workspace)
+    authored_changes_build(&database, &workspace)
         .await
         .unwrap_err();
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn authored_feed_refuses_a_base_table_without_a_link() {
+async fn authored_changes_refuses_a_base_table_without_a_link() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
-    let workspace = authored_feed_workspace("feed-no-link", "SELECT line.id, line.code, line.edit_version,
+    let workspace = authored_changes_workspace("changes-no-link", "SELECT line.id, line.code, line.edit_version,
         to_jsonb(items) AS attributes FROM inventory.widget AS line CROSS JOIN inventory.widget_tag AS items");
-    authored_feed_build(&database, &workspace)
+    authored_changes_build(&database, &workspace)
         .await
         .unwrap_err();
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn authored_feed_refuses_statement_tables_and_joins() {
+async fn authored_changes_refuses_statement_tables_and_joins() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
@@ -347,13 +347,14 @@ async fn authored_feed_refuses_statement_tables_and_joins() {
             "SELECT screen.id, screen.code, screen.edit_version, screen.attributes FROM widget_screen AS screen JOIN widget ON widget.id = screen.id",
         ),
     ] {
-        let workspace = authored_feed_workspace(&format!("feed-statement-{name}"), ORDER_LINE_VIEW);
+        let workspace =
+            authored_changes_workspace(&format!("changes-statement-{name}"), ORDER_LINE_VIEW);
         fs::write(
             fixture_package(&workspace).join("query/widget/list/list.sql"),
             sql,
         )
         .unwrap();
-        authored_feed_build(&database, &workspace)
+        authored_changes_build(&database, &workspace)
             .await
             .unwrap_err();
     }
@@ -361,7 +362,7 @@ async fn authored_feed_refuses_statement_tables_and_joins() {
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn authored_feed_refuses_statement_grouping_windows_and_limits() {
+async fn authored_changes_refuses_statement_grouping_windows_and_limits() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
@@ -380,13 +381,14 @@ async fn authored_feed_refuses_statement_grouping_windows_and_limits() {
             "SELECT id, code, edit_version, to_jsonb(row_number() OVER ()) AS attributes FROM widget_screen",
         ),
     ] {
-        let workspace = authored_feed_workspace(&format!("feed-statement-{name}"), ORDER_LINE_VIEW);
+        let workspace =
+            authored_changes_workspace(&format!("changes-statement-{name}"), ORDER_LINE_VIEW);
         fs::write(
             fixture_package(&workspace).join("query/widget/list/list.sql"),
             sql,
         )
         .unwrap();
-        authored_feed_build(&database, &workspace)
+        authored_changes_build(&database, &workspace)
             .await
             .unwrap_err();
     }
@@ -394,12 +396,12 @@ async fn authored_feed_refuses_statement_grouping_windows_and_limits() {
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn authored_feed_refuses_a_base_table_without_history() {
+async fn authored_changes_refuses_a_base_table_without_history() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
-    let workspace = authored_feed_workspace("feed-no-history", ORDER_LINE_VIEW);
+    let workspace = authored_changes_workspace("changes-no-history", ORDER_LINE_VIEW);
     let original = r#"widget_tag = manifest.Model("widget_tag", _schema) {
             table = "widget_tag"
             owner = "platform_fixture"
@@ -407,25 +409,25 @@ async fn authored_feed_refuses_a_base_table_without_history() {
             server_owned_fields = ["edit_version"]
             audit_log = {columns = [], retention = "P30D"}"#;
     edit_manifest(&workspace, original, &original.replace("P30D", "none"));
-    authored_feed_build(&database, &workspace)
+    authored_changes_build(&database, &workspace)
         .await
         .unwrap_err();
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn authored_feed_refuses_a_key_other_than_the_root_id() {
+async fn authored_changes_refuses_a_key_other_than_the_root_id() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let database = server.create_database("tests").await.unwrap();
-    let workspace = authored_feed_workspace("feed-wrong-key", ORDER_LINE_VIEW);
+    let workspace = authored_changes_workspace("changes-wrong-key", ORDER_LINE_VIEW);
     edit_manifest(
         &workspace,
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"id\"], \"display_field\" = \"code\"}",
         "lists = {\"model\" = \"widget\", \"key_field\" = [\"code\"], \"display_field\" = \"code\"}",
     );
-    authored_feed_build(&database, &workspace)
+    authored_changes_build(&database, &workspace)
         .await
         .unwrap_err();
 }

@@ -3,14 +3,14 @@ interface screen {
 
   type uuid = string;
 
-  record screen-feed {
+  record screen-changes-input {
     cursor: option<string>,
     limit: option<u32>,
   }
 
   record screen-request {
     order-id: option<uuid>,
-    feed: option<screen-feed>,
+    changes: option<screen-changes-input>,
   }
 
   record invalid-input-detail {

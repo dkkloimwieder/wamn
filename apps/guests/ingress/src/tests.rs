@@ -519,7 +519,7 @@ fn a_query_read_answers_its_page_as_one_body() {
 }
 
 #[test]
-fn a_feed_read_is_revalidated_every_time_under_the_target_of_its_list() {
+fn a_changes_read_is_revalidated_every_time_under_the_target_of_its_list() {
     for (policy, is_public) in [
         ("private, max-age=10, stale-while-revalidate=60", false),
         ("public, max-age=10, stale-while-revalidate=60", true),
@@ -529,7 +529,7 @@ fn a_feed_read_is_revalidated_every_time_under_the_target_of_its_list() {
         read.cache_control = Some(policy.into());
         let mut get = head();
         get.method = "GET".into();
-        let element = json!({"feed": {"cursor": "Y3Vyc29y"}});
+        let element = json!({"changes": {"cursor": "Y3Vyc29y"}});
         get.target = format!("{}?{}", read.path, read_query(element.as_object().unwrap()));
         let mut backend = FakeBackend::new(read);
 

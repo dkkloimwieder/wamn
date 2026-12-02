@@ -49,7 +49,7 @@ pub(super) fn emit_model_wit(
             *action,
             &compiled.shape,
             facts,
-            compiled.feed,
+            compiled.changes,
         )?);
     }
     let source = format!("// @generated from operation declarations; do not edit.\n\n{package}");
@@ -60,7 +60,7 @@ fn crud_interface(
     action: CrudAction,
     table: &super::operations::ModelShape<'_>,
     facts: &super::operations::ModelOperation<'_>,
-    feed: bool,
+    changes: bool,
 ) -> Result<Interface, GenerateError> {
     let name = action.as_str();
     let operation = facts.validated.declaration;
@@ -84,7 +84,7 @@ fn crud_interface(
             request.extend(writable_fields(table, operation)?);
         }
         CrudAction::Query => {
-            query_request_fields(&mut interface, &mut request, table, operation, feed)?;
+            query_request_fields(&mut interface, &mut request, table, operation, changes)?;
         }
     }
     if matches!(action, CrudAction::Delete | CrudAction::Update) {
@@ -110,7 +110,7 @@ fn crud_interface(
     );
 
     let (input, output) = if action == CrudAction::Query {
-        emit_query_page(&mut interface, &facts.result.fields, feed, table);
+        emit_query_page(&mut interface, &facts.result.fields, changes, table);
         (Type::named("query-request"), Type::named("query-outcome"))
     } else {
         let key = || crud_is_keyed(action).then(|| Field::new("request-id", Type::String));
@@ -171,7 +171,7 @@ fn query_request_fields(
     request: &mut Vec<Field>,
     table: &super::operations::ModelShape<'_>,
     operation: &OperationDeclaration,
-    feed: bool,
+    changes: bool,
 ) -> Result<(), GenerateError> {
     for filter in &operation.filters {
         let field = wit_ident(&filter.field);
@@ -198,17 +198,20 @@ fn query_request_fields(
     }
     request.push(Field::new("cursor", Type::option(Type::String)));
     request.push(Field::new("limit", Type::option(Type::U32)));
-    if feed {
-        let mut query_feed = TypeDef::record(
-            "query-feed",
+    if changes {
+        let mut query_changes = TypeDef::record(
+            "query-changes-input",
             [
                 ("cursor", Type::option(Type::String)),
                 ("limit", Type::option(Type::U32)),
             ],
         );
-        query_feed.set_docs(Some("The feed part: present, the read returns the changes since the\ncursor instead of a page."));
-        interface.type_def(query_feed);
-        request.push(Field::new("feed", Type::option(Type::named("query-feed"))));
+        query_changes.set_docs(Some("The changes part: present, the read returns the changes since the\ncursor instead of a page."));
+        interface.type_def(query_changes);
+        request.push(Field::new(
+            "changes",
+            Type::option(Type::named("query-changes-input")),
+        ));
     }
     Ok(())
 }
@@ -216,7 +219,7 @@ fn query_request_fields(
 fn emit_query_page(
     interface: &mut Interface,
     fields: &[ContractFieldDeclaration],
-    feed: bool,
+    changes: bool,
     table: &super::operations::ModelShape<'_>,
 ) {
     interface.type_def(TypeDef::record("query-row", result_fields(fields)));
@@ -224,12 +227,12 @@ fn emit_query_page(
         ("item", Type::list(Type::named("query-row"))),
         ("next-cursor", Type::option(Type::String)),
     ];
-    let result = if feed {
+    let result = if changes {
         let mut page = TypeDef::record(
             "query-page",
             page.into_iter().chain([("cursor", Type::String)]),
         );
-        page.set_docs(Some("One page. A next cursor means more rows follow. The cursor starts\nthe change feed at this page's snapshot."));
+        page.set_docs(Some("One page. A next cursor means more rows follow. The cursor starts\nthe changes read at this page's snapshot."));
         interface.type_def(page);
 
         let mut change = TypeDef::record(

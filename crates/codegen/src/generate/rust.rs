@@ -240,8 +240,10 @@ fn query_accessor(
     paths: &[String],
     operation: &OperationDeclaration,
 ) -> Result<(), GenerateError> {
-    let feed_rows = feed_rows(validated.name, model, validated.table, key);
-    let query_row = feed_rows.first().map_or(model_row, |row| row.name.as_str());
+    let changes_rows = changes_rows(validated.name, model, validated.table, key);
+    let query_row = changes_rows
+        .first()
+        .map_or(model_row, |row| row.name.as_str());
     for (index, (field, direction)) in query_variants(operation, &model.default_sort)
         .into_iter()
         .enumerate()
@@ -268,7 +270,7 @@ fn query_accessor(
             binds,
         });
     }
-    if let Some(changes_row) = feed_rows.get(1) {
+    if let Some(changes_row) = changes_rows.get(1) {
         let mut binds = filter_binds(operation);
         binds.push(accessor_bind(
             "cursor_transaction",
@@ -292,7 +294,7 @@ fn query_accessor(
             binds,
         });
     }
-    api.operation_rows.extend(feed_rows);
+    api.operation_rows.extend(changes_rows);
     Ok(())
 }
 
@@ -464,18 +466,22 @@ fn filter_binds(operation: &OperationDeclaration) -> Vec<AccessorBind> {
     binds
 }
 
-/// The rows of a list read with a change feed: the page row and the changes
-/// row, or none when the model has no feed.
+/// Use a suffix distinct from the `Row` suffix of every statement type.
+pub(super) fn changes_record_name(model_type: &str) -> String {
+    format!("{model_type}ChangesRecord")
+}
+
+/// The page and changes row types for a query that supports changes.
 ///
 /// Both statements return one outer row even when no model row matched, so
 /// every column is nullable (`crate::sql::query`, `crate::sql::changes`).
-fn feed_rows(
+fn changes_rows(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
     table: &Table,
     key: crate::key::KeyType,
 ) -> Vec<RustRow> {
-    if !model.feed_enabled() {
+    if !model.changes_enabled() {
         return Vec::new();
     }
     let member = |name: &str, ty: SqlValueType| RustMember {
@@ -513,15 +519,15 @@ fn feed_rows(
     });
     vec![
         RustRow {
-            name: format!("{model_type}QueryFeedRow"),
-            fields: std::iter::once(member("feed_cursor", SqlValueType::Int64))
+            name: format!("{model_type}QueryChangesRow"),
+            fields: std::iter::once(member("changes_cursor", SqlValueType::Int64))
                 .chain(model_members.clone())
                 .collect(),
         },
         RustRow {
             name: format!("{model_type}ChangesRow"),
             fields: [
-                member("feed_end", SqlValueType::Int64),
+                member("changes_end", SqlValueType::Int64),
                 member("expired", SqlValueType::Boolean),
                 member("change_id", key.column_type()),
                 member("change_transaction", SqlValueType::Int64),
@@ -532,7 +538,7 @@ fn feed_rows(
             .collect(),
         },
         RustRow {
-            name: format!("{model_type}FeedRow"),
+            name: changes_record_name(&model_type),
             fields,
         },
     ]

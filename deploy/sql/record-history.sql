@@ -244,7 +244,7 @@ BEGIN
         EXECUTE format('REVOKE ALL ON SEQUENCE %I.%I FROM wamn_app',
                        schema, history || '_position_seq');
     END IF;
-    -- The change feed reads the entries of a range of transactions.
+    -- A changes request selects entries by transaction range.
     EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I.%I (transaction_id)',
                    history || '_transaction_id_idx', schema, history);
 END

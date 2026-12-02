@@ -266,7 +266,7 @@ Expose generated `inventory.get` and `inventory.query` as deliberate primitive r
 
 **Result shapes** (`authored_wit.rs::read_result`):
 
-- A list read has a `row` type, and its result record holds exactly one field: `rows`. In this application, an authored list read carries its keyset cursor on each row, with an `after-cursor` input, because an authored list result holds only rows (`crates/codegen/src/authored_wit.rs::read_result`). Generated queries and the fixture's feed page by a `next-cursor` on the page instead.
+- A list read has a `row` type, and its result record holds exactly one field: `rows`. In this application, an authored list read carries its keyset cursor on each row, with an `after-cursor` input, because an authored list result holds only rows (`crates/codegen/src/authored_wit.rs::read_result`). Generated queries and fixture changes use the page's `next-cursor`.
 - `inventory.trace` returns one record with no `row` type: its identities, effects and edges as nested lists, and the `truncated` flag. Three nested lists in one result are not used on main yet; verify in A6.
 - Transaction detail bounds follow the write command's line limit.
 
@@ -357,11 +357,11 @@ Each slice from A3 through A6 adds its part to the journey. Run that one target 
 
 Do P0 first. P1 through P5 and A1 through A7 depend on P0. The same agent finishes the text key work before building the application.
 
-`crates/codegen/src/key.rs::key_type` admits UUID, `int4` and `int8` keys only. Generated `inventory.get` and `inventory.query` need text key support. The guest cursor and changes code use the `Id` trait (`apps/crates/guest/src/data_access/cursor/id.rs` and `apps/crates/guest/src/data_access/feed.rs`). The trait has no `String` implementation today.
+`crates/codegen/src/key.rs::key_type` admits UUID, `int4` and `int8` keys only. Generated `inventory.get` and `inventory.query` need text key support. The guest cursor and changes code use the `Id` trait (`apps/crates/guest/src/data_access/cursor/id.rs` and `apps/crates/guest/src/data_access/changes.rs`). The trait has no `String` implementation today.
 
 | Work | Requirement |
 |---|---|
-| P0. Changes rename and default | Rename `feed` to `changes`. Turn changes off by default for models without history. |
+| P0. Changes rename and default | Use `changes` on query requests. Enable changes by default only for models with history. |
 | P1. Key mapping | Admit a `text` or `varchar` single-column `id` as a text key. Refuse generated create on a text-key model. Keep the numbered-key refusal. |
 | P2. Generated data access and contracts | Carry text keys through get, query, update, delete, SQL parameter binding and not-found paths. Preserve the key as text throughout. Use the column's collation for keyset comparison in PostgreSQL. Test string types in WIT, Rust, TypeScript and the API schema. Test references, selectors and revision guards with text keys. |
 | P4. Cursor and changes | Add `impl Id for String` for both the cursor and changes. Encode and decode text keys without loss. Regular query pages return every row once in either direction, including text keys with punctuation and digits and rows with tied sort values. Changes pages move forward in transaction ID order, with row ID as the tie breaker. |

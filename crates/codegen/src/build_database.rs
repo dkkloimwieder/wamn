@@ -406,5 +406,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "../tests/internal/feed_live.rs"]
-mod feed_live;
+#[path = "../tests/internal/changes_live.rs"]
+mod changes_live;

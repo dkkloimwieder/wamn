@@ -8,17 +8,17 @@
 pub struct Page<Row> {
     rows: Vec<Row>,
     next_cursor: Option<String>,
-    feed_cursor: Option<String>,
+    changes_cursor: Option<String>,
 }
 
 impl<Row> Page<Row> {
     /// A page of `limit` rows from a statement that read up to `limit + 1`.
     ///
-    /// `cursor` mints the cursor from the last row of the page.
+    /// `cursor` encodes the cursor from the last row of the page.
     ///
     /// # Errors
     ///
-    /// `E` when the last row cannot mint a cursor.
+    /// `E` when encoding the cursor fails.
     pub fn new<E>(
         mut rows: Vec<Row>,
         limit: i64,
@@ -35,24 +35,23 @@ impl<Row> Page<Row> {
         Ok(Self {
             rows,
             next_cursor,
-            feed_cursor: None,
+            changes_cursor: None,
         })
     }
 
-    /// The page, with the cursor that its change feed starts from
-    /// ([`crate::data_access::feed`]).
+    /// The page with its starting cursor for changes
+    /// ([`crate::data_access::changes`]).
     #[must_use]
-    pub fn with_feed_cursor(self, feed_cursor: String) -> Self {
+    pub fn with_changes_cursor(self, changes_cursor: String) -> Self {
         Self {
-            feed_cursor: Some(feed_cursor),
+            changes_cursor: Some(changes_cursor),
             ..self
         }
     }
 
-    /// The cursor that the change feed of a list read starts from, when the
-    /// list read has a feed.
-    pub fn feed_cursor(&self) -> Option<&str> {
-        self.feed_cursor.as_deref()
+    /// The starting cursor when the query supports changes.
+    pub fn changes_cursor(&self) -> Option<&str> {
+        self.changes_cursor.as_deref()
     }
 
     /// The rows of the page, and the cursor that continues the read.
@@ -72,7 +71,7 @@ mod tests {
     }
 
     #[test]
-    fn the_row_past_the_limit_mints_the_cursor_from_the_last_row() {
+    fn the_row_past_the_limit_sets_the_cursor_from_the_last_row() {
         assert_eq!(page(vec![1, 2, 3], 2), (vec![1, 2], Some("2".to_owned())));
         assert_eq!(page(vec![1, 2], 2), (vec![1, 2], None));
         assert_eq!(page(Vec::new(), 2), (Vec::new(), None));

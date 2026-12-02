@@ -79,7 +79,7 @@ fn emit_model_export(
         &validation,
     ));
     if action == CrudAction::Query {
-        source.extend(emit_query_limit(compiled.feed, &facts.refusals));
+        source.extend(emit_query_limit(compiled.changes, &facts.refusals));
         source.extend(query_export());
     } else {
         source.extend(support());
@@ -149,7 +149,7 @@ fn scalar_refusal(ty: SqlValueType, value: &TokenStream) -> Option<TokenStream> 
 }
 
 fn emit_query_limit(
-    feed: bool,
+    changes: bool,
     details: &BTreeMap<AccessOperationErrorLiteral, OperationErrorDetailDeclaration>,
 ) -> TokenStream {
     let optional = &details[&AccessOperationErrorLiteral::InvalidInput].optional;
@@ -180,13 +180,13 @@ fn emit_query_limit(
         }
     };
     let page = validate(quote!(request.limit), "limit");
-    let feed = feed.then(|| {
-        let validation = validate(quote!(feed.limit), "feed.limit");
-        quote!(if let Some(feed) = &mut request.feed { #validation })
+    let changes = changes.then(|| {
+        let validation = validate(quote!(changes.limit), "changes.limit");
+        quote!(if let Some(changes) = &mut request.changes { #validation })
     });
     quote! {
         fn limit(request: &mut contract::QueryRequest) -> Result<(), contract::InvalidInputDetail> {
-            #page #feed
+            #page #changes
             Ok(())
         }
     }
@@ -431,7 +431,7 @@ fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> Tok
     let name = rust_type_identifier(local_name);
     let request = rust_ident(&[&name, "Request"].concat());
     let mut source = support();
-    let generated_export = operation.feed == Some(true);
+    let generated_export = operation.changes == Some(true);
     let mut validation = emit_tree_validation(compiled.request_fields(), &quote!(request));
     if let Some(result) = &compiled.result {
         let (min, max) = if generated_export {
@@ -531,11 +531,11 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
         };
         source.extend(quote!(if #check { return Err(invalid("limit")); }));
     }
-    if operation.feed == Some(true) {
+    if operation.changes == Some(true) {
         source.extend(quote! {
-            if let Some(part) = &mut request.feed {
+            if let Some(part) = &mut request.changes {
                 let limit = *part.limit.get_or_insert(#default);
-                if !(#minimum..=#maximum).contains(&limit) { return Err(invalid("feed.limit")); }
+                if !(#minimum..=#maximum).contains(&limit) { return Err(invalid("changes.limit")); }
             }
         });
     }

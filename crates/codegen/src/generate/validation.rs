@@ -137,17 +137,17 @@ fn validate_model<'a>(
     model: &'a ModelDeclaration,
 ) -> Result<ValidatedModel<'a>, GenerateError> {
     if let Some(query) = model.operations.get(&CrudAction::Query)
-        && query.feed.unwrap_or(true)
+        && model.changes_enabled()
     {
         let refuse = |message| GenerateError::new(GenerateErrorType::InvalidModel, message);
-        if query.authored_sql.is_some() {
-            return Err(refuse(format!(
-                "{model_name} authored list SQL cannot carry a feed"
-            )));
-        }
         if model.log_retention().is_none() {
             return Err(refuse(format!(
-                "{model_name} feed needs a history table: declare audit_log.retention other than none"
+                "{model_name} changes needs a history table: declare audit_log.retention other than none"
+            )));
+        }
+        if query.authored_sql.is_some() {
+            return Err(refuse(format!(
+                "{model_name} authored list SQL cannot support changes"
             )));
         }
     }

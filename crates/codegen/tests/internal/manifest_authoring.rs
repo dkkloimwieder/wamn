@@ -92,7 +92,7 @@ manifest.Package {{
             table = "widget"
             owner = "fixture"
             default_sort = {{field = "id", direction = "descending"}}
-            audit_log = {{columns = ["created_at"]}}
+            audit_log = {{columns = ["created_at"], retention = "P30D"}}
             operations: {{
                 get: {{result = "one", revision_field = "row_version"}}
                 query: {{result = "page"}}
@@ -117,22 +117,22 @@ manifest.Package {{
 }
 
 #[test]
-fn feed_declarations_round_trip() {
+fn changes_declarations_round_trip() {
     let defaults = Package::new(&source("", "")).compile().unwrap();
-    assert!(defaults.models["widget"].feed_enabled());
+    assert!(defaults.models["widget"].changes_enabled());
 
     let explicit = Package::new(&source(
-        "            operations: {query: {feed = False}}",
+        "            operations: {query: {changes = False}}",
         "",
     ))
     .compile()
     .unwrap();
-    assert!(!explicit.models["widget"].feed_enabled());
+    assert!(!explicit.models["widget"].changes_enabled());
 }
 
 #[test]
-fn a_model_feed_declaration_is_refused() {
-    Package::new(&source("            feed = False", "")).refusal();
+fn a_model_changes_declaration_is_refused() {
+    Package::new(&source("            changes = False", "")).refusal();
 }
 
 #[test]

@@ -1,4 +1,4 @@
-"""Feeds the guard replayed budget messages and the daily job.
+"""Tests the guard with replayed budget messages and the daily job.
 
 Run it with `python3 -m unittest` in this directory. It needs no package.
 """

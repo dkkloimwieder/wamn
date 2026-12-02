@@ -55,7 +55,7 @@ pub(super) fn emit_model_component(
             *action,
             &stem,
             facts.validated,
-            compiled.feed,
+            compiled.changes,
             &compiled.shape,
         )?;
         let (state_argument, state_type, export_state) = if action.changes_records() {
@@ -116,7 +116,7 @@ fn handler(
     action: CrudAction,
     contract: &str,
     facts: &super::validation::ValidatedAction<'_>,
-    feed: bool,
+    changes: bool,
     shape: &super::operations::ModelShape<'_>,
 ) -> Result<TokenStream, GenerateError> {
     let operation = facts.declaration;
@@ -220,7 +220,7 @@ fn handler(
                 };
                 let refuse = |error: Error| operation::map_error(error.literal(), |key| error.detail(key));
             };
-            if feed {
+            if changes {
                 let changes = rust_ident(&[contract, "Changes"].concat());
                 let change = rust_ident(&[contract, "Change"].concat());
                 let page = rust_ident(&[contract, "Page"].concat());
@@ -232,8 +232,8 @@ fn handler(
                 };
                 quote! {
                     #input
-                    if let Some(part) = request.feed {
-                        let part = model::FeedInput {
+                    if let Some(part) = request.changes {
+                        let part = model::ChangesInput {
                             cursor: part.cursor,
                             limit: i64::from(part.limit.expect("the operation fills the default limit")),
                         };
@@ -249,7 +249,7 @@ fn handler(
                         }));
                     }
                     let page = model::query(connection, input).await.map_err(refuse)?;
-                    let cursor = page.feed_cursor().map(str::to_owned).ok_or(contract::#error::InternalError)?;
+                    let cursor = page.changes_cursor().map(str::to_owned).ok_or(contract::#error::InternalError)?;
                     let (rows, next_cursor) = page.into_parts();
                     Ok(contract::#result::Page(contract::#page {
                         item: rows.into_iter().map(|row| operation::row!(row, contract::#row)).collect(),
@@ -271,7 +271,7 @@ fn handler(
     })
 }
 
-/// Emit the model and feed modules and the component's WIT world.
+/// Emit the model and changes modules and the component's WIT world.
 pub(super) fn emit_package_component(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &PackageManifest,

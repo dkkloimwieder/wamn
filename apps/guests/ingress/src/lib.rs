@@ -287,8 +287,8 @@ async fn try_handle(
             )
         })?;
     let cache_control = route.cache_control.take().map(|value| {
-        if is_feed_read(&body_json) {
-            feed_cache_control(&value)
+        if is_changes_read(&body_json) {
+            changes_cache_control(&value)
         } else {
             value
         }
@@ -319,16 +319,16 @@ async fn try_handle(
 }
 
 /// Whether a list read requests changes since a cursor.
-fn is_feed_read(input: &Value) -> bool {
+fn is_changes_read(input: &Value) -> bool {
     input
         .get(0)
-        .and_then(|request_element| request_element.get("feed"))
+        .and_then(|request_element| request_element.get("changes"))
         .is_some_and(Value::is_object)
 }
 
-/// The Cache-Control of a change feed read: the list's target, revalidated on
-/// every read. Its weak tag on the cursor makes an unchanged feed a 304.
-fn feed_cache_control(list: &str) -> String {
+/// Cache-Control keeps the list's target and requires revalidation on every read.
+/// The weak ETag returns a 304 when the cursor stays the same.
+fn changes_cache_control(list: &str) -> String {
     let target = list.split(',').next().unwrap_or(list).trim();
     format!("{target}, no-cache")
 }

@@ -1,6 +1,6 @@
 use wamn_scalar::SqlValueType;
 mod adapter;
-mod authored_feed;
+mod authored_changes;
 mod client_fields;
 mod component;
 mod data;
@@ -53,7 +53,7 @@ struct PageLimit {
 
 /// Insert the row and return it, including any database-generated key.
 const CREATE_STATEMENT: &str = "create";
-/// The change feed statement of a list read with a feed.
+/// The SQL statement that reads changes.
 const CHANGES_STATEMENT: &str = "changes";
 
 /// One package-owned authored SQL source supplied without filesystem access.
@@ -197,11 +197,12 @@ pub(crate) fn derive_model(
             validation::derive_relations(catalog, manifest, authored_sql, name, operation)?,
         );
     }
-    let mut feed_sources = BTreeMap::new();
+    let mut changes_sources = BTreeMap::new();
     for (name, operation) in &manifest.custom_operations {
-        if let Some(source) = crate::feed::derive(catalog, manifest, authored_sql, name, operation)?
+        if let Some(source) =
+            crate::changes::derive(catalog, manifest, authored_sql, name, operation)?
         {
-            feed_sources.insert(name.clone(), source);
+            changes_sources.insert(name.clone(), source);
         }
     }
     for (name, derived) in relations {
@@ -211,12 +212,12 @@ pub(crate) fn derive_model(
             .expect("declared operation")
             .relations = derived;
     }
-    for (name, source) in feed_sources {
+    for (name, source) in changes_sources {
         manifest
             .custom_operations
             .get_mut(&name)
             .expect("declared operation")
-            .feed_source = Some(source);
+            .changes_source = Some(source);
     }
     complete_enum_fields(catalog, manifest)?;
     manifest.validate()?;
@@ -229,8 +230,10 @@ pub(crate) struct SqlCorpus<'a> {
     pub(crate) statements: BTreeMap<String, Vec<u8>>,
     model_paths:
         BTreeMap<wamn_package::manifest::source_name::SourceName, BTreeMap<String, Vec<String>>>,
-    authored_feeds:
-        BTreeMap<wamn_package::local_operation::LocalOperation, authored_feed::PreparedFeed<'a>>,
+    authored_changes: BTreeMap<
+        wamn_package::local_operation::LocalOperation,
+        authored_changes::PreparedChanges<'a>,
+    >,
 }
 
 pub(crate) fn sql_corpus<'a>(
@@ -258,19 +261,19 @@ pub(crate) fn sql_corpus<'a>(
         }
         model_paths.insert(name.clone(), operations);
     }
-    let mut authored_feeds = BTreeMap::new();
+    let mut authored_changes = BTreeMap::new();
     for (name, operation) in &manifest.custom_operations {
         if let Some(prepared) =
-            authored_feed::prepare_sql(&mut statements, input.catalog, name, operation)?
+            authored_changes::prepare_sql(&mut statements, input.catalog, name, operation)?
         {
-            authored_feeds.insert(name.clone(), prepared);
+            authored_changes.insert(name.clone(), prepared);
         }
     }
     Ok(SqlCorpus {
         validation,
         statements,
         model_paths,
-        authored_feeds,
+        authored_changes,
     })
 }
 
@@ -318,7 +321,7 @@ pub(crate) fn generate_described(
         let compiled = operations::compile_custom(
             operation_name,
             operation,
-            corpus.authored_feeds.get(operation_name),
+            corpus.authored_changes.get(operation_name),
         )?;
         emit_custom_operation(
             &mut files,
@@ -502,7 +505,7 @@ fn operation_error_details(
     if action == CrudAction::Create {
         codes.insert(Code::IdempotencyConflict);
     }
-    if action == CrudAction::Query && model.feed_enabled() {
+    if action == CrudAction::Query && model.changes_enabled() {
         codes.insert(Code::CursorExpired);
     }
     codes.extend(

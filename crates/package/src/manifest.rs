@@ -153,14 +153,14 @@ pub enum ConnectionMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomOperationDeclaration {
-    /// Whether this authored read requests a feed. Omitted means disabled.
+    /// Whether this authored read supports changes. Omitted means disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feed: Option<bool>,
-    /// Validated catalog facts that the build writes for an authored feed.
+    pub changes: Option<bool>,
+    /// Validated catalog facts for an authored read that supports changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feed_source: Option<crate::feed::FeedSource>,
-    /// Whether this read's screen follows its feed through the sync store.
-    /// Omitted means disabled. Only a read with a feed may declare it.
+    pub changes_source: Option<crate::changes::ChangesSource>,
+    /// Whether this read's screen follows its changes through the sync store.
+    /// Omitted means disabled. Only a read with changes can declare it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<bool>,
     #[serde(
@@ -588,7 +588,7 @@ operation_error_literals! {
         Timeout => "timeout",
         PermissionDenied => "permission_denied",
         InternalError => "internal_error",
-        /// The change feed no longer holds the history a cursor starts from.
+        /// The changes read no longer holds the history a cursor starts from.
         CursorExpired => "cursor_expired",
     }
 }
@@ -769,7 +769,7 @@ impl<D> PackageManifest<D> {
             .and_then(serde_json::Value::as_object)
         {
             for (name, operation) in operations {
-                for member in ["relations", "feed_source"] {
+                for member in ["relations", "changes_source"] {
                     if operation.get(member).is_some() {
                         return Err(ManifestError::new(
                             ManifestErrorType::InvalidOperation,
@@ -1264,7 +1264,7 @@ fn validate_custom_operation(
     operation_name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<(), ManifestError> {
-    if operation.feed == Some(true)
+    if operation.changes == Some(true)
         && (operation.type_ != OperationType::Projection
             || operation
                 .lists
@@ -1274,14 +1274,14 @@ fn validate_custom_operation(
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
             format!(
-                "{operation_name} feed needs a read with lists, a model, and exactly one key field"
+                "{operation_name} changes needs a read with lists, a model, and exactly one key field"
             ),
         ));
     }
-    if operation.sync == Some(true) && operation.feed != Some(true) {
+    if operation.sync == Some(true) && operation.changes != Some(true) {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
-            format!("{operation_name} screen sync needs a feed on the read"),
+            format!("{operation_name} screen sync requires the read to support changes"),
         ));
     }
     match (operation.visibility(), operation.permission()) {
@@ -1872,7 +1872,7 @@ fn shared_custom_error_detail(
 ) -> Option<ErrorDetailKeys> {
     let code = AccessOperationErrorLiteral::from_literal(error)?;
     if !code.is_reserved()
-        || (code == AccessOperationErrorLiteral::CursorExpired && operation.feed != Some(true))
+        || (code == AccessOperationErrorLiteral::CursorExpired && operation.changes != Some(true))
     {
         return None;
     }
@@ -2257,7 +2257,7 @@ mod tests {
                 "default_sort": {"field": "id", "direction": "ascending"},
                 "audit_log": {"columns": [], "retention": "none"},
                 "operations": {"query": {
-                    "permission": "document.query", "result": "page", "feed": false
+                    "permission": "document.query", "result": "page"
                 }}
             }}, "connections": {}, "components": {"files": {}},
             "custom_operations": {"file.read": {
@@ -2614,11 +2614,15 @@ impl ModelDeclaration {
             .filter(|retention| *retention != NO_LOG_RETENTION)
     }
 
-    /// Whether the generated list read requests a feed. Omitted means enabled.
-    pub fn feed_enabled(&self) -> bool {
+    /// Whether the query requests changes. By default, models with history do.
+    pub fn changes_enabled(&self) -> bool {
         self.operations
             .get(&CrudAction::Query)
-            .is_some_and(|query| query.feed.unwrap_or(true))
+            .is_some_and(|query| {
+                query
+                    .changes
+                    .unwrap_or_else(|| self.log_retention().is_some())
+            })
     }
 
     /// Definition owner for one field, inheriting the relation owner when omitted.
@@ -2668,9 +2672,9 @@ impl CrudAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationDeclaration {
-    /// Whether this generated list read carries a feed. Omitted means enabled.
+    /// Whether this query supports changes. Omitted means enabled for models with history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feed: Option<bool>,
+    pub changes: Option<bool>,
     pub permission: LocalOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<SourceName>,

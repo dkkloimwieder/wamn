@@ -193,7 +193,7 @@ fn read_input(
 ) -> Result<()> {
     let wrapped = request_is_wrapped(operation.type_, operation.idempotent_by.as_ref());
     let prefix = if wrapped { "value." } else { "" };
-    let feed = operation.feed == Some(true);
+    let changes = operation.changes == Some(true);
     let input = &mut operation.input;
     let key = input.key.take();
     let guards = std::mem::take(&mut input.revision_guards);
@@ -214,7 +214,7 @@ fn read_input(
     match definition(world, request)? {
         TypeDefKind::Record(record) => {
             for field in &record.fields {
-                if !feed || field.name != "feed" {
+                if !changes || field.name != "changes" {
                     read_fields(
                         world,
                         field.ty,
@@ -280,11 +280,11 @@ fn read_result(
     operation: &mut AuthoredOperation,
     result: Option<Type>,
 ) -> Result<()> {
-    let feed = operation.feed == Some(true);
+    let changes = operation.changes == Some(true);
     if let Some(result) = result {
         let row = named_type(interface, name, "row");
         let (class, members) = match (definition(world, result)?, row) {
-            (TypeDefKind::Variant(_), Some(row)) if feed => (ResultClass::BoundedList, row),
+            (TypeDefKind::Variant(_), Some(row)) if changes => (ResultClass::BoundedList, row),
             (TypeDefKind::Record(record), Some(row)) => {
                 let [carrier] = record.fields.as_slice() else {
                     bail!("list result needs one row carrier");
@@ -307,8 +307,8 @@ fn read_result(
             bail!("result fields must be in a record");
         };
         for field in &record.fields {
-            if feed && field.name == "row-version" {
-                ensure!(field.ty == Type::S64, "feed row-version must be s64");
+            if changes && field.name == "row-version" {
+                ensure!(field.ty == Type::S64, "changes row-version must be s64");
             } else {
                 read_fields(world, field.ty, &public_name(&field.name), &mut fields)?;
             }

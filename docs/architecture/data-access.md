@@ -201,7 +201,7 @@ Each entry uses the local operation name as its key. The compiler emits no separ
 `generated/openapi.json` describes the published HTTP interface with OpenAPI 3.1. GET parameters carry separate JSON values.
 Field schemas use the authored label as their `title` and carry the authored `description` when supplied.
 If the author omits the label, the title is the field name with spaces in place of underscores.
-Every list schema has a maximum. Generated exports enforce page and feed limits before they call application code.
+Every list schema has a maximum. Generated exports enforce page and changes limits before they call application code.
 A data crate includes `data/mod.rs` of its build output as its public module `generated`, through a path relative to the crate. The generated files include each other by paths relative to themselves.
 A component includes `generated/component/mod.rs` in a module that names that data module `data`.
 The fixture overlay has no data crate, so its component includes the data functions itself.
@@ -218,7 +218,7 @@ Package-local publication JSON is not an input.
 ### Operation references
 
 The package version is authored once, as `package.version` in `wamn.k`.
-A sealed operation id is `<package>:<interface>/<operation>@<version>`, for example `platform-fixture:widget/list@2.1.5`.
+A sealed operation id is `<package>:<interface>/<operation>@<version>`, for example `platform-fixture:widget/list@2.2.0`.
 WIT packages, component worlds, contracts, the files under `generated/`, the clients, grants and the statement sets of the host carry the sealed id.
 
 The compiler derives sealed identities from the package and base declarations.
@@ -292,7 +292,7 @@ Projections and history tables refuse delete access.
 
 The compiler emits SQL and checks it against committed SQLx descriptions before it writes the bindings.
 A live refresh runs SQLx describe against the verification database and writes the evidence.
-This includes authored SQL, each fixed list sort, and feed statements.
+This includes authored SQL, each fixed list sort, and changes statements.
 The build checks parameter counts and types, selected column names and types, and compatible nullability.
 PostgreSQL plans determine whether a statement writes or locks rows.
 A call to an authored routine counts as a write even when its plan has no write node.
@@ -854,7 +854,7 @@ The task deletes an entry older than the cutoff only when no earlier entry of th
 It selects one batch per table in each round and takes the oldest positions first for each row.
 It removes a prefix of each row's history and writes no marker in the history table.
 In the same statement, it raises the row of the history table in `wamn_history.pruning_watermark` to the highest transaction id that it removed.
-The change feed reads that watermark to find an expired cursor.
+A changes request uses that watermark to detect an expired cursor.
 
 `wamn_platform` has schema `USAGE` and `SELECT` and `DELETE` on history tables.
 The role can update the pruning watermark and bind a transaction identity.

@@ -1,4 +1,4 @@
-//! A list read's change feed has a cursor and one page of changes.
+//! Read one page of changes from a list cursor.
 //!
 //! The cursor is opaque to the client: the URL-safe base64 of
 //! `<model>:<transaction>` or `<model>:<transaction>:<id>`. `transaction` is
@@ -14,7 +14,7 @@ use crate::data_access::{Invalid, cursor::id::Id, error::Error};
 ///
 /// # Errors
 ///
-/// Returns invalid input if the cursor does not belong to this feed.
+/// Returns invalid input if the cursor belongs to a different operation.
 pub fn position<I: Id>(
     model: &str,
     cursor: Option<&str>,
@@ -73,9 +73,9 @@ pub struct ChangeColumns<I> {
 ///
 /// # Errors
 ///
-/// Returns a cursor-expired error if pruning removed part of the feed.
+/// Returns a cursor-expired error if pruning removed part of the changes.
 /// Returns an internal error if the statement omitted a required value.
-pub fn changes<Raw, Row, I: Id + Clone>(
+pub fn changes<Raw, Row, I: Id>(
     model: &str,
     cursor: Option<&str>,
     limit: i64,

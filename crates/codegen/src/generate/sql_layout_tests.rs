@@ -94,7 +94,7 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
             "operations": {
                 "get": {"permission": "location.get", "result": "one"},
                 "query": {
-                    "permission": "location.query", "result": "page", "feed": false
+                    "permission": "location.query", "result": "page"
                 }
             }
         }}, "components": {"data": {}}, "connections": {}

@@ -1,4 +1,4 @@
-//! Validated catalog facts for authored query feeds.
+//! Validated catalog facts for changes on authored queries.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -18,17 +18,17 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 
-use wamn_package::feed::{FeedDirection, FeedLink, FeedSource, FeedTable};
+use wamn_package::changes::{ChangesDirection, ChangesLink, ChangesSource, ChangesTable};
 
 #[derive(Debug)]
 struct JoinColumn {
-    joined: FeedTable,
-    referencing: FeedTable,
+    joined: ChangesTable,
+    referencing: ChangesTable,
     column: String,
 }
 
-fn table_ref(table: &Table) -> FeedTable {
-    FeedTable {
+fn table_ref(table: &Table) -> ChangesTable {
+    ChangesTable {
         schema: table.schema().to_owned(),
         table: table.name().to_owned(),
     }
@@ -37,7 +37,7 @@ fn table_ref(table: &Table) -> FeedTable {
 pub(crate) fn refusal(operation: &LocalOperation, reason: impl std::fmt::Display) -> GenerateError {
     GenerateError::new(
         GenerateErrorType::InvalidOperation,
-        format!("{operation} feed: {reason}"),
+        format!("{operation} changes: {reason}"),
     )
 }
 
@@ -111,23 +111,23 @@ fn origin_is(origin: &ViewColumnOrigin, table: &Table, column: &str) -> bool {
     origin.schema == table.schema() && origin.table == table.name() && origin.column == column
 }
 
-/// Derive the feed facts after statement types and the view catalog are available.
+/// Derive the changes facts after statement types and the view catalog are available.
 pub(crate) fn derive(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
     sources: &[AuthoredSql<'_>],
     name: &LocalOperation,
     operation: &CustomOperationDeclaration,
-) -> Result<Option<FeedSource>, GenerateError> {
-    if operation.feed != Some(true) {
+) -> Result<Option<ChangesSource>, GenerateError> {
+    if operation.changes != Some(true) {
         return Ok(None);
     }
-    let (root, key, statement) = validate_feed_declaration(catalog, manifest, name, operation)?;
-    let view = feed_select(catalog, sources, name, root, key, statement)?;
-    feed_links(catalog, manifest, view, name, root).map(Some)
+    let (root, key, statement) = validate_changes_declaration(catalog, manifest, name, operation)?;
+    let view = changes_select(catalog, sources, name, root, key, statement)?;
+    changes_links(catalog, manifest, view, name, root).map(Some)
 }
 
-fn validate_feed_declaration<'catalog, 'operation>(
+fn validate_changes_declaration<'catalog, 'operation>(
     catalog: &'catalog CatalogIr,
     manifest: &PackageManifest,
     name: &LocalOperation,
@@ -161,7 +161,7 @@ fn validate_feed_declaration<'catalog, 'operation>(
     let mut statements = operation.statements.values();
     let (Some(statement), None) = (statements.next(), statements.next()) else {
         return Err(fail(
-            "an authored feeding read needs exactly one SELECT statement",
+            "an authored read with changes needs exactly one SELECT statement",
         ));
     };
     if operation.result.as_ref().is_some_and(|result| {
@@ -180,7 +180,7 @@ fn validate_feed_declaration<'catalog, 'operation>(
     }
     if let Some(result) = &operation.result {
         if result.class != wamn_package::manifest::ResultClass::BoundedList {
-            return Err(fail("a feeding read needs a bounded_list result"));
+            return Err(fail("a read with changes needs a bounded_list result"));
         }
         for field in &result.fields {
             if !statement
@@ -216,7 +216,7 @@ fn validate_feed_declaration<'catalog, 'operation>(
     Ok((root, key.as_str(), statement))
 }
 
-fn feed_select<'a>(
+fn changes_select<'a>(
     catalog: &'a CatalogIr,
     sources: &[AuthoredSql<'_>],
     name: &LocalOperation,
@@ -316,13 +316,13 @@ fn feed_select<'a>(
     Ok(view)
 }
 
-fn feed_links(
+fn changes_links(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
     view: &View,
     name: &LocalOperation,
     root: &Table,
-) -> Result<FeedSource, GenerateError> {
+) -> Result<ChangesSource, GenerateError> {
     let joins = validate_view(catalog, view, root);
     let used = |table: &Table, from: &Table, column: &str| {
         joins.as_ref().map_or(true, |joins| {
@@ -370,10 +370,10 @@ fn feed_links(
             if !used(table, table, column.name()) {
                 return None;
             }
-            foreign_key(table, root, column.name()).map(|pairs| FeedLink {
+            foreign_key(table, root, column.name()).map(|pairs| ChangesLink {
                 table: table_ref(table),
                 linking_column: column.name().to_owned(),
-                direction: FeedDirection::ReferencesRoot,
+                direction: ChangesDirection::ReferencesRoot,
                 foreign_key_table: table_ref(table),
                 foreign_key_columns: pairs.to_vec(),
             })
@@ -385,10 +385,10 @@ fn feed_links(
                 return None;
             }
             let pairs = foreign_key(from, table, &origin.column)?;
-            Some(FeedLink {
+            Some(ChangesLink {
                 table: table_ref(table),
                 linking_column: column.name().to_owned(),
-                direction: FeedDirection::ReferencedByLink,
+                direction: ChangesDirection::ReferencedByLink,
                 foreign_key_table: table_ref(from),
                 foreign_key_columns: pairs.to_vec(),
             })
@@ -430,7 +430,7 @@ fn feed_links(
             format!("view {}.{}: {reason}", view.schema(), view.name()),
         )
     })?;
-    Ok(FeedSource {
+    Ok(ChangesSource {
         root: table_ref(root),
         read_set,
         join_path,
@@ -505,7 +505,7 @@ fn validate_view(
             .count()
             != 1
     {
-        return Err("nested SELECT statements are not a feeding view shape".into());
+        return Err("changes do not support nested SELECT statements in views".into());
     }
     let [from] = query.from_clause.as_slice() else {
         return Err("FROM must start at the root table".into());
@@ -664,16 +664,16 @@ fn view_from<'a>(
             joins.push(link);
             aliases.insert(alias(relation).to_owned(), table);
         }
-        _ => return Err("FROM functions and subqueries are not a feeding view shape".into()),
+        _ => return Err("changes do not support FROM functions or subqueries in views".into()),
     }
     Ok(())
 }
 
-/// Warn about missing indexes on base columns used by a feed's links.
+/// Warn about missing indexes on base columns used by links between the source tables.
 pub(crate) fn missing_indexes(
     catalog: &CatalogIr,
     name: &wamn_package::local_operation::LocalOperation,
-    source: &FeedSource,
+    source: &ChangesSource,
 ) -> Result<Vec<String>, GenerateError> {
     let mut missing = BTreeSet::new();
     for link in &source.join_path {
@@ -787,8 +787,8 @@ mod tests {
                 "audit_log": {"columns": [], "retention": "P30D"}
             }))).collect::<BTreeMap<_, _>>()),
             "connections": {}, "components": {},
-            "custom_operations": {"feed.load": {
-                "type": "projection", "visibility": "public", "permission": "feed.load", "feed": true,
+            "custom_operations": {"changes.load": {
+                "type": "projection", "visibility": "public", "permission": "changes.load", "changes": true,
                 "input": {"fields": []}, "errors": [],
                 "lists": {"model": "line", "key_field": "id"},
                 "statements": {"load": {"path": "query/load.sql", "fetch": "bounded_list", "row": []}}
@@ -804,13 +804,13 @@ mod tests {
         catalog: &CatalogIr,
         manifest: &PackageManifest,
         sql: &str,
-    ) -> Result<FeedSource, GenerateError> {
+    ) -> Result<ChangesSource, GenerateError> {
         derive(
             catalog,
             manifest,
             &[AuthoredSql::new("query/load.sql", sql.as_bytes())],
-            &"feed.load".parse().unwrap(),
-            &manifest.custom_operations["feed.load"],
+            &"changes.load".parse().unwrap(),
+            &manifest.custom_operations["changes.load"],
         )
         .map(Option::unwrap)
     }
@@ -845,7 +845,7 @@ mod tests {
             "order_id"
         );
         assert_eq!(
-            missing_indexes(&catalog, &"feed.load".parse().unwrap(), &source)
+            missing_indexes(&catalog, &"changes.load".parse().unwrap(), &source)
                 .unwrap()
                 .len(),
             2
@@ -873,18 +873,18 @@ mod tests {
         );
         let indexed = CatalogIr::new(vec![indexed, table("item", &[]), table("orders", &[])]);
         assert!(
-            missing_indexes(&indexed, &"feed.load".parse().unwrap(), &source)
+            missing_indexes(&indexed, &"changes.load".parse().unwrap(), &source)
                 .unwrap()
                 .is_empty()
         );
     }
 
     #[test]
-    fn a_feed_refuses_an_authored_snapshot_field() {
+    fn a_changes_refuses_an_authored_snapshot_field() {
         let mut manifest = manifest();
         manifest
             .custom_operations
-            .get_mut("feed.load")
+            .get_mut("changes.load")
             .unwrap()
             .statements
             .get_mut("load")
@@ -902,7 +902,7 @@ mod tests {
         )
         .unwrap_err();
         let mut manifest = self::manifest();
-        manifest.custom_operations.get_mut("feed.load").unwrap().result = Some(serde_json::from_value(json!({"class": "bounded_list", "fields": [{"path": "row_version", "type": "int64", "nullable": false}]})).unwrap());
+        manifest.custom_operations.get_mut("changes.load").unwrap().result = Some(serde_json::from_value(json!({"class": "bounded_list", "fields": [{"path": "row_version", "type": "int64", "nullable": false}]})).unwrap());
         let _error = derive_sql(
             &catalog(ORDER_LINE_VIEW),
             &manifest,
@@ -912,10 +912,10 @@ mod tests {
     }
 
     #[test]
-    fn authored_feed_emits_snapshot_statements_and_typed_variants() {
+    fn authored_changes_emits_snapshot_statements_and_typed_variants() {
         let catalog = catalog(ORDER_LINE_VIEW);
         let mut document = serde_json::to_value(manifest()).unwrap();
-        let mut operation = document["custom_operations"]["feed.load"].take();
+        let mut operation = document["custom_operations"]["changes.load"].take();
         operation["permission"] = json!("line.load");
         operation["connection"] = json!("postgres");
         operation["input"]["fields"] =

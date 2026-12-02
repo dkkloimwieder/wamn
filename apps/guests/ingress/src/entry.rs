@@ -72,18 +72,18 @@ async fn execute(
     operation::authorize(caller, operation_id.clone())
         .await
         .map_err(|error| boundary(&error, operation_id))?;
-    // A change feed read takes its tag from the returned cursor and needs no WAL position.
-    let feed = crate::is_feed_read(&input);
+    // A changes read takes its tag from the returned cursor and needs no WAL position.
+    let reads_changes = crate::is_changes_read(&input);
     let result = read_call(
         operation_id,
         context(&request, remaining_ms(deadline)),
         input.to_string(),
-        wants_list_etag(route) && !feed,
+        wants_list_etag(route) && !reads_changes,
     )
     .await;
     match result {
         Ok((result, wal_position)) => {
-            *etag = if feed {
+            *etag = if reads_changes {
                 changes_etag(route, &result)
             } else {
                 list_etag(route, wal_position)
@@ -151,8 +151,8 @@ fn context(request: &OperationRequest<AuthenticatedCaller>, deadline_ms: u64) ->
     }
 }
 
-/// The weak ETag of a change feed read, from the cursor it returns. An
-/// unchanged feed returns the cursor it was given, so its tag holds.
+/// The weak ETag of a changes response comes from its cursor. An empty
+/// result returns the same cursor, so it keeps the ETag.
 fn changes_etag(route: &RouteDefinition, result: &Value) -> Option<String> {
     let inputs = route.etag_inputs.as_ref()?;
     let [outcome] = result.as_array()?.as_slice() else {

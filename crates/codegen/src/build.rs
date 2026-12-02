@@ -563,8 +563,8 @@ async fn generate_from_evidence(
         eprintln!("warning: {warning}");
     }
     for (name, operation) in &manifest.custom_operations {
-        if let Some(source) = &operation.feed_source {
-            for warning in crate::feed::missing_indexes(catalog, name, source)? {
+        if let Some(source) = &operation.changes_source {
+            for warning in crate::changes::missing_indexes(catalog, name, source)? {
                 eprintln!("warning: {warning}");
             }
         }

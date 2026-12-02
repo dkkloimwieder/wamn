@@ -107,7 +107,7 @@ impl Error {
             id: id.0.clone(),
         }
     }
-    /// The feed cursor expired.
+    /// The changes cursor expired.
     pub fn cursor_expired() -> Self {
         Self::CursorExpired
     }

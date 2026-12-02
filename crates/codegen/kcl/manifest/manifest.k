@@ -117,7 +117,7 @@ schema Command[name: str](CustomOperation):
 
 schema Projection[name: str](CustomOperation):
     type = "projection"
-    feed?: bool
+    changes?: bool
     sync?: bool
 
 schema EventHandler[name: str](CustomOperation):
@@ -172,7 +172,7 @@ schema Get(Operation):
     """The get operation of a model."""
 
 schema Query(Operation):
-    feed?: bool
+    changes?: bool
     display_field?: str
 
 schema Create(Operation):

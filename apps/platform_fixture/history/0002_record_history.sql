@@ -88,11 +88,11 @@ BEGIN
 END
 $log$;;
 CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.counter FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__counter_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_item');
-DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_item";
-DROP FUNCTION IF EXISTS wamn_history.inventory__feed_item_stamp();
-DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_item";
-CREATE OR REPLACE FUNCTION wamn_history.inventory__feed_item_log()
+SELECT wamn_history.create_history_table('inventory', 'changes_item');
+DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."changes_item";
+DROP FUNCTION IF EXISTS wamn_history.inventory__changes_item_stamp();
+DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."changes_item";
+CREATE OR REPLACE FUNCTION wamn_history.inventory__changes_item_log()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
@@ -124,31 +124,31 @@ BEGIN
                 changed_before := changed_before || jsonb_build_object('label', OLD."label");
                 changed_after := changed_after || jsonb_build_object('label', NEW."label");
             END IF;
-            INSERT INTO "inventory"."feed_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+            INSERT INTO "inventory"."changes_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
             VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
                     pg_current_xact_id()::text::bigint, changed_before, changed_after);
             RETURN NULL;
         END IF;
     END IF;
     IF TG_OP <> 'INSERT' THEN
-        INSERT INTO "inventory"."feed_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        INSERT INTO "inventory"."changes_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
         VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
                 pg_current_xact_id()::text::bigint, to_jsonb(OLD), '{}');
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        INSERT INTO "inventory"."feed_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        INSERT INTO "inventory"."changes_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
         VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
                 pg_current_xact_id()::text::bigint, '{}', to_jsonb(NEW));
     END IF;
     RETURN NULL;
 END
 $log$;;
-CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_item FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_item_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_line');
-DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_line";
-DROP FUNCTION IF EXISTS wamn_history.inventory__feed_line_stamp();
-DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_line";
-CREATE OR REPLACE FUNCTION wamn_history.inventory__feed_line_log()
+CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.changes_item FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__changes_item_log('P30D');
+SELECT wamn_history.create_history_table('inventory', 'changes_line');
+DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."changes_line";
+DROP FUNCTION IF EXISTS wamn_history.inventory__changes_line_stamp();
+DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."changes_line";
+CREATE OR REPLACE FUNCTION wamn_history.inventory__changes_line_log()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
@@ -195,31 +195,31 @@ BEGIN
                 changed_before := changed_before || jsonb_build_object('enabled', OLD."enabled");
                 changed_after := changed_after || jsonb_build_object('enabled', NEW."enabled");
             END IF;
-            INSERT INTO "inventory"."feed_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+            INSERT INTO "inventory"."changes_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
             VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
                     pg_current_xact_id()::text::bigint, changed_before, changed_after);
             RETURN NULL;
         END IF;
     END IF;
     IF TG_OP <> 'INSERT' THEN
-        INSERT INTO "inventory"."feed_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        INSERT INTO "inventory"."changes_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
         VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
                 pg_current_xact_id()::text::bigint, to_jsonb(OLD), '{}');
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        INSERT INTO "inventory"."feed_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        INSERT INTO "inventory"."changes_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
         VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
                 pg_current_xact_id()::text::bigint, '{}', to_jsonb(NEW));
     END IF;
     RETURN NULL;
 END
 $log$;;
-CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_line FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_line_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_order');
-DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_order";
-DROP FUNCTION IF EXISTS wamn_history.inventory__feed_order_stamp();
-DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_order";
-CREATE OR REPLACE FUNCTION wamn_history.inventory__feed_order_log()
+CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.changes_line FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__changes_line_log('P30D');
+SELECT wamn_history.create_history_table('inventory', 'changes_order');
+DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."changes_order";
+DROP FUNCTION IF EXISTS wamn_history.inventory__changes_order_stamp();
+DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."changes_order";
+CREATE OR REPLACE FUNCTION wamn_history.inventory__changes_order_log()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog
@@ -251,26 +251,26 @@ BEGIN
                 changed_before := changed_before || jsonb_build_object('label', OLD."label");
                 changed_after := changed_after || jsonb_build_object('label', NEW."label");
             END IF;
-            INSERT INTO "inventory"."feed_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+            INSERT INTO "inventory"."changes_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
             VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
                     pg_current_xact_id()::text::bigint, changed_before, changed_after);
             RETURN NULL;
         END IF;
     END IF;
     IF TG_OP <> 'INSERT' THEN
-        INSERT INTO "inventory"."feed_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        INSERT INTO "inventory"."changes_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
         VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
                 pg_current_xact_id()::text::bigint, to_jsonb(OLD), '{}');
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        INSERT INTO "inventory"."feed_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        INSERT INTO "inventory"."changes_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
         VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
                 pg_current_xact_id()::text::bigint, '{}', to_jsonb(NEW));
     END IF;
     RETURN NULL;
 END
 $log$;;
-CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_order FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_order_log('P30D');
+CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.changes_order FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__changes_order_log('P30D');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."numbered_label";
 CREATE OR REPLACE FUNCTION wamn_history.inventory__numbered_label_stamp()
 RETURNS trigger

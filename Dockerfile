@@ -13,7 +13,7 @@ FROM rust:1.100.1-trixie AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends clang mold protobuf-compiler libprotobuf-dev git && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 
-# One source stage feeds every native build stage.
+# Every native build stage uses the same source stage.
 FROM toolchain AS root-source
 COPY Cargo.toml Cargo.lock ./
 COPY mise.toml ./

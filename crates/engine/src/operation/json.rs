@@ -237,7 +237,7 @@ fn request_value(
             ensure!(
                 object.keys().all(|key| key == "value"
                     || (correlation && key == "request_id")
-                    || (key == "feed" && fields.iter().any(|field| field.name == "feed"))),
+                    || (key == "changes" && fields.iter().any(|field| field.name == "changes"))),
                 "unknown request envelope member"
             );
         }
@@ -282,8 +282,8 @@ fn request_value(
         let member = body
             .get(&name)
             .or_else(|| {
-                (wrapped && field.name == "feed")
-                    .then(|| object.get("feed"))
+                (wrapped && field.name == "changes")
+                    .then(|| object.get("changes"))
                     .flatten()
             })
             .or_else(|| body.get("filter").and_then(|filter| filter.get(&name)))
@@ -386,24 +386,23 @@ fn outcome_value(value: Option<&Val>) -> anyhow::Result<Value> {
             value.as_deref().map_or(Ok(Value::Null), output)
         }
         Some(Val::Variant(name, value)) if name == "changes" => {
-            value.as_deref().map_or(Ok(Value::Null), feed_changes)
+            value.as_deref().map_or(Ok(Value::Null), read_changes)
         }
         Some(value) => output(value),
         None => Ok(Value::Null),
     }
 }
 
-fn feed_changes(value: &Val) -> anyhow::Result<Value> {
+fn read_changes(value: &Val) -> anyhow::Result<Value> {
     let Val::Record(fields) = value else {
         return output(value);
     };
     let mut object = Map::new();
     for (name, value) in fields {
         let value = match (name.as_str(), value) {
-            ("rows", Val::List(rows)) => rows
-                .iter()
-                .map(feed_change)
-                .collect::<anyhow::Result<_>>()?,
+            ("rows", Val::List(rows)) => {
+                rows.iter().map(change_row).collect::<anyhow::Result<_>>()?
+            }
             _ => output(value)?,
         };
         object.insert(name.replace('-', "_"), value);
@@ -411,7 +410,7 @@ fn feed_changes(value: &Val) -> anyhow::Result<Value> {
     Ok(Value::Object(object))
 }
 
-fn feed_change(value: &Val) -> anyhow::Result<Value> {
+fn change_row(value: &Val) -> anyhow::Result<Value> {
     if let Val::Record(fields) = value
         && let [(id_name, id), (version_name, version), (data_name, data)] = fields.as_slice()
         && id_name == "id"
@@ -691,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn feed_changes_and_refusals_preserve_the_published_envelope() {
+    fn read_changes_and_refusals_preserve_the_published_envelope() {
         let ty = argument(
             "record row { name: string } record input { id: string, row-version: s64, data: option<row> }",
         );

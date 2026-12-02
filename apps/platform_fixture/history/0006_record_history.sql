@@ -1,4 +1,193 @@
 -- wamn-authored-migration-versions: [1,4]
+SELECT wamn_history.create_history_table('inventory', 'changes_item');
+DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."changes_item";
+DROP FUNCTION IF EXISTS wamn_history.inventory__changes_item_stamp();
+DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."changes_item";
+CREATE OR REPLACE FUNCTION wamn_history.inventory__changes_item_log()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $log$
+DECLARE
+    actor uuid := (SELECT wamn_authority.current_principal_id());
+    operation text := (SELECT (wamn_authority.current_identity()).operation);
+    changed_before jsonb := '{}';
+    changed_after jsonb := '{}';
+BEGIN
+    IF actor IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'actor-required';
+    END IF;
+    IF operation IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'operation-required';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        -- A true no-op writes no entry.
+        IF NOT (NEW."id"::text IS DISTINCT FROM OLD."id"::text
+            OR NEW."label"::text IS DISTINCT FROM OLD."label"::text) THEN
+            RETURN NULL;
+        END IF;
+        IF to_jsonb(OLD."id") = to_jsonb(NEW."id") THEN
+            IF NEW."id"::text IS DISTINCT FROM OLD."id"::text THEN
+                changed_before := changed_before || jsonb_build_object('id', OLD."id");
+                changed_after := changed_after || jsonb_build_object('id', NEW."id");
+            END IF;
+            IF NEW."label"::text IS DISTINCT FROM OLD."label"::text THEN
+                changed_before := changed_before || jsonb_build_object('label', OLD."label");
+                changed_after := changed_after || jsonb_build_object('label', NEW."label");
+            END IF;
+            INSERT INTO "inventory"."changes_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+            VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
+                    pg_current_xact_id()::text::bigint, changed_before, changed_after);
+            RETURN NULL;
+        END IF;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        INSERT INTO "inventory"."changes_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
+                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{}');
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        INSERT INTO "inventory"."changes_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
+                pg_current_xact_id()::text::bigint, '{}', wamn_history.row_image(NEW));
+    END IF;
+    RETURN NULL;
+END
+$log$;
+REVOKE ALL ON FUNCTION wamn_history.inventory__changes_item_log() FROM PUBLIC;;
+CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.changes_item FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__changes_item_log('P30D');
+SELECT wamn_history.create_history_table('inventory', 'changes_line');
+DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."changes_line";
+DROP FUNCTION IF EXISTS wamn_history.inventory__changes_line_stamp();
+DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."changes_line";
+CREATE OR REPLACE FUNCTION wamn_history.inventory__changes_line_log()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $log$
+DECLARE
+    actor uuid := (SELECT wamn_authority.current_principal_id());
+    operation text := (SELECT (wamn_authority.current_identity()).operation);
+    changed_before jsonb := '{}';
+    changed_after jsonb := '{}';
+BEGIN
+    IF actor IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'actor-required';
+    END IF;
+    IF operation IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'operation-required';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        -- A true no-op writes no entry.
+        IF NOT (NEW."enabled"::text IS DISTINCT FROM OLD."enabled"::text
+            OR NEW."id"::text IS DISTINCT FROM OLD."id"::text
+            OR NEW."item_id"::text IS DISTINCT FROM OLD."item_id"::text
+            OR NEW."label"::text IS DISTINCT FROM OLD."label"::text
+            OR NEW."order_id"::text IS DISTINCT FROM OLD."order_id"::text) THEN
+            RETURN NULL;
+        END IF;
+        IF to_jsonb(OLD."id") = to_jsonb(NEW."id") THEN
+            IF NEW."enabled"::text IS DISTINCT FROM OLD."enabled"::text THEN
+                changed_before := changed_before || jsonb_build_object('enabled', OLD."enabled");
+                changed_after := changed_after || jsonb_build_object('enabled', NEW."enabled");
+            END IF;
+            IF NEW."id"::text IS DISTINCT FROM OLD."id"::text THEN
+                changed_before := changed_before || jsonb_build_object('id', OLD."id");
+                changed_after := changed_after || jsonb_build_object('id', NEW."id");
+            END IF;
+            IF NEW."item_id"::text IS DISTINCT FROM OLD."item_id"::text THEN
+                changed_before := changed_before || jsonb_build_object('item_id', OLD."item_id");
+                changed_after := changed_after || jsonb_build_object('item_id', NEW."item_id");
+            END IF;
+            IF NEW."label"::text IS DISTINCT FROM OLD."label"::text THEN
+                changed_before := changed_before || jsonb_build_object('label', OLD."label");
+                changed_after := changed_after || jsonb_build_object('label', NEW."label");
+            END IF;
+            IF NEW."order_id"::text IS DISTINCT FROM OLD."order_id"::text THEN
+                changed_before := changed_before || jsonb_build_object('order_id', OLD."order_id");
+                changed_after := changed_after || jsonb_build_object('order_id', NEW."order_id");
+            END IF;
+            INSERT INTO "inventory"."changes_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+            VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
+                    pg_current_xact_id()::text::bigint, changed_before, changed_after);
+            RETURN NULL;
+        END IF;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        INSERT INTO "inventory"."changes_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
+                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{}');
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        INSERT INTO "inventory"."changes_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
+                pg_current_xact_id()::text::bigint, '{}', wamn_history.row_image(NEW));
+    END IF;
+    RETURN NULL;
+END
+$log$;
+REVOKE ALL ON FUNCTION wamn_history.inventory__changes_line_log() FROM PUBLIC;;
+CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.changes_line FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__changes_line_log('P30D');
+SELECT wamn_history.create_history_table('inventory', 'changes_order');
+DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."changes_order";
+DROP FUNCTION IF EXISTS wamn_history.inventory__changes_order_stamp();
+DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."changes_order";
+CREATE OR REPLACE FUNCTION wamn_history.inventory__changes_order_log()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $log$
+DECLARE
+    actor uuid := (SELECT wamn_authority.current_principal_id());
+    operation text := (SELECT (wamn_authority.current_identity()).operation);
+    changed_before jsonb := '{}';
+    changed_after jsonb := '{}';
+BEGIN
+    IF actor IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'actor-required';
+    END IF;
+    IF operation IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'operation-required';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        -- A true no-op writes no entry.
+        IF NOT (NEW."id"::text IS DISTINCT FROM OLD."id"::text
+            OR NEW."label"::text IS DISTINCT FROM OLD."label"::text) THEN
+            RETURN NULL;
+        END IF;
+        IF to_jsonb(OLD."id") = to_jsonb(NEW."id") THEN
+            IF NEW."id"::text IS DISTINCT FROM OLD."id"::text THEN
+                changed_before := changed_before || jsonb_build_object('id', OLD."id");
+                changed_after := changed_after || jsonb_build_object('id', NEW."id");
+            END IF;
+            IF NEW."label"::text IS DISTINCT FROM OLD."label"::text THEN
+                changed_before := changed_before || jsonb_build_object('label', OLD."label");
+                changed_after := changed_after || jsonb_build_object('label', NEW."label");
+            END IF;
+            INSERT INTO "inventory"."changes_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+            VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
+                    pg_current_xact_id()::text::bigint, changed_before, changed_after);
+            RETURN NULL;
+        END IF;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        INSERT INTO "inventory"."changes_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
+                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{}');
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        INSERT INTO "inventory"."changes_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
+        VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
+                pg_current_xact_id()::text::bigint, '{}', wamn_history.row_image(NEW));
+    END IF;
+    RETURN NULL;
+END
+$log$;
+REVOKE ALL ON FUNCTION wamn_history.inventory__changes_order_log() FROM PUBLIC;;
+CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.changes_order FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__changes_order_log('P30D');
 SELECT wamn_history.create_history_table('inventory', 'counter');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."counter";
 CREATE OR REPLACE FUNCTION wamn_history.inventory__counter_stamp()
@@ -90,195 +279,6 @@ END
 $log$;
 REVOKE ALL ON FUNCTION wamn_history.inventory__counter_log() FROM PUBLIC;;
 CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.counter FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__counter_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_item');
-DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_item";
-DROP FUNCTION IF EXISTS wamn_history.inventory__feed_item_stamp();
-DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_item";
-CREATE OR REPLACE FUNCTION wamn_history.inventory__feed_item_log()
-RETURNS trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog
-AS $log$
-DECLARE
-    actor uuid := (SELECT wamn_authority.current_principal_id());
-    operation text := (SELECT (wamn_authority.current_identity()).operation);
-    changed_before jsonb := '{}';
-    changed_after jsonb := '{}';
-BEGIN
-    IF actor IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'actor-required';
-    END IF;
-    IF operation IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'operation-required';
-    END IF;
-    IF TG_OP = 'UPDATE' THEN
-        -- A true no-op writes no entry.
-        IF NOT (NEW."id"::text IS DISTINCT FROM OLD."id"::text
-            OR NEW."label"::text IS DISTINCT FROM OLD."label"::text) THEN
-            RETURN NULL;
-        END IF;
-        IF to_jsonb(OLD."id") = to_jsonb(NEW."id") THEN
-            IF NEW."id"::text IS DISTINCT FROM OLD."id"::text THEN
-                changed_before := changed_before || jsonb_build_object('id', OLD."id");
-                changed_after := changed_after || jsonb_build_object('id', NEW."id");
-            END IF;
-            IF NEW."label"::text IS DISTINCT FROM OLD."label"::text THEN
-                changed_before := changed_before || jsonb_build_object('label', OLD."label");
-                changed_after := changed_after || jsonb_build_object('label', NEW."label");
-            END IF;
-            INSERT INTO "inventory"."feed_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-            VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
-                    pg_current_xact_id()::text::bigint, changed_before, changed_after);
-            RETURN NULL;
-        END IF;
-    END IF;
-    IF TG_OP <> 'INSERT' THEN
-        INSERT INTO "inventory"."feed_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-        VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{}');
-    END IF;
-    IF TG_OP <> 'DELETE' THEN
-        INSERT INTO "inventory"."feed_item_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-        VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, '{}', wamn_history.row_image(NEW));
-    END IF;
-    RETURN NULL;
-END
-$log$;
-REVOKE ALL ON FUNCTION wamn_history.inventory__feed_item_log() FROM PUBLIC;;
-CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_item FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_item_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_line');
-DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_line";
-DROP FUNCTION IF EXISTS wamn_history.inventory__feed_line_stamp();
-DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_line";
-CREATE OR REPLACE FUNCTION wamn_history.inventory__feed_line_log()
-RETURNS trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog
-AS $log$
-DECLARE
-    actor uuid := (SELECT wamn_authority.current_principal_id());
-    operation text := (SELECT (wamn_authority.current_identity()).operation);
-    changed_before jsonb := '{}';
-    changed_after jsonb := '{}';
-BEGIN
-    IF actor IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'actor-required';
-    END IF;
-    IF operation IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'operation-required';
-    END IF;
-    IF TG_OP = 'UPDATE' THEN
-        -- A true no-op writes no entry.
-        IF NOT (NEW."enabled"::text IS DISTINCT FROM OLD."enabled"::text
-            OR NEW."id"::text IS DISTINCT FROM OLD."id"::text
-            OR NEW."item_id"::text IS DISTINCT FROM OLD."item_id"::text
-            OR NEW."label"::text IS DISTINCT FROM OLD."label"::text
-            OR NEW."order_id"::text IS DISTINCT FROM OLD."order_id"::text) THEN
-            RETURN NULL;
-        END IF;
-        IF to_jsonb(OLD."id") = to_jsonb(NEW."id") THEN
-            IF NEW."enabled"::text IS DISTINCT FROM OLD."enabled"::text THEN
-                changed_before := changed_before || jsonb_build_object('enabled', OLD."enabled");
-                changed_after := changed_after || jsonb_build_object('enabled', NEW."enabled");
-            END IF;
-            IF NEW."id"::text IS DISTINCT FROM OLD."id"::text THEN
-                changed_before := changed_before || jsonb_build_object('id', OLD."id");
-                changed_after := changed_after || jsonb_build_object('id', NEW."id");
-            END IF;
-            IF NEW."item_id"::text IS DISTINCT FROM OLD."item_id"::text THEN
-                changed_before := changed_before || jsonb_build_object('item_id', OLD."item_id");
-                changed_after := changed_after || jsonb_build_object('item_id', NEW."item_id");
-            END IF;
-            IF NEW."label"::text IS DISTINCT FROM OLD."label"::text THEN
-                changed_before := changed_before || jsonb_build_object('label', OLD."label");
-                changed_after := changed_after || jsonb_build_object('label', NEW."label");
-            END IF;
-            IF NEW."order_id"::text IS DISTINCT FROM OLD."order_id"::text THEN
-                changed_before := changed_before || jsonb_build_object('order_id', OLD."order_id");
-                changed_after := changed_after || jsonb_build_object('order_id', NEW."order_id");
-            END IF;
-            INSERT INTO "inventory"."feed_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-            VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
-                    pg_current_xact_id()::text::bigint, changed_before, changed_after);
-            RETURN NULL;
-        END IF;
-    END IF;
-    IF TG_OP <> 'INSERT' THEN
-        INSERT INTO "inventory"."feed_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-        VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{}');
-    END IF;
-    IF TG_OP <> 'DELETE' THEN
-        INSERT INTO "inventory"."feed_line_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-        VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, '{}', wamn_history.row_image(NEW));
-    END IF;
-    RETURN NULL;
-END
-$log$;
-REVOKE ALL ON FUNCTION wamn_history.inventory__feed_line_log() FROM PUBLIC;;
-CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_line FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_line_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_order');
-DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_order";
-DROP FUNCTION IF EXISTS wamn_history.inventory__feed_order_stamp();
-DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_order";
-CREATE OR REPLACE FUNCTION wamn_history.inventory__feed_order_log()
-RETURNS trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog
-AS $log$
-DECLARE
-    actor uuid := (SELECT wamn_authority.current_principal_id());
-    operation text := (SELECT (wamn_authority.current_identity()).operation);
-    changed_before jsonb := '{}';
-    changed_after jsonb := '{}';
-BEGIN
-    IF actor IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'actor-required';
-    END IF;
-    IF operation IS NULL THEN
-        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'operation-required';
-    END IF;
-    IF TG_OP = 'UPDATE' THEN
-        -- A true no-op writes no entry.
-        IF NOT (NEW."id"::text IS DISTINCT FROM OLD."id"::text
-            OR NEW."label"::text IS DISTINCT FROM OLD."label"::text) THEN
-            RETURN NULL;
-        END IF;
-        IF to_jsonb(OLD."id") = to_jsonb(NEW."id") THEN
-            IF NEW."id"::text IS DISTINCT FROM OLD."id"::text THEN
-                changed_before := changed_before || jsonb_build_object('id', OLD."id");
-                changed_after := changed_after || jsonb_build_object('id', NEW."id");
-            END IF;
-            IF NEW."label"::text IS DISTINCT FROM OLD."label"::text THEN
-                changed_before := changed_before || jsonb_build_object('label', OLD."label");
-                changed_after := changed_after || jsonb_build_object('label', NEW."label");
-            END IF;
-            INSERT INTO "inventory"."feed_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-            VALUES (jsonb_build_object('id', NEW."id"), 'update', operation, actor, transaction_timestamp(),
-                    pg_current_xact_id()::text::bigint, changed_before, changed_after);
-            RETURN NULL;
-        END IF;
-    END IF;
-    IF TG_OP <> 'INSERT' THEN
-        INSERT INTO "inventory"."feed_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-        VALUES (jsonb_build_object('id', OLD."id"), 'delete', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, wamn_history.row_image(OLD), '{}');
-    END IF;
-    IF TG_OP <> 'DELETE' THEN
-        INSERT INTO "inventory"."feed_order_history" (row_key, type, operation, changed_by, changed_at, transaction_id, before, after)
-        VALUES (jsonb_build_object('id', NEW."id"), 'insert', operation, actor, transaction_timestamp(),
-                pg_current_xact_id()::text::bigint, '{}', wamn_history.row_image(NEW));
-    END IF;
-    RETURN NULL;
-END
-$log$;
-REVOKE ALL ON FUNCTION wamn_history.inventory__feed_order_log() FROM PUBLIC;;
-CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_order FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_order_log('P30D');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."numbered_label";
 CREATE OR REPLACE FUNCTION wamn_history.inventory__numbered_label_stamp()
 RETURNS trigger

@@ -510,7 +510,7 @@ fn derive(document: &Value) -> Result<Value, wamn_package::manifest::ManifestErr
 fn the_compiled_manifest_carries_the_relations_the_statements_reach() {
     let mut authored = authored();
     derive(&authored).expect("derive the authored manifest");
-    for (member, value) in [("relations", json!([])), ("feed_source", Value::Null)] {
+    for (member, value) in [("relations", json!([])), ("changes_source", Value::Null)] {
         authored["custom_operations"]["widget.list"][member] = value;
         assert!(derive(&authored).is_err());
         authored["custom_operations"]["widget.list"]
@@ -556,19 +556,19 @@ fn a_stated_stamp_column_refuses() {
     let _error = derive(&authored).expect_err("a stamp is not authored");
 }
 
-/// A read must have a feed to use sync.
+/// A read needs changes to use sync.
 #[test]
-fn a_sync_screen_needs_a_feed_on_its_read() {
+fn a_sync_screen_requires_changes_on_its_read() {
     let mut manifest = fixture::manifest();
-    manifest["custom_operations"]["feed_line.screen"]["sync"] = json!(true);
+    manifest["custom_operations"]["changes_line.screen"]["sync"] = json!(true);
     parsed(&manifest)
         .validate()
-        .expect("a read with a feed accepts sync");
+        .expect("a read with changes accepts sync");
 
     manifest["custom_operations"]["widget.list"]["sync"] = json!(true);
     let error = parsed(&manifest)
         .validate()
-        .expect_err("a read without a feed takes no sync screen");
+        .expect_err("a read without changes refuses sync");
     assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
 }
 

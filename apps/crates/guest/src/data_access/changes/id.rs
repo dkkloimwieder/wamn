@@ -1,4 +1,4 @@
-//! Change feeds with typed record IDs.
+//! Read changes with typed record IDs.
 //!
 //! The cursor is opaque to the client: the URL-safe base64 of
 //! `<model>:<transaction>` or `<model>:<transaction>:<id>`. `transaction` is
@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::data_access::Invalid;
 
-/// Where a feed read starts: a transaction, and the last row read in it when
+/// Where a changes read starts: a transaction, and the last row read in it when
 /// the previous page stopped at its limit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Cursor<I> {
@@ -26,16 +26,23 @@ pub struct Cursor<I> {
 ///
 /// [`Invalid`] when the id is outside its one spelling.
 pub fn encode<I: Id>(model: &str, cursor: &Cursor<I>) -> Result<String, Invalid> {
-    let text = match &cursor.after {
+    encode_position(model, cursor.transaction, cursor.after.as_ref())
+}
+
+fn encode_position<I: Id>(
+    model: &str,
+    transaction: i64,
+    after: Option<&I>,
+) -> Result<String, Invalid> {
+    let text = match after {
         Some(id) => format!(
-            "{model}:{}:{}",
-            cursor.transaction,
+            "{model}:{transaction}:{}",
             match id.to_json()? {
                 serde_json::Value::String(value) => value,
                 value => value.to_string(),
             }
         ),
-        None => format!("{model}:{}", cursor.transaction),
+        None => format!("{model}:{transaction}"),
     };
     Ok(URL_SAFE_NO_PAD.encode(text))
 }
@@ -89,7 +96,7 @@ pub struct Changed<Row, I> {
     pub change: Change<Row, I>,
 }
 
-/// One page of changes and the cursor that continues the feed.
+/// One page of changes and the cursor for the next page.
 #[derive(Debug)]
 pub struct Changes<Row, I> {
     pub rows: Vec<Change<Row, I>>,
@@ -97,16 +104,15 @@ pub struct Changes<Row, I> {
     pub complete: bool,
 }
 
-impl<Row, I: Id + Clone> Changes<Row, I> {
+impl<Row, I: Id> Changes<Row, I> {
     /// A page of up to `limit` changes from a statement that read up to
     /// `limit + 1`, in transaction and id order.
     ///
     /// `end` is the snapshot xmin of the statement. A page with any row at or
     /// above `end` is complete and continues from `end`, without an id.
     /// Otherwise, a cut page continues after its last row, and a complete
-    /// page with rows continues from `end`. A page with no rows keeps `cursor`,
-    /// so an unchanged feed keeps its cursor. With no cursor, the feed starts
-    /// at `end`.
+    /// page with rows continues from `end`. An empty page keeps `cursor`.
+    /// With no cursor, the read starts at `end`.
     ///
     /// # Errors
     ///
@@ -124,23 +130,11 @@ impl<Row, I: Id + Clone> Changes<Row, I> {
         let complete = within_limit || rows.iter().any(|row| row.transaction >= end);
         let next_cursor = if !complete {
             let last = rows.last().ok_or(Invalid)?;
-            encode(
-                model,
-                &Cursor {
-                    transaction: last.transaction,
-                    after: Some(last.change.id.clone()),
-                },
-            )?
+            encode_position(model, last.transaction, Some(&last.change.id))?
         } else if let (true, Some(cursor)) = (rows.is_empty(), cursor) {
             cursor.to_owned()
         } else {
-            encode(
-                model,
-                &Cursor {
-                    transaction: end,
-                    after: None::<I>,
-                },
-            )?
+            encode_position::<I>(model, end, None)?
         };
         Ok(Self {
             rows: rows.into_iter().map(|row| row.change).collect(),
@@ -240,12 +234,12 @@ mod tests {
     }
 
     #[test]
-    fn int4_feed_keeps_a_late_commit_reachable() {
+    fn int4_changes_keeps_a_late_commit_reachable() {
         concurrent_transactions(&[i32::MAX - 2, i32::MAX - 1, i32::MAX]);
     }
 
     #[test]
-    fn int8_feed_keeps_a_late_commit_reachable() {
+    fn int8_changes_keeps_a_late_commit_reachable() {
         concurrent_transactions(&[
             9_007_199_254_740_993_i64,
             9_007_199_254_740_994,
@@ -254,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_feed_pages_keep_full_width_ids() {
+    fn integer_changes_pages_keep_full_width_ids() {
         for id in [i32::MIN, 0, i32::MAX] {
             round_trip(&id);
         }

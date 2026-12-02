@@ -235,14 +235,14 @@ BEGIN
   END LOOP;
   ASSERT FOUND, 'the application installs history tables';
 END $$;
-INSERT INTO inventory.feed_item (id, label) VALUES ('{U2}', 'history-probe');
+INSERT INTO inventory.changes_item (id, label) VALUES ('{U2}', 'history-probe');
 COMMIT;"
         ),
     )
     .await?;
     let mut observer = database::observer(&postgres, database_name).await?;
     let changed_by: String = sqlx::query_scalar(
-        "SELECT changed_by::text FROM inventory.feed_item_history
+        "SELECT changed_by::text FROM inventory.changes_item_history
          WHERE type = 'insert' AND after->>'label' = 'history-probe'",
     )
     .fetch_one(&mut observer)

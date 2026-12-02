@@ -153,8 +153,7 @@ async fn query_seeks_and_pages_tied_values_in_both_directions() {
     let operations = json!({"query": {
         "permission": "page_row.query", "result": "page",
         "sort": {"fields": ["created_at", "rank"], "directions": ["ascending", "descending"]},
-        "display_field": "rank",
-        "feed": false
+        "display_field": "rank"
     }});
     for direction in [CursorDirection::Ascending, CursorDirection::Descending] {
         let ascending = matches!(direction, CursorDirection::Ascending);

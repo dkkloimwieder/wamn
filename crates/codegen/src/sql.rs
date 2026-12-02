@@ -221,7 +221,7 @@ pub(crate) fn query(
     sort_column: &Column,
     direction: CursorDirection,
     tombstoned: bool,
-    feed: bool,
+    changes: bool,
 ) -> Result<String, GenerateError> {
     let table = validated.table;
     let key_cast = key_cast(key);
@@ -243,15 +243,15 @@ pub(crate) fn query(
         query_select(table, &predicates),
         direction = sql_direction(direction),
     );
-    if !feed {
+    if !changes {
         return Ok(format!("{page};\n"));
     }
-    // The page of a list read with a change feed also returns the cursor the
-    // feed starts from: the snapshot xmin of this one statement. The outer row
+    // A query that supports changes also returns the cursor the
+    // changes starts from: the snapshot xmin of this one statement. The outer row
     // carries it when the page has no rows
-    // (docs/architecture/execution.md#change-feed).
+    // (docs/architecture/execution.md#changes).
     Ok(format!(
-        "SELECT\n    bound.feed_cursor,\n    {}\nFROM (SELECT {SNAPSHOT_XMIN} AS feed_cursor) AS bound\nLEFT JOIN LATERAL (\n{}\n) AS page ON true\nORDER BY page.{sort_field} {direction}, page.{ID_FIELD} {direction};\n",
+        "SELECT\n    bound.changes_cursor,\n    {}\nFROM (SELECT {SNAPSHOT_XMIN} AS changes_cursor) AS bound\nLEFT JOIN LATERAL (\n{}\n) AS page ON true\nORDER BY page.{sort_field} {direction}, page.{ID_FIELD} {direction};\n",
         aliased_columns(table, "page"),
         indent(&page),
         direction = sql_direction(direction),
@@ -261,7 +261,7 @@ pub(crate) fn query(
 /// The snapshot xmin of the statement: every transaction below it has ended.
 const SNAPSHOT_XMIN: &str = "pg_snapshot_xmin(pg_current_snapshot())::text::int8";
 
-/// The change feed of a list read (docs/architecture/execution.md#change-feed).
+/// The statement that reads changes (docs/architecture/execution.md#changes).
 ///
 /// The statement reads the history entries of the transactions from the
 /// cursor transaction, including visible transactions at or above xmin and
@@ -289,7 +289,7 @@ pub(crate) fn changes(
     let expired = format!(
         "EXISTS (SELECT FROM wamn_history.pruning_watermark AS watermark WHERE watermark.history_table = '{history}'::regclass AND ${transaction}::int8 <= watermark.transaction_id)"
     );
-    Ok(feed_changes_sql(
+    Ok(read_changes_sql(
         &affected,
         &restricted,
         "id",
@@ -300,7 +300,7 @@ pub(crate) fn changes(
     ))
 }
 
-fn feed_changes_sql<'a>(
+fn read_changes_sql<'a>(
     affected_keys: &str,
     restricted: &str,
     key_field: &str,
@@ -321,7 +321,7 @@ fn feed_changes_sql<'a>(
     };
     format!(
         "SELECT
-    bound.feed_end,
+    bound.changes_end,
     bound.expired,
     page.change_id,
     page.change_transaction,
@@ -329,8 +329,8 @@ fn feed_changes_sql<'a>(
     {columns}
 FROM (
     SELECT
-        pg_snapshot_xmin(snapshot)::text::int8 AS feed_end,
-        pg_snapshot_xmax(snapshot)::text::int8 AS feed_max,
+        pg_snapshot_xmin(snapshot)::text::int8 AS changes_end,
+        pg_snapshot_xmax(snapshot)::text::int8 AS changes_max,
         snapshot,
         {expired} AS expired
     FROM (SELECT pg_current_snapshot() AS snapshot OFFSET 0) AS current
@@ -369,7 +369,7 @@ fn affected_root_keys(
     root: &Table,
     key: KeyType,
     read_set: &[&Table],
-    join_path: &[wamn_package::feed::FeedLink],
+    join_path: &[wamn_package::changes::ChangesLink],
     transaction: usize,
 ) -> Result<String, GenerateError> {
     if !join_path.is_empty() {
@@ -383,8 +383,8 @@ fn affected_root_keys(
             max(entry.transaction_id) AS change_transaction
         FROM {history} AS entry
         WHERE entry.transaction_id >= ${transaction}::int8
-          AND (entry.transaction_id < bound.feed_end
-               OR (entry.transaction_id < bound.feed_max
+          AND (entry.transaction_id < bound.changes_end
+               OR (entry.transaction_id < bound.changes_max
                    AND pg_visible_in_snapshot(entry.transaction_id::text::xid8, bound.snapshot)))
         GROUP BY (entry.row_key->>'id')::{key_cast}"
     ))
@@ -393,8 +393,8 @@ fn affected_root_keys(
 fn history_window(transaction: usize) -> String {
     format!(
         "entry.transaction_id >= ${transaction}::int8
-          AND (entry.transaction_id < bound.feed_end
-               OR (entry.transaction_id < bound.feed_max
+          AND (entry.transaction_id < bound.changes_end
+               OR (entry.transaction_id < bound.changes_max
                    AND pg_visible_in_snapshot(entry.transaction_id::text::xid8, bound.snapshot)))"
     )
 }
@@ -402,7 +402,7 @@ fn history_window(transaction: usize) -> String {
 fn root_paths(
     table: &Table,
     root: &Table,
-    links: &[wamn_package::feed::FeedLink],
+    links: &[wamn_package::changes::ChangesLink],
     tables: &[&Table],
     seen: &mut Vec<usize>,
 ) -> Result<Vec<Vec<usize>>, GenerateError> {
@@ -417,7 +417,7 @@ fn root_paths(
         {
             continue;
         }
-        let parent = if link.direction == wamn_package::feed::FeedDirection::ReferencesRoot {
+        let parent = if link.direction == wamn_package::changes::ChangesDirection::ReferencesRoot {
             root
         } else {
             tables
@@ -427,7 +427,7 @@ fn root_paths(
                     candidate.schema() == link.foreign_key_table.schema
                         && candidate.name() == link.foreign_key_table.table
                 })
-                .ok_or_else(|| missing_feed_table(&link.foreign_key_table))?
+                .ok_or_else(|| missing_changes_table(&link.foreign_key_table))?
         };
         seen.push(i);
         for mut path in root_paths(parent, root, links, tables, seen)? {
@@ -443,18 +443,18 @@ fn joined_root_keys(
     root: &Table,
     root_key: KeyType,
     read_set: &[&Table],
-    join_path: &[wamn_package::feed::FeedLink],
+    join_path: &[wamn_package::changes::ChangesLink],
     transaction: usize,
 ) -> Result<String, GenerateError> {
-    use wamn_package::feed::FeedDirection;
+    use wamn_package::changes::ChangesDirection;
 
-    let index = |table: &wamn_package::feed::FeedTable| {
+    let index = |table: &wamn_package::changes::ChangesTable| {
         read_set
             .iter()
             .position(|candidate| {
                 candidate.schema() == table.schema && candidate.name() == table.table
             })
-            .ok_or_else(|| missing_feed_table(table))
+            .ok_or_else(|| missing_changes_table(table))
     };
     let casts = read_set
         .iter()
@@ -476,7 +476,7 @@ fn joined_root_keys(
         let pair = &link.foreign_key_columns[0];
         let table = read_set[from];
         let from_cast = casts[from];
-        let to_cast = if link.direction == FeedDirection::ReferencesRoot {
+        let to_cast = if link.direction == ChangesDirection::ReferencesRoot {
             key_cast(root_key)
         } else {
             casts[index(&link.table)?]
@@ -490,7 +490,7 @@ fn joined_root_keys(
             let mut id = format!("(entry.row_key->>'id')::{}", casts[i]);
             let mut joins = String::new();
             for edge in path {
-                let direct = join_path[edge].direction == FeedDirection::ReferencesRoot;
+                let direct = join_path[edge].direction == ChangesDirection::ReferencesRoot;
                 let (matched, next) = if direct {
                     ("from_id", "to_id")
                 } else {
@@ -520,7 +520,7 @@ fn joined_root_keys(
 /// Wrap the authored read in the same snapshot carrier as a generated page.
 pub(crate) fn authored_page(statement: &str, fields: &[String]) -> String {
     format!(
-        "SELECT bound.feed_cursor, {} FROM (SELECT {SNAPSHOT_XMIN} AS feed_cursor) AS bound LEFT JOIN LATERAL (\n{}\n) AS page ({}) ON true;\n",
+        "SELECT bound.changes_cursor, {} FROM (SELECT {SNAPSHOT_XMIN} AS changes_cursor) AS bound LEFT JOIN LATERAL (\n{}\n) AS page ({}) ON true;\n",
         fields
             .iter()
             .map(|field| format!("page.{field}"))
@@ -534,7 +534,7 @@ pub(crate) fn authored_page(statement: &str, fields: &[String]) -> String {
 /// Find root keys, restrict the authored read, and emit deletions in one snapshot.
 pub(crate) fn authored_changes(
     catalog: &wamn_schema::ir::CatalogIr,
-    source: &wamn_package::feed::FeedSource,
+    source: &wamn_package::changes::ChangesSource,
     statement: &str,
     key: &str,
     fields: &[String],
@@ -546,14 +546,14 @@ pub(crate) fn authored_changes(
         .map(|table| {
             catalog
                 .table(&table.schema, &table.table)
-                .ok_or_else(|| missing_feed_table(table))
+                .ok_or_else(|| missing_changes_table(table))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let root = read_set
         .iter()
         .copied()
         .find(|table| table.schema() == source.root.schema && table.name() == source.root.table)
-        .ok_or_else(|| missing_feed_table(&source.root))?;
+        .ok_or_else(|| missing_changes_table(&source.root))?;
     let root_key = key_type(root)?;
     let affected = affected_root_keys(root, root_key, &read_set, &source.join_path, transaction)?;
     let expired = source
@@ -576,7 +576,7 @@ pub(crate) fn authored_changes(
     let restricted = format!(
         "        SELECT * FROM (\n{statement}\n        ) AS result ({names}) WHERE result.{key} = ANY(ARRAY(SELECT change_id FROM affected))"
     );
-    Ok(feed_changes_sql(
+    Ok(read_changes_sql(
         &affected,
         &restricted,
         key,
@@ -587,14 +587,17 @@ pub(crate) fn authored_changes(
     ))
 }
 
-fn missing_feed_table(table: &wamn_package::feed::FeedTable) -> GenerateError {
+fn missing_changes_table(table: &wamn_package::changes::ChangesTable) -> GenerateError {
     GenerateError::new(
         GenerateErrorType::UnknownRelation,
-        format!("feed references unknown {}.{}", table.schema, table.table),
+        format!(
+            "changes references unknown {}.{}",
+            table.schema, table.table
+        ),
     )
 }
 
-/// The query body shared by a list page and its restricted feed run.
+/// The query body shared by a list page and its restricted changes run.
 fn query_select(table: &Table, predicates: &[String]) -> String {
     format!(
         "SELECT\n    {}\nFROM {} AS model\nWHERE\n{}",

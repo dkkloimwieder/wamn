@@ -1,15 +1,15 @@
-//! The cursor, page, change feed and scalar code that generated data
+//! The cursor, page, changes and scalar code that generated data
 //! functions call.
 //!
 //! A generated data function parses each request value in its one wire
-//! spelling, reads one keyset page, and mints the cursor that continues it.
+//! spelling, reads one keyset page, and encodes the cursor that continues it.
 //! Each package once copied this code into its data crate. It lives here once,
 //! and each generated data function translates [`Invalid`] into its own
 //! package's refusal.
 
+pub mod changes;
 pub mod cursor;
 pub mod error;
-pub mod feed;
 mod input;
 pub mod operation;
 pub mod page;

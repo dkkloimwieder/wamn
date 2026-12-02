@@ -195,7 +195,6 @@ pub(super) fn manifest() -> Value {
                         "result": "one"
                     },
                     "query": {
-                        "feed": false,
                         "permission": "gadget.query",
 
                         "authored_sql": {

@@ -53,7 +53,7 @@ One token names an operation's export, dispatch selection, and authorization:
 ```
 
 Source underscores become single hyphens in this external spelling.
-For `platform_fixture`, `widget.get` at `2.1.5` becomes `platform-fixture:widget/get@2.1.5`.
+For `platform_fixture`, `widget.get` at `2.2.0` becomes `platform-fixture:widget/get@2.2.0`.
 The package version is the only operation-version coordinate.
 It is authored once, in `wamn.k`, and an authored publication file names the token without it, as [operation references](data-access.md#operation-references) states.
 

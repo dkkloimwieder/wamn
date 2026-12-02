@@ -42,7 +42,7 @@ impl AuthoredManifest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoredOperation {
-    pub feed: Option<bool>,
+    pub changes: Option<bool>,
     pub sync: Option<bool>,
     #[serde(
         rename = "type",
@@ -81,8 +81,8 @@ impl AuthoredOperation {
         statements: BTreeMap<SourceName, StaticSqlStatementDeclaration>,
     ) -> CustomOperationDeclaration {
         CustomOperationDeclaration {
-            feed: self.feed,
-            feed_source: None,
+            changes: self.changes,
+            changes_source: None,
             sync: self.sync,
             type_: self.type_,
             visibility: self.visibility,

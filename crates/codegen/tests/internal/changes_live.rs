@@ -4,7 +4,7 @@ use crate::build::{BuildRequest, DescribeMode, generate_prepared, package_output
 use sqlx::Row as _;
 use wamn_test_infrastructure::containers::Postgres;
 
-async fn install_feed(
+async fn install_changes(
     server: &Postgres,
     database_name: &str,
     tables: &[&str],
@@ -15,10 +15,10 @@ async fn install_feed(
     let root = directory.path().join("source");
     let output = directory.path().join("output");
     fs::create_dir_all(root.join("migrations")).unwrap();
-    fs::create_dir_all(root.join("query/feed/load")).unwrap();
+    fs::create_dir_all(root.join("query/changes/load")).unwrap();
     fs::write(root.join("migrations/0001_initial.sql"), migration).unwrap();
     fs::write(
-        root.join("query/feed/load/load.sql"),
+        root.join("query/changes/load/load.sql"),
         r#"SELECT id AS "id!" FROM screen ORDER BY id;"#,
     )
     .unwrap();
@@ -50,8 +50,8 @@ manifest.Package {{
     }}
     components = {{fixture = {{}}}}
     custom_operations = {{
-        "feed.load" = manifest.Projection("feed.load") {{
-            feed = True
+        "changes.load" = manifest.Projection("changes.load") {{
+            changes = True
             lists = {{model = "line", key_field = "id", display_field = "id"}}
             statements = {{load = {{fetch = "bounded_list", binds = []}}}}
         }}
@@ -61,7 +61,7 @@ manifest.Package {{
     )
     .unwrap();
 
-    let wit = root.join("component/wit/deps/fixture-feed");
+    let wit = root.join("component/wit/deps/fixture-changes");
     fs::create_dir_all(&wit).unwrap();
     fs::write(
         wit.join("custom.wit"),
@@ -69,8 +69,8 @@ manifest.Package {{
     use wamn:node/types@0.2.0.{node-context, node-error};
     type uuid = string;
 
-    record load-feed { cursor: option<string>, limit: option<u32> }
-    record load-request { feed: option<load-feed> }
+    record load-changes-input { cursor: option<string>, limit: option<u32> }
+    record load-request { changes: option<load-changes-input> }
     record invalid-input-detail { field: string }
     record permission-denied-detail { operation: string }
     variant load-error {
@@ -95,7 +95,7 @@ manifest.Package {{
         .await
         .unwrap();
     let built = package_output(&output, &manifest.package.id);
-    let sql = fs::read_to_string(built.join("sql/feed_load/feed_changes.sql")).unwrap();
+    let sql = fs::read_to_string(built.join("sql/changes_load/read_changes.sql")).unwrap();
 
     let database = server.create_database(database_name).await.unwrap();
     super::migrate(database.as_str(), &["app".into()], &[&built], &[])
@@ -111,7 +111,7 @@ async fn affected_keys_follow_each_link_and_both_images() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let (mut connection, sql) = install_feed(
+    let (mut connection, sql) = install_changes(
         &server,
         "linked_items",
         &["line", "customer_order", "item"],
@@ -152,7 +152,7 @@ async fn affected_keys_follow_each_link_and_both_images() {
     assert_eq!(changed, [uuid::Uuid::from_u128(48)]);
     drop(connection);
 
-    let (mut connection, sql) = install_feed(
+    let (mut connection, sql) = install_changes(
         &server,
         "relinked_orders",
         &["line", "customer_order"],
@@ -188,7 +188,7 @@ async fn affected_keys_follow_each_link_and_both_images() {
     );
     drop(connection);
 
-    let (mut connection, sql) = install_feed(
+    let (mut connection, sql) = install_changes(
         &server,
         "numeric_link",
         &["line", "customer_order"],

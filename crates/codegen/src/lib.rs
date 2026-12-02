@@ -18,11 +18,11 @@ mod authoring;
 pub mod build;
 mod build_database;
 mod catalog;
+/// Catalog facts for changes on authored queries.
+pub mod changes;
 mod command;
 mod describe;
 mod describe_cache;
-/// Catalog facts for authored query feeds.
-pub mod feed;
 mod generate;
 mod inheritance;
 mod kcl;

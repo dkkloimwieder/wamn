@@ -5,29 +5,29 @@ import manifest
 _schema = "inventory"
 
 manifest.Package {
-    package = {id = "platform_fixture", version = "2.1.5"}
+    package = {id = "platform_fixture", version = "2.2.0"}
     sequences = {
         label = {pattern = "L-{seq:n}"}
         record_label = {pattern = "{field:stock_id}-G{seq:n,reset=stock_id,width=4}"}
         pick_label = {pattern = "B{seq:batch,per=batch_id,width=4}-{seq:line,reset=batch,width=3}"}
     }
     models = {
-        feed_line = manifest.Model("feed_line", _schema) {
-            table = "feed_line"
+        changes_line = manifest.Model("changes_line", _schema) {
+            table = "changes_line"
             owner = "platform_fixture"
             default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = [], retention = "P30D"}
             operations = {}
         }
-        feed_order = manifest.Model("feed_order", _schema) {
-            table = "feed_order"
+        changes_order = manifest.Model("changes_order", _schema) {
+            table = "changes_order"
             owner = "platform_fixture"
             default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = [], retention = "P30D"}
             operations = {}
         }
-        feed_item = manifest.Model("feed_item", _schema) {
-            table = "feed_item"
+        changes_item = manifest.Model("changes_item", _schema) {
+            table = "changes_item"
             owner = "platform_fixture"
             default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = [], retention = "P30D"}
@@ -120,7 +120,6 @@ manifest.Package {
             operations: {
                 get: {revision_field = "edit_version", result = "one"}
                 query: {
-                    feed = False
                     display_field = "name"
                     revision_field = "edit_version"
                     filters = [
@@ -146,9 +145,9 @@ manifest.Package {
         }
     }
     custom_operations = {
-        "feed_line.screen" = manifest.Projection("feed_line.screen") {
-            feed = True
-            lists = {"model" = "feed_line", "key_field" = "id", "display_field" = "label"}
+        "changes_line.screen" = manifest.Projection("changes_line.screen") {
+            changes = True
+            lists = {"model" = "changes_line", "key_field" = "id", "display_field" = "label"}
             statements = {
                 screen = {fetch = "bounded_list", binds = ["order_id"]}
             }
@@ -244,6 +243,6 @@ manifest.Package {
             "widget_maker.list" = {id = "widget-maker-list-http", path = "/widget_maker/list"}
             "widget.record_batch" = {id = "widget-record-batch-http", path = "/widget/record_batch"}
             "number.issue" = {id = "number-issue-http", path = "/number/issue"}
-            "feed_line.screen" = {id = "feed-line-screen-http", path = "/feed_line/screen"}
+            "changes_line.screen" = {id = "changes-line-screen-http", path = "/changes_line/screen"}
         }auth_modes = ["pat"]}
 }

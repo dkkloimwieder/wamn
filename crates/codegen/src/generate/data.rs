@@ -13,6 +13,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use wamn_scalar::SqlValueType;
 
+use super::rust::changes_record_name;
 use super::rust_source::{insert_rust, rust_ident};
 use super::{AccessorBind, WamnApi, query_variants, sql};
 use crate::key::KeyType;
@@ -124,7 +125,7 @@ pub(super) fn emit_model_data(
                     table,
                     operation,
                     default_sort,
-                    compiled.feed,
+                    compiled.changes,
                 ),
                 CrudAction::Create => {
                     emit_create(model_name, &row, table, operation, api, compiled.number)
@@ -151,15 +152,15 @@ pub(super) fn emit_model_data(
                 use wamn_guest::data_access::scalar;
             )
         });
-        let feed = compiled.feed.then(|| {
+        let changes = compiled.changes.then(|| {
             quote!(
-                use wamn_guest::data_access::feed;
+                use wamn_guest::data_access::changes;
             )
         });
         quote! {
             use wamn_guest::data_access::{Direction, Invalid, Page, cursor};
             #scalar
-            #feed
+            #changes
         }
     });
     let source = quote! {
@@ -489,9 +490,14 @@ fn emit_query(
     table: &super::operations::ModelShape<'_>,
     operation: &OperationDeclaration,
     default_sort: &SortKey,
-    feed: bool,
+    changes: bool,
 ) -> Result<TokenStream, GenerateError> {
-    let row = rust_ident(&[model_type, if feed { "FeedRow" } else { "Row" }].concat());
+    let row_name = if changes {
+        changes_record_name(model_type)
+    } else {
+        format!("{model_type}Row")
+    };
+    let row = rust_ident(&row_name);
     let tie_breaker = rust_ident(crate::key::ID_FIELD);
     let id_type = cursor_key_type(table.key.column_type());
 
@@ -524,18 +530,19 @@ fn emit_query(
         binds.extend(quote!(let search = input.search;));
         arguments.extend(quote!(search,));
     }
-    let feed_split = feed.then(|| {
-        let live_row = model_live_row(table, model_type);
-        quote!(let (feed_cursor, rows) = feed::page::<_, _, #id_type>(MODEL, rows, |row| row.feed_cursor, #live_row)?;)
+    let changes_split = changes.then(|| {
+        let live_row = model_live_row(table, &row);
+        quote!(let (changes_cursor, rows) = changes::page::<_, _, #id_type>(MODEL, rows, |row| row.changes_cursor, #live_row)?;)
     });
-    let feed_wrap = feed.then(|| quote!(.map(|page| page.with_feed_cursor(feed_cursor))));
+    let changes_wrap =
+        changes.then(|| quote!(.map(|page| page.with_changes_cursor(changes_cursor))));
     let arms = query_variants(operation, default_sort).into_iter().map(|(field, direction)| {
         let direction_name = sql::direction_name(direction);
         let direction = direction_tokens(direction);
         let function = rust_ident(&["query_", field, "_", direction_name].concat());
         let key_column = table.column(field)?;
         let key_type = cursor_key_type(key_column.column_type());
-        let key_member = rust_ident(if feed && field == "row_version" { "model_row_version" } else { field });
+        let key_member = rust_ident(if changes && field == "row_version" { "model_row_version" } else { field });
         let encode = if key_column.nullable() {
             quote!(row.#key_member.as_ref().ok_or(Invalid).and_then(|key| cursor::id::encode_with_id(#field, #direction, key, &row.#tie_breaker)))
         } else {
@@ -553,8 +560,8 @@ fn emit_query(
                 };
                 let rows = sql::#function(connection, #arguments cursor_key, cursor_id, input.limit + 1)
                     .await.map_err(|error| query_statement(&error))?;
-                #feed_split
-                Page::new(rows, input.limit, |row| { #encode.map_err(|Invalid| Error::internal()) }) #feed_wrap
+                #changes_split
+                Page::new(rows, input.limit, |row| { #encode.map_err(|Invalid| Error::internal()) }) #changes_wrap
             }
         })
     }).collect::<Result<Vec<_>, GenerateError>>()?;
@@ -572,7 +579,7 @@ fn emit_query(
     let input_doc = format!(" The `{model}.query` request, after its operation filled the limit.");
     let query_doc = format!(" `{model}.query`: one keyset page in the requested sort.");
     let permission = permission_constant(CrudAction::Query);
-    let feed = feed.then(|| emit_feed(model, model_type, table, &binds, &arguments));
+    let changes = changes.then(|| emit_changes(model, &row, table, &binds, &arguments));
     Ok(quote! {
         #range
         #[doc = #input_doc]
@@ -608,20 +615,20 @@ fn emit_query(
                 _ => Err(Error::invalid("sort")),
             }
         }
-        #feed
+        #changes
     })
 }
 
-/// Emit the page helper and the change feed read.
-fn emit_feed(
+/// Emit the page helper and the changes read.
+fn emit_changes(
     model: &SourceName,
-    model_type: &str,
+    row: &Ident,
     table: &super::operations::ModelShape<'_>,
     binds: &TokenStream,
     arguments: &TokenStream,
 ) -> TokenStream {
     let id_type = cursor_key_type(table.key.column_type());
-    let live_row = model_live_row(table, model_type);
+    let live_row = model_live_row(table, row);
     let columns = change_columns();
     let input = if binds.is_empty() {
         quote!(_input)
@@ -629,16 +636,16 @@ fn emit_feed(
         quote!(input)
     };
     let model_name = model.as_str();
-    let row = rust_ident(&[model_type, "FeedRow"].concat());
-    let input_doc = format!(" The feed part of a `{model}.query` request, after its operation");
-    let changes_doc = format!(" `{model}.query` with a feed part: the rows that changed in the");
+    let input_doc = format!(" The changes part of a `{model}.query` request, after its operation");
+    let changes_doc =
+        format!(" `{model}.query` with the changes part: the rows that changed in the");
     quote! {
-        /// The model name a feed cursor carries.
+        /// The model name a changes cursor carries.
         const MODEL: &str = #model_name;
         #[doc = #input_doc]
         /// filled the limit.
         #[derive(Clone, Debug, Default, Eq, PartialEq)]
-        pub struct FeedInput {
+        pub struct ChangesInput {
             pub cursor: Option<String>,
             pub limit: i64,
         }
@@ -650,18 +657,17 @@ fn emit_feed(
         /// # Errors
         ///
         /// [`Error`] carrying the literal the operation contract declares.
-        pub async fn changes(connection: &mut Connection, #input: QueryInput, part: FeedInput) -> Result<feed::id::Changes<#row, #id_type>, Error> {
-            let (cursor_transaction, cursor_id) = feed::position::<#id_type>(MODEL, part.cursor.as_deref())?;
+        pub async fn changes(connection: &mut Connection, #input: QueryInput, part: ChangesInput) -> Result<changes::id::Changes<#row, #id_type>, Error> {
+            let (cursor_transaction, cursor_id) = changes::position::<#id_type>(MODEL, part.cursor.as_deref())?;
             #binds
             let rows = sql::changes(connection, #arguments cursor_transaction, cursor_id, part.limit + 1)
                 .await.map_err(|error| query_statement(&error))?;
-            feed::changes(MODEL, part.cursor.as_deref(), part.limit, rows, #columns, #live_row)
+            changes::changes(MODEL, part.cursor.as_deref(), part.limit, rows, #columns, #live_row)
         }
     }
 }
 
-fn model_live_row(table: &super::operations::ModelShape<'_>, model_type: &str) -> TokenStream {
-    let row_type = rust_ident(&[model_type, "FeedRow"].concat());
+fn model_live_row(table: &super::operations::ModelShape<'_>, row_type: &Ident) -> TokenStream {
     let members = table
         .columns()
         .iter()
@@ -686,8 +692,8 @@ fn model_live_row(table: &super::operations::ModelShape<'_>, model_type: &str) -
 }
 
 pub(super) fn change_columns() -> TokenStream {
-    quote!(|row| feed::ChangeColumns {
-        end: row.feed_end,
+    quote!(|row| changes::ChangeColumns {
+        end: row.changes_end,
         expired: row.expired,
         id: row.change_id.take(),
         transaction: row.change_transaction,
@@ -701,7 +707,7 @@ pub(super) fn emit_package_data(
     manifest: &PackageManifest,
     patterns: &BTreeMap<&SourceName, wamn_number_pattern::Pattern>,
 ) -> Result<(), GenerateError> {
-    let modules = package_modules(manifest, "operations", "feed");
+    let modules = package_modules(manifest, "operations", "changes");
     if modules.is_empty() && manifest.sequences.is_empty() {
         return Ok(());
     }
@@ -734,7 +740,7 @@ pub(super) fn emit_package_data(
 pub(super) fn package_modules(
     manifest: &PackageManifest,
     model_description: &str,
-    feed_description: &str,
+    changes_description: &str,
 ) -> TokenStream {
     let module = |stem: &str, doc: String| {
         let path = format!("{stem}.rs");
@@ -751,17 +757,17 @@ pub(super) fn package_modules(
                 format!(" The generated `{name}` {model_description}."),
             )
         });
-    let feeds = manifest
+    let authored_reads = manifest
         .custom_operations
         .iter()
-        .filter(|(_, operation)| operation.feed == Some(true))
+        .filter(|(_, operation)| operation.changes == Some(true))
         .map(|(name, _)| {
             module(
                 &wamn_package::manifest::custom_artifact_stem(name),
-                format!(" The authored `{name}` {feed_description}."),
+                format!(" The authored `{name}` {changes_description}."),
             )
         });
-    quote!(#(#models)* #(#feeds)*)
+    quote!(#(#models)* #(#authored_reads)*)
 }
 
 fn emit_sequences(

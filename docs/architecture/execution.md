@@ -59,7 +59,7 @@ The CLI and HTTP router use the same Rust module to write and read the query. [R
 
 The host derives the `Cache-Control` value of each read route from its operation type and auth policy when it serves the route, and the router only writes it.
 A `get` sends `no-cache`, and a `query` or `projection` sends `max-age=10, stale-while-revalidate=60`.
-A `query` with its feed part (the [change feed](#change-feed)) sends `no-cache`.
+A `query` that requests [changes](#changes) sends `no-cache`.
 Each is `private`, unless the auth policy of the route is `none`, and then it is `public`.
 A successful read also sends `Vary: Authorization, Cookie`.
 Writes and failed reads send `Cache-Control: no-store`.
@@ -270,7 +270,7 @@ A `get` has a strong ETag from the manifest digest of the release and the revisi
 The generator writes the revision column of the model into each `get` contract. The model's operations name that one column as `revision_field`.
 A `get` of a model with no revision column has no strong ETag, and the generated client index names that model.
 A `query` or `projection` has a weak ETag from the manifest digest, declared relation names, and the current WAL position.
-A `query` with its feed part has a weak ETag from the manifest digest and the `next_cursor` it returns. It reads no WAL position, and it runs before the host compares the tag.
+A `query` with its changes part has a weak ETag from the manifest digest and the `next_cursor` it returns. It reads no WAL position, and it runs before the host compares the tag.
 The [model version source](data-access.md#model-versions) covers commits from every host and can also change after unrelated writes.
 Deployment reads the relations and revision field from the compiled operation contract. A history table stands for its model relation.
 The router forwards `If-None-Match` on a GET, and the host compares it with the weak comparison.
@@ -1323,14 +1323,15 @@ Operational logs use INFO. Hosts send request traces to the platform OpenTelemet
 The [deployment guide](../operations/deployment.md) owns probe ports, grace periods, and rollout commands.
 The [native alignment page](native-alignment.md#current-limits) retains the unresolved operator retry and liveness limits.
 
-## Change feed
+## Changes
 
-A generated `query` with history defaults to a change feed.
-Its operation can opt out with `feed = false`.
-The feed is the `query` operation with its feed part, `feed: { cursor, limit }`, on the same GET route, so it has the list's grant and no permission row of its own.
-Its value is `{ rows, next_cursor, complete }`. Each row carries `id`, `row_version` and `deleted`, and a row that is not deleted carries `data`.
-The page of such a `query` also carries `cursor`, which starts the feed at the page's snapshot.
-The [guest library](../../apps/crates/guest/src/data_access/feed/id.rs) encodes the model name and a snapshot xmin in a URL-safe base64 cursor.
+A generated `query` supports changes by default when its model keeps history.
+Set `changes = False` to turn off changes for that query.
+A model without history cannot set `changes = True`.
+To read changes, send `changes: { cursor, limit }` to the same GET route with the same grant.
+The response value is `{ rows, next_cursor, complete }`. Each row carries `id`, `row_version` and `deleted`, and a row that is not deleted carries `data`.
+The page of such a `query` also carries `cursor`, which starts the next changes read at the page snapshot.
+The [guest library](../../apps/crates/guest/src/data_access/changes/id.rs) encodes the model name and a snapshot xmin in a URL-safe base64 cursor.
 The statement reads entries from the cursor transaction and uses one snapshot for xmin, xmax, and transaction visibility.
 It reads rows below xmin first, then fills remaining page space with visible rows below xmax.
 Rows follow transaction and id order, with one change per id.
@@ -1342,15 +1343,15 @@ A deletion carries that snapshot version too.
 The int64 wire format uses a decimal string.
 The generated client exposes it as `rowVersion`.
 A declared revision column remains the write guard for operations that name it.
-A feed needs no revision column.
-If a model column is named `row_version`, the feeding list replaces that result member with the snapshot version.
+A changes read needs no revision column.
+If a model column is named `row_version`, the list with changes replaces that result member with the snapshot version.
 The page cursor still uses the model column when the list sorts by it.
 Other operations keep the model column.
 The generated collection replaces a held row when the incoming snapshot version is equal or greater, and ignores a lower version.
 The pinned `@wfe/sync` ignores equal versions.
 The wamn adapter compares snapshot versions and gives accepted deliveries a local order through the package's version accessor.
 The adapter keeps the snapshot value in each row and leaves `@wfe/sync` unchanged.
-An empty page keeps its incoming cursor, so an unchanged feed still answers 304.
+An empty page keeps its incoming cursor, so an empty result can return 304.
 A cursor of another model, or one that does not decode, refuses with `invalid_input` on `cursor`. A cursor whose transaction is at or below the pruning watermark of the history table refuses with `cursor_expired`, because pruning removed a change that the cursor did not see.
 
 ### Device ingress

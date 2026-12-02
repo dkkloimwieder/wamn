@@ -965,7 +965,12 @@ const AUDIT_ACTOR_COLUMNS: [(&str, SqlValueType, bool); 3] = [
 
 fn with_audit_log(columns: &Value, retention: &str) -> Value {
     let mut manifest = manifest();
-    manifest["models"]["gadget"]["audit_log"] = json!({"columns": columns, "retention": retention});
+    let model = &mut manifest["models"]["gadget"];
+    model["audit_log"] = json!({"columns": columns, "retention": retention});
+    if retention != "none" {
+        // Keep the authored list SQL when these tests enable history.
+        model["operations"]["query"]["changes"] = json!(false);
+    }
     manifest
 }
 
@@ -1785,13 +1790,9 @@ fn generated_operations_require_a_supported_single_column_key() {
     }
 }
 
-fn feed_manifest() -> Value {
+fn changes_manifest() -> Value {
     let mut value = manifest();
     let model = &mut value["models"]["gadget"];
-    model["operations"]["query"]
-        .as_object_mut()
-        .unwrap()
-        .remove("feed");
     model["audit_log"]["retention"] = json!("unlimited");
     model["operations"]["query"]
         .as_object_mut()
@@ -1801,34 +1802,60 @@ fn feed_manifest() -> Value {
 }
 
 #[test]
-fn a_feed_accepts_an_int64_write_revision() {
-    run(&catalog(false), &feed_manifest(), &[]).unwrap();
+fn changes_accept_an_int64_write_revision() {
+    run(&catalog(false), &changes_manifest(), &[]).unwrap();
 }
 
 #[test]
-fn a_feed_refuses_missing_history() {
-    let mut value = feed_manifest();
+fn changes_statement_and_data_rows_have_distinct_names() {
+    let package = run(&catalog(false), &changes_manifest(), &[]).unwrap();
+    let sql = package
+        .files()
+        .iter()
+        .find(|file| file.path() == "generated/wamn/gadget.rs")
+        .unwrap();
+    let sql = syn::parse_file(std::str::from_utf8(sql.bytes()).unwrap()).unwrap();
+    assert!(sql.items.iter().any(
+        |item| matches!(item, syn::Item::Fn(function) if function.sig.ident == super::CHANGES_STATEMENT)
+    ));
+    let mut names = std::collections::BTreeSet::new();
+    for item in &sql.items {
+        if let syn::Item::Struct(row) = item {
+            assert!(names.insert(&row.ident), "duplicate row type {}", row.ident);
+        }
+    }
+}
+
+#[test]
+fn a_query_with_history_supports_changes_by_default() {
+    let package = run(&catalog(false), &changes_manifest(), &[]).unwrap();
+    assert!(package.operations["gadget.query"].input.changes.is_some());
+}
+
+#[test]
+fn a_query_without_history_omits_changes_by_default() {
+    let mut value = changes_manifest();
     value["models"]["gadget"]["audit_log"]["retention"] = json!("none");
+    let package = run(&catalog(false), &value, &[]).unwrap();
+    assert!(package.operations["gadget.query"].input.changes.is_none());
+}
+
+#[test]
+fn explicitly_enabled_changes_require_history() {
+    let mut value = changes_manifest();
+    value["models"]["gadget"]["audit_log"]["retention"] = json!("none");
+    value["models"]["gadget"]["operations"]["query"]["changes"] = json!(true);
     let refusal = run(&catalog(false), &value, &[]).unwrap_err();
     assert_eq!(refusal.error_type(), GenerateErrorType::InvalidModel);
-    value["models"]["gadget"]
-        .as_object_mut()
-        .unwrap()
-        .remove("audit_log");
-    let _refusal = run(&catalog(false), &value, &[]).unwrap_err();
 }
 
 #[test]
-fn a_feed_refuses_authored_list_sql() {
+fn changes_refuse_authored_list_sql() {
     for explicit in [false, true] {
         let mut value = manifest();
+        value["models"]["gadget"]["audit_log"]["retention"] = json!("unlimited");
         if explicit {
-            value["models"]["gadget"]["operations"]["query"]["feed"] = json!(true);
-        } else {
-            value["models"]["gadget"]["operations"]["query"]
-                .as_object_mut()
-                .unwrap()
-                .remove("feed");
+            value["models"]["gadget"]["operations"]["query"]["changes"] = json!(true);
         }
         let refusal = run(&catalog(false), &value, &QUERY_SOURCES).unwrap_err();
         assert_eq!(refusal.error_type(), GenerateErrorType::InvalidModel);
@@ -1836,7 +1863,7 @@ fn a_feed_refuses_authored_list_sql() {
 }
 
 #[test]
-fn an_authored_list_defaults_to_no_feed_and_refuses_a_table() {
+fn an_authored_list_defaults_to_no_changes_and_refuses_a_table() {
     let mut value = manifest();
     let mut operation = projection_operation();
     operation["result"]["class"] = json!("bounded_list");
@@ -1849,28 +1876,28 @@ fn an_authored_list_defaults_to_no_feed_and_refuses_a_table() {
         b"SELECT id FROM gadget WHERE id = $1;",
     ));
     let default = run(&catalog(false), &value, &sources).unwrap();
-    value["custom_operations"]["quality.load_gadget_part"]["feed"] = json!(false);
+    value["custom_operations"]["quality.load_gadget_part"]["changes"] = json!(false);
     assert_eq!(default, run(&catalog(false), &value, &sources).unwrap());
-    value["custom_operations"]["quality.load_gadget_part"]["feed"] = json!(true);
+    value["custom_operations"]["quality.load_gadget_part"]["changes"] = json!(true);
     let refusal = run(&catalog(false), &value, &sources).unwrap_err();
     assert_eq!(refusal.error_type(), GenerateErrorType::InvalidOperation);
 }
 
 #[test]
-fn a_model_without_a_list_read_has_no_feed() {
-    let mut value = feed_manifest();
+fn a_model_without_a_list_read_has_no_changes() {
+    let mut value = changes_manifest();
     value["models"]["gadget"]["operations"]
         .as_object_mut()
         .unwrap()
         .remove("query");
-    run(&catalog(false), &value, &[]).expect("no list read means no default feed");
-    assert!(!parsed_manifest(&value).models["gadget"].feed_enabled());
+    run(&catalog(false), &value, &[]).expect("no list read means no default changes");
+    assert!(!parsed_manifest(&value).models["gadget"].changes_enabled());
 }
 
 #[test]
-fn the_model_level_feed_is_refused() {
-    let mut value = feed_manifest();
-    value["models"]["gadget"]["feed"] = json!(false);
+fn the_model_level_changes_is_refused() {
+    let mut value = changes_manifest();
+    value["models"]["gadget"]["changes"] = json!(false);
     let refusal = run(&catalog(false), &value, &[]).unwrap_err();
     assert_eq!(refusal.error_type(), GenerateErrorType::InvalidManifest);
 }

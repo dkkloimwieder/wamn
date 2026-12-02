@@ -141,7 +141,7 @@ interface read {
 
         for (member, value) in [
             ("relations", serde_json::json!([])),
-            ("feed_source", serde_json::Value::Null),
+            ("changes_source", serde_json::Value::Null),
         ] {
             let mut invalid = document.clone();
             invalid["custom_operations"]["file.read"][member] = value;

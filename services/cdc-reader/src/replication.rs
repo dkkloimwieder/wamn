@@ -24,7 +24,7 @@ use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
 
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
-const FEEDBACK_INTERVAL: Duration = Duration::from_secs(5);
+const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A verified connection and progress shared by one reader's sessions.
@@ -595,7 +595,7 @@ async fn open_session(
         // PostgreSQL sends only committed transactions and spills large ones
         // to disk. Begin gives the reader the position for each event ID.
         StreamingMode::Off,
-        FEEDBACK_INTERVAL,
+        STATUS_INTERVAL,
         Duration::from_secs(30),
         Duration::from_secs(30),
         RetryConfig {

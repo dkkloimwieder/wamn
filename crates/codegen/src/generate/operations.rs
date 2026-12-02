@@ -1,7 +1,7 @@
 //! Operation contracts, schema contracts, and their SQL output.
 
 use super::adapter::{emit_custom_adapter, emit_model_adapters};
-use super::authored_feed::PreparedFeed;
+use super::authored_changes::PreparedChanges;
 use super::client_fields::{self, FieldIr, authored_input_fields};
 use super::rust::{emit_projection, emit_static_sql_projection, static_sql_rows, wamn_api};
 use super::validation::{ValidatedAction, ValidatedModel};
@@ -30,10 +30,10 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 use wamn_package::operation_contract::{
-    CountInput, ErrorCase, ErrorContract, ErrorDetail, ErrorOrigin, ExplicitNull, FeedCursorInput,
-    FeedInput, FilterInput, IdempotencyInput, InputDeclaration, Omitted, PageCursorInput,
-    PageLimitInput, PaginationInput, QuerySort, RawBodyInput, ScalarInput, SearchInput,
-    ServerOwnedInput, SortInput, WritableInput,
+    ChangesCursorInput, ChangesInput, CountInput, ErrorCase, ErrorContract, ErrorDetail,
+    ErrorOrigin, ExplicitNull, FilterInput, IdempotencyInput, InputDeclaration, Omitted,
+    PageCursorInput, PageLimitInput, PaginationInput, QuerySort, RawBodyInput, ScalarInput,
+    SearchInput, ServerOwnedInput, SortInput, WritableInput,
 };
 use wamn_scalar::SqlValueType;
 
@@ -84,7 +84,7 @@ pub(super) struct ModelDescription<'a> {
     pub operations: BTreeMap<CrudAction, ModelOperation<'a>>,
     pub api: WamnApi,
     pub paths: &'a BTreeMap<String, Vec<String>>,
-    pub feed: bool,
+    pub changes: bool,
     pub number: Option<(
         &'a str,
         &'a wamn_package::manifest::source_name::SourceName,
@@ -102,7 +102,7 @@ pub(super) struct CustomDescription<'a> {
     >,
     input_fields: Vec<FieldIr>,
     pub request_wrapped: bool,
-    pub feed: Option<&'a PreparedFeed<'a>>,
+    pub changes: Option<&'a PreparedChanges<'a>>,
     pub result: Option<std::borrow::Cow<'a, CustomOperationResultDeclaration>>,
     pub refusals:
         BTreeMap<wamn_package::manifest::source_name::SourceName, OperationErrorDetailDeclaration>,
@@ -178,7 +178,7 @@ pub(super) fn emit_model(
         operations: compiled,
         api,
         paths: operation_sql,
-        feed: model.feed_enabled(),
+        changes: model.changes_enabled(),
         number,
     };
     emit_model_wit(files, &compiled)?;
@@ -191,7 +191,7 @@ pub(super) fn emit_model(
 pub(super) fn compile_custom<'a>(
     name: &wamn_package::local_operation::LocalOperation,
     operation: &'a CustomOperationDeclaration,
-    feed: Option<&'a PreparedFeed<'a>>,
+    changes: Option<&'a PreparedChanges<'a>>,
 ) -> Result<CustomDescription<'a>, GenerateError> {
     let mut result = operation.result.as_ref().map(std::borrow::Cow::Borrowed);
     let mut refusals: BTreeMap<_, _> = operation
@@ -204,11 +204,12 @@ pub(super) fn compile_custom<'a>(
             )
         })
         .collect();
-    let feed = if operation.feed == Some(true) {
-        let feed = feed.ok_or_else(|| crate::feed::refusal(name, "missing prepared statements"))?;
+    let changes = if operation.changes == Some(true) {
+        let changes =
+            changes.ok_or_else(|| crate::changes::refusal(name, "missing prepared statements"))?;
         let result = result
             .as_mut()
-            .ok_or_else(|| crate::feed::refusal(name, "missing result declaration"))?
+            .ok_or_else(|| crate::changes::refusal(name, "missing result declaration"))?
             .to_mut();
         result.class = ResultClass::Page;
         if !result
@@ -232,11 +233,11 @@ pub(super) fn compile_custom<'a>(
             .or_insert_with(|| {
                 wamn_package::manifest::custom_operation_error_detail(operation, "cursor_expired")
             });
-        Some(feed)
+        Some(changes)
     } else {
         None
     };
-    let sql = feed.map_or(operation, |feed| &feed.sql);
+    let sql = changes.map_or(operation, |changes| &changes.sql);
     let revision = result
         .as_ref()
         .and_then(|result| {
@@ -251,7 +252,7 @@ pub(super) fn compile_custom<'a>(
     Ok(CustomDescription {
         declaration: operation,
         statements: &sql.statements,
-        feed,
+        changes,
         input_fields: authored_input_fields(&operation.input),
         request_wrapped,
         result,
@@ -277,7 +278,7 @@ pub(super) fn emit_custom_operation(
         )
     })?;
     emit_custom_adapter(files, group, local_name, &operation)?;
-    super::authored_feed::emit(
+    super::authored_changes::emit(
         files,
         context.manifest,
         operation_name,
@@ -375,7 +376,7 @@ fn describe_custom_operation(
         fields: Some(operation.input.fields.clone()),
         ..InputDeclaration::default()
     };
-    if operation.feed == Some(true) {
+    if operation.changes == Some(true) {
         input.envelope = Some(CountInput {
             limit: wamn_package::manifest::CountLimitDeclaration {
                 minimum: 1,
@@ -385,7 +386,7 @@ fn describe_custom_operation(
             },
             invalid: None,
         });
-        input.feed = Some(feed_contract());
+        input.changes = Some(changes_contract());
     }
 
     Ok(super::OperationDescription {
@@ -581,7 +582,7 @@ pub(super) fn emit_operation_sql(
                 .collect());
         }
         let variants = query_variants(operation, &model.default_sort);
-        let feed = model.feed_enabled();
+        let changes = model.changes_enabled();
         let mut statements = Vec::with_capacity(variants.len() + 1);
         for (field, direction) in variants {
             statements.push((
@@ -596,12 +597,12 @@ pub(super) fn emit_operation_sql(
                     validated.column(field)?,
                     direction,
                     tombstoned,
-                    feed,
+                    changes,
                 )?,
             ));
         }
-        // The change feed is the last statement of the list read.
-        if feed {
+        // The changes read is the last statement of the list read.
+        if changes {
             statements.push((
                 format!("generated/sql/{model_name}/{CHANGES_STATEMENT}.sql"),
                 sql::changes(validated, key, operation, tombstoned)?,
@@ -701,7 +702,7 @@ fn describe_model_operation<'a>(
     } else {
         model_columns
     };
-    if action == CrudAction::Query && model.feed_enabled() {
+    if action == CrudAction::Query && model.changes_enabled() {
         columns.retain(|column| column.name != "row_version");
         columns.push(statement_value_contract(
             "row_version",
@@ -739,9 +740,9 @@ fn describe_model_operation<'a>(
         operation: operation_id,
     };
     let (mut input, input_fields) = input_contract(manifest, model, shape, action, facts)?;
-    // A list read with a change feed takes the feed cursor and page limit.
-    // See docs/architecture/execution.md#change-feed.
-    input.feed = (action == CrudAction::Query && model.feed_enabled()).then(feed_contract);
+    // The changes part takes a cursor and a page limit.
+    // See docs/architecture/execution.md#changes.
+    input.changes = (action == CrudAction::Query && model.changes_enabled()).then(changes_contract);
     let result = crud_result_contract(
         manifest,
         model,
@@ -913,7 +914,7 @@ fn crud_result_contract(
                 revision: wamn_package::manifest::Revision::Flag(
                     validated.revision.map(super::Column::name) == Some(column.name.as_str())
                         && !(action == CrudAction::Query
-                            && model.feed_enabled()
+                            && model.changes_enabled()
                             && column.name == "row_version"),
                 ),
                 values: if action == CrudAction::Delete && column.name == "outcome" {
@@ -1156,9 +1157,9 @@ fn required_scalar(ty: &str) -> ScalarInput {
     }
 }
 
-fn feed_contract() -> FeedInput {
-    FeedInput {
-        cursor: FeedCursorInput {
+fn changes_contract() -> ChangesInput {
+    ChangesInput {
+        cursor: ChangesCursorInput {
             encoding: "base64url_unpadded".to_owned(),
             opaque: true,
             invalid: "invalid_input".to_owned(),
@@ -1244,7 +1245,7 @@ fn error_contract(
     if matches!(action, CrudAction::Update | CrudAction::Delete) {
         add(Code::ConcurrencyConflict, None, None, None);
     }
-    if action == CrudAction::Query && model.feed_enabled() {
+    if action == CrudAction::Query && model.changes_enabled() {
         add(Code::CursorExpired, None, None, None);
     }
     if action == CrudAction::Create {

@@ -102,10 +102,10 @@ pub(super) fn route_input_schema(contract: &InputDeclaration, fields: &[FieldIr]
             false,
         );
     }
-    // The feed part reads the changes since its cursor in place of a page.
-    if let Some(feed) = &contract.feed {
+    // The changes part reads the changes since its cursor in place of a page.
+    if let Some(changes) = &contract.changes {
         request_element_schema.insert(
-            "feed",
+            "changes",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -113,8 +113,8 @@ pub(super) fn route_input_schema(contract: &InputDeclaration, fields: &[FieldIr]
                     "cursor": {"type": "string", "minLength": 1},
                     "limit": {
                         "type": "integer",
-                        "minimum": feed.limit.minimum,
-                        "maximum": feed.limit.maximum,
+                        "minimum": changes.limit.minimum,
+                        "maximum": changes.limit.maximum,
                     },
                 },
             }),

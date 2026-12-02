@@ -327,10 +327,10 @@ fn input_schema(compiled: &CompiledOperation) -> Value {
             *limit = schema;
         }
     }
-    if let Some(feed) = &description.input.feed {
-        object["properties"]["feed"] = json!({"type": "object", "additionalProperties": false, "properties": {
+    if let Some(changes) = &description.input.changes {
+        object["properties"]["changes"] = json!({"type": "object", "additionalProperties": false, "properties": {
             "cursor": {"type": "string", "minLength": 1},
-            "limit": {"type": "integer", "minimum": feed.limit.minimum, "maximum": feed.limit.maximum}
+            "limit": {"type": "integer", "minimum": changes.limit.minimum, "maximum": changes.limit.maximum}
         }});
     }
     if description.result.is_none() {
@@ -464,7 +464,7 @@ fn result_schema(description: &OperationDescription, input: &Value) -> Value {
             "cursor": {"type": "string"}
         }, "required": ["item", "next_cursor"], "additionalProperties": false}),
     };
-    if description.input.feed.is_some() {
+    if description.input.changes.is_some() {
         value["required"] = json!(["item", "next_cursor", "cursor"]);
         let key = description
             .operation
@@ -583,7 +583,7 @@ fn openapi(
                     ResultClass::One => &[""],
                     ResultClass::OptionalOne => &["/anyOf/0"],
                     ResultClass::BoundedList => &["/properties/rows/items"],
-                    ResultClass::Page if operation.input.feed.is_some() => &[
+                    ResultClass::Page if operation.input.changes.is_some() => &[
                         "/oneOf/0/properties/item/items",
                         "/oneOf/1/properties/rows/items/properties/data",
                     ],
@@ -723,7 +723,18 @@ mod tests {
             let mut schemas = boon::Schemas::new();
             let input = compiler.compile("mem://input.json", &mut schemas).unwrap();
             assert!(schemas.validate(&json!([{"limit": 100}]), input).is_ok());
-            for invalid in [json!([{"limit": 101}]), json!([{"feed": {"limit": 101}}])] {
+            assert!(
+                schemas
+                    .validate(
+                        &json!([{"changes": {"cursor": "start", "limit": 100}}]),
+                        input
+                    )
+                    .is_ok()
+            );
+            for invalid in [
+                json!([{"limit": 101}]),
+                json!([{"changes": {"limit": 101}}]),
+            ] {
                 assert!(schemas.validate(&invalid, input).is_err());
             }
         }
