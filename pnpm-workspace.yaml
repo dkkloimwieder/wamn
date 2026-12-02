@@ -36,8 +36,10 @@ patchedDependencies:
   "@solid-primitives/interaction@1.0.0-next.4": web/wfe/patches/solid-primitives-interaction-1.0.0-next.4.patch
   "@solid-primitives/scroll@3.0.0-next.4": web/wfe/patches/solid-primitives-scroll-3.0.0-next.4.patch
 
-# Keep the Solid 2 runtime and compiler aligned with the wfe pin.
 overrides:
+  # Keep the Solid 2 runtime and compiler aligned with the wfe pin.
   "@solidjs/compiler": *solid-version
   "@solidjs/babel-plugin": *solid-version
   "@solidjs/signals": *solid-version
+  # Replace the parser's exact js-yaml pin with the fixed release.
+  "@hey-api/json-schema-ref-parser>js-yaml@4.2.0": 4.3.2
