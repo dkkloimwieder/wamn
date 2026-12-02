@@ -68,10 +68,6 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
                 }
                 (document, app, pass)
             };
-            anyhow::ensure!(
-                document.apps.len() == 1,
-                "select one application before publishing source"
-            );
             let release =
                 publish_development(&build, &publisher, &registry, &component_base, pass).await?;
             crate::app_verbs::deploy_release(&host, &document, &app, release).await
