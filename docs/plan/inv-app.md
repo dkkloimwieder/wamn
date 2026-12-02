@@ -1,6 +1,6 @@
 # WAMN — Inventory Operations MVP
 
-**Status:** DRAFT v0.12 · 2026-12-01 (revision of v0.11)  
+**Status:** DRAFT v0.13 · 2026-12-02 (revision of v0.12)\
 **Basis:** *WAMN Operational Base Schema Catalog* v0.95, inventory subset and amendments in §2 and §9.2; selective seed alignment with *Operational Base Seed Data Catalog* proposed v0.5. No full schema rebase.  
 **Platform baseline:** wamn `main` at `47c4d5bf6`, read 2026-12-01  
 **Schedule:** next, after the audit (merged)\
@@ -42,11 +42,23 @@ Three operational tables, six master-data tables and ten lookups (including the 
 - `created_by` and `updated_by` each carry `REFERENCES platform."user" (id) ON DELETE RESTRICT`, named `<table>_<column>_fkey`. This is the catalog's requirement. main enforces it (`crates/codegen/src/generate/validation.rs::validate_audit_log_columns`). The generator requires `RESTRICT` (`crates/codegen/src/generate.rs`, `ForeignKeyAction::Restrict`).
 - Each model declares `audit_log` in `wamn.k`: the stamped models select the four columns, the lookups select `columns = []`.
 - The platform fills the stamps with a generated trigger. Command SQL and generated SQL write no stamp value.
-- The audit tables (`<relation>_history`) hold no keys.
+- The audit tables (`<relation>_history`) hold no foreign keys. Their primary key is `(row_key, position)` (`deploy/sql/record-history.sql`, `wamn_history.create_history_table`).
+
+**History per model.** `inventory`, `facility`, `location`, `item` and `item_revision` declare `audit_log.retention = "unlimited"` to synchronize clients. `crates/package/src/record_history.rs::is_log_retention` accepts `unlimited`.
+
+The lookups `item_type`, `item_status`, `item_revision_status`, `facility_status`, `location_type`, `location_status`, `inventory_type`, `inventory_status`, `inv_trx_line_type` and `inv_trx_reason` keep retention `"none"`. So do `unit_of_measure_type` and `unit_of_measure`. Changes are off for all twelve models. In Cut 1, `inv_trx` and `inv_trx_line` also keep retention `"none"` with changes off.
+
+P0 turns changes off by default for models without history (§9.1). Generated queries on models with history return changes when requested without a separate declaration.
+
+**Constraint names.** Name every constraint in the application migration. Where the convention applies, use `<table>_<columns>_<suffix>` with distinct column names in table order. If the constraint uses no columns, use `<table>_<suffix>`.
+
+Use `pkey` for primary keys, `key` for unique constraints, `fkey` for foreign keys, `check` for checks and `excl` for exclusion constraints. If the name reaches 64 bytes, give the constraint a shorter name. `crates/codegen/src/catalog.rs::validate_authored_name` checks the convention when it can reconstruct a name that fits.
+
+The catalog skips `validate_authored_name` for `NOT NULL` constraints and exclusion constraints with expression keys. Choose any valid PostgreSQL name for those constraints.
 
 **Identifiers.** Master data, transaction headers and lines use UUIDv7 ids.
 
-- Every uuid key is `id uuid PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). The build preserves the default expression text from PostgreSQL.
+- Every UUID key uses `id uuid CONSTRAINT <table>_id_pkey PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). The build preserves the default expression text from PostgreSQL.
 - Command SQL and seed rows leave `id` out and take the default.
 - A generated create takes the `id` from the caller (`crates/codegen/src/sql.rs::create` binds it), so the caller supplies a UUIDv7.
 
@@ -122,7 +134,7 @@ Reasons are required for open, adjust and status change, optional for move, spli
   - All quantity arithmetic and comparison is done in SQL. The guest carries no decimal library; it only canonicalizes the input string (`wamn_scalar::canonical_numeric`), which refuses exponents.
   - Fractional quantities are valid even with the seeded EA unit. No implicit rounding.
 - All moves stay within the current facility. `inventory.quantity` is the materialized current balance. For each affected identity, `src_quantity` and `dst_quantity` are its before/after balance; their difference is the signed quantity delta. Record before/after status and location and other retained state fields, including automatic closure; state-only effects have equal quantities. For an opening, source quantity is 0 and absent source state fields are NULL.
-- Ledger history is append-only through normal application behavior. No update or delete operation on `inv_trx` or `inv_trx_line`; no command modifies existing postings. Both ledger models use `audit_log.retention = "none"`; there is no change feed on them. Do not claim database-role immutability: the application login holds `SELECT, INSERT, UPDATE, DELETE` on every table of the schema by default (`crates/env/src/project_migration.rs`).
+- Ledger history is append-only through normal application behavior. No update or delete operation on `inv_trx` or `inv_trx_line`; no command modifies existing postings. The application login has `SELECT`, `INSERT`, `UPDATE` and `DELETE` on application tables by default (`crates/env/src/project_migration.rs`). `wamn_history.create_history_table` revokes `INSERT`, `UPDATE` and `DELETE` on history tables from `wamn_app` (`deploy/sql/record-history.sql`).
 - **Business chronology:** `inv_trx` has no scheduled date. `occurred_at` (`NOT NULL`) is its only business time (owner ruling 2026-12-01). `occurred_at` is required caller-supplied business time (`timestamptz`). Backdated and future-dated business times are allowed; posting changes current inventory immediately. `created_at` is system-filled recording time. History and trace presentation default to `occurred_at`, then `created_at`, then transaction ID and line number for deterministic ties. Post against actual current locked state, not a reconstructed past balance. Do not replay stock or change existing effects when a backdated transaction is entered. Trace connectivity follows explicit split/merge effects, not business-time adjacency (§4). Reconcile quantities using the recorded signed deltas; do not promise exact reconstruction of successive historical states.
 
 ### 2.5 Default sort
@@ -288,7 +300,7 @@ Each operation's permission is exactly its name: the six commands, the four auth
   created_at = transaction_timestamp(), created_by = wamn_authority.current_principal_id(),
   updated_at = transaction_timestamp(), updated_by = wamn_authority.current_principal_id()
   ```
-  In a migration that principal is `wamn:apply-package`, which has a `platform."user"` row. Verify in A2.
+  The migration uses `wamn:apply-package`. `deploy/sql/app-schema.sql` seeds its `platform."user"` row.
 
 | Seeded table | Records |
 |---|---|
@@ -308,7 +320,13 @@ The post-install script calls the create routes over HTTP with an access token, 
 
 ## 7. Acceptance tests
 
-**How the command rules are tested is deferred by the owner.** The fact to decide on: the former `tests/receiving-tests` ran an application's SQL files against PostgreSQL and did not run the component; a rule written in guest code runs only in a deployed host, and the host runs only on Kubernetes. The list below states what must hold, not the test level.
+In A1, the package build applies the migration to fresh PostgreSQL and reads the catalog, including constraint names.
+
+A1 adds one service test marked `#[ignore = "requires: docker"]`. The test uses its own PostgreSQL container. It applies the migration through the product build library. It asserts the exact set of 19 application tables and the absence of dependencies on excluded domains. It exercises each foreign key, including the stamp keys to `platform."user"`, and each `CHECK` predicate.
+
+One journey on kind covers only the rules that need the deployed application ([CLAUDE.md test rule 1](../../CLAUDE.md#test-rules)). `tests/journey-tests/tests/inventory.rs` deploys the application with `wamn deploy --app`. This plan runs the application host only in that journey.
+
+Each slice from A3 through A6 adds its part to the journey. Run that one target on kind before each slice lands. A7 adds the rest of this section's cases and the post-install script.
 
 1. Multiline open records distinct generated identities, revision 1, one header and all effects; invalidity on any line rolls back the posting. Exercise both `inventory` and `assembly` item types.
 2. Multiline adjust, move and status change post exactly one header per outer item, correct before/after states and effects, and reject invalid lines atomically. A mixed changed/no-op request returns only changed identities. All-no-op requests refuse without a header. An ineligible or stale no-op line refuses the entire request. Reject requests with more than one outer item.
@@ -321,10 +339,9 @@ The post-install script calls the create routes over HTTP with an access token, 
 9. Trace includes every posting type, supports forward/backward/between paths, never links unrelated multiline effects, and handles repeated split/merge cycles and closed identities. An incomplete search sets `truncated = true`; a complete disconnected between-query returns an empty result with `truncated = false`.
 10. A backdated effect posted after a later business-time posting displays by `occurred_at` with deterministic ties, keeps `created_at`, and applies to the actual current state. Missing `occurred_at` refuses; a future-dated posting changes current stock immediately.
 11. Both sequences render from their current patterns and produce unique identifiers; a collision or invalid inventory number refuses the posting.
-12. A fresh migration creates the exact inventory subset with valid FKs, including the stamp keys to `platform."user"`, and no dependency on excluded domains.
-13. Inactive master-data rows prove the open and destination-move eligibility rules; adjust, status change, split and merge are not refused solely because reference data is inactive.
-14. Master-data create and update work through their routes; update refuses a stale `row_version` and a non-writable field.
-15. A command refuses stock whose current status lacks that command's attribute. `inventory.open` and `inventory.status_change` refuse a status that is not `usable`.
+12. Inactive master-data rows prove the open and destination-move eligibility rules; adjust, status change, split and merge are not refused solely because reference data is inactive.
+13. Master-data create and update work through their routes; update refuses a stale `row_version` and a non-writable field.
+14. A command refuses stock whose current status lacks that command's attribute. `inventory.open` and `inventory.status_change` refuse a status that is not `usable`.
 
 ## 8. Deliberately deferred
 
@@ -333,23 +350,24 @@ The post-install script calls the create routes over HTTP with an access token, 
 - Strong database immutability, reopening closed inventory, generalized correction, status-transition and reason-to-operation policies, revision effective-date enforcement and deactivation cascades.
 - Exact mutation/commit ordering, historical state reconstruction and allocation of individual units across mixed ancestry.
 - UI and the interactive trace graph.
-- The test level for the command rules (§7).
 
 ## 9. Implementation plan
 
 ### 9.1 Platform prerequisite: text primary keys
 
-`crates/codegen/src/key.rs::key_type` admits uuid, int4 and int8 keys only, and `apps/crates/guest/src/data_access/cursor/id.rs` has no `String` id. Every generated operation calls `key_type`, so generated `inventory.get` and `inventory.query` fail to build today. The same agent does this change first, then the application.
+Do P0 first. P1 through P5 and A1 through A7 depend on P0. The same agent finishes the text key work before building the application.
+
+`crates/codegen/src/key.rs::key_type` admits UUID, `int4` and `int8` keys only. Generated `inventory.get` and `inventory.query` need text key support. The guest cursor and changes code use the `Id` trait (`apps/crates/guest/src/data_access/cursor/id.rs` and `apps/crates/guest/src/data_access/feed.rs`). The trait has no `String` implementation today.
 
 | Work | Requirement |
 |---|---|
-| P1 — Key mapping | Admit a `text`/`varchar` single-column `id` as a text key. A generated create on a text-key model refuses. The numbered-key refusal stays. |
-| P2 — Generated data access | A text key round-trips through get, query, update and delete, SQL bind and not-found paths with no UUID parse or numeric conversion. Keyset comparison is done in PostgreSQL with the column's own collation. The uuid branches are in `key.rs` and `generate/{data,adapter,component}.rs`. |
-| P3 — Contracts and clients | Text maps to string in WIT, Rust, TypeScript and the API schema. Text-key references and selectors are recognized. Revision guards do not assume UUID ids. |
-| P4 — Cursor | A string key encodes and decodes without loss; keyset pages over text IDs with punctuation, digits and tied sort values return every row once, in both directions. |
-| P5 — Tests and docs | Generator tests for text-key get, query, update, delete and the create refusal. Cursor round trip. Generated get and query on this package are the live consumer. Document key support and that a text-key model's rows are created by commands, never by a client-generated id. |
+| P0. Changes rename and default | Rename `feed` to `changes`. Turn changes off by default for models without history. |
+| P1. Key mapping | Admit a `text` or `varchar` single-column `id` as a text key. Refuse generated create on a text-key model. Keep the numbered-key refusal. |
+| P2. Generated data access and contracts | Carry text keys through get, query, update, delete, SQL parameter binding and not-found paths. Preserve the key as text throughout. Use the column's collation for keyset comparison in PostgreSQL. Test string types in WIT, Rust, TypeScript and the API schema. Test references, selectors and revision guards with text keys. |
+| P4. Cursor and changes | Add `impl Id for String` for both the cursor and changes. Encode and decode text keys without loss. Regular query pages return every row once in either direction, including text keys with punctuation and digits and rows with tied sort values. Changes pages move forward in transaction ID order, with row ID as the tie breaker. |
+| P5. Tests and docs | Test text-key get, query, update, delete and the create refusal in the generator. Test the cursor round trip and changes on a text-key model. This package exercises generated get and query in the journey. Document text key support. State that commands create the rows of a text-key model and clients never generate their IDs. |
 
-The `wamn` CLI binary rebuilds when `wamn-codegen` changes. The host does not link `wamn-codegen`. The guest crate change rebuilds every application component. No host image rebuild is expected (read from the manifests, not built).
+P0 changes the request codec in `wamn-engine`, which the host uses (`crates/engine/src/operation/json.rs`). The text key work changes the generator and guest crate. Changes to `wamn-codegen` rebuild the `wamn` CLI. Changes to the guest crate rebuild every application component.
 
 ### 9.1a Stamp keys (Done on main)
 
@@ -370,15 +388,17 @@ The build stores default expressions as text from `pg_get_expr`. The owner ruled
 
 ### 9.3 Application package and sequence of work
 
+Finish the prerequisites in §9.1 before A1.
+
 | Slice | Deliverable |
 |---|---|
-| A1 — Schema and build | `apps/wamn_inventory`, package `wamn_inventory`, schema `inv` (`inventory` is the fixture's schema); `wamn.k`, migration, authored WIT, operation code, SQL. Verify fresh migration, catalog read and generation. |
+| A1. Schema and build | Use `apps/wamn_inventory`, package `wamn_inventory` and schema `inv`. The fixture uses schema `inventory`. Add `wamn.k`, the migration, authored WIT, operation code and SQL. Use [the database setup for `wamn build`](../operations/building.md#wamn-build). Run `wamn build --refresh-describe apps/wamn_inventory` against fresh PostgreSQL to apply the migration, read the catalog and generate the package. Add the service test in §7. |
 | A2 — Seed and reads | Migration seed rows, two sequence declarations, lookup and unit reads, master-data get/query/create/update, generated inventory get/query and `inventory.current`. |
-| A3 — Open | First end-to-end posting: numbered text inventory keys, explicit transaction, reasons, stamps, claim replay and ledger reconciliation. |
+| A3. Open | Run the first end-to-end posting through the §7 journey. Cover numbered text inventory keys, an explicit transaction, reasons, stamps and claim replay. Reconcile balances against the recorded effects. |
 | A4 — Adjust, move, status change | Revision guards on multiline inputs, atomic refusal, terminal closure, eligibility-before-no-op, changed-only results and overlapping writes. |
 | A5 — Split and merge | Exact decimal balances, identity and history preserved, depleted sources closed; destination selection, grouping and fractional quantities. |
 | A6 — History, transaction, trace | Shared ledger view, separately permissioned reads, split/merge lineage, backdated display and bounded traversal with the truncation contract. |
-| A7 — Acceptance | §7 against the application, at the test level the owner rules; the post-install script. |
+| A7. Acceptance | See §7. |
 
 Keep each slice working end to end before the next. Do not add infrastructure for later features.
 
@@ -390,11 +410,11 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 | Operation names | A generated operation is `<model>.<action>` for `get`, `query`, `create`, `update`, `delete`. A custom operation may share a model's namespace (`widget.archive` in `apps/platform_fixture`). A repeated name refuses (`crates/package/src/manifest.rs::validate_operation_vocabulary`). |
 | Numbering | A numbered field is filled only by a generated insert; a command calls the sequence itself (`crates/codegen/src/generate/numbering.rs`). |
 | Record history | The application declares the stamp columns; the platform generates the stamp and log triggers into `apps/<app>/history/`, numbered after the application's migrations (`crates/codegen/src/history.rs::migrations`). |
-| Grants | The application login has full DML on every table of the schema by default (`crates/env/src/project_migration.rs`). Omitting an operation does not revoke database access. |
+| Grants | Omitting an operation leaves the database grants in place. See §2.4 for the application and history table grants. |
 | Column defaults | The catalog stores the default expression text that PostgreSQL returns from `pg_get_expr`. `uuidv7()` is admitted. |
 | Seed | No package seed mechanism. Migrations are plain SQL with no statement policy. |
-| Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised by the journeys on kind (`tests/journey-tests`). |
-| Deployment | The CLI and `wamn dev` take the application source (`services/cli/src/app_verbs.rs`, `services/cli/src/dev/command.rs`). No application is selected by name. |
+| Tests | `crates/codegen/tests/statement_admission_live.rs` runs the fixture's generated get, update and delete SQL against PostgreSQL. Journeys on kind exercise deployed routes, claims and permissions (`tests/journey-tests`). |
+| Deployment | `wamn deploy --app` selects the application (`services/cli/src/app_verbs.rs::DeployArgs`). It takes a source package or `--release`. `wamn dev` takes the source package (`services/cli/src/dev/command.rs`). |
 | Build cost | The Dockerfile copies `apps/` into the native build stage, so any change under `apps/` re-runs that stage. |
 
 ## 10. Follow-ups after Cut 1
@@ -410,3 +430,7 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 **Review notes:** v0.10 applies the owner rulings of 2026-11-27 and corrects v0.8 against main `03996f014`. Rulings: no schema cuts; uuid keys default to `uuidv7()`, on the platform's tables and existing applications as well; `row_version` on the four master models; one operation namespace with `inventory.open` and `inventory.status_change`; stamp columns keyed to `platform."user"`, audit tables not keyed; lookups and units seeded by the migration, facility, location, item and item revision created by tests or a post-install script; generated create and update on those four models; the `inventory_status.active` column keeps its name; the application starts after Epic 6; the test level is deferred. Corrections: no package seed mechanism exists; no manifest declaration of platform relations exists; `uuidv7()` is not an admitted column default on main; a generated update needs a revision field; `numeric` admits `NaN` and `Infinity`; list reads page by a cursor on each row; the former `tests/receiving-tests` did not run the component. Seed changes suggested elsewhere and not adopted (revision lifecycle vocabulary, additional location types, `on_hold`, effect-code renaming, KG) remain pending review. v0.11 adds the owner rulings of 2026-11-27 on the inventory status attributes (§2.2, §3, §7, §9.2) and names the containment overlay spec (§10).
 
 v0.12 re-reads main `47c4d5bf6` after the audit: stamp keys and `uuidv7()` are done, default sort per model added, `inv_trx` has `occurred_at` only, paging wording, stale paths.
+
+v0.13 sets history retention and changes by model. It corrects audit table keys and grants and records the constraint naming convention. It records `wamn deploy --app`, the fixture's generated SQL test and the existing `wamn:apply-package` seed. It sets the journey order through A7 and moves P3 contract tests into P2. P4 adds text IDs to cursors and changes, and P5 tests changes on a text-key model. Epic 8 records transaction log sync for insert-only models.
+
+Review of v0.13 puts P0 first and assigns schema assertions to an A1 service test. It records separate ordering for query pages and changes pages and clarifies the naming exceptions.
