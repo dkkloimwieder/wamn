@@ -256,7 +256,10 @@ async fn retired_triggers(
     let previous = build_database::migration_directory(&directory).await?;
     let mut retired = std::collections::BTreeSet::new();
     for migration in &previous {
-        for raw in pg_query::parse(migration.sql.as_str())?.protobuf.stmts {
+        for raw in pg_query::parse(migration.sql.as_str(), pg_query::ParserOptions::DEFAULT)?
+            .protobuf
+            .stmts
+        {
             let Some(pg_query::NodeEnum::CreateTrigStmt(trigger)) =
                 raw.stmt.and_then(|node| node.node)
             else {

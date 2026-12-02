@@ -42,7 +42,8 @@ pub(crate) fn refusal(operation: &LocalOperation, reason: impl std::fmt::Display
 }
 
 fn parse(sql: &str, operation: &LocalOperation) -> Result<pg_query::ParseResult, GenerateError> {
-    pg_query::parse(sql).map_err(|error| refusal(operation, format!("cannot read SELECT: {error}")))
+    pg_query::parse(sql, pg_query::ParserOptions::DEFAULT)
+        .map_err(|error| refusal(operation, format!("cannot read SELECT: {error}")))
 }
 
 fn select(parsed: &pg_query::ParseResult) -> Option<&SelectStmt> {
@@ -467,7 +468,7 @@ fn validate_view(
     view: &View,
     root: &Table,
 ) -> Result<Vec<JoinColumn>, String> {
-    let parsed = pg_query::parse(view.definition())
+    let parsed = pg_query::parse(view.definition(), pg_query::ParserOptions::DEFAULT)
         .map_err(|error| format!("cannot read the printed definition: {error}"))?;
     let query = select(&parsed).ok_or("the definition must be one SELECT")?;
     if !query.distinct_clause.is_empty() {
@@ -956,7 +957,11 @@ mod tests {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
             {
-                pg_query::parse(std::str::from_utf8(file.bytes()).unwrap()).unwrap();
+                pg_query::parse(
+                    std::str::from_utf8(file.bytes()).unwrap(),
+                    pg_query::ParserOptions::DEFAULT,
+                )
+                .unwrap();
             }
         }
         let operations = output.take_operations();
@@ -968,7 +973,11 @@ mod tests {
                 .iter()
                 .find(|file| file.path() == path)
                 .expect("declared statement is emitted");
-            pg_query::parse(std::str::from_utf8(sql.bytes()).unwrap()).unwrap();
+            pg_query::parse(
+                std::str::from_utf8(sql.bytes()).unwrap(),
+                pg_query::ParserOptions::DEFAULT,
+            )
+            .unwrap();
         }
     }
 

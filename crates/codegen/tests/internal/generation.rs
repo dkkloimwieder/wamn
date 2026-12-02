@@ -1653,7 +1653,7 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
                     .bytes(),
             )
             .unwrap();
-            let parsed = pg_query::parse(create).unwrap();
+            let parsed = pg_query::parse(create, pg_query::ParserOptions::DEFAULT).unwrap();
             let Some(pg_query::NodeEnum::InsertStmt(insert)) = parsed.protobuf.stmts[0]
                 .stmt
                 .as_ref()
@@ -1679,7 +1679,10 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
                 .collect::<Vec<_>>();
             assert_eq!(columns, writable);
             let selected = insert
-                .returning_list
+                .returning_clause
+                .as_ref()
+                .expect("create must return fields")
+                .exprs
                 .iter()
                 .filter_map(|node| match node.node.as_ref()? {
                     pg_query::NodeEnum::ResTarget(target) => target.val.as_ref()?.node.as_ref(),

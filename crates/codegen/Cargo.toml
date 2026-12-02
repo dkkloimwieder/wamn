@@ -16,7 +16,7 @@ wamn-digest.workspace = true
 anyhow.workspace = true
 fallible-iterator = "0.2"
 oas3.workspace = true
-pg_query = "=6.2.1"
+pg_query = "=18.1.0"
 postgres-protocol.workspace = true
 prettyplease = "=0.3.0"
 proc-macro2.workspace = true
