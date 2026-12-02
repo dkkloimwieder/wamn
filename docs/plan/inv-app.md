@@ -39,7 +39,7 @@ Three operational tables, six master-data tables and ten lookups (including the 
 **Common audit (stamp columns).** Business and master records carry `created_at`, `created_by`, `updated_at` and `updated_by` as the catalog states; pure lookup records carry none.
 
 - The application's migration declares the four columns as `NOT NULL`, with no default.
-- `created_by` and `updated_by` each carry a foreign key to `platform."user" (id)`, named `<table>_<column>_fkey`. This is the catalog's requirement. main enforces it (`crates/codegen/src/generate/validation.rs::validate_audit_log_columns`).
+- `created_by` and `updated_by` each carry `REFERENCES platform."user" (id) ON DELETE RESTRICT`, named `<table>_<column>_fkey`. This is the catalog's requirement. main enforces it (`crates/codegen/src/generate/validation.rs::validate_audit_log_columns`). The generator requires `RESTRICT` (`crates/codegen/src/generate.rs`, `ForeignKeyAction::Restrict`).
 - Each model declares `audit_log` in `wamn.k`: the stamped models select the four columns, the lookups select `columns = []`.
 - The platform fills the stamps with a generated trigger. Command SQL and generated SQL write no stamp value.
 - The audit tables (`<relation>_history`) hold no keys.
@@ -127,7 +127,7 @@ Reasons are required for open, adjust and status change, optional for move, spli
 
 ### 2.5 Default sort
 
-Master and seed data sort by their label field (`code`, `name` or `number`), then `id`; transactional models sort by `created_at`, then `id`. Every model declares `default_sort` in `wamn.k` (it is required). The migration adds an index on `(field, id)`, in the same direction, for each sort field that is not `id`.
+Master and seed data sort by their label field (`code`, `name`, `number` or `revision`), then `id`; transactional models sort by `created_at`, then `id`. Every model declares `default_sort` in `wamn.k` (it is required). The migration adds an index on `(field, id)`, in the same direction, for each sort field that is not `id`.
 
 | Model | Default sort |
 |---|---|
@@ -254,7 +254,7 @@ Expose generated `inventory.get` and `inventory.query` as deliberate primitive r
 
 **Result shapes** (`authored_wit.rs::read_result`):
 
-- A list read has a `row` type, and its result record holds exactly one field: `rows`. An authored list result holds exactly one field, `rows` (`crates/codegen/src/authored_wit.rs::read_result`), so its keyset cursor is a field on each row, with an `after-cursor` input. Generated queries and the fixture's feed page by a `next-cursor` on the page instead.
+- A list read has a `row` type, and its result record holds exactly one field: `rows`. In this application, an authored list read carries its keyset cursor on each row, with an `after-cursor` input, because an authored list result holds only rows (`crates/codegen/src/authored_wit.rs::read_result`). Generated queries and the fixture's feed page by a `next-cursor` on the page instead.
 - `inventory.trace` returns one record with no `row` type: its identities, effects and edges as nested lists, and the `truncated` flag. Three nested lists in one result are not used on main yet; verify in A6.
 - Transaction detail bounds follow the write command's line limit.
 
@@ -393,7 +393,7 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 | Grants | The application login has full DML on every table of the schema by default (`crates/env/src/project_migration.rs`). Omitting an operation does not revoke database access. |
 | Column defaults | The catalog stores the default expression text that PostgreSQL returns from `pg_get_expr`. `uuidv7()` is admitted. |
 | Seed | No package seed mechanism. Migrations are plain SQL with no statement policy. |
-| Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised only by the journeys on kind (`tests/journey-tests`). |
+| Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised by the journeys on kind (`tests/journey-tests`). |
 | Deployment | The CLI and `wamn dev` take the application source (`services/cli/src/app_verbs.rs`, `services/cli/src/dev/command.rs`). No application is selected by name. |
 | Build cost | The Dockerfile copies `apps/` into the native build stage, so any change under `apps/` re-runs that stage. |
 
