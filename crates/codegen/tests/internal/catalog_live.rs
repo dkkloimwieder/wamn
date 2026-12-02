@@ -6,6 +6,80 @@ use wamn_scalar::SqlValueType;
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn application_btrim_does_not_satisfy_min_length() {
+    use crate::generate::{GenerationInput, StatementTransactionality, derive_model, sql_corpus};
+    use wamn_component_policy::PackageManifest;
+    use wamn_package::manifest::ManifestErrorType;
+    use wamn_schema::ir::ConstraintType;
+
+    let server = wamn_test_infrastructure::containers::start_postgres()
+        .await
+        .unwrap();
+    let database = server.create_database("tests").await.unwrap();
+    let pool = wamn_postgres::pool(database.as_str(), 1).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA app;
+         SET search_path = app, pg_catalog;
+         CREATE FUNCTION app.btrim(varchar) RETURNS text LANGUAGE SQL IMMUTABLE
+             RETURN pg_catalog.btrim($1::text);
+         CREATE TABLE app.item (
+             id varchar(64) COLLATE \"C\" CONSTRAINT item_id_pkey PRIMARY KEY,
+             CONSTRAINT item_id_check CHECK (char_length(btrim(id)) >= 1)
+         );",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let catalog = read_catalog(&pool, &["app"]).await.unwrap();
+    let check = catalog.tables()[0]
+        .constraints()
+        .iter()
+        .find(|constraint| matches!(constraint.constraint_type(), ConstraintType::Check { .. }))
+        .unwrap();
+    assert_eq!(check.name(), "item_id_check");
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(schema, "app");
+
+    let mut manifest = PackageManifest::parse_authored(
+        br#"{
+            "package": {"id": "fixture", "version": "1.0.0"},
+            "models": {"item": {
+                "schema": "app", "table": "item", "owner": "fixture",
+                "default_sort": {"field": "id", "direction": "ascending"},
+                "audit_log": {"columns": [], "retention": "none"},
+                "min_lengths": {"id": 1},
+                "operations": {"get": {"permission": "item.get", "result": "one"}}
+            }},
+            "connections": {}, "components": {"fixture": {}}
+        }"#,
+    )
+    .unwrap();
+    derive_model(&catalog, &mut manifest, &[], &[]).unwrap();
+    let transactionality = StatementTransactionality::default();
+    let input = GenerationInput::new(&catalog, &[], &transactionality);
+    let error = sql_corpus(&input, &manifest).expect_err("application btrim must be refused");
+    assert_eq!(error.error_type(), ManifestErrorType::InvalidModel);
+
+    sqlx::raw_sql(
+        "ALTER TABLE app.item DROP CONSTRAINT item_id_check;
+         ALTER TABLE app.item ADD CONSTRAINT item_id_check
+             CHECK (char_length(pg_catalog.btrim(id)) >= 1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let catalog = read_catalog(&pool, &["app"]).await.unwrap();
+    let input = GenerationInput::new(&catalog, &[], &transactionality);
+    sql_corpus(&input, &manifest).expect("built-in btrim must satisfy min_lengths");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn selected_columns_fit_the_action() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await

@@ -783,12 +783,25 @@ async fn load_constraints(
     client: &Client,
     schemas: &[String],
 ) -> Result<Vec<ConstraintRow>, PostgresIntrospectionError> {
-    sqlx::query(AssertSqlSafe((CONSTRAINTS_SQL).to_owned()).into_sql_str())
-        .bind(schemas)
-        .fetch_all(client)
+    let mut transaction = client
+        .begin()
         .await
-        .map_err(|error| database_error("query configured-schema constraints", error))
-        .map(|rows| rows.iter().map(constraint_row).collect())
+        .map_err(|error| database_error("begin constraint catalog read", error))?;
+    // Keep application names qualified in the constraint definitions.
+    sqlx::query("SET LOCAL search_path = pg_catalog")
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| database_error("set constraint catalog search path", error))?;
+    let rows = sqlx::query(AssertSqlSafe((CONSTRAINTS_SQL).to_owned()).into_sql_str())
+        .bind(schemas)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| database_error("query configured-schema constraints", error))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_error("commit constraint catalog read", error))?;
+    Ok(rows.iter().map(constraint_row).collect())
 }
 
 // Catalog vectors start at zero. Their subscripts do not change the attribute values.
