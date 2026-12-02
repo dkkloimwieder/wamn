@@ -1,0 +1,22 @@
+[package]
+name = "wamn-inventory"
+version.workspace = true
+edition.workspace = true
+description = "Inventory application component"
+license.workspace = true
+
+[package.metadata.cargo-machete]
+# Generated data functions and operation adapters use wamn-guest.
+ignored = ["wamn-guest"]
+
+[dependencies]
+wamn-guest = { workspace = true }
+wit-bindgen = { workspace = true }
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[lints]
+workspace = true

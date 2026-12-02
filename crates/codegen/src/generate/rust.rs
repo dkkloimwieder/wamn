@@ -679,7 +679,11 @@ fn emit_rust_row(row: &RustRow) -> TokenStream {
         let ty = projected_rust_type(field.statement_type, field.nullable);
         quote!(pub #name: #ty,)
     });
-    quote!(#[derive(Debug)] pub struct #name { #(#fields)* })
+    quote!(
+        #[allow(clippy::struct_excessive_bools, reason = "each boolean column has its own field")]
+        #[derive(Debug)]
+        pub struct #name { #(#fields)* }
+    )
 }
 
 fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {

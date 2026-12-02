@@ -1034,6 +1034,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wamn-inventory"
+version = "0.1.0"
+dependencies = [
+ "wamn-guest",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "wamn-jsonata"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,5 @@
+package wamn-inventory:component@0.1.0;
+
+world wamn-inventory {
+  include wamn-inventory:generated/generated;
+}

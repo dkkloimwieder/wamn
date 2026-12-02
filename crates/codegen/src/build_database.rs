@@ -103,6 +103,10 @@ pub(crate) async fn drop_verification_database(server_url: &str, name: &str) -> 
     .await
     .with_context(|| format!("drop the verification database {name}"))
 }
+fn verification_migration_table(index: usize) -> String {
+    format!("_sqlx_verification_{index}")
+}
+
 /// Apply package and history migrations in an isolated verification database.
 pub(crate) async fn migrate(
     database_url: &str,
@@ -155,7 +159,7 @@ pub(crate) async fn migrate(
         register_verification_principal(&client).await?;
         for (index, directory) in directories.iter().enumerate() {
             let mut migrator = migrator(directory).await?;
-            migrator.dangerous_set_table_name(format!("_sqlx_verification_{index}"));
+            migrator.dangerous_set_table_name(verification_migration_table(index));
             let mut connection = connect(database_url).await?;
             migrator
                 .run_direct(None, &mut connection, false)
@@ -408,3 +412,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/internal/changes_live.rs"]
 mod changes_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/inventory_live.rs"]
+mod inventory_live;

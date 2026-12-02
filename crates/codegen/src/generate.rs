@@ -795,11 +795,12 @@ fn complete_enum_fields(
 
 /// Read text value sets from the model table's CHECK constraints and parsed model.
 ///
-/// A CHECK that carries a quoted value is a value set, and it takes the form
+/// A CHECK with a quoted text value is a value set and takes the form
 /// `col IN ('a', ...)`, which PostgreSQL stores as
-/// `(col = ANY (ARRAY['a'::text, ...]))`. Any other CHECK with a quoted value
-/// refuses with its name. A CHECK with no quoted value leaves the value set
-/// undefined. A list on the parsed model can match or narrow the CHECK's value set.
+/// `(col = ANY (ARRAY['a'::text, ...]))`. Any other CHECK with a quoted text
+/// value refuses with its name. A cast to a PostgreSQL type that maps to WAMN
+/// text preserves the literal as text. A list on the parsed model can match or
+/// narrow the CHECK's value set.
 fn model_enum_fields(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
@@ -810,10 +811,19 @@ fn model_enum_fields(
         let ConstraintType::Check { expression } = constraint.constraint_type() else {
             continue;
         };
-        if !expression.contains('\'') {
+        if !expression.contains(['\'', '$']) {
             continue;
         }
-        let (field, set) = check_value_set(expression)
+        let parsed = parse_check(expression);
+        if parsed
+            .as_ref()
+            .is_some_and(|check| !has_text_literal(expression, check))
+        {
+            continue;
+        }
+        let (field, set) = parsed
+            .and_then(check_expression)
+            .and_then(check_value_set)
             .filter(|(field, _)| {
                 column(table, field).is_some_and(|column| column.column_type() == SqlValueType::Text)
             })
@@ -856,13 +866,18 @@ fn model_enum_fields(
     Ok(values)
 }
 
+const CHECK_PREFIX: &str = "SELECT 1 WHERE ";
+
 /// Parse a CHECK as an expression, without matching PostgreSQL's printed SQL.
-fn check_expression(expression: &str) -> Option<pg_query::NodeEnum> {
-    let parsed = pg_query::parse(
-        &format!("SELECT 1 WHERE {expression}"),
+fn parse_check(expression: &str) -> Option<pg_query::ParseResult> {
+    pg_query::parse(
+        &format!("{CHECK_PREFIX}{expression}"),
         pg_query::ParserOptions::DEFAULT,
     )
-    .ok()?;
+    .ok()
+}
+
+fn check_expression(parsed: pg_query::ParseResult) -> Option<pg_query::NodeEnum> {
     let pg_query::NodeEnum::SelectStmt(statement) =
         parsed.protobuf.stmts.into_iter().next()?.stmt?.node?
     else {
@@ -878,10 +893,46 @@ fn node_string(node: &pg_query::protobuf::Node) -> Option<&str> {
     }
 }
 
+fn cast_type(cast: &pg_query::protobuf::TypeCast) -> Option<SqlValueType> {
+    let target = cast.type_name.as_ref()?;
+    if !target.array_bounds.is_empty() {
+        return None;
+    }
+    wamn_scalar::postgres_type(node_string(target.names.last()?)?)
+}
+
+/// Find quoted literals outside direct casts to types other than WAMN text.
+fn has_text_literal(expression: &str, parsed: &pg_query::ParseResult) -> bool {
+    use pg_query::{NodeEnum, NodeRef, protobuf::Token};
+
+    let prefix = i32::try_from(CHECK_PREFIX.len()).expect("CHECK prefix fits in i32");
+    let non_text = crate::sql_analysis::nodes(parsed)
+        .into_iter()
+        .filter_map(|node| match node {
+            NodeRef::TypeCast(cast) if cast_type(cast) != Some(SqlValueType::Text) => {
+                match cast.arg.as_ref()?.node.as_ref()? {
+                    NodeEnum::AConst(value) => Some(value.location - prefix),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    // The lexer sees literals even when the tree walk omits their parent node.
+    pg_query::scan_tokens(expression).map_or(true, |tokens| {
+        tokens.into_iter().any(|token| {
+            matches!(
+                token.token(),
+                Token::Sconst | Token::Usconst | Token::Bconst | Token::Xconst
+            ) && !non_text.contains(&token.start)
+        })
+    })
+}
+
 /// The selected column and literal text values of an IN or ANY expression.
-fn check_value_set(expression: &str) -> Option<(String, Vec<String>)> {
+fn check_value_set(expression: pg_query::NodeEnum) -> Option<(String, Vec<String>)> {
     use pg_query::{NodeEnum, protobuf::AExprKind, protobuf::a_const::Val};
-    let NodeEnum::AExpr(expression) = check_expression(expression)? else {
+    let NodeEnum::AExpr(expression) = expression else {
         return None;
     };
     if expression.kind != AExprKind::AexprOpAny as i32
@@ -940,7 +991,8 @@ fn is_builtin_function(name: &[pg_query::protobuf::Node], function: &str) -> boo
 
 fn guards_length(expression: &str, field: &str, minimum: u32) -> bool {
     use pg_query::{NodeEnum, protobuf::a_const::Val};
-    let Some(NodeEnum::AExpr(expression)) = check_expression(expression) else {
+    let Some(NodeEnum::AExpr(expression)) = parse_check(expression).and_then(check_expression)
+    else {
         return false;
     };
     if expression.name.first().and_then(node_string) != Some(">=") {
@@ -1161,19 +1213,6 @@ mod tests {
 
     #[test]
     fn a_quoted_check_of_another_form_refuses_with_its_name() {
-        let table = Table::new(
-            "application",
-            "widget",
-            vec![Column::new("status", SqlValueType::Text, false, None, None)],
-            vec![
-                Constraint::check(
-                    "widget_status_check",
-                    "((status = 'open'::text) OR (status = 'complete'::text))",
-                )
-                .expect("construct check"),
-            ],
-            Vec::new(),
-        );
         let model: ModelDeclaration = serde_json::from_value(serde_json::json!({
             "schema": "application",
             "table": "widget",
@@ -1182,9 +1221,67 @@ mod tests {
             "operations": {},
         }))
         .expect("model");
-        let error =
-            model_enum_fields(&"widget".parse().unwrap(), &model, &table).expect_err("refused");
-        assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
+        let constraint_name = "widget_status_check";
+        for expression in [
+            "((status = 'open'::text) OR (status = 'complete'::text))",
+            "(status <> 'closed'::bpchar)",
+            "(status IN ('closed'::bpchar))",
+            "((status || '[]'::text) IS JSON)",
+            "((status || '[]'::text) IS JSON) AND (1 < 'Infinity'::numeric)",
+            "('[]'::jsonb IS JSON)",
+            r"(status <> E'cl\157sed')",
+            "(status <> $$closed$$)",
+            "(length(B'1') > 1)",
+            "(length(X'1') > 4)",
+            r"(status <> U&'cl\006Fsed')",
+            "((U&'2!0034' UESCAPE '!')::numeric > 0)",
+        ] {
+            let table = Table::new(
+                "application",
+                "widget",
+                vec![Column::new("status", SqlValueType::Text, false, None, None)],
+                vec![Constraint::check(constraint_name, expression).expect("construct check")],
+                Vec::new(),
+            );
+            let error = model_enum_fields(&"widget".parse().unwrap(), &model, &table)
+                .expect_err(expression);
+            assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
+            assert!(error.context().contains(constraint_name), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_numeric_bound_does_not_define_a_value_set() {
+        let table = Table::new(
+            "inv",
+            "inv_trx_line",
+            vec![Column::new(
+                "dst_quantity",
+                SqlValueType::Numeric,
+                false,
+                None,
+                None,
+            )],
+            vec![
+                Constraint::check(
+                    "inv_trx_line_dst_quantity_check",
+                    "((dst_quantity >= (0)::numeric) AND (dst_quantity < 'Infinity'::numeric))",
+                )
+                .expect("construct check"),
+            ],
+            Vec::new(),
+        );
+        let model: ModelDeclaration = serde_json::from_value(serde_json::json!({
+            "schema": "inv",
+            "table": "inv_trx_line",
+            "owner": "wamn_inventory",
+            "default_sort": {"field": "dst_quantity", "direction": "ascending"},
+            "operations": {},
+        }))
+        .expect("model");
+        let fields = model_enum_fields(&"inv_trx_line".parse().unwrap(), &model, &table)
+            .expect("accept numeric check");
+        assert!(fields.is_empty());
     }
 }
 
