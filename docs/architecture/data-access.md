@@ -186,6 +186,7 @@ Only database-generated keys can appear in `server_owned_fields`.
 A primary key can also use a text type such as `text` or `varchar`.
 Commands create rows for a text-key model and assign their IDs.
 Clients never generate these IDs. The build refuses a generated create on a text-key model.
+A text-key model declares `min_lengths` with `id` of at least 1, and its migration holds the matching `CHECK`.
 
 Offline creates with integer keys replay by the write log’s `request_id`, not by `id`, and the client learns the id from the reply.
 

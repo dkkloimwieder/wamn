@@ -362,8 +362,8 @@ Do P0 first. P1 through P5 and A1 through A7 depend on P0. The same agent finish
 | Work | Requirement |
 |---|---|
 | P0. Changes rename and default | Use `changes` on query requests. Enable changes by default only for models with history. |
-| P1. Key mapping | Admit a `text` or `varchar` single-column `id` as a text key. Refuse generated create on a text-key model. Keep the numbered-key refusal. |
-| P2. Generated data access and contracts | Carry text keys through get, query, update, delete, SQL parameter binding and not-found paths. Preserve the key as text throughout. Use the column's collation for keyset comparison in PostgreSQL. Test string types in WIT, Rust, TypeScript and the API schema. Test references, selectors and revision guards with text keys. |
+| P1. Key mapping | Admit a `text` or `varchar` single-column `id` as a text key. Refuse generated create on a text-key model. Require `min_lengths.id` of at least 1 in `wamn.k` for a text-key model. Keep the numbered-key refusal. |
+| P2. Generated data access and contracts | Carry text keys through get, query, update, delete, SQL parameter binding and not-found paths. Preserve the key as text throughout. Use the column's collation for keyset comparison in PostgreSQL. Test string types in WIT, Rust and the API schema. The TypeScript type follows from the OpenAPI schema, which @hey-api/openapi-ts reads. Test references, selectors and revision guards with text keys. |
 | P4. Cursor and changes | Add `impl Id for String` for both the cursor and changes. Encode and decode text keys without loss. Regular query pages return every row once in either direction, including text keys with punctuation and digits and rows with tied sort values. Changes pages move forward in transaction ID order, with row ID as the tie breaker. |
 | P5. Tests and docs | Test text-key get, query, update, delete and the create refusal in the generator. Test the cursor round trip and changes on a text-key model. This package exercises generated get and query in the journey. Document text key support. State that commands create the rows of a text-key model and clients never generate their IDs. |
 

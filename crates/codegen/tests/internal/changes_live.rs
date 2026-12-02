@@ -24,6 +24,11 @@ async fn install_changes(
     )
     .unwrap();
 
+    let min_lengths = if key_type == "string" {
+        "min_lengths = {id = 1}"
+    } else {
+        ""
+    };
     let models = tables
         .iter()
         .map(|name| {
@@ -34,6 +39,7 @@ async fn install_changes(
             owner = "fixture"
             default_sort = {{field = "id", direction = "ascending"}}
             audit_log = {{columns = [], retention = "P30D"}}
+            {min_lengths}
             operations = {{}}
         }}"#
             )
@@ -235,7 +241,11 @@ async fn text_key_changes_return_inserts_and_updates_once_across_pages() {
         DATABASE,
         &["line"],
         "string",
-        "CREATE TABLE app.line (id text CONSTRAINT line_id_pkey PRIMARY KEY, quantity int NOT NULL);
+        "CREATE TABLE app.line (
+             id text CONSTRAINT line_id_pkey PRIMARY KEY
+                 CONSTRAINT line_id_check CHECK (char_length(btrim(id)) >= 1),
+             quantity int NOT NULL
+         );
          CREATE VIEW app.screen AS SELECT id FROM app.line;",
     )
     .await;

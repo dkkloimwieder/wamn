@@ -224,6 +224,18 @@ fn validate_model<'a>(
                 .map(|operation| (*action, operation))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let text_key = key == Some(KeyType::Text)
+        || (key.is_none()
+            && crate::key::primary_key(table) == Some(ID_FIELD)
+            && column(table, ID_FIELD).is_some_and(|id| id.column_type() == SqlValueType::Text));
+    if text_key && !model.min_lengths.contains_key(ID_FIELD) {
+        let context = format!("{model_name}.{ID_FIELD}");
+        return Err(GenerateError::for_object(
+            GenerateErrorType::InvalidModel,
+            format!("{context} is a text primary key and requires min_lengths.id of at least 1"),
+            context,
+        ));
+    }
     let revision = operations.values().find_map(|operation| operation.revision);
     Ok(ValidatedModel {
         name: model_name,

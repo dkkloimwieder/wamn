@@ -1734,6 +1734,7 @@ fn text_keys_use_string_data_and_operation_contracts() {
     let catalog = catalog_with_gadget_key(&catalog(false), SqlValueType::Text);
     let mut manifest = manifest();
     let model = &mut manifest["models"]["gadget"];
+    model["min_lengths"] = json!({"id": 1});
     model["delete_mode"] = json!("hard");
     model["operations"]["query"]
         .as_object_mut()
@@ -1893,6 +1894,7 @@ manifest.Package {
             owner = "fixture"
             default_sort = {field = "id", direction = "ascending"}
             audit_log = {columns = ["created_at"], retention = "none"}
+            min_lengths = {id = 1}
             operations: {get: {result = "one"}}
         }
     }
@@ -1978,7 +1980,6 @@ interface merge {
 fn generated_operations_require_a_supported_single_column_key() {
     let base = catalog(false);
     let gadget = table(&base, "gadget");
-    let manifest = manifest();
     for ty in [
         SqlValueType::Uuid,
         SqlValueType::Int32,
@@ -1992,6 +1993,10 @@ fn generated_operations_require_a_supported_single_column_key() {
         SqlValueType::Json,
     ] {
         let catalog = catalog_with_gadget_key(&base, ty);
+        let mut manifest = manifest();
+        if ty == SqlValueType::Text {
+            manifest["models"]["gadget"]["min_lengths"] = json!({"id": 1});
+        }
         let result = run(&catalog, &manifest, &QUERY_SOURCES);
         if matches!(ty, SqlValueType::Uuid | SqlValueType::Text) {
             result.unwrap();
@@ -2004,6 +2009,7 @@ fn generated_operations_require_a_supported_single_column_key() {
             );
         }
     }
+    let manifest = manifest();
     for keys in [vec![], vec!["id", "stock_id"], vec!["stock_id"]] {
         let mut constraints = gadget
             .constraints()
@@ -2032,11 +2038,26 @@ fn generated_operations_require_a_supported_single_column_key() {
 fn generated_create_refuses_a_text_key() {
     let catalog = catalog_with_gadget_key(&catalog(false), SqlValueType::Text);
     let mut manifest = manifest();
+    manifest["models"]["gadget"]["min_lengths"] = json!({"id": 1});
     manifest["models"]["gadget"]["operations"] = json!({
         "create": {"permission": "gadget.create", "writable_fields": ["stock_id"], "result": "one"}
     });
     let error = run(&catalog, &manifest, &[]).expect_err("a text key forbids generated create");
     assert_eq!(error.error_type(), GenerateErrorType::InvalidOperation);
+
+    manifest["models"]["gadget"]["operations"]["query"] = json!({
+        "permission": "gadget.query", "result": "page", "filters": [{"field": "unknown"}]
+    });
+    let error = run(&catalog, &manifest, &[]).expect_err("query validation runs before create");
+    assert_eq!(error.error_type(), GenerateErrorType::UnknownColumn);
+}
+
+#[test]
+fn a_text_key_requires_a_declared_id_minimum_length() {
+    let catalog = catalog_with_gadget_key(&catalog(false), SqlValueType::Text);
+    let error = run(&catalog, &manifest(), &QUERY_SOURCES)
+        .expect_err("a text key requires a declared id minimum length");
+    assert_eq!(error.error_type(), GenerateErrorType::InvalidModel);
 }
 
 fn catalog_with_gadget_key(base: &CatalogIr, ty: SqlValueType) -> CatalogIr {
@@ -2052,10 +2073,12 @@ fn catalog_with_gadget_key(base: &CatalogIr, ty: SqlValueType) -> CatalogIr {
             }
         })
         .collect();
-    replacing_table(
-        base,
-        rebuilt_table(gadget, columns, gadget.constraints().to_vec()),
-    )
+    let mut constraints = gadget.constraints().to_vec();
+    if ty == SqlValueType::Text {
+        constraints
+            .push(Constraint::check("gadget_id_check", "(char_length(btrim(id)) >= 1)").unwrap());
+    }
+    replacing_table(base, rebuilt_table(gadget, columns, constraints))
 }
 
 fn changes_manifest() -> Value {

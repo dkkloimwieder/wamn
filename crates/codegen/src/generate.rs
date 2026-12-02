@@ -928,6 +928,16 @@ fn check_value_set(expression: &str) -> Option<(String, Vec<String>)> {
     Some((field, values))
 }
 
+fn is_builtin_function(name: &[pg_query::protobuf::Node], function: &str) -> bool {
+    match name {
+        [name] => node_string(name) == Some(function),
+        [schema, name] => {
+            node_string(schema) == Some("pg_catalog") && node_string(name) == Some(function)
+        }
+        _ => false,
+    }
+}
+
 fn guards_length(expression: &str, field: &str, minimum: u32) -> bool {
     use pg_query::{NodeEnum, protobuf::a_const::Val};
     let Some(NodeEnum::AExpr(expression)) = check_expression(expression) else {
@@ -939,7 +949,7 @@ fn guards_length(expression: &str, field: &str, minimum: u32) -> bool {
     let Some(NodeEnum::FuncCall(length)) = expression.lexpr.and_then(|node| node.node) else {
         return false;
     };
-    if length.funcname.last().and_then(node_string) != Some("char_length") {
+    if !is_builtin_function(&length.funcname, "char_length") {
         return false;
     }
     let [arg] = length.args.as_slice() else {
@@ -948,13 +958,26 @@ fn guards_length(expression: &str, field: &str, minimum: u32) -> bool {
     let Some(NodeEnum::FuncCall(trim)) = &arg.node else {
         return false;
     };
-    if trim.funcname.last().and_then(node_string) != Some("btrim") {
+    if !is_builtin_function(&trim.funcname, "btrim") {
         return false;
     }
     let [arg] = trim.args.as_slice() else {
         return false;
     };
-    let Some(NodeEnum::ColumnRef(column)) = &arg.node else {
+    // PostgreSQL prints the cast from varchar to text in the CHECK expression.
+    let argument = match &arg.node {
+        Some(NodeEnum::TypeCast(cast))
+            if cast.type_name.as_ref().is_some_and(|ty| {
+                matches!(ty.names.as_slice(), [name] if node_string(name) == Some("text"))
+                    && ty.typmods.is_empty()
+                    && ty.array_bounds.is_empty()
+            }) =>
+        {
+            cast.arg.as_ref().and_then(|arg| arg.node.as_ref())
+        }
+        argument => argument.as_ref(),
+    };
+    let Some(NodeEnum::ColumnRef(column)) = argument else {
         return false;
     };
     if column.fields.len() != 1 || column.fields.first().and_then(node_string) != Some(field) {
@@ -1045,6 +1068,25 @@ mod tests {
     use wamn_package::manifest::ModelDeclaration;
     use wamn_package::schema::ForeignKeyColumn;
     use wamn_scalar::SqlValueType;
+
+    #[test]
+    fn a_minimum_length_check_requires_builtin_functions() {
+        for (expression, accepted) in [
+            ("char_length(btrim(id)) >= 1", true),
+            (
+                "pg_catalog.char_length(pg_catalog.btrim((id)::text)) >= 1",
+                true,
+            ),
+            ("char_length(app.btrim(id)) >= 1", false),
+            ("app.char_length(btrim(id)) >= 1", false),
+        ] {
+            assert_eq!(
+                super::guards_length(expression, "id", 1),
+                accepted,
+                "{expression}"
+            );
+        }
+    }
 
     #[test]
     fn derivation_inherits_fields_from_the_resolved_base() {

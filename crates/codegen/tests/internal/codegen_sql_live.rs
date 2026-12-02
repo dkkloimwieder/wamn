@@ -15,7 +15,12 @@ use super::{GenerationInput, StatementTransactionality, derive_model, sql_corpus
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::{CatalogIr, Column, Constraint, Table};
 
-fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> String {
+fn generated_sql(
+    catalog: &CatalogIr,
+    operations: &Value,
+    min_lengths: &Value,
+    statement: &str,
+) -> String {
     let table = &catalog.tables()[0];
     let relation = table.name();
     let path = format!("generated/sql/{relation}/{statement}.sql");
@@ -29,6 +34,7 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
             "schema": table.schema(), "table": relation, "owner": "fixture",
             "default_sort": {"field": if has_created_at { "created_at" } else { "id" }, "direction": "ascending"},
             "audit_log": {"columns": if has_created_at { vec!["created_at"] } else { vec![] }, "retention": "none"},
+            "min_lengths": min_lengths,
             "operations": operations
         }},
         "connections": {}, "components": {"fixture": {}}
@@ -97,6 +103,7 @@ async fn create_returns_database_generated_integer_ids() {
                 &json!({
                     "create": {"permission": "key_row.create", "result": "one", "writable_fields": ["label"]}
                 }),
+                &json!({}),
                 "create",
             );
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PREPARE create_row AS {sql}")))
@@ -168,7 +175,12 @@ async fn query_seeks_and_pages_tied_values_in_both_directions() {
     for direction in [CursorDirection::Ascending, CursorDirection::Descending] {
         let ascending = matches!(direction, CursorDirection::Ascending);
         let suffix = if ascending { "ascending" } else { "descending" };
-        let sql = generated_sql(&catalog, &operations, &format!("query_rank_{suffix}"));
+        let sql = generated_sql(
+            &catalog,
+            &operations,
+            &json!({}),
+            &format!("query_rank_{suffix}"),
+        );
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("PREPARE page AS {sql}")))
             .execute(&mut client)
             .await
@@ -256,9 +268,12 @@ async fn text_keys_support_crud_and_tied_page_order() {
     let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
     sqlx::raw_sql(
         r#"CREATE TABLE key_row (
-            id text COLLATE "C" PRIMARY KEY,
-            rank bigint NOT NULL,
-            row_version bigint NOT NULL
+            id varchar(64) COLLATE "C"
+                CONSTRAINT key_row_id_not_null NOT NULL
+                CONSTRAINT key_row_id_pkey PRIMARY KEY
+                CONSTRAINT key_row_id_check CHECK (char_length(btrim(id)) >= 1),
+            rank bigint CONSTRAINT key_row_rank_not_null NOT NULL,
+            row_version bigint CONSTRAINT key_row_row_version_not_null NOT NULL
         );"#,
     )
     .execute(&mut client)
@@ -280,17 +295,11 @@ async fn text_keys_support_crud_and_tied_page_order() {
             .await
             .unwrap();
     }
-    let catalog = CatalogIr::new(vec![Table::new(
-        "public",
-        "key_row",
-        vec![
-            Column::new("id", SqlValueType::Text, false, None, None),
-            Column::new("rank", SqlValueType::Int64, false, None, None),
-            Column::new("row_version", SqlValueType::Int64, false, None, None),
-        ],
-        vec![Constraint::primary_key("key_row_pkey", ["id"]).unwrap()],
-        Vec::new(),
-    )]);
+    let pool = wamn_postgres::pool(database.as_str(), 1).await.unwrap();
+    let catalog = crate::catalog::read_catalog_excluding_relations(&pool, &["public"], &[])
+        .await
+        .unwrap();
+    pool.close().await;
     let operations = json!({
         "get": {"permission": "key_row.get", "result": "one"},
         "update": {"permission": "key_row.update", "result": "one",
@@ -300,11 +309,13 @@ async fn text_keys_support_crud_and_tied_page_order() {
         "query": {"permission": "key_row.query", "result": "page",
                   "sort": {"fields": ["id", "rank"], "directions": ["ascending", "descending"]}}
     });
+    let generated_sql =
+        |statement: &str| generated_sql(&catalog, &operations, &json!({"id": 1}), statement);
     let (rank, id) = entries[0];
     let mut observer = wamn_test_infrastructure::database::observer(&server, DATABASE)
         .await
         .unwrap();
-    let get = generated_sql(&catalog, &operations, "get");
+    let get = generated_sql("get");
     let row = sqlx::query(sqlx::AssertSqlSafe(get.as_str()))
         .bind(id)
         .fetch_one(&mut observer)
@@ -321,7 +332,7 @@ async fn text_keys_support_crud_and_tied_page_order() {
             entries.reverse();
         }
         let suffix = direction.as_str();
-        let query = generated_sql(&catalog, &operations, &format!("query_{SORT}_{suffix}"));
+        let query = generated_sql(&format!("query_{SORT}_{suffix}"));
         let mut cursor: Option<String> = None;
         let mut expected_pages = entries.chunks(usize::from(PAGE_SIZE)).peekable();
         while let Some(expected) = expected_pages.next() {
@@ -355,7 +366,7 @@ async fn text_keys_support_crud_and_tied_page_order() {
         }
     }
 
-    let update = generated_sql(&catalog, &operations, "update");
+    let update = generated_sql("update");
     let revision = row.get::<i64, _>("row_version");
     let new_rank = rank + 10;
     let updated = sqlx::query(sqlx::AssertSqlSafe(update))
@@ -372,7 +383,7 @@ async fn text_keys_support_crud_and_tied_page_order() {
     let new_revision = updated.get::<i64, _>("row_version");
     assert_eq!(new_revision, revision + 1);
 
-    let delete = generated_sql(&catalog, &operations, "delete");
+    let delete = generated_sql("delete");
     let deleted = sqlx::query(sqlx::AssertSqlSafe(delete.as_str()))
         .bind(id)
         .bind(new_revision)
