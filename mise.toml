@@ -5,7 +5,7 @@
 "http:kcl" = { version = "0.13.3", url = "https://github.com/kcl-lang/cli/releases/download/v0.13.3/kcl-v0.13.3-linux-amd64.tar.gz", checksum = "sha256:37c8bf8e965f3f04f512a46fdb1ba471174d7d4592a831123115bcedb77d2633" }
 "http:kind" = { version = "0.33.0", url = "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64", checksum = "sha256:aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d", format = "raw", rename_exe = "kind" }
 "http:tofu" = { version = "1.12.13", url = "https://github.com/opentofu/opentofu/releases/download/v1.12.13/tofu_1.12.13_linux_amd64.tar.gz", checksum = "sha256:5ecb4247850b1babdf99ae2586a8492170eab19ebee95ce45d9b498a9185c2ee" }
-"http:cargo-deny" = { version = "0.20.2", url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz", checksum = "sha256:9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f", bin_path = "cargo-deny-0.20.2-x86_64-unknown-linux-musl" }
+"http:cargo-deny" = { version = "0.22.2", url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz", checksum = "sha256:9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf", bin_path = "cargo-deny-0.22.2-x86_64-unknown-linux-musl" }
 "http:cargo-machete" = { version = "0.10.1", url = "https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz", checksum = "sha256:785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5", bin_path = "cargo-machete-v0.10.1-x86_64-unknown-linux-musl" }
 
 [settings]
