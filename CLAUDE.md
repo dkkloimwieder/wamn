@@ -119,6 +119,7 @@ Use plain software English in names, comments, commands and documents.
 - `kind` is only the Kubernetes tool, a field of a Kubernetes object, or a name that a dependency defines. For a type, say `type`.
 - Say `user`, never `human` or `person`.
 - Do not use these words as names or jargon: proof, harness, arm, law, receipt, weld, closure, ledger, fence, floor, wall, gate, sweep, spike, wave, rider, mint, shelf, slot, box, cutover, lane, and inventory. A term of Rust, of PostgreSQL or of a dependency keeps its name, for example a Rust closure or a replication slot.
+- An application's domain terms keep their names: inventory, ledger, posting.
 - Never use warehouse terms to name platform mechanisms.
 - When you edit a file, replace these words in the names and comments of that file. A stored or wire name changes only when an instruction names it.
 

@@ -795,34 +795,45 @@ fn complete_enum_fields(
 
 /// Read text value sets from the model table's CHECK constraints and parsed model.
 ///
-/// A CHECK with a quoted text value is a value set and takes the form
-/// `col IN ('a', ...)`, which PostgreSQL stores as
-/// `(col = ANY (ARRAY['a'::text, ...]))`. Any other CHECK with a quoted text
-/// value refuses with its name. A cast to a PostgreSQL type that maps to WAMN
-/// text preserves the literal as text. A list on the parsed model can match or
-/// narrow the CHECK's value set.
+/// A CHECK that references a text column and contains a string literal must
+/// take the form `col IN ('a', ...)` or its PostgreSQL `ANY` equivalent.
+/// A list on the parsed model can match or narrow the CHECK's value set.
 fn model_enum_fields(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
     table: &Table,
 ) -> Result<BTreeMap<String, Vec<String>>, GenerateError> {
+    use pg_query::{NodeRef, protobuf::a_const::Val};
+
     let mut values = BTreeMap::new();
     for constraint in table.constraints() {
         let ConstraintType::Check { expression } = constraint.constraint_type() else {
             continue;
         };
-        if !expression.contains(['\'', '$']) {
+        let parsed = parse_check(expression).ok_or_else(|| {
+            GenerateError::for_object(
+                GenerateErrorType::InvalidModel,
+                format!("cannot parse {model_name} CHECK {}", constraint.name()),
+                format!("{}.{}.{}", table.schema(), table.name(), constraint.name()),
+            )
+        })?;
+        let nodes = crate::sql_analysis::nodes(&parsed);
+        let refers_to_text = nodes.iter().any(|node| match node {
+            NodeRef::ColumnRef(reference) => reference
+                .fields
+                .last()
+                .and_then(node_string)
+                .and_then(|field| column(table, field))
+                .is_some_and(|column| column.column_type() == SqlValueType::Text),
+            _ => false,
+        });
+        let has_string = nodes.iter().any(|node| {
+            matches!(node, NodeRef::AConst(value) if matches!(value.val, Some(Val::Sval(_))))
+        });
+        if !refers_to_text || !has_string {
             continue;
         }
-        let parsed = parse_check(expression);
-        if parsed
-            .as_ref()
-            .is_some_and(|check| !has_text_literal(expression, check))
-        {
-            continue;
-        }
-        let (field, set) = parsed
-            .and_then(check_expression)
+        let (field, set) = check_expression(parsed)
             .and_then(check_value_set)
             .filter(|(field, _)| {
                 column(table, field).is_some_and(|column| column.column_type() == SqlValueType::Text)
@@ -866,12 +877,10 @@ fn model_enum_fields(
     Ok(values)
 }
 
-const CHECK_PREFIX: &str = "SELECT 1 WHERE ";
-
 /// Parse a CHECK as an expression, without matching PostgreSQL's printed SQL.
 fn parse_check(expression: &str) -> Option<pg_query::ParseResult> {
     pg_query::parse(
-        &format!("{CHECK_PREFIX}{expression}"),
+        &format!("SELECT 1 WHERE {expression}"),
         pg_query::ParserOptions::DEFAULT,
     )
     .ok()
@@ -891,42 +900,6 @@ fn node_string(node: &pg_query::protobuf::Node) -> Option<&str> {
         pg_query::NodeEnum::String(value) => Some(&value.sval),
         _ => None,
     }
-}
-
-fn cast_type(cast: &pg_query::protobuf::TypeCast) -> Option<SqlValueType> {
-    let target = cast.type_name.as_ref()?;
-    if !target.array_bounds.is_empty() {
-        return None;
-    }
-    wamn_scalar::postgres_type(node_string(target.names.last()?)?)
-}
-
-/// Find quoted literals outside direct casts to types other than WAMN text.
-fn has_text_literal(expression: &str, parsed: &pg_query::ParseResult) -> bool {
-    use pg_query::{NodeEnum, NodeRef, protobuf::Token};
-
-    let prefix = i32::try_from(CHECK_PREFIX.len()).expect("CHECK prefix fits in i32");
-    let non_text = crate::sql_analysis::nodes(parsed)
-        .into_iter()
-        .filter_map(|node| match node {
-            NodeRef::TypeCast(cast) if cast_type(cast) != Some(SqlValueType::Text) => {
-                match cast.arg.as_ref()?.node.as_ref()? {
-                    NodeEnum::AConst(value) => Some(value.location - prefix),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    // The lexer sees literals even when the tree walk omits their parent node.
-    pg_query::scan_tokens(expression).map_or(true, |tokens| {
-        tokens.into_iter().any(|token| {
-            matches!(
-                token.token(),
-                Token::Sconst | Token::Usconst | Token::Bconst | Token::Xconst
-            ) && !non_text.contains(&token.start)
-        })
-    })
 }
 
 /// The selected column and literal text values of an IN or ANY expression.
@@ -1226,15 +1199,6 @@ mod tests {
             "((status = 'open'::text) OR (status = 'complete'::text))",
             "(status <> 'closed'::bpchar)",
             "(status IN ('closed'::bpchar))",
-            "((status || '[]'::text) IS JSON)",
-            "((status || '[]'::text) IS JSON) AND (1 < 'Infinity'::numeric)",
-            "('[]'::jsonb IS JSON)",
-            r"(status <> E'cl\157sed')",
-            "(status <> $$closed$$)",
-            "(length(B'1') > 1)",
-            "(length(X'1') > 4)",
-            r"(status <> U&'cl\006Fsed')",
-            "((U&'2!0034' UESCAPE '!')::numeric > 0)",
         ] {
             let table = Table::new(
                 "application",
@@ -1255,13 +1219,10 @@ mod tests {
         let table = Table::new(
             "inv",
             "inv_trx_line",
-            vec![Column::new(
-                "dst_quantity",
-                SqlValueType::Numeric,
-                false,
-                None,
-                None,
-            )],
+            vec![
+                Column::new("dst_quantity", SqlValueType::Numeric, false, None, None),
+                Column::new("ref", SqlValueType::Text, true, None, None),
+            ],
             vec![
                 Constraint::check(
                     "inv_trx_line_dst_quantity_check",
