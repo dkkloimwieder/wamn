@@ -9,7 +9,7 @@ Run `cargo xtask --help` from the repository root. The `justfile` provides short
 | Tests | `prepare-tests`, `test-changes`, `require-test-result`, `netsuite-live` |
 | Local worktrees and clusters | `checkout-env`, `kind-cluster-create`, `journey-cluster`, `journey-inputs` |
 
-Run `mise install` to install KCL, Helm, OpenTofu, and cargo-deny.
+Run `mise install` to install KCL, Helm, OpenTofu, cargo-deny, and cargo-machete.
 
 BuildKit imports and exports the image caches.
 A failed publication stops at that step. Earlier successful pushes remain published.
