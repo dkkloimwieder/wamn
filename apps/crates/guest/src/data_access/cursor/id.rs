@@ -11,7 +11,7 @@ use crate::data_access::Invalid;
 
 /// A record id in the same JSON form as an operation field.
 pub trait Id: Sized {
-    /// Encode the id as a UUID string, int32 number, or int64 string.
+    /// Encode the id in its declared JSON form.
     fn to_json(&self) -> Result<Value, Invalid>;
     /// Read the id in its declared JSON form.
     fn from_json(value: &Value) -> Result<Self, Invalid>;
@@ -38,6 +38,18 @@ impl Id for i64 {
     #[inline]
     fn from_json(value: &Value) -> Result<Self, Invalid> {
         value.as_str().ok_or(Invalid)?.parse().map_err(|_| Invalid)
+    }
+}
+
+impl Id for String {
+    #[inline]
+    fn to_json(&self) -> Result<Value, Invalid> {
+        Key::to_json(self)
+    }
+
+    #[inline]
+    fn from_json(value: &Value) -> Result<Self, Invalid> {
+        Key::from_json(value)
     }
 }
 
@@ -144,6 +156,31 @@ mod tests {
                 decode_with_id::<String, i64>(&encoded, "label", Direction::Ascending).is_err()
             );
         }
+    }
+
+    #[test]
+    fn text_ids_keep_their_full_value() {
+        let key = "same".to_owned();
+        for id in ["a:012-\"é\"", "00042"] {
+            let id = id.to_owned();
+            let encoded = encode_with_id("label", Direction::Ascending, &key, &id)
+                .expect("a text id encodes");
+            let (decoded_key, decoded_id) =
+                decode_with_id::<String, String>(&encoded, "label", Direction::Ascending)
+                    .expect("the text cursor decodes");
+            assert_eq!(decoded_key, key);
+            assert_eq!(decoded_id, id);
+        }
+    }
+
+    #[test]
+    fn a_text_cursor_rejects_a_json_number_id() {
+        let encoded = encode_with_id("label", Direction::Ascending, &"same".to_owned(), &42_i32)
+            .expect("an int32 id encodes");
+        assert_eq!(
+            decode_with_id::<String, String>(&encoded, "label", Direction::Ascending),
+            Err(Invalid)
+        );
     }
 
     #[test]

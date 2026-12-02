@@ -248,6 +248,16 @@ mod tests {
     }
 
     #[test]
+    fn a_changes_cursor_preserves_colons_in_a_text_id() {
+        let cursor = Cursor {
+            transaction: 812,
+            after: Some(":item::42:".to_owned()),
+        };
+        let encoded = encode("item", &cursor).expect("a text id encodes");
+        assert_eq!(decode::<String>(&encoded, "item"), Ok(cursor));
+    }
+
+    #[test]
     fn integer_changes_pages_keep_full_width_ids() {
         for id in [i32::MIN, 0, i32::MAX] {
             round_trip(&id);
