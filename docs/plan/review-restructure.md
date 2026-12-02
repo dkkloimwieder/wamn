@@ -24,22 +24,25 @@ This plan tracks the remaining work on cloud deployment, the inventory app, and 
 - Use stock wasmCloud and upstream mechanisms where they exist. Never patch upstream code and never maintain a copy of upstream code.
 - Runs on kind or on GCP need explicit authorization before they start.
 - No network call runs while a database transaction is open (standing owner rule, 2026-11-26). A mail send, an HTTP request, a Kubernetes API call or a NATS request happens before the transaction begins or after it ends. Existing code that breaks the rule is a T16 bullet. Code that Epic 4 added and that breaks it is fixed inside Epic 4. In Epic 5, each such place is fixed in the bead that rewrites its function (owner ruling 2026-11-26, question 13 in epic-5-scoping). [Data access](../architecture/data-access.md#inputs-queries-and-transactions) states the rule for the code.
-- A lane that changes a name, a namespace or a wire field also updates every journey that reads it, and the reviewer checks it (standing owner rule, 2026-11-27). At E5.14, `request_path::another_envs_credential_is_refused` still read the credential Secret from the org namespace after E5.11 moved it to the env namespace. [Build and test](../../CLAUDE.md#build-and-test) records the rule.
+- A change to a name, namespace or wire field also updates every journey that reads it. The reviewer checks those updates (standing owner rule, 2026-11-27). At E5.14, `request_path::another_envs_credential_is_refused` still read the credential Secret from the org namespace after E5.11 moved it to the env namespace. [Build and test](../../CLAUDE.md#build-and-test) records the rule.
 - Every cloud resource that holds tenant data, or grants on it, belongs to one boundary and is permissioned where cloud IAM grants natively: an Artifact Registry repository per org (T8), a backup bucket per environment (T7). Only the provisioning command, run by the platform operator, holds cloud IAM administration. It creates these resources and their top-level grants. A tenant account manages only inside a resource of its own boundary. Org and environment separation never rest on IAM conditions inside a shared resource.
+- D2-13. The control server and worker stay in one binary (`services/control/src/main.rs::Command`, owner ruling 2026-11-29).
+- O-10. Keep `cargo xtask preflight` (`xtask/src/preflight.rs::run`, owner ruling 2026-11-29).
+- O-13. On kind, the operator supplies the registry pull Secret (`1469f8741`). If OAuth encryption is local, the operator also supplies the OAuth key Secret. For local encryption, journey setup creates `wamn-oauth` through `xtask/src/journey_cluster.rs::ensure_oauth_key`.
 
 ## Order of work
 
 | Epic | Scope | Depends on | Host image rebuild |
 | --- | --- | --- | --- |
-| Inventory app | The example application: text primary keys in the generator, then the `wamn_inventory` package. The new app restores a Data change journey. Spec: [inv-app](inv-app.md). | Cleanup. | No (I): the text-key change is in `crates/codegen` and `apps/crates/guest`, which the host does not link. |
+| Inventory app | The example application: text primary keys in the generator, then the `wamn_inventory` package. The new app restores a Data change journey. Spec: [inv-app](inv-app.md). | None. | No (I): the text-key change is in `crates/codegen` and `apps/crates/guest`, which the host does not link. |
 | 7 | Cloud and production: T6, T7, T8, the GKE cluster, and the remaining production work in T16. | A GKE cluster, created only with explicit authorization. | Mostly no (I). |
-| 8 and later | Workflow design: W1 to W12. | Every epic above. | Yes. |
+| 8 and later | Workflow design, W1 to W13. | Every epic above. | Yes. |
 
 - Each item is done when its own check, stated in its section, and its refusal tests pass.
 - Finish the cloud and production work before serving customers.
 - T14 and T15 are accepted risks. No epic builds anything for them.
 - Nothing in the workflow design is built before Epic 8.
-- The inventory app starts after Cleanup (owner ruling 2026-11-28). It is not scoped into issues until then.
+- The audit (wamn-cjmrb) closed in `47c4d5bf6`. No other epic blocks the inventory app from starting. Work starts with text primary key support. [Inventory app, section 9.1](inv-app.md#91-platform-prerequisite-text-primary-keys)
 
 Every change records: the commit, the owner removed or moved, the interface exercised, the cases that ran, and any claim left untested. A deletion needs a clean build of the affected packages and the relevant existing checks, nothing more.
 
@@ -53,7 +56,7 @@ See [Isolation and access](../structure.md#isolation-and-access) for the current
 | --- | --- | --- | --- | --- |
 | 5 | High | The system database is one instance with no backup, and holds the NATS operator root and every account key. | T6 | Open. |
 | 6 | High | One backup credential for all orgs (`project/templates/cluster.yaml` ObjectStore). | T7 | Open. |
-| 14 | Medium | A guest `COMMIT; BEGIN; INSERT` can forge `platform.tx_identity` inside its own project database. | Detected, not prevented (T14). | No change needed. |
+| 14 | Medium | Guest SQL could replace the caller in `platform.tx_identity` after ending the host transaction. | Stop guest SQL when the transaction ID changes (T14). | Closed by C1-01 (`aae9e16ec`). `crates/plugin/src/operation_sql/query.rs::open_stream` checks the transaction ID after each successful guest statement. |
 | 15 | Low | Single-instance project clusters block node drain. | `enablePDB: false` when `instances` is 1. | Open. |
 
 Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is set; default-deny covers ingress and egress in each org namespace; no wildcard or `impersonate` in wamn Roles, with `bind` limited by name; database logins use certificates with one CA per project cluster; TokenReview checks audience, service account and namespace; NATS has one inbox prefix per user and no imports or exports; no cross-org path was found through control; each host pod has its own scheduler user limited to its own subjects (`services/identity-service/src/nats.rs::sign_host_user`); the default data user cannot publish; NATS and Postgres images are pinned by digest.
@@ -63,19 +66,21 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 - The system database gets a backup. Production runs more than one instance. During development it runs one.
 - The NATS operator root key stays in the system database. Remove the signing-key layer. Its types in `identity.nats_key` are `operator-signing`, `system-signing`, `platform-signing`, and `env-signing`. Revocation entries then clear only when the account key rotates.
 - Identity is trusted with every key. The key table is encrypted under a cloud KMS key on GCP, and that key outlives the cluster so a restore works.
-- The system database's `max_connections` is set once, with headroom. `_system-database.tpl systemDatabaseMaxConnections` goes. The Pooler totals stay chart values, and a change is a reload.
+- System connection budget. Closed in E5.6 (`c3eb6fb6c`) and kept by audit item M-07 (`b9b4c9474`). `deploy/charts/infrastructure/templates/system-database.yaml::spec.postgresql.parameters.max_connections` fixes the limit at 320. `deploy/charts/platform/templates/system-database-poolers.yaml::spec.pgbouncer.parameters` takes the Pooler totals from chart values for reload.
 
 ### T7. Backups and files
 
 - No org may read or delete another org's backups, and dev may not reach prod's.
-- Postgres pods reach the bucket through GKE Workload Identity Federation, with no stored key.
+- Target. Postgres pods use GKE Workload Identity Federation to reach the backup bucket without a stored key.
 - One backup bucket per environment, with uniform bucket-level access. Each database cluster writes under `<cluster>/wal/`. No managed folders. Each project database is its own cluster, so each prefix belongs to one project in one environment. Managed folders can be added later on the same prefixes with no data move.
 - The environment provisioning command creates the environment's bucket. Org and environment separation rest on the bucket boundary, not on IAM conditions inside a shared bucket. The system database backup uses the same mechanism under `platform`. Whether env apply makes any cloud IAM change depends on the grant scope below.
 - During provisioning, grant the environment account admin access to its own backup bucket. Decide database pod access separately under the grant scope below.
-- The project chart renders `accessKeyId`, `secretAccessKey`, and the path `s3://<bucket>/wal/<name>` (F, `deploy/charts/project/templates/cluster.yaml`). `crates/env/src/platform_env.rs::database_values` copies the endpoint, bucket, and Secret name from the installation settings.
+- Project backup settings. V2-01 (`e7cd051af`) closed the settings work. `crates/platform-install/src/env_install.rs::chart_inputs` passes the installation settings to the environment. `crates/env/src/platform_env.rs::database_values` gives the project chart the endpoint, bucket and Secret name. `crates/env/src/env/chart_values.rs::project_values` leaves `networkPolicy.objectStorage` at its empty default. The operator must allow database pods to reach the backup endpoint. `wamn env create` supports only kind. Backup activation stays open for Epic 7 (`wamn-rpneb`, owner ruling 2026-12-01).
 - A restore runs as a new cluster `<name>-restore` in the same environment and reads the source prefix in the same bucket. Its access follows the grant scope below.
+- R2-01 Helm watcher fix (`1b2b2fa4e`). `crates/kubernetes/src/helm.rs::mutation_arguments` selects `--wait=watcher` for `Wait::DeleteUntil` within the operation Job deadline.
 - The pods need an egress rule to the metadata server.
-- Needs one backup and one restore on GKE. Fallback if the plugin path fails: a cloud service account and key per environment.
+- Run one backup and one restore on GKE. If the plugin path fails, the fallback is a cloud service account and key per environment. On kind, `tests/journey-tests/tests/lifecycle.rs::data_delete_removes_resources_kept_by_plain_delete` observes deletion of the Cluster and certificates.
+- With a backup on, a project data delete removes the Cluster and the ObjectStore (R2-01, proven on kind only with a hand-made ObjectStore).
 - On GKE, make sure that the CloudNativePG backup sidecar passes the `restricted` pod security policy. The kind run covered the instance, init, join, and Pooler pods. It ran without backups.
 - Grant scope (open, Epic 7). The host calls the metadata server at run time for its KMS key (`services/host/src/host.rs`, `wamn_key::from_kms`) (F), so one grant to every service account of the environment namespace would let host pods, which run tenant code, read and write backups. Options: one bucket grant per database cluster account (env apply then makes one binding per project); a separate namespace for the environment's database clusters, with one grant made by the provisioning command; or one shared CloudNativePG service account, if CloudNativePG allows it (Not verified). Decided with the GKE check.
 - On kind, backups stay off.
@@ -100,10 +105,10 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 
 ### T14. Transaction identity inside a project database
 
-- A forged transaction identity and an early guest commit are detected, not prevented: the host's finish step fails the call and drops the connection.
-- A project's own code can falsify who wrote a row, and can leave part of a call stored when the rest fails.
+- After each successful guest statement, the host checks the original transaction ID. If it changed, the host fails the call and discards the connection (finding 14).
+- An early guest commit can still store part of a call before the host detects it.
 - Future option, not built: only the host sets the identity, through a definer function with a per-connection secret, and a deferred constraint trigger on `platform.tx_identity` fails any commit the host has not marked finished. Not tested.
-- Not traced: what an unfinished idempotency record does on a retry after an early commit.
+- If an unfinished claim survives an early commit, a retry with the same operation, key and input uses the claim's age. It returns `in-progress` through the host call limit plus five seconds. After that it returns `outcome-unknown` (`crates/plugin/src/operation_sql/write_log.rs::unfinished`, `1aa24a080`).
 
 ### T15. Host trust and the operator
 
@@ -115,7 +120,7 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 
 Each epic defines its own items. [Repository structure](../structure.md) holds the current rules.
 
-- Connection budget (Epic 5, owner ruling 2026-11-26). Today the Pooler per-login pools and the computed `max_connections` (206) limit the org count near 12 per system database (wamn-44p7o). The near-12 count is a measured observation, not a computed ceiling. Identity opens more than the 2 x 8 connections in that sum: direct connections for workload routes, and one dedicated connection per replica for JWKS and health (F, `services/identity-service/src/lib.rs`, `services/identity-service/src/users.rs`, correction 15). Identity could not get a database connection under parallel journey load (measured on kind, Not verified here).
+- Connection budget (Epic 5, owner ruling 2026-11-26). Closed in E5.6 (`c3eb6fb6c`). The audit kept the fixed database limit and Pooler caps (T6). Before E5.6, a run with a computed `max_connections` of 206 reached about 12 orgs per system database (wamn-44p7o). Identity could not get a connection under parallel journey load (measured on kind, Not verified here). It used direct connections for workload routes and one dedicated connection per replica for JWKS and health.
   - There is no cap on orgs or envs. The Poolers cap the total server connections. A client waits for a free connection, up to a timeout, instead of failing.
   - Code that needs no session uses transaction pooling. Session connections stay only where a session is needed (advisory locks, SET, LISTEN). E5.6 lists each one with file and symbol.
   - Identity is counted at its real use.
@@ -158,30 +163,30 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
   - A row never holds a token, a secret or an OAuth `error_description`.
   - A success row commits with its SQL change. A row after a remote call commits in its own short transaction. A refusal is a bounded best-effort write, as in Epic 4.
 - The host trace sampler (Epic 7, durable traces). `deploy/charts/env/templates/host.yaml` sets the host's trace sampling rate to 10% (F). The sampler becomes a platform setting.
-- Hosts send no traces or logs to the kind collector (Epic 7, durable traces). During runs R6 to R9 of wamn-c1zre, the kind collector received only metrics, and its file exporter wrote nothing (F). Find out why.
+- Host trace and log export (Epic 7, durable traces). During runs R6 to R9 of wamn-c1zre, the kind collector received only metrics. V2-02 (`d1e6fdb8d`) closed the missing exporter configuration in code. `deploy/charts/env/templates/host.yaml::OTEL_EXPORTER_OTLP_ENDPOINT` points to the collector for the providers in `services/host/src/observability.rs::initialize`.
 - wamn-owned abbreviations (epic not set, owner ruling 2026-11-25). R6 keeps `pat`, `tx_identity`, `auth_type`, `meta`, `ops`, `ref`, `max_`, `cdc` and the `e-` prefix. A later pass decides whether each one becomes a full word.
-- The `exclusion_diagnostics` example built the copied fixture with `generate_prepared` before it ran `generated_update_exclusion_from_postgres`. Commit `95dc02cdf` preceded R6 in both the example and the manifest reader. R6 changed neither file.
-- More dead env SQL (epic not set, found in R6). `crates/env/src/sql.rs` still defines `HTTP_ADMITTER_WORKFLOW_COLUMNS`, `HTTP_ADMITTER_SCHEMAS`, five `EXECUTOR_PLATFORM_*` constants and `ensure_platform_group_role_sql`, and no code uses them (F, after the R6 dead-code deletion).
-- Reserved words as table and column names (epic not set, owner ruling 2026-11-26). The package build refuses SQL reserved words as table and column names. Found in R6: the fixture table `app.order` failed in `feed_live` with a syntax error at "order" (F), and R6.1 renamed it to `app.customer_order`.
-- Stale docs (epic not set, found in R6). App READMEs name test targets that do not exist, the sync-bench README is stale, the Actors section of `docs/architecture/data-access.md` is stale, and the comment on `has_project_env_membership` is wrong (lane reports, Not verified here). The project history section of `docs/architecture/data-access.md` names `api_key.key_hash`, not `platform.pat.hash`.
+- R-12 (`46fd5b98f`) removed the `exclusion_diagnostics` example and moved coverage to `crates/codegen/tests/internal/platform_generation.rs::the_generated_update_lists_its_exclusion_constraint`.
+- Unused env SQL (found in R6). Closed before the audit by `377c9873f`. That commit removed `crates/env/src/sql.rs::HTTP_ADMITTER_WORKFLOW_COLUMNS`, `HTTP_ADMITTER_SCHEMAS`, five `EXECUTOR_PLATFORM_*` constants and `ensure_platform_group_role_sql`.
+- Reserved words as table and column names (epic not set, owner ruling 2026-11-26). The requirement to refuse reserved table names at build time stays open. A2-12 (`41410423a`) closed the model column part in `crates/codegen/src/generate/validation.rs::validate_model`. In R6, the fixture table `app.order` failed in `feed_live` with a syntax error at "order" (F). R6.1 renamed it to `app.customer_order`.
+- Stale docs (found in R6). `81ce02119` removed stale test commands from the REST Connector and integration READMEs. V1-04 (`f0713f887`) corrected the Actors section of `docs/architecture/data-access.md` and removed the stale `api_key.key_hash` reference. The history of `deploy/sql/app-schema.sql::platform.pat` includes the prefix and omits the hash (`80aa1d3ca`). Before the audit, `02e9a8e78` deleted the sync-bench README, and `1178c5174` removed `crates/identity/src/identity.rs::has_project_env_membership` and its comment.
 - An inactive env gets no status mirror row (epic not set, found in R6). `configure_project` writes no `platform.env` row in an inactive env, so the route authenticator finds no row there (report, unverified).
 - The pinned WFE snapshot `web/wfe/examples/platform/snapshot/policy/host_route.rs` still uses `project.inactivate` (F, at 363742ea4).
 - The platform UI encodes the env slug `envs` as `%65nvs` in its links (found in R6, lane report, Not verified here).
 - Two platform UI tests failed at 9c5f76d9d and with E4.7 (F). The cookie test in `shell.test.tsx` expected an env audience while `Session` sent the org audience. The member-screen test in `projects.test.tsx` used an inactive project at those revisions (lane report, causes unverified). The current fixture supplies an active project.
 - Network calls inside open database transactions (epic not set, owner rule 2026-11-26). All of these existed before Epic 4, and Epic 4 added none (audit at c95163cc8, transaction audit). Root checked the first two and the identity rows (F). The rest are F in the audit's read. Epic 5 fixes each one in the bead that rewrites its function (owner ruling 2026-11-26): Identity NATS `ensure_env` (E5.7), Control connections (E5.1), Control OAuth and Outbound OAuth (E5.4), Environment configure (E5.11) and Control status (E5.11):
-  - Control first owner: `services/control/src/control_route/users.rs` calls identity `POST /users` before it opens the provisioning transaction and takes the first-owner lock.
-  - Control retention: `services/control/src/retention.rs::prune_identities` patches credential Secrets inside its project transaction.
+  - Control first owner. Closed by D1-02 (`86438916b`). `services/control/src/control_route/users.rs::first_owner` calls identity before it opens the provisioning transaction and takes the first-owner lock.
+  - Control retention. Closed by D2-02 (`4509d2dd9`). `services/control/src/retention.rs::prune_identities` deletes retired credential rows inside its project transaction.
   - Control status: `control_route.rs` set_status writes env status mirrors and reads their login Secrets inside the system transaction. The EnvStatus counts can overlap a login read with an open count transaction. Fixed in E5.11 (4826c2250): the Secrets are read between transactions, and the generations are checked again before the write.
   - Control connections: `control_route/integration.rs` reads the source login for `connection.copy`, and writes, copies and activates credential Secrets, inside the destination project transaction. Fixed in E5.1 (6d0bdcd6d): copy reads its source first, and the Secret version is staged before a short publish transaction.
   - Control OAuth: `oauth_authorization.rs` wraps the PKCE verifier through KMS inside the authorize transaction. The callback exchange does KMS unwrap, a Secret read, the provider token request and KMS wrap inside one transaction. Fixed in E5.1 (6d0bdcd6d) for authorize and in E5.4 (a12248fec) for the callback: every network call runs between SQL transactions.
   - Outbound OAuth: `crates/connection/src/project_connections/oauth.rs::get_token` holds the project transaction and connection lock across KMS and the provider token request. Fixed in E5.4 (a12248fec): no transaction is open across KMS or the provider request. The lease of E5.15 (0488c2172) replaced the session lock.
   - Environment configure: `crates/env/src/env/lifecycle.rs` holds the system transaction across Helm recovery and the host upgrade (600 s Helm timeout). Fixed in E5.6 (c3eb6fb6c) and E5.11 (4826c2250): Helm runs before the SQL transaction.
-  - Host workflow change, enable and disable: `services/host/src/host/workflow/lifecycle.rs` holds the administration transaction across NATS connects and JetStream stream and consumer requests.
+  - Host workflow enable and disable. Closed by C2-07 and H-01 (`ec85be8bf`). Both functions in `services/host/src/host/workflow/lifecycle.rs::{enable, disable}` make JetStream calls outside the administration transactions.
   - Identity session keys: `crates/identity/src/identity/session_keys.rs` wraps new keys through KMS inside the startup and rotation transactions, and `session_exchange.rs::finish_session` can unwrap the signing key through KMS inside the login and renewal transactions. Fixed by wamn-mhgmf: identity encrypts and decrypts session keys before opening a transaction. It signs inside the exchange transaction after it checks the active key under a shared lock.
   - Identity NATS: `crates/identity/src/identity/nats.rs` bootstrap and `nats_store.rs::ensure_env` call KMS inside their transactions, and `ensure_env` runs the resolver lookup inside its transaction. The push and the delete run after commit (F, `crates/identity/src/identity/nats_store.rs`, `services/identity-service/src/nats.rs`, correction 12). Fixed in E5.7 (d000d36e5) for `ensure_env` and in E5.8 (f3d1a4ce7) for the NATS bootstrap, which inserts its keys conflict-safe.
-  - Ingress reads, keyed writes, and workflow operation nodes keep a project transaction open during guest execution. The guest can call bound HTTP or the object store (`crates/plugin/src/operation.rs`, `operation_sql`). Bound HTTP can read a Secret. Fixing this one is a design decision, because it gives up one atomic outcome for SQL and the remote effect.
+  - Ingress reads, keyed writes, and workflow operation nodes keep a project transaction open during guest execution. The guest can call bound HTTP or the object store (`crates/plugin/src/operation.rs`, `operation_sql`). Bound HTTP reads credentials from encrypted project database rows through `crates/connection/src/connection_credentials.rs::read_encrypted_credential` (`4509d2dd9`). The network call during guest execution stays open as a design question. A completed remote effect can persist after SQL rolls back.
 - Late NATS resolver writes (epic not set, found in Epic 5). `services/identity-service/src/nats.rs::State::resolver_request` can time out before a stock resolver write lands, so a write can still land after identity reports a failure (lane report, Not verified here). Preventing it needs a revision check in the resolver (nats-server v2.12.15 `server/accounts.go`).
-- Test-only lifecycle lock API (epic not set, found in Epic 5). `crates/env/src/registry/lifecycle_lock.rs::{acquire_app, acquire_shared}` have only test callers (lane report, Not verified here). Align the API and its docs with the exclusive lock that production uses.
+- Test-only lifecycle lock API (found in Epic 5). Closed before the audit by `377c9873f`. That commit removed `crates/env/src/registry/lifecycle_lock.rs::LifecycleLock::{acquire_app, acquire_shared}`. Production takes the exclusive lock in `LifecycleLock::acquire_env`.
 - Journey package in the ordinary sweep (epic not set, found in Epic 5). `cargo xtask test-changes` prints an ignored-test command for `wamn-journey-tests` and every other selected package. Route it to the authorized kind stage.
 - Worker update on org memberships (epic not set, found in Epic 5). `deploy/sql/apply-grants.sql` lets workers update org membership activity to support locking (lane report, Not verified here). Move the lock behind a narrow SQL function.
 - Inactive org logins at the Pooler (epic not set, found in Epic 5). `deploy/sql/system-pooler-auth.sql::lookup_login` still accepts the logins of an inactive org (lane report, Not verified here). Disable their database roles on deactivation.
@@ -194,9 +199,9 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
 - A test tool runs once against a real target before it lands (standing owner rule, 2026-11-27). At E5.14, `cargo xtask pooler-capacity` landed without a run on kind. `show_pools` called `psql -Xtw --csv`, and `-t` drops the CSV header, so every snapshot failed with "missing field `database`" (F, 871d1d96d). [Build and test](../../CLAUDE.md#build-and-test) records the rule.
 - Guest pins in root checks (epic not set, owner ruling 2026-11-26). The root checks that lanes run do not build guests against their pin files, so a router change can land with a stale pin (E4.7, 33532cfc6). Add the pin check to the root checks.
 - The stock runtime-operator Service targets a port named `https` that its Deployment does not declare (`runtime-operator/templates/operator/service.yaml`) (epic not set, found in Epic 4, lane report, Not verified here). No caller uses that Service today.
-- Stale test docs (epic not set, found in E6.5, lane report, Not verified here). Audit removed the `Kind fixture` section from `apps/netsuite/README.md` because it named the absent `env_apply_kind` target.
+- Stale NetSuite test docs (found in E6.5). Closed in `2c93a8ca6`. The audit removed `apps/netsuite/README.md::Kind fixture` because it named the absent `env_apply_kind` target.
 - Platform UI test failures at E5.1, E5.4, and d9d724dcb (F). The member-screen test in `projects.test.tsx` failed to find Alex. The cookie test in `shell.test.tsx` also failed. Root checks did not report either failure. E6.4 fixed the cookie test. The member-screen test passed in the Audit lane.
-- Saved data removal (epic not set, found in E6.4, lane report, Not verified here). Audit item S-03 removes the platform UI code that saves session details and permissions in the browser.
+- Saved data in the platform UI (found in E6.4). Closed by S-03 (`59ce0c4a6`). The audit removed session and permission storage from `apps/platform_ui/src/shell.tsx::Session`.
 - A rewritten migration moves the package version (standing owner rule, 2026-11-28). A package whose published migration is rewritten in place moves its version in the same commit. A publish under an existing tag runs the append check, and a new tag has none (F, `crates/release/src/release_package.rs::push_package`, `crates/release/src/release_package/plan.rs::validate_append`). Precedent: 42f318cfe. The stamp-key baselines of 3e2cfa72e moved no version, and `wamn deploy` refused them on kind with "changed migration migrations/0001_initial.sql" (F, wamn-2fdt5).
 - Host shutdown (X5). With `hostNamespaces: []` and `-host-namespaces=` in the platform values, the operator sends no stop to a deleted host pod. The kind run reported a drain of about 300 seconds and exit status 1 (`8fe6959fd`). Design the fix separately. Keep environment namespaces out of platform values so that a new environment needs no platform change.
 - GKE network enforcement. Create the next cluster with Dataplane V2 so that it enforces NetworkPolicy from the start. Record the creation command in [Google Cloud](../operations/gcp.md).
@@ -212,7 +217,7 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 
 | Question | Answer |
 | --- | --- |
-| Is component code hostile to other projects of its environment? | No. Projects of one environment trust each other at run time. Inside a project, a forged identity is detected, not prevented. |
+| Is component code hostile to other projects of its environment? | No. Projects of one environment trust each other at run time. Inside a project, the host stops guest SQL when the transaction ID changes (T14). |
 | Are orgs hostile to each other at the node? | Yes. Pod security on every tenant namespace. Nodes shared by default, a node pool per org as a setting. |
 | Is a host pod inside the control-plane trust? | No. Publish rights are narrowed. The false heartbeat is accepted by default. An operator per org is a setting. |
 | Is identity the one point of trust for every key? | Yes. A backup, more than one instance in production, and a KMS key that outlives the cluster. |
@@ -251,7 +256,7 @@ In scope: the host, control, identity, the web proxy, the CDC reader, the six ch
 - Host and CDC reader NATS creds do not expire. Identity revokes them.
 - Host pods read encrypted connection credentials through the project platform login.
 - The environment chart includes the stock chart's private template files by path. The chart update review catches a file move.
-- Inside one project database, a forged transaction identity and an early guest commit are detected, not prevented (T14).
+- Inside one project database, an early guest commit can store partial work before the host detects it (T14).
 - During a rollout the old code cannot open new connections on an egress port that the new release dropped. Future option: render the ports of both releases.
 
 ### Assumptions about the cluster
@@ -362,6 +367,16 @@ Build workflows after the cloud and production work and the inventory app. Do no
 - An authoring check refusing a workflow whose publish subject matches its own entry subject.
 - A run rate limit per workflow.
 - A Request workflow gets a new delivery for each caller request, so a caller's own retry has a new key.
+
+### W13. Audit items deferred to Epic 8
+
+- J-07 (`crates/event/src/matching.rs::Conditions::matches`). Data change conditions use JMESPath. The `jsonata` palette guest evaluates JSONata expressions. Keep both, or use JSONata throughout and replace the stored conditions and the old-image check (owner ruling 2026-11-29, defer to the workflow work).
+- L-25 (`crates/app/src/app_config.rs::check_authored_workflow`). Workflow authoring uses three hardcoded palette names to exempt calls from the default write classification. In `crates/env/src/app_chart/plan.rs`, set `AppOperation.type_` to `Some(AppOperationType::Read)` for read-only palette exports. Derive this from admitted component effects or declare it in the palette files. Remove the palette branch and the three name exemptions (owner ruling 2026-11-29, defer to the workflow work).
+- Q-graph (`apps/guests/workflow-service/src/graph.rs::Graph::parse`). The guest repeats the format 0.3 types and checks. Link `wamn-workflow-graph`, or keep just the fields the guest walks and rely on the host's checks (owner ruling 2026-11-29, defer to the workflow work).
+- Q-palette (`crates/env/src/app_chart/plan.rs::published_components`). Deploys omit `blob-put`, `http-page`, `http-request`, `jsonata`, `label-render` and `transform`. Keep them until Epic 8 (owner ruling 2026-11-29, defer to the workflow work). If the guests go, remove their workspace entries, the build code in `crates/build/src/palette.rs`, and the palette publication and bundle output in `xtask/src/platform.rs::run`. If they ship, fix the open guest defects before adding them to the app chart and release. Q-page still needs to cancel a pending send when its deadline passes.
+- X-09 (`crates/workflow-graph/src/lib.rs::WorkflowGraph::parse`). The host and guest can disagree on graph validity and repeat the main port name. Share the graph types and checks directly, or split out the portable types and checks first. Share the main port constant too (owner ruling 2026-11-29, defer to the workflow work).
+- Q-http (`apps/guests/http-page/src/lib.rs::collect_pages`, `apps/guests/http-request/src/lib.rs::classify_response`). Paging and single requests use separate guests. Merge them with optional paging, or keep two guests and link a shared guest library. Both retry 408. R9-03 (`f7c96cd9a`) moved `classify_status`, `required_string`, `response_error` and `retry_after_ms` to `apps/guests/http-common.rs` (owner ruling 2026-11-29, defer to the workflow work).
+- Q-label (`apps/guests/label-render/src/lib.rs::Component::run`). The platform palette includes an app-specific label renderer. Keep all six palette guests until Epic 8. Then remove the label guest, its member entry in `apps/Cargo.toml` and its exemption in `crates/app/src/app_config.rs::check_authored_workflow`. Apps that print labels supply their own renderer (owner ruling 2026-11-29, defer to the workflow work).
 
 ## 7. Standing rules
 
