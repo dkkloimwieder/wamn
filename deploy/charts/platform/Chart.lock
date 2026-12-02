@@ -4,9 +4,9 @@ dependencies:
   version: 2.12.3
 - name: nats
   repository: https://nats-io.github.io/k8s/helm/charts
-  version: 2.15.3
+  version: 2.15.2
 - name: opentelemetry-collector
   repository: https://open-telemetry.github.io/opentelemetry-helm-charts
   version: 0.184.1
-digest: sha256:6ab5f5fa281f2443cdd14eef869e25d1b26dfc925b99b9865dfb9aee69125231
-generated: "2026-12-02T02:02:07.137227063-05:00"
+digest: sha256:725af809a4bdb8ad404c3b1872857d247871ff35504d92906840cea4c50538fe
+generated: "2026-12-02T01:11:41.874865423-05:00"
