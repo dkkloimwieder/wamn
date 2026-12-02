@@ -7,7 +7,7 @@ mod test_util;
 use crate::platform_registry::require_host_tag;
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -77,7 +77,7 @@ pub fn read_platform_version(path: &Path) -> anyhow::Result<String> {
 
     let source = std::fs::read_to_string(path)
         .with_context(|| format!("read platform chart {}", path.display()))?;
-    let chart: Chart = serde_yaml::from_str(&source).with_context(|| {
+    let chart: Chart = serde_saphyr::from_str(&source).with_context(|| {
         format!(
             "read top-level version from platform chart {}",
             path.display()
@@ -102,19 +102,32 @@ pub fn stamp(chart: &Path, set: &ImageSet, out: &Path) -> anyhow::Result<PathBuf
             "the {name} image {image} is not pinned by digest"
         );
     }
+    let path = chart.join("values.yaml");
+    let stamped = stamp_values(
+        &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+        set,
+    )?;
     copy_dir(chart, out)?;
     let path = out.join("values.yaml");
-    let mut values: Value = serde_yaml::from_str(
-        &std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?,
+    std::fs::write(&path, stamped).with_context(|| format!("write {}", path.display()))?;
+    Ok(out.to_owned())
+}
+
+fn stamp_values(source: &[u8], set: &ImageSet) -> anyhow::Result<String> {
+    let mut values: Value = serde_saphyr::from_slice_with_options(
+        source,
+        serde_saphyr::options! { with_snippet: false, legacy_octal_numbers: true },
     )
-    .context("parse the chart's default values")?;
+    .map_err(|_| anyhow::anyhow!("parse the chart's default values"))?;
     let platform = &mut values["platform"];
     platform["host"]["image"] = set.host.clone().into();
     platform["roles"]["ingress"]["image"] = set.ingress.clone().into();
     platform["workflow"]["image"] = set.workflow.clone().into();
-    std::fs::write(&path, serde_yaml::to_string(&values)?)
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(out.to_owned())
+    // Quote strings regardless of which scalar types the Helm reader infers.
+    Ok(serde_saphyr::to_string_with_options(
+        &values,
+        serde_saphyr::ser_options! { quote_all: true },
+    )?)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
@@ -130,4 +143,41 @@ fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_preserves_values_from_merges_and_aliases() -> anyhow::Result<()> {
+        let source = br"
+defaults: &defaults
+  mode: '0400'
+  image: &original |-
+    old
+platform:
+  host:
+    <<: *defaults
+    image: *original
+  roles:
+    ingress: {image: *original}
+  workflow: {image: *original}
+unchanged: *original
+strings: ['0400', '1_000', 'yes', 'on', '1e3', '0x1F', '~', 'null', '']
+";
+        let set = ImageSet {
+            host: "host:tag".into(),
+            ingress: "ingress:tag".into(),
+            workflow: "workflow:tag".into(),
+        };
+        let output = stamp_values(source, &set)?;
+        let values: Value = serde_saphyr::from_str(&output)?;
+        let mut expected: Value = serde_saphyr::from_slice(source)?;
+        expected["platform"]["host"]["image"] = set.host.into();
+        expected["platform"]["roles"]["ingress"]["image"] = set.ingress.into();
+        expected["platform"]["workflow"]["image"] = set.workflow.into();
+        assert_eq!(values, expected);
+        Ok(())
+    }
 }

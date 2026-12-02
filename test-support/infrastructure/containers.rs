@@ -212,7 +212,7 @@ pub fn render_platform_with(values: Value, show_only: &[&str]) -> Result<Vec<Val
     use wamn_platform_install::platform_install::{ChartPhase, write_chart_values};
 
     let chart = Path::new(PLATFORM_CHART);
-    let metadata: Value = serde_yaml::from_slice(
+    let metadata: Value = serde_saphyr::from_slice(
         &std::fs::read(chart.join("Chart.yaml")).context("read the platform chart metadata")?,
     )?;
     let mut resolved = Vec::new();
@@ -266,7 +266,7 @@ impl Nats {
 /// returns. Each Certificate Secret holds a new self-signed certificate for the
 /// names of the rendered Certificate.
 pub async fn start_nats(platform: &[Value], operator_include: &str) -> Result<Nats> {
-    let values: PlatformValues<'_> = serde_yaml::from_str(PLATFORM_VALUES)?;
+    let values: PlatformValues<'_> = serde_saphyr::from_str(PLATFORM_VALUES)?;
     let image_reference = values.nats.container.image.full_image_name;
     let statefulset = values.nats.fullname_override;
     let pod = &rendered(platform, "StatefulSet", statefulset)?["spec"]["template"]["spec"];

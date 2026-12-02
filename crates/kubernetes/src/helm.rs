@@ -2,14 +2,14 @@
 pub(super) mod plan;
 use anyhow::{Context as _, ensure};
 use k8s_openapi::jiff::Timestamp;
-use serde::Deserialize as _;
 use serde_json::Value;
+use serde_saphyr::granit_parser::{ErrorKind as ParserKind, InputIoError};
 use std::{
     error::Error,
     ffi::OsStr,
-    fmt,
+    fmt, io,
     num::NonZeroU32,
-    process::{Output, Stdio},
+    process::{ExitStatus, Output, Stdio},
     time::Duration,
 };
 use tokio::time::{Instant, timeout_at};
@@ -257,14 +257,147 @@ impl Error for UpgradeRolledBack {
     }
 }
 
+#[derive(Debug)]
+enum ManifestFailure {
+    Encoding,
+    Syntax,
+    InvalidValue,
+    Read,
+}
+
+impl fmt::Display for ManifestFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Encoding => "invalid UTF-8",
+            Self::Syntax => "invalid YAML syntax",
+            Self::InvalidValue => "invalid YAML value",
+            Self::Read => "input read failed",
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ManifestParserFailure(ParserKind);
+
+impl ManifestParserFailure {
+    fn sanitized(kind: &ParserKind) -> Self {
+        // Retain the variant and discard payloads that can come from the document or input.
+        Self(match kind {
+            ParserKind::InputIo { .. } => ParserKind::InputIo {
+                error: InputIoError::from_message("input read failed"),
+            },
+            ParserKind::InputDecoding { .. } => ParserKind::InputDecoding {
+                message: String::new(),
+            },
+            ParserKind::Custom(_) => ParserKind::Custom(String::new()),
+            ParserKind::UnexpectedCharacter { .. } => {
+                ParserKind::UnexpectedCharacter { character: '?' }
+            }
+            ParserKind::MismatchedFlowCollectionEnd { .. } => {
+                ParserKind::MismatchedFlowCollectionEnd {
+                    open: '?',
+                    close: '?',
+                }
+            }
+            ParserKind::UnclosedFlowCollection { .. } => {
+                ParserKind::UnclosedFlowCollection { open: '?' }
+            }
+            kind => kind.clone(),
+        })
+    }
+}
+
+impl fmt::Display for ManifestParserFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The parser's Debug output starts with the variant name.
+        let kind = format!("{:?}", self.0);
+        let name = kind.split([' ', '(']).next().unwrap_or(&kind);
+        write!(f, "YAML parser reported {name}")
+    }
+}
+
+impl Error for ManifestParserFailure {}
+
+/// A manifest decoding failure with only information safe to report.
+#[derive(Debug)]
+pub struct ManifestDecodeError {
+    failure: ManifestFailure,
+    location: Option<serde_saphyr::Location>,
+    cause: Option<ManifestParserFailure>,
+}
+
+impl From<&serde_saphyr::Error> for ManifestDecodeError {
+    fn from(error: &serde_saphyr::Error) -> Self {
+        use serde_saphyr::Error as Yaml;
+        let failure = match error {
+            Yaml::InvalidUtf8Input => ManifestFailure::Encoding,
+            Yaml::IOError { cause } if cause.kind() == io::ErrorKind::InvalidData => {
+                ManifestFailure::Encoding
+            }
+            Yaml::IOError { .. } => ManifestFailure::Read,
+            Yaml::Eof { .. } | Yaml::ExternalMessage { .. } => ManifestFailure::Syntax,
+            _ => ManifestFailure::InvalidValue,
+        };
+        let cause = match error {
+            Yaml::ExternalMessage { source, .. } => match source.as_ref() {
+                serde_saphyr::ExternalMessageSource::Parser(parser) => {
+                    Some(ManifestParserFailure::sanitized(parser.kind()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        Self {
+            failure,
+            location: error.location(),
+            cause,
+        }
+    }
+}
+
+impl fmt::Display for ManifestDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "decode Helm release manifest: {}", self.failure)?;
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                " at line {}, column {}",
+                location.line(),
+                location.column()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for ManifestDecodeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause.as_ref().map(|cause| cause as &dyn Error)
+    }
+}
+
+/// Read objects from a Helm release manifest.
+pub fn manifest_documents<'a>(
+    manifest: &'a mut &[u8],
+) -> impl Iterator<Item = Result<Value, ManifestDecodeError>> + 'a {
+    serde_saphyr::read_with_options(
+        manifest,
+        serde_saphyr::options! {
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+            with_snippet: false,
+        },
+    )
+    .map(|document| document.map_err(|error| ManifestDecodeError::from(&error)))
+}
+
 fn require_app_service_route(
-    manifest: &[u8],
+    mut manifest: &[u8],
     namespace: &str,
     release: &str,
 ) -> anyhow::Result<()> {
     let service = format!("{release}-http");
-    for document in serde_yaml::Deserializer::from_slice(manifest) {
-        let object = Value::deserialize(document)?;
+    for object in manifest_documents(&mut manifest) {
+        let object = object?;
         if object["kind"] == "Service"
             && object["metadata"]["name"] == service
             && object["metadata"]["namespace"] == namespace
@@ -278,6 +411,56 @@ fn require_app_service_route(
         }
     }
     anyhow::bail!("application release {namespace}/{release} has no mounted Service route");
+}
+
+#[derive(Debug)]
+struct ManifestCommandError {
+    status: ExitStatus,
+    cause: io::Error,
+}
+
+impl ManifestCommandError {
+    fn from_output(output: &Output) -> Self {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        let contains = |messages: &[&str]| messages.iter().any(|message| stderr.contains(message));
+        // Helm can report denied access as an unreachable cluster.
+        let (category, message) = if contains(&["release: not found", "release not found"]) {
+            (io::ErrorKind::NotFound, "Helm revision is absent")
+        } else if contains(&[
+            "forbidden",
+            "unauthorized",
+            "permission denied",
+            "provide credentials",
+        ]) {
+            (io::ErrorKind::PermissionDenied, "Kubernetes access denied")
+        } else if contains(&[
+            "cluster unreachable",
+            "connection refused",
+            "connection reset",
+            "i/o timeout",
+            "no such host",
+        ]) {
+            (io::ErrorKind::NotConnected, "Kubernetes connection failed")
+        } else {
+            (io::ErrorKind::Other, "Helm reported an unclassified error")
+        };
+        Self {
+            status: output.status,
+            cause: io::Error::new(category, message),
+        }
+    }
+}
+
+impl fmt::Display for ManifestCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "helm get manifest failed with {}", self.status)
+    }
+}
+
+impl Error for ManifestCommandError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
 }
 
 pub(crate) async fn app_revision_manifest(
@@ -307,13 +490,9 @@ pub(crate) async fn app_revision_manifest(
         .await
         .with_context(read_error)?;
     if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            !error.contains("release: not found") && !error.contains("release not found"),
-            "Helm revision {revision} is absent"
-        );
+        return Err(ManifestCommandError::from_output(&output)).with_context(read_error);
     }
-    let manifest = stdout(output, "helm").with_context(read_error)?;
+    let manifest = output.stdout;
     require_app_service_route(&manifest, &target.namespace, name)
         .with_context(|| format!("application Helm revision {revision} cannot be restored"))?;
     Ok((revision, manifest))
@@ -611,6 +790,77 @@ mod tests {
         let mounted = service(&json!({"app":"stock","project":"shop","digest":digest}));
         assert!(require_app_service_route(old, "acme--dev", "app").is_err());
         assert!(require_app_service_route(mounted.as_bytes(), "acme--dev", "app").is_ok());
+    }
+
+    #[test]
+    fn app_rollback_reads_the_last_value_in_a_stored_revision() {
+        let digest = wamn_digest::bytes_sha256(b"release");
+        let annotation = json!({"app":"stock","project":"shop","digest":digest});
+        let manifest = format!(
+            "kind: Service\nmetadata:\n  name: old-name\n  name: app-http\n  namespace: acme--dev\n  labels:\n    {WEB_RELEASE_LABEL}: 'true'\n  annotations:\n    {WEB_RELEASE_ANNOTATION}: '{annotation}'"
+        );
+        assert!(require_app_service_route(manifest.as_bytes(), "acme--dev", "app").is_ok());
+    }
+
+    #[test]
+    fn manifest_error_reports_a_safe_category_and_location() {
+        let mut manifest = b"kind: Secret\nstringData: {token: sample-only]".as_slice();
+        let error = manifest_documents(&mut manifest)
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error.failure, ManifestFailure::Syntax));
+        assert_eq!(error.location.as_ref().unwrap().line(), 2);
+        let cause = error
+            .source()
+            .unwrap()
+            .downcast_ref::<ManifestParserFailure>()
+            .unwrap();
+        assert!(matches!(
+            cause.0,
+            ParserKind::MismatchedFlowCollectionEnd { .. }
+        ));
+        assert!(!format!("{error:#?} {error} {cause}").contains("sample-only"));
+    }
+
+    #[test]
+    fn manifest_reader_reports_invalid_utf8_as_a_decode_failure() {
+        let mut manifest = b"kind: Secret\nstringData: {token: \xff}".as_slice();
+        let error = manifest_documents(&mut manifest)
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error.failure, ManifestFailure::Encoding));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_manifest_command_retains_status_and_safe_cause() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for (stderr, expected) in [
+            ("Error: release: not found", io::ErrorKind::NotFound),
+            (
+                "Error: Kubernetes cluster unreachable: forbidden",
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                "Error: Kubernetes cluster unreachable: connection refused",
+                io::ErrorKind::NotConnected,
+            ),
+            ("Error: unknown failure", io::ErrorKind::Other),
+        ] {
+            let output = Output {
+                status: ExitStatus::from_raw(17 << 8),
+                stdout: b"sample-stdout".to_vec(),
+                stderr: format!("{stderr}\nsample-stderr").into_bytes(),
+            };
+            let error = ManifestCommandError::from_output(&output);
+            assert_eq!(error.status.code(), Some(17));
+            let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(cause.kind(), expected);
+            assert!(!format!("{error:?} {error}").contains("sample-"));
+        }
     }
 
     #[test]

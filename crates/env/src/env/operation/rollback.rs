@@ -1,21 +1,19 @@
 //! Read application configuration from a stored rollback workload.
 
 use anyhow::Context as _;
-use serde::Deserialize as _;
-use serde_json::Value;
 use wamn_app::app_config::{APP_CONFIG, AppConfig};
 use wamn_kubernetes::web_release::PACKAGE_DIGEST_ANNOTATION;
 
 use crate::env::document::WorkloadRelease;
 
 pub(super) fn read_app(
-    manifest: &[u8],
+    mut manifest: &[u8],
     namespace: &str,
     name: &str,
     revision: u32,
 ) -> anyhow::Result<(WorkloadRelease, AppConfig)> {
-    for document in serde_yaml::Deserializer::from_slice(manifest) {
-        let workload = Value::deserialize(document)?;
+    for workload in wamn_kubernetes::helm::manifest_documents(&mut manifest) {
+        let workload = workload?;
         if workload["kind"] != "WorkloadDeployment"
             || workload["metadata"]["namespace"] != namespace
             || workload["metadata"]["name"] != name
@@ -37,7 +35,8 @@ pub(super) fn read_app(
                 package_digest,
                 revision,
             },
-            serde_json::from_str(app)?,
+            serde_json::from_str(app)
+                .map_err(|_| anyhow::anyhow!("decode rollback application configuration"))?,
         ));
     }
     anyhow::bail!("rollback revision has no application workload")

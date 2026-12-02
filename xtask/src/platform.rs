@@ -71,7 +71,11 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
     let chart = root.join("deploy/charts/app");
     let version = release_chart::chart_version(&chart)?;
     let ui = if let Some(file) = args.cluster.as_deref() {
-        let values: Value = serde_yaml::from_slice(&std::fs::read(file)?)?;
+        let values: Value = serde_saphyr::from_slice_with_options(
+            &std::fs::read(file)?,
+            serde_saphyr::options! { with_snippet: false },
+        )
+        .map_err(|_| anyhow::anyhow!("parse platform values"))?;
         values
             .pointer("/gcp/buckets/web")
             .and_then(Value::as_str)
@@ -293,16 +297,24 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
     release_chart::bundle::prepare_payload(&root, &stamped)?;
     let control_image = images.remove("control").context("control image")?;
     let path = stamped.join("platform/platform/values.yaml");
-    let mut platform: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    let mut platform: Value = serde_saphyr::from_slice_with_options(
+        &std::fs::read(&path)?,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
     platform["identity"]["image"] = images.remove("identity").context("identity image")?.into();
     platform["edge"]["image"] = images.remove("edge-web").context("edge web image")?.into();
     platform["systemSql"]["image"] = control_image.as_str().into();
-    std::fs::write(path, serde_yaml::to_string(&platform)?)?;
+    std::fs::write(path, serde_saphyr::to_string(&platform)?)?;
     let path = stamped.join("platform/org/values.yaml");
-    let mut org: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    let mut org: Value = serde_saphyr::from_slice_with_options(
+        &std::fs::read(&path)?,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
     org["control"]["image"] = control_image.into();
     org["control"]["platformUi"] = serde_json::to_value(ui_digest)?;
-    std::fs::write(path, serde_yaml::to_string(&org)?)?;
+    std::fs::write(path, serde_saphyr::to_string(&org)?)?;
     println!("{}", stamped.display());
     std::fs::copy(
         components.path().join("ingress.wasm"),

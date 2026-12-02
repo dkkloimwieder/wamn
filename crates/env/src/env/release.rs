@@ -52,13 +52,13 @@ pub(super) async fn apply_app(
     target: &Target,
     chart: &Path,
     name: &str,
-    values: &serde_yaml::Value,
+    values: &Value,
     deadline: Instant,
     readiness: Duration,
 ) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("app.yaml");
-    std::fs::write(&path, serde_yaml::to_string(values)?)?;
+    std::fs::write(&path, serde_saphyr::to_string(values)?)?;
     let namespace = helm::org_release_namespace(&target.namespace);
     timeout_at(deadline, async {
         let wait = Wait::WatcherUntil {

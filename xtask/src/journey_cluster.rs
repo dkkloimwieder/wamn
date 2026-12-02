@@ -109,7 +109,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
-    let (values, base_domain, oauth_secret) = platform_values(&bundle, &endpoint, &directory)?;
+    let (values, base_domain, oauth_secret) = platform_values(&bundle, &endpoint)?;
     let registry_auth_file = directory.join("registry-auth.json");
     std::fs::write(
         &registry_auth_file,
@@ -148,7 +148,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             command
                 .current_dir(root)
                 .args(["platform", "deploy"])
-                .arg(&values)
+                .arg(values.path())
                 .arg("--chart")
                 .arg(&bundle)
                 .args(["--only", chart])
@@ -225,26 +225,29 @@ fn private_directory() -> anyhow::Result<PathBuf> {
 fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
-    directory: &Path,
-) -> anyhow::Result<(PathBuf, String, String)> {
+) -> anyhow::Result<(tempfile::NamedTempFile, String, String)> {
     let charts = bundle.join("platform/platform");
-    let mut values: serde_yaml::Value =
-        serde_yaml::from_slice(&std::fs::read(charts.join("values-kind.yaml"))?)?;
-    values.apply_merge()?;
+    let mut values: Value = serde_saphyr::from_slice_with_options(
+        &std::fs::read(charts.join("values-kind.yaml"))?,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
     let values = values
-        .as_mapping_mut()
+        .as_object_mut()
         .context("kind values must be a mapping")?;
     values.insert(
         "registryEndpoint".into(),
-        serde_yaml::to_value(serde_json::json!({
+        json!({
             "addressType": "IPv4",
             "address": endpoint.address,
             "port": endpoint.port,
-        }))?,
+        }),
     );
-    let mut defaults: serde_yaml::Value =
-        serde_yaml::from_slice(&std::fs::read(charts.join("values.yaml"))?)?;
-    defaults.apply_merge()?;
+    let defaults: Value = serde_saphyr::from_slice_with_options(
+        &std::fs::read(charts.join("values.yaml"))?,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
     let base_domain = values
         .get("platformDomain")
         .unwrap_or(&defaults["platformDomain"])
@@ -259,9 +262,9 @@ fn platform_values(
         .filter(|name| !name.is_empty())
         .context("the platform values have no identity.oauthSecret")?
         .to_owned();
-    let path = directory.join("platform-kind.yaml");
-    std::fs::write(&path, serde_yaml::to_string(&values)?)?;
-    Ok((path, base_domain, oauth_secret))
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), serde_saphyr::to_string(&values)?)?;
+    Ok((file, base_domain, oauth_secret))
 }
 
 /// Prepare operator inputs for one journey org or environment.

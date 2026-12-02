@@ -59,7 +59,7 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
         false,
     );
     let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/project");
-    let metadata: Value = serde_yaml::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
+    let metadata: Value = serde_saphyr::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
     let release_namespace = wamn_kubernetes::helm::org_release_namespace(&namespace);
     let mut render = json!({
         "chart": chart, "version": metadata["version"], "name": release,

@@ -39,7 +39,7 @@ sqlx = { workspace = true }
 async-trait = { workspace = true }
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_yaml = { workspace = true }
+serde-saphyr.workspace = true
 humantime = { workspace = true }
 async-nats = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }

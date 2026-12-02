@@ -238,8 +238,26 @@ const HOST_PLUGIN_SECRET_DIRECTORY: &str = "/etc/wasmcloud/host-plugin-secrets";
 /// connection with its credentials, as `wash host` does. A binding with its own
 /// server uses its own credential and TLS settings.
 fn plugin_bindings(args: &HostArgs, source: &str) -> anyhow::Result<plugin::PluginBindings> {
-    let config: UserConfig =
-        serde_yaml::from_str(source).context("decode the host configuration file")?;
+    let config: UserConfig = serde_saphyr::from_str_with_options(
+        source,
+        serde_saphyr::options! {
+            with_snippet: false,
+            null_as_string: true,
+            merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
+        },
+    )
+    .map_err(|error| {
+        error.location().map_or_else(
+            || anyhow::anyhow!("decode the host configuration file"),
+            |location| {
+                anyhow::anyhow!(
+                    "decode the host configuration file at line {}, column {}",
+                    location.line(),
+                    location.column()
+                )
+            },
+        )
+    })?;
     for entry in &config.host.plugins {
         for secret in &entry.secret_from {
             let source = config
@@ -260,7 +278,7 @@ fn plugin_bindings(args: &HostArgs, source: &str) -> anyhow::Result<plugin::Plug
             None | Some("deny") => plugin::WorkloadConfigPolicy::Deny,
             Some("allow") => plugin::WorkloadConfigPolicy::Allow,
             Some("warn") => plugin::WorkloadConfigPolicy::Warn,
-            Some(other) => anyhow::bail!("plugin {} has workloadConfig {other:?}", entry.id),
+            Some(_) => anyhow::bail!("invalid plugin workloadConfig"),
         };
         let mut set = plugin::PluginBindingSet::new(entry.id.clone())
             .with_base(entry.config.into())
@@ -958,6 +976,21 @@ host:
         assert!(
             plugin_bindings(&args, "host:\n  plugins:\n    - id: x\n      image: y\n").is_err()
         );
+    }
+
+    #[test]
+    fn malformed_binding_configuration_does_not_expose_input() {
+        let args = parse(["wamn-host"]).unwrap().args;
+        let source = r"
+host:
+  plugins:
+    - id: wasmcloud-nats
+      config:
+        creds: in-memory-marker
+      unexpected: [not valid
+";
+        let error = plugin_bindings(&args, source).err().unwrap();
+        assert!(!format!("{error:#}").contains("in-memory-marker"));
     }
 
     /// The chart's native memory settings reach `HostMemoryBudgets` intact.

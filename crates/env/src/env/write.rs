@@ -8,7 +8,7 @@ use crate::app_chart::{
     plan::{self as chart, Publication, PublishedOperation, ValuesInput},
 };
 use anyhow::Context as _;
-use serde_yaml::Value;
+use serde_json::Value;
 use wamn_platform_install::release_chart::bundle::SelectedChart;
 use wamn_release::publish_release::{deploy_runtime_schema, deployment_routes, route_contracts};
 
@@ -89,20 +89,18 @@ pub fn release_values(
         route,
     })?;
     let repository = wamn_oci_reference::parse_component_artifact_base(component_repository)?;
-    let components = chart::published_components(package_manifests)
-        .map(|(package, component)| {
-            let name = chart::component_name(package, &component.descriptor.component);
-            let image = format!(
-                "{}/{}@{}",
-                repository.registry(),
-                repository.repository(),
-                component.image_digest
-            );
-            serde_yaml::to_value(serde_json::json!({"name": name, "image": image}))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let components = chart::published_components(package_manifests).map(|(package, component)| {
+        let name = chart::component_name(package, &component.descriptor.component);
+        let image = format!(
+            "{}/{}@{}",
+            repository.registry(),
+            repository.repository(),
+            component.image_digest
+        );
+        serde_json::json!({"name": name, "image": image})
+    });
     rendered["components"]
-        .as_sequence_mut()
+        .as_array_mut()
         .expect("release values contain a component list")
         .extend(components);
     Ok(rendered)
@@ -121,7 +119,7 @@ pub(super) fn workload_images<'a>(
         .as_str()
         .unwrap_or(chart.image("workflow")?);
     let mut images = BTreeSet::from([ingress, workflow]);
-    for component in values["components"].as_sequence().context("components")? {
+    for component in values["components"].as_array().context("components")? {
         images.insert(component["image"].as_str().context("component image")?);
     }
     Ok(images)
