@@ -2,7 +2,6 @@
 pub(super) mod plan;
 use anyhow::{Context as _, ensure};
 use k8s_openapi::jiff::Timestamp;
-use serde::Deserialize as _;
 use serde_json::Value;
 use std::{
     error::Error,
@@ -257,14 +256,59 @@ impl Error for UpgradeRolledBack {
     }
 }
 
+/// A Helm manifest decode error that retains only the parser location.
+#[derive(Debug)]
+pub struct InvalidManifest {
+    location: Option<serde_saphyr::Location>,
+}
+
+impl From<serde_saphyr::Error> for InvalidManifest {
+    fn from(error: serde_saphyr::Error) -> Self {
+        Self {
+            location: error.location(),
+        }
+    }
+}
+
+impl fmt::Display for InvalidManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("could not decode Helm release manifest")?;
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                " at line {}, column {}",
+                location.line(),
+                location.column()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for InvalidManifest {}
+
+/// Read objects from a Helm release manifest.
+pub fn manifest_documents<'a>(
+    manifest: &'a mut &[u8],
+) -> impl Iterator<Item = Result<Value, InvalidManifest>> + 'a {
+    serde_saphyr::read_with_options(
+        manifest,
+        serde_saphyr::options! {
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+            with_snippet: false,
+        },
+    )
+    .map(|document| document.map_err(InvalidManifest::from))
+}
+
 fn require_app_service_route(
-    manifest: &[u8],
+    mut manifest: &[u8],
     namespace: &str,
     release: &str,
 ) -> anyhow::Result<()> {
     let service = format!("{release}-http");
-    for document in serde_yaml::Deserializer::from_slice(manifest) {
-        let object = Value::deserialize(document)?;
+    for object in manifest_documents(&mut manifest) {
+        let object = object?;
         if object["kind"] == "Service"
             && object["metadata"]["name"] == service
             && object["metadata"]["namespace"] == namespace
@@ -278,6 +322,28 @@ fn require_app_service_route(
         }
     }
     anyhow::bail!("application release {namespace}/{release} has no mounted Service route");
+}
+
+fn manifest_stdout(
+    output: anyhow::Result<Output>,
+    namespace: &str,
+    name: &str,
+    revision: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let read_error =
+        || format!("read the Helm manifest for {namespace}/{name} revision {revision}");
+    let output = output.with_context(read_error)?;
+    if !output.status.success() {
+        ensure!(
+            !String::from_utf8_lossy(&output.stderr).contains("release: not found"),
+            "Helm revision {revision} is absent"
+        );
+        return Err(
+            anyhow::anyhow!("helm get manifest failed with {}", output.status)
+                .context(read_error()),
+        );
+    }
+    Ok(output.stdout)
 }
 
 pub(crate) async fn app_revision_manifest(
@@ -301,19 +367,8 @@ pub(crate) async fn app_revision_manifest(
     };
     let revision_arg = revision.to_string();
     let arguments = ["get", "manifest", name, "--revision", &revision_arg].map(OsStr::new);
-    let read_error =
-        || format!("read the Helm manifest for {namespace}/{name} revision {revision}");
-    let output = output(&target_arguments(target, &namespace, &arguments))
-        .await
-        .with_context(read_error)?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        ensure!(
-            !error.contains("release: not found") && !error.contains("release not found"),
-            "Helm revision {revision} is absent"
-        );
-    }
-    let manifest = stdout(output, "helm").with_context(read_error)?;
+    let output = output(&target_arguments(target, &namespace, &arguments)).await;
+    let manifest = manifest_stdout(output, &namespace, name, revision)?;
     require_app_service_route(&manifest, &target.namespace, name)
         .with_context(|| format!("application Helm revision {revision} cannot be restored"))?;
     Ok((revision, manifest))
@@ -611,6 +666,71 @@ mod tests {
         let mounted = service(&json!({"app":"stock","project":"shop","digest":digest}));
         assert!(require_app_service_route(old, "acme--dev", "app").is_err());
         assert!(require_app_service_route(mounted.as_bytes(), "acme--dev", "app").is_ok());
+    }
+
+    #[test]
+    fn app_rollback_reads_the_last_value_in_a_stored_revision() {
+        let digest = wamn_digest::bytes_sha256(b"release");
+        let annotation = json!({"app":"stock","project":"shop","digest":digest});
+        let manifest = format!(
+            "kind: Service\nmetadata:\n  name: old-name\n  name: app-http\n  namespace: acme--dev\n  labels:\n    {WEB_RELEASE_LABEL}: 'true'\n  annotations:\n    {WEB_RELEASE_ANNOTATION}: '{annotation}'"
+        );
+        assert!(require_app_service_route(manifest.as_bytes(), "acme--dev", "app").is_ok());
+    }
+
+    #[test]
+    fn manifest_decode_error_reports_the_location_when_known() {
+        for (mut manifest, expected) in [
+            (
+                b"kind: Secret\nstringData: {token: sample-only]".as_slice(),
+                "could not decode Helm release manifest at line 2, column 13",
+            ),
+            (
+                b"kind: Secret\nstringData: {token: sample-only\xff}".as_slice(),
+                "could not decode Helm release manifest",
+            ),
+        ] {
+            let error = manifest_documents(&mut manifest)
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert!(!format!("{error:?}").contains("sample-only"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_manifest_command_reports_read_context_and_exit_status() {
+        use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+
+        let status = ExitStatus::from_raw(17 << 8);
+        let output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: b"Error: release not found".to_vec(),
+        };
+        let error = manifest_stdout(Ok(output), "wamn-helm-acme", "app", 3).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "read the Helm manifest for wamn-helm-acme/app revision 3: helm get manifest failed with {status}"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_command_reports_an_absent_revision() {
+        use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+
+        let output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"Error: release: not found".to_vec(),
+        };
+        let error = manifest_stdout(Ok(output), "wamn-helm-acme", "app", 3).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Helm revision 3 is absent");
     }
 
     #[test]

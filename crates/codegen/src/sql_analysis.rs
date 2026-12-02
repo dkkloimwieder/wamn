@@ -16,8 +16,11 @@ pub struct RelationAccess {
 }
 
 fn parse(sql: &[u8]) -> Result<pg_query::ParseResult, &'static str> {
-    pg_query::parse(std::str::from_utf8(sql).map_err(|_| "SQL is not UTF-8")?)
-        .map_err(|_| "invalid PostgreSQL statement")
+    pg_query::parse(
+        std::str::from_utf8(sql).map_err(|_| "SQL is not UTF-8")?,
+        pg_query::ParserOptions::DEFAULT,
+    )
+    .map_err(|_| "invalid PostgreSQL statement")
 }
 
 fn strings(nodes: &[pg_query::protobuf::Node]) -> Vec<&str> {
@@ -63,18 +66,24 @@ pub(crate) fn nodes(parsed: &pg_query::ParseResult) -> Vec<NodeRef<'_>> {
                 }
             }
             NodeRef::InsertStmt(statement) => {
-                for node in &statement.returning_list {
-                    append(&mut result, node);
+                if let Some(clause) = &statement.returning_clause {
+                    for node in &clause.exprs {
+                        append(&mut result, node);
+                    }
                 }
             }
             NodeRef::UpdateStmt(statement) => {
-                for node in &statement.returning_list {
-                    append(&mut result, node);
+                if let Some(clause) = &statement.returning_clause {
+                    for node in &clause.exprs {
+                        append(&mut result, node);
+                    }
                 }
             }
             NodeRef::DeleteStmt(statement) => {
-                for node in &statement.returning_list {
-                    append(&mut result, node);
+                if let Some(clause) = &statement.returning_clause {
+                    for node in &clause.exprs {
+                        append(&mut result, node);
+                    }
                 }
             }
             NodeRef::OnConflictClause(clause) => {

@@ -39,9 +39,8 @@ chrono = { workspace = true, features = ["clock"] }
 ring = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serde-saphyr = "2.0.0"
+serde-saphyr.workspace = true
 schemars.workspace = true
-serde_yaml = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "signal", "sync", "time"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

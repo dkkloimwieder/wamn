@@ -175,10 +175,11 @@ fn require_chart_version<'a>(metadata: &'a Value, name: &str) -> anyhow::Result<
 }
 
 fn read_yaml(file: &Path) -> anyhow::Result<Value> {
-    serde_yaml::from_slice(
+    serde_saphyr::from_slice_with_options(
         &std::fs::read(file).with_context(|| format!("read {}", file.display()))?,
+        serde_saphyr::options! { with_snippet: false },
     )
-    .with_context(|| format!("decode {}", file.display()))
+    .map_err(|_| anyhow::anyhow!("decode {}", file.display()))
 }
 
 fn require_file(file: &Path) -> anyhow::Result<()> {
@@ -292,7 +293,7 @@ mod tests {
     fn write_values(chart: &TempDir, values: &Value) {
         std::fs::write(
             chart.path().join("values.yaml"),
-            serde_yaml::to_string(values).unwrap(),
+            serde_saphyr::to_string(values).unwrap(),
         )
         .unwrap();
     }

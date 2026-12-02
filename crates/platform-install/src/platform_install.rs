@@ -178,15 +178,20 @@ pub fn app_chart_reference(
 pub fn registry_egress(path: &Path) -> anyhow::Result<serde_json::Value> {
     let read_context = || format!("read platform values from {}", path.display());
     let file = std::fs::File::open(path).with_context(read_context)?;
-    let mut values: serde_yaml::Value = serde_yaml::from_reader(file).with_context(read_context)?;
-    values.apply_merge().with_context(read_context)?;
-    let egress = &values["registryEgress"];
-    if !egress.is_null() {
+    let mut values: Value = serde_saphyr::from_reader_with_options(
+        file,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!(read_context()))?;
+    if let Some(egress) = values
+        .get_mut("registryEgress")
+        .filter(|egress| !egress.is_null())
+    {
         let destinations = egress
-            .as_sequence()
+            .as_array()
             .context("registryEgress must be a list of CIDR and TCP port pairs")?;
         if !destinations.is_empty() {
-            return serde_json::to_value(destinations).context("encode registryEgress");
+            return Ok(egress.take());
         }
     }
 

@@ -5,7 +5,6 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use serde::Deserialize as _;
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt as _, process::Command, time::timeout};
 
@@ -55,7 +54,7 @@ async fn render(entry: &Value, values: &[u8], show_only: &[&str]) -> anyhow::Res
         .await
         .with_context(|| format!("read local Helm chart {chart}"))?;
     ensure!(shown.status.success(), "read local chart {chart}");
-    let metadata: Value = serde_yaml::from_slice(&shown.stdout)?;
+    let metadata: Value = serde_saphyr::from_slice(&shown.stdout)?;
     ensure!(
         metadata["version"] == entry["version"],
         "chart {chart} version {} does not match pinned {}",
@@ -82,16 +81,17 @@ async fn render(entry: &Value, values: &[u8], show_only: &[&str]) -> anyhow::Res
         .with_context(|| format!("render local Helm chart {chart}"))?;
     ensure!(
         output.status.success(),
-        "helm template {chart}: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "helm template {chart} exited with {}",
+        output.status
     );
-    serde_yaml::Deserializer::from_slice(&output.stdout)
-        .map(Value::deserialize)
-        .filter_map(|value| match value {
-            Ok(value) if value.is_null() => None,
-            value => Some(value.map_err(Into::into)),
-        })
-        .collect()
+    serde_saphyr::from_slice_multiple_with_options(
+        &output.stdout,
+        serde_saphyr::options! {
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+            with_snippet: false,
+        },
+    )
+    .map_err(|_| anyhow::anyhow!("parse the rendered Helm objects"))
 }
 
 async fn output(command: &mut Command, input: Option<&[u8]>) -> anyhow::Result<Output> {

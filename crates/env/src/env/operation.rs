@@ -239,7 +239,7 @@ pub(super) async fn app(
                 integration_base,
                 component_base,
             )?;
-            values["workloadNetwork"] = serde_yaml::to_value(&platform.workload_network)?;
+            values["workloadNetwork"] = serde_json::to_value(&platform.workload_network)?;
             let pod_registry = platform.pod_registry.as_ref();
             use_pod_registry(chart, &mut values, pod_registry)?;
             for image in write::workload_images(&values, chart)? {
@@ -340,7 +340,7 @@ pub(super) async fn app(
 /// Apply the pod-local registry references for an application deployment.
 pub fn use_pod_registry(
     chart: &SelectedChart,
-    values: &mut serde_yaml::Value,
+    values: &mut Value,
     pod_registry: Option<&PodRegistry>,
 ) -> anyhow::Result<()> {
     if pod_registry.is_none() {
@@ -353,10 +353,10 @@ pub fn use_pod_registry(
         values["platform"]["workflow"]["image"] = image.into();
     }
     for component in values["components"]
-        .as_sequence_mut()
+        .as_array_mut()
         .expect("release values contain a component list")
     {
-        if let serde_yaml::Value::String(image) = &mut component["image"]
+        if let Value::String(image) = &mut component["image"]
             && let Cow::Owned(pod_image) = pod_registry_reference(image, pod_registry)
         {
             *image = pod_image;
@@ -365,7 +365,7 @@ pub fn use_pod_registry(
     Ok(())
 }
 
-fn app_config(values: &serde_yaml::Value) -> anyhow::Result<AppConfig> {
+fn app_config(values: &Value) -> anyhow::Result<AppConfig> {
     let text = values["route"]["config"][APP_CONFIG]
         .as_str()
         .context("release has no wamn.app configuration")?;

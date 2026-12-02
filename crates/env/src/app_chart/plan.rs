@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, ensure};
-use serde_yaml::{Mapping, Value};
+use serde_json::{Map, Value, json};
 use wamn_app::app_config::{
     AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
 };
@@ -105,7 +105,7 @@ pub fn roles(
         grant_cache_seconds,
         components,
     };
-    let mut config = Mapping::new();
+    let mut config = Map::new();
     for (key, value) in [
         (
             "wamn.project_env_key",
@@ -400,61 +400,52 @@ pub fn values(input: &ValuesInput<'_>) -> anyhow::Result<Value> {
     );
 
     let env = wamn_registry::name::host_status(&input.org, &input.project, &input.env);
-    let mut values = Mapping::new();
+    let mut values = Map::new();
     values.insert(
         "release".into(),
-        mapping([("manifestDigest", input.manifest_digest.to_string())]),
+        json!({"manifestDigest": input.manifest_digest.to_string()}),
     );
     values.insert("env".into(), env.into());
     if let Some(client) = input.client {
-        values.insert("client".into(), serde_yaml::to_value(client)?);
+        values.insert("client".into(), serde_json::to_value(client)?);
     }
     values.insert("namespace".into(), input.namespace.into());
     values.insert("project".into(), input.project.to_string().into());
     values.insert(
         "apps".into(),
-        serde_yaml::to_value(&input.apps).context("render the applications")?,
+        serde_json::to_value(&input.apps).context("render the applications")?,
     );
     values.insert(
         "route".into(),
-        Value::Mapping(Mapping::from_iter([
+        Value::Object(Map::from_iter([
             ("name".into(), INGRESS_COMPONENT.into()),
-            ("config".into(), Value::Mapping(input.route.config.clone())),
+            ("config".into(), Value::Object(input.route.config.clone())),
         ])),
     );
     values.insert(
         "components".into(),
-        serde_yaml::to_value(&input.route.integration_components)?,
+        serde_json::to_value(&input.route.integration_components)?,
     );
     values.insert(
         "connectionPorts".into(),
-        serde_yaml::to_value(&input.route.connection_ports)?,
+        serde_json::to_value(&input.route.connection_ports)?,
     );
     values.insert(
         "hostInterfaces".into(),
-        serde_yaml::to_value(&input.route.host_interfaces)?,
+        serde_json::to_value(&input.route.host_interfaces)?,
     );
     values.insert(
         "hostGroup".into(),
         wamn_registry::name::env_host_name(&input.org, &input.env).into(),
     );
-    Ok(Value::Mapping(values))
-}
-
-fn mapping<const N: usize>(entries: [(&str, String); N]) -> Value {
-    Value::Mapping(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect(),
-    )
+    Ok(Value::Object(values))
 }
 
 /// The application's route workload and its configuration.
 #[derive(Debug, Clone)]
 pub struct Role {
     /// `localResources.config` of the ingress component.
-    pub config: Mapping,
+    pub config: Map<String, Value>,
     pub host_interfaces: Vec<serde_json::Value>,
     pub integration_components: Vec<serde_json::Value>,
     /// The ports of the bound host HTTP connections, opened to public IPv4.

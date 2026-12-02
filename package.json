@@ -2,6 +2,9 @@
   "name": "wamn-web",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^26.14.0"
+  },
   "scripts": {
     "lint": "prettier --check . && eslint .",
     "format": "prettier --write .",
@@ -9,13 +12,13 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.12.0",
-    "eslint-plugin-solid": "^0.18.1",
+    "eslint": "^10.16.0",
+    "eslint-plugin-solid": "^0.20.1",
     "globals": "^17.13.0",
     "prettier": "^3.9.9",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-eslint": "^8.71.1",
+    "typescript-eslint": "^8.74.0",
     "@typescript/native": "npm:typescript@^7.0.2"
   },
-  "packageManager": "pnpm@12.9.1"
+  "packageManager": "pnpm@12.25.1"
 }

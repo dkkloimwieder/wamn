@@ -1,3 +1,33 @@
+[advisories]
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0440", reason = "The testcontainers dependency astral-tokio-tar has no fixed release." },
+    { id = "RUSTSEC-2026-0542", reason = "humantime has no fixed release." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no fixed release and wasmCloud v2.12.3 shares it." },
+    { id = "RUSTSEC-2026-0592", reason = "wasmCloud v2.12.3 pins url at 2.5.8." },
+    { id = "RUSTSEC-2026-0620", reason = "wasmCloud v2.12.3 shares curve25519-dalek. The owner requires leaving shared versions unchanged." },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[sources]
+allow-git = [
+    "https://github.com/dkkloimwieder/pg-walstream",
+    "https://github.com/wasmCloud/wasmCloud",
+]
+
 # These libraries must share one resolved type identity.
 [bans]
 multiple-versions = "allow"

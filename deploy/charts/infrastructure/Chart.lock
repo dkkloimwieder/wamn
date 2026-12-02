@@ -1,7 +1,7 @@
 dependencies:
 - name: cert-manager
   repository: oci://quay.io/jetstack/charts
-  version: v1.21.0
+  version: v1.21.3
 - name: trust-manager
   repository: oci://quay.io/jetstack/charts
   version: v0.26.0
@@ -10,9 +10,9 @@ dependencies:
   version: 0.29.2
 - name: traefik
   repository: https://traefik.github.io/charts
-  version: 42.4.0
+  version: 43.0.0
 - name: plugin-barman-cloud
   repository: https://cloudnative-pg.github.io/charts
   version: 0.9.0
-digest: sha256:19b8066d5b85552b5aff618dbfe2239d36842bd3a494f71a9e0ea4de7c7ffce0
-generated: "2026-11-26T09:46:13.06024369-05:00"
+digest: sha256:d19d5f3cfedd526b7e7cf4d47230c6fd62740bd6721935dad1daee1e8ff3088e
+generated: "2026-12-02T02:02:07.041574664-05:00"

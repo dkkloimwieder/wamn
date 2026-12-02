@@ -855,7 +855,11 @@ fn model_enum_fields(
 
 /// Parse a CHECK as an expression, without matching PostgreSQL's printed SQL.
 fn check_expression(expression: &str) -> Option<pg_query::NodeEnum> {
-    let parsed = pg_query::parse(&format!("SELECT 1 WHERE {expression}")).ok()?;
+    let parsed = pg_query::parse(
+        &format!("SELECT 1 WHERE {expression}"),
+        pg_query::ParserOptions::DEFAULT,
+    )
+    .ok()?;
     let pg_query::NodeEnum::SelectStmt(statement) =
         parsed.protobuf.stmts.into_iter().next()?.stmt?.node?
     else {

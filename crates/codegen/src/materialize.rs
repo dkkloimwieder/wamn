@@ -43,7 +43,8 @@ pub(crate) async fn introspect_with_manifest(
     for source in authored_sql {
         let sql = std::str::from_utf8(source.bytes())
             .with_context(|| format!("{} is not UTF-8", source.path()))?;
-        let parsed = pg_query::parse(sql).with_context(|| format!("parse {}", source.path()))?;
+        let parsed = pg_query::parse(sql, pg_query::ParserOptions::DEFAULT)
+            .with_context(|| format!("parse {}", source.path()))?;
         selected.extend(parsed.tables.into_iter().map(|(table, _)| table));
     }
     let selected = selected.into_iter().collect::<Vec<_>>();

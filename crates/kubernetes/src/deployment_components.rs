@@ -188,10 +188,10 @@ fn app_replica_set_pending(
     Ok((!ready).then(|| "replica set is not Ready for its generation".into()))
 }
 
-fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>> {
+fn app_workloads(target: &Target, mut manifest: &[u8]) -> anyhow::Result<Vec<Value>> {
     let mut expected = Vec::new();
-    for document in serde_yaml::Deserializer::from_slice(manifest) {
-        let document = Value::deserialize(document).context("read Helm release manifest")?;
+    for document in helm::manifest_documents(&mut manifest) {
+        let document = document?;
         if document["kind"] == "WorkloadDeployment" {
             ensure!(
                 document["metadata"]["namespace"] == target.namespace,

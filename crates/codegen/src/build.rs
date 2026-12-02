@@ -210,6 +210,9 @@ pub async fn generate_prepared(
                 .map(|statement| statement.path.as_str()),
         ),
     )?;
+    for statement in &sql {
+        validate_returning(&statement.path, &statement.bytes)?;
+    }
     let output = package_output(&request.output_root, &provisional.package.id);
     let generation = Generation {
         root,
@@ -431,6 +434,56 @@ struct Generation<'a> {
     output: &'a Path,
     sources: &'a [crate::materialize::SourceFile],
     bases: &'a [PackageManifest],
+}
+
+// PostgreSQL's raw tree preserves every expression inside RETURNING, including
+// expressions that pg_query's convenience walk skips.
+fn validate_returning(path: &str, sql: &[u8]) -> anyhow::Result<()> {
+    const RETURNING: &[u8] = b"returning";
+    if !sql
+        .windows(RETURNING.len())
+        .any(|word| word.eq_ignore_ascii_case(RETURNING))
+    {
+        return Ok(());
+    }
+    let sql = std::str::from_utf8(sql).with_context(|| format!("{path} is not UTF-8"))?;
+    let parsed = pg_query::parse(sql, pg_query::ParserOptions::DEFAULT)
+        .with_context(|| format!("parse {path}"))?;
+    let tree = serde_json::to_value(&parsed.protobuf)?;
+    let mut pending = vec![(&tree, false)];
+    while let Some((node, in_returning)) = pending.pop() {
+        if in_returning {
+            let qualifier = node.pointer("/ColumnRef/fields/0/node/String/sval");
+            anyhow::ensure!(
+                !matches!(
+                    qualifier.and_then(serde_json::Value::as_str),
+                    Some("old" | "new")
+                ),
+                "{path}: RETURNING cannot reference OLD or NEW, including a target alias or unqualified column with either name. Rename the alias or column, or use a different RETURNING expression."
+            );
+        }
+        if let Some(options) = node
+            .pointer("/returning_clause/options")
+            .and_then(serde_json::Value::as_array)
+        {
+            anyhow::ensure!(
+                options.is_empty(),
+                "{path}: RETURNING WITH (OLD AS ..., NEW AS ...) is unsupported"
+            );
+        }
+        match node {
+            serde_json::Value::Object(fields) => pending.extend(
+                fields
+                    .iter()
+                    .map(|(key, child)| (child, in_returning || key == "returning_clause")),
+            ),
+            serde_json::Value::Array(items) => {
+                pending.extend(items.iter().map(|child| (child, in_returning)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn generate_live(
@@ -784,4 +837,73 @@ fn write_outputs(
         .into_iter()
         .map(|(path, bytes)| (path, bytes_sha256(bytes)))
         .collect())
+}
+
+#[cfg(test)]
+mod returning_tests {
+    use super::validate_returning;
+
+    fn refuses(sql: &str) {
+        let path = "command/adjust.sql";
+        let error = validate_returning(path, sql.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with(path));
+        assert!(error.contains("RETURNING"));
+    }
+
+    #[test]
+    fn refuses_old_column() {
+        refuses("UPDATE item SET quantity = 2 RETURNING old.quantity");
+    }
+
+    #[test]
+    fn refuses_new_column() {
+        refuses("INSERT INTO item (quantity) VALUES (2) RETURNING new.quantity");
+    }
+
+    #[test]
+    fn refuses_declared_returning_aliases() {
+        refuses("UPDATE item SET quantity = 2 RETURNING WITH (OLD AS o, NEW AS n) o.quantity");
+    }
+
+    #[test]
+    fn refuses_whole_old_row() {
+        refuses("UPDATE item SET quantity = 2 RETURNING old, old.*");
+        refuses("UPDATE item SET quantity = 2 RETURNING row_to_json(old)");
+    }
+
+    #[test]
+    fn refuses_whole_new_row() {
+        refuses("UPDATE item SET quantity = 2 RETURNING new, new.*");
+        refuses("UPDATE item SET quantity = 2 RETURNING JSON_ARRAY(row_to_json(new))");
+    }
+
+    #[test]
+    fn refuses_returning_inside_a_cte() {
+        refuses("WITH changed AS (DELETE FROM item RETURNING old.quantity) SELECT * FROM changed");
+    }
+
+    #[test]
+    fn refuses_old_alias_and_new_column_with_rename_guidance() {
+        for sql in [
+            "UPDATE item AS old SET quantity = 2 RETURNING old.quantity",
+            "UPDATE item SET quantity = 2 RETURNING new",
+        ] {
+            let path = "command/adjust.sql";
+            let error = validate_returning(path, sql.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(path));
+            assert!(error.contains("Rename the alias or column"));
+        }
+    }
+
+    #[test]
+    fn allows_ordinary_returning() {
+        validate_returning(
+            "command/adjust.sql",
+            b"UPDATE item AS old SET quantity = old.quantity + 1 RETURNING 'old', quantity AS new, (SELECT t.old FROM t)",
+        ).unwrap();
+    }
 }

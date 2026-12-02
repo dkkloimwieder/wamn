@@ -18,7 +18,7 @@ anyhow.workspace = true
 ring.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-serde_yaml.workspace = true
+serde-saphyr.workspace = true
 tokio = { workspace = true, features = ["fs", "macros"] }
 wamn-digest.workspace = true
 wamn-identity-protocol.workspace = true

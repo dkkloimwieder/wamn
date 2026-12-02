@@ -211,13 +211,16 @@ async fn render(
     let mut rendered = Vec::new();
 
     // wamn platform deploy: the kind values file with the registryEndpoint block.
-    let mut platform_values: serde_yaml::Value =
-        serde_yaml::from_slice(&std::fs::read(charts.join("platform/values-kind.yaml"))?)?;
-    platform_values["registryEndpoint"] = serde_yaml::to_value(json!({
+    let mut platform_values: Value = serde_saphyr::from_slice_with_options(
+        &std::fs::read(charts.join("platform/values-kind.yaml"))?,
+        serde_saphyr::options! { with_snippet: false },
+    )
+    .map_err(|_| anyhow::anyhow!("parse platform values"))?;
+    platform_values["registryEndpoint"] = json!({
         "addressType": "IPv4", "address": endpoint.address, "port": endpoint.port,
-    }))?;
+    });
     let platform_file = directory.join("platform-kind.yaml");
-    std::fs::write(&platform_file, serde_yaml::to_string(&platform_values)?)?;
+    std::fs::write(&platform_file, serde_saphyr::to_string(&platform_values)?)?;
     let chart_reference = std::fs::read_to_string(chart.directory().join("chart.ref"))
         .context("read chart.ref of the bundle")?;
     let resolved = json!({
@@ -512,10 +515,10 @@ async fn render(
         &integration_base,
         &component_base,
     )?;
-    app_values["workloadNetwork"] = serde_yaml::to_value(&workload_network)?;
+    app_values["workloadNetwork"] = serde_json::to_value(&workload_network)?;
     operation::use_pod_registry(chart, &mut app_values, Some(&pod_registry))?;
     let app_file = directory.join("app-values.yaml");
-    std::fs::write(&app_file, serde_yaml::to_string(&app_values)?)?;
+    std::fs::write(&app_file, serde_saphyr::to_string(&app_values)?)?;
     rendered.push(
         template(
             directory,
@@ -698,11 +701,17 @@ async fn template(
         directory.join(format!("render/{}.yaml", label.replace(' ', "-"))),
         &output,
     )?;
-    let mut objects = serde_yaml::Deserializer::from_slice(&output)
-        .map(|document| -> anyhow::Result<Value> { Ok(serde::Deserialize::deserialize(document)?) })
-        .filter(|document| !matches!(document, Ok(Value::Null)))
-        .collect::<anyhow::Result<Vec<_>>>()
-        .with_context(|| format!("parse the {label} render"))?;
+    let mut objects = serde_saphyr::from_slice_multiple_with_options::<Value>(
+        &output,
+        serde_saphyr::options! {
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+            with_snippet: false,
+            leading_zero_numbers_as_strings: true,
+        },
+    )
+    .map_err(wamn_kubernetes::helm::InvalidManifest::from)
+    .with_context(|| format!("parse the {label} render"))?;
+    objects.retain(|object| !object.is_null());
     for object in &mut objects {
         normalize_file_modes(object, false);
     }

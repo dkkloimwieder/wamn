@@ -2,6 +2,7 @@
 name = "blob-put"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Palette node writing one object at a caller-supplied deterministic key."
 
 [dependencies]

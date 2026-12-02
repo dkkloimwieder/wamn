@@ -166,7 +166,7 @@ fn render(
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../deploy/charts")
         .join(chart);
-    let metadata: Value = serde_yaml::from_slice(&std::fs::read(path.join("Chart.yaml"))?)?;
+    let metadata: Value = serde_saphyr::from_slice(&std::fs::read(path.join("Chart.yaml"))?)?;
     crate::helm::template_with_values(
         &json!({
             "chart": path,
