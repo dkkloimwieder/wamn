@@ -20,7 +20,6 @@ wamn-build-output.workspace = true
 wamn-codegen.workspace = true
 wamn-connection-type.workspace = true
 wamn-digest.workspace = true
-wamn-env.workspace = true
 wamn-oci.workspace = true
 wamn-oci-reference.workspace = true
 wamn-registry.workspace = true

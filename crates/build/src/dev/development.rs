@@ -2,26 +2,21 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use wamn_env::env::document::{EnvDocument, EnvFile};
 
 use super::WatchInputs;
 use crate::source_build::SourceInputs;
 use crate::source_deploy;
 
-/// The application and source inputs for one development pass.
+/// The source inputs for one development pass.
 #[derive(Debug)]
 pub struct Pass {
-    pub(crate) document: EnvDocument,
     pub(crate) sources: Vec<SourceInputs>,
 }
 
-/// Read the selected application and prepare its source dependencies.
-pub async fn prepare(configuration: &Path, root: &Path) -> anyhow::Result<Pass> {
-    let file = EnvFile::compile(configuration)?;
-    let app = file.only_app()?.clone();
-    let document = file.into_app(&app)?;
+/// Prepare the source package and its dependencies.
+pub async fn prepare(root: &Path) -> anyhow::Result<Pass> {
     let sources = source_deploy::sources(root).await?;
-    Ok(Pass { document, sources })
+    Ok(Pass { sources })
 }
 
 /// Collect source and configuration paths for the next pass.

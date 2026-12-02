@@ -1,11 +1,13 @@
 //! Command-line inputs and signals for watched product deployment.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use wamn_build::dev::{self, development};
 use wamn_build::source_build::SourceBuilder;
 use wamn_build::source_deploy::publish_development;
 use wamn_build::watch::{FilesystemInvalidationSource, GitSource};
+use wamn_env::env::document::{EnvDocument, EnvFile};
+use wamn_registry::AppName;
 
 use anyhow::Context as _;
 use clap::Args;
@@ -36,7 +38,8 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
         describe: args.describe.mode(database_url.as_deref(), false)?,
     };
     let host = crate::operation_verbs::ControlHost::from_env(None)?;
-    let first = development::prepare(&args.env, &args.overlay_root).await?;
+    let (document, app) = read_development_env(&args.env)?;
+    let first = development::prepare(&args.overlay_root).await?;
     let source = if args.watch {
         let git = GitSource::discover(&args.overlay_root).await?;
         let inputs = development::watch_inputs(&first, &args.env)?;
@@ -50,21 +53,26 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
     let (registry, component_base) = crate::package_verbs::package_registry(registry_auth_file)?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let publisher = crate::package_verbs::package_publisher();
-    let mut first = Some(first);
+    let mut first = Some((document, app, first));
     let operation = pin!(dev::run(source, receiver, async |source| {
         let result = async {
-            let pass = if let Some(pass) = first.take() {
-                pass
+            let (document, app, pass) = if let Some(first) = first.take() {
+                first
             } else {
-                let pass = development::prepare(&args.env, &args.overlay_root).await?;
+                let (document, app) = read_development_env(&args.env)?;
+                let pass = development::prepare(&args.overlay_root).await?;
                 if let Some(source) = source {
                     source
                         .replace_inputs(development::watch_inputs(&pass, &args.env)?)
                         .await?;
                 }
-                pass
+                (document, app, pass)
             };
-            let (document, app, release) =
+            anyhow::ensure!(
+                document.apps.len() == 1,
+                "select one application before publishing source"
+            );
+            let release =
                 publish_development(&build, &publisher, &registry, &component_base, pass).await?;
             crate::app_verbs::deploy_release(&host, &document, &app, release).await
         }
@@ -79,4 +87,52 @@ pub async fn run(args: DevCommandArgs, registry_auth_file: Option<PathBuf>) -> a
     crate::platform_verbs::interruptible(operation, Some(shutdown))
         .await
         .context("run development deployment")
+}
+
+fn read_development_env(path: &Path) -> anyhow::Result<(EnvDocument, AppName)> {
+    let file = EnvFile::compile(path)?;
+    let app = file.only_app()?.clone();
+    Ok((file.into_app(&app)?, app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnvFile, read_development_env};
+
+    #[test]
+    fn development_selects_one_app_across_projects() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write_env = |first: &str, second: &str| {
+            std::fs::write(
+                file.path(),
+                format!(
+                    "\
+org: acme
+env: dev
+target: local
+revocation_seconds: 60
+database: {{instances: 1, storage: 1Gi, cpu: 1m, memory: 1Gi}}
+projects:
+  - name: first
+    apps: {first}
+  - name: second
+    apps: {second}
+"
+                ),
+            )
+        };
+
+        write_env("{}", "{demo: {}}")?;
+        let (document, app) = read_development_env(file.path())?;
+        assert_eq!(app.as_str(), "demo");
+        assert_eq!(document.settings.project.as_str(), "second");
+
+        for (first, second) in [("{}", "{}"), ("{other: {}}", "{demo: {}}")] {
+            write_env(first, second)?;
+            let expected = EnvFile::compile(file.path())?.only_app().unwrap_err();
+            let error = read_development_env(file.path()).unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        Ok(())
+    }
 }
