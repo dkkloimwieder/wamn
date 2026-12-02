@@ -2672,17 +2672,17 @@ dependencies = [
 
 [[package]]
 name = "jsonata-core"
-version = "2.2.11"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44d9946b968389079628b69b33cdb7e9b63fa646a28a90c824e25f7abef2a1e8"
+checksum = "9db7357274e20d80a4798b88abb519d3ee87c4d9042eaf91538d7aec10704530"
 dependencies = [
  "base64 0.23.1",
- "chrono",
  "indexmap 2.14.2",
  "num-traits",
  "percent-encoding",
  "rand 0.10.3",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "stacker",
