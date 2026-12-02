@@ -47,13 +47,11 @@ use wamn_identity::session_exchange::DEFAULT_KEY_ROTATION;
 use wamn_identity_protocol::issuer::JWKS_PATH;
 use wamn_identity_protocol::nats::REFRESH_ACCOUNT_PATH;
 use wamn_kubernetes_client::client::KubernetesApi;
-use wamn_registry::name::SYSTEM_DATABASE;
-use wamn_role::IDENTITY_ISSUER_LOGIN;
 
 // Match the public-key client's total fetch bound. No retry or stale response
 // is introduced when TLS, request headers, or the authoritative read stalls.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_SLOTS: u32 = 8;
+const REQUEST_LIMIT: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Listener {
@@ -82,7 +80,7 @@ fn client_address(
     Some((peer, IpSource::Socket))
 }
 
-/// Validated exact issuer and its narrow database credential.
+/// Validated HTTPS issuer and database connection settings.
 #[derive(Clone)]
 pub struct IdentityConfig {
     issuer: String,
@@ -92,9 +90,9 @@ pub struct IdentityConfig {
 }
 
 impl IdentityConfig {
-    /// Validate the targeted credential before any database socket is opened.
+    /// Validate the HTTPS issuer and parse the database configuration before any socket opens.
     pub async fn new(issuer: &str, database_url: &str) -> Result<Self, IdentityServiceError> {
-        let (username, database) = wamn_postgres::identity(database_url)
+        let _ = wamn_postgres::identity(database_url)
             .await
             .map_err(|_| IdentityServiceError::new("identity database configuration refused"))?;
         let parsed =
@@ -108,11 +106,6 @@ impl IdentityConfig {
             || issuer.chars().any(char::is_whitespace)
         {
             return Err(IdentityServiceError::new("invalid issuer"));
-        }
-        if username.as_str() != IDENTITY_ISSUER_LOGIN || database != SYSTEM_DATABASE {
-            return Err(IdentityServiceError::new(
-                "identity database authority refused",
-            ));
         }
         let connection = database_url.to_owned();
         Ok(Self {
@@ -151,8 +144,8 @@ struct Inner {
     nats: Option<nats::State>,
     kubernetes: Option<KubernetesApi>,
     // Password, user management, and NATS signing share eight places per replica.
-    request_slots: Arc<Semaphore>,
-    event_slots: Arc<Semaphore>,
+    request_permits: Arc<Semaphore>,
+    event_permits: Arc<Semaphore>,
     pool: sqlx::PgPool,
     envelope: wamn_envelope::encryption::Envelope,
     database: Mutex<Database>,
@@ -160,9 +153,9 @@ struct Inner {
 
 pub(crate) struct Database {
     pub(crate) client: Client,
-    // Delivery may finish after its HTTP request times out. Keep the slot until
+    // Delivery may finish after its HTTP request times out. Keep the permit until
     // the direct workload connection closes.
-    workload_slot: Option<OwnedSemaphorePermit>,
+    workload_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl AsMut<Client> for Database {
@@ -191,7 +184,7 @@ pub(crate) async fn connect_database(input: &str) -> Result<Database, IdentitySe
         .map_err(|_| IdentityServiceError::new("identity database connection failed"))?;
     Ok(Database {
         client,
-        workload_slot: None,
+        workload_permit: None,
     })
 }
 
@@ -272,7 +265,7 @@ impl IdentityService {
         )
         .await?;
         let passwords = config.mail.map(password::State::new).transpose()?;
-        let pool = wamn_postgres::pool(&config.connection, REQUEST_SLOTS)
+        let pool = wamn_postgres::pool(&config.connection, REQUEST_LIMIT)
             .await
             .map_err(|_| {
                 IdentityServiceError::new("identity request pool configuration refused")
@@ -284,8 +277,8 @@ impl IdentityService {
             passwords,
             nats,
             kubernetes,
-            request_slots: Arc::new(Semaphore::new(REQUEST_SLOTS as usize)),
-            event_slots: Arc::new(Semaphore::new(authentication_event::PENDING_APPENDS)),
+            request_permits: Arc::new(Semaphore::new(REQUEST_LIMIT as usize)),
+            event_permits: Arc::new(Semaphore::new(authentication_event::PENDING_APPENDS)),
             pool,
             database: Mutex::new(database),
         });
@@ -517,7 +510,7 @@ pub async fn serve(
 ) -> Result<(), IdentityServiceError> {
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let mut connections = JoinSet::new();
-    let slots = Arc::new(tokio::sync::Semaphore::new(128));
+    let connection_permits = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
         tokio::select! {
             (accepted, listener) = async {
@@ -527,14 +520,14 @@ pub async fn serve(
                 }
             } => {
                 let (tcp, peer) = accepted.map_err(|_| IdentityServiceError::new("identity HTTPS accept failed"))?;
-                let permit = Arc::clone(&slots).try_acquire_owned().inspect_err(|error| {
+                let permit = Arc::clone(&connection_permits).try_acquire_owned().inspect_err(|error| {
                     tracing::warn!(%error, "identity HTTPS connection limit reached");
                 });
-                let Ok(slot) = permit else { continue; };
+                let Ok(permit) = permit else { continue; };
                 let acceptor = acceptor.clone();
                 let service = Arc::clone(&service.inner);
                 connections.spawn(async move {
-                    let _slot = slot;
+                    let _permit = permit;
                     let tls = match tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)).await {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(error)) => {

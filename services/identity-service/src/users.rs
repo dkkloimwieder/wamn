@@ -41,7 +41,7 @@ pub(super) async fn respond(
 ) -> Response<Full<Bytes>> {
     let mut event = authentication_event::workload_event(request.uri().path())
         .map(|event_type| Event::new(event_type, source));
-    let reply = match Arc::clone(&inner.request_slots).try_acquire_owned() {
+    let reply = match Arc::clone(&inner.request_permits).try_acquire_owned() {
         Err(_) => {
             set_outcome(&mut event, Outcome::RequestBusy);
             throttled()
@@ -120,7 +120,7 @@ async fn handle(
             Ok(db) => db,
             Err(error) => return unavailable!(%error),
         };
-        db.workload_slot = Some(permit);
+        db.workload_permit = Some(permit);
         let mapping = match workload_identity::mapped_env(&mut db.client, &account.namespace).await
         {
             Ok(Some(mapping)) => mapping,
@@ -168,7 +168,7 @@ async fn handle(
         Ok(db) => db,
         Err(error) => return unavailable!(%error),
     };
-    db.workload_slot = Some(permit);
+    db.workload_permit = Some(permit);
     match Issuer(&mut db.client).org_activity(&org).await {
         Ok(Some(true)) => (),
         Ok(Some(false)) => {

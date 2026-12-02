@@ -325,11 +325,11 @@ pub(super) async fn refresh_accounts(inner: Weak<Inner>) {
 }
 
 async fn refresh_pending(inner: &Inner, state: &State) -> Result<(), nats::Error> {
-    let _slot = inner
-        .request_slots
+    let _permit = inner
+        .request_permits
         .acquire()
         .await
-        .map_err(|source| nats::Error::new("acquire NATS refresh slot", source))?;
+        .map_err(|source| nats::Error::new("acquire NATS refresh permit", source))?;
     let connect = async || {
         crate::connect_database(&inner.connection)
             .await

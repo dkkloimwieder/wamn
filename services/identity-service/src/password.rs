@@ -87,7 +87,7 @@ pub(super) async fn respond(
     request: Request<Incoming>,
     mut event: Event,
 ) -> Response<Full<Bytes>> {
-    let reply = match inner.request_slots.try_acquire() {
+    let reply = match inner.request_permits.try_acquire() {
         Err(_) => {
             event.outcome = Some(Outcome::RequestBusy);
             throttled()

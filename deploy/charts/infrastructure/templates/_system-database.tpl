@@ -2,7 +2,7 @@
 {{- $namespace := "platform" -}}
 {{- $cluster := "wamn-pg" -}}
 {{- $name := "wamn_system" -}}
-{{- /* Use the same name as wamn_role::IDENTITY_ISSUER_LOGIN. */ -}}
+{{- /* Identity settings and CloudNativePG use this login. */ -}}
 {{- $identityRole := dict "name" "wamn_identity_issuer_login" "login" true "inherit" true "inRoles" (list "wamn_identity_issuer") "disablePassword" true -}}
 {{- $sqlName := required "Set systemSqlName." .Values.systemSqlName -}}
 {{- dict "namespace" $namespace "sqlName" $sqlName "cluster" $cluster "name" $name "host" (printf "%s-rw.%s.svc.cluster.local" $cluster $namespace) "port" 5432 "credentialRoot" "/etc/wamn/db" "signingCa" (printf "%s-signing-ca" $cluster) "serverTls" (printf "%s-server-tls" $cluster) "adminTlsSecret" (printf "%s-postgres-tls" $cluster) "identityTlsSecret" "wamn-identity-db-tls" "identityRole" $identityRole | toJson -}}

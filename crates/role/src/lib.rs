@@ -26,8 +26,6 @@ pub const SYSTEM_READER_ROLE: &str = "wamn_system_reader";
 pub const APPLY_ROLE: &str = "wamn_apply";
 /// Identity issuer.
 pub const IDENTITY_ISSUER_ROLE: &str = "wamn_identity_issuer";
-/// Identity service login on the system database.
-pub const IDENTITY_ISSUER_LOGIN: &str = "wamn_identity_issuer_login";
 /// Organization control login prefix.
 pub const CONTROL_ROLE: &str = "wamn_control";
 /// PostgreSQL checkpoint privilege used by CDC.

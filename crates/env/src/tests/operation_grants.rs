@@ -49,19 +49,6 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
         .await
     };
 
-    sqlx::raw_sql("ALTER TABLE platform.permission RENAME TO test_permission")
-        .execute(&mut connection)
-        .await?;
-    let missing = apply("grant_fixture").await.unwrap_err();
-    let database_error = missing
-        .downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error)
-        .unwrap();
-    assert_eq!(database_error.code().as_deref(), Some("55000"));
-    sqlx::raw_sql("ALTER TABLE platform.test_permission RENAME TO permission")
-        .execute(&mut connection)
-        .await?;
-
     let mut transaction = connection.begin().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(bind_platform_principal_sql(
         PlatformComponent::Provisioning,

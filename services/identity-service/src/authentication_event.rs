@@ -97,7 +97,7 @@ pub(super) fn finish(inner: &Arc<Inner>, event: Event) {
     let Some(outcome) = event.outcome else {
         return;
     };
-    let Ok(permit) = Arc::clone(&inner.event_slots).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&inner.event_permits).try_acquire_owned() else {
         tracing::warn!(
             event_type = event.event_type.code(),
             "authentication event capacity exhausted"
