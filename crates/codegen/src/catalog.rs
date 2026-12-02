@@ -181,7 +181,7 @@ struct IndexRow {
     default_operator_classes: Vec<bool>,
     default_collations: Vec<bool>,
     expression: bool,
-    predicate: bool,
+    predicate: Option<String>,
 }
 
 type TableKey = (String, String);
@@ -429,7 +429,7 @@ SELECT namespace.nspname::text AS schema_name,
             ORDER BY key_collation.position
        ) AS default_collations,
        catalog_index.indexprs IS NOT NULL AS has_expression,
-       catalog_index.indpred IS NOT NULL AS has_predicate
+       pg_catalog.pg_get_expr(catalog_index.indpred, catalog_index.indrelid, false) AS predicate
   FROM pg_catalog.pg_index AS catalog_index
   JOIN pg_catalog.pg_class AS index_relation
     ON index_relation.oid = catalog_index.indexrelid
@@ -445,6 +445,7 @@ SELECT namespace.nspname::text AS schema_name,
        SELECT 1
          FROM pg_catalog.pg_constraint AS backing_constraint
         WHERE backing_constraint.conindid = catalog_index.indexrelid
+          AND backing_constraint.contype IN ('p', 'u', 'x')
    )
  ORDER BY namespace.nspname, table_relation.relname, index_relation.relname
 ";
@@ -783,25 +784,51 @@ async fn load_constraints(
     client: &Client,
     schemas: &[String],
 ) -> Result<Vec<ConstraintRow>, PostgresIntrospectionError> {
+    let rows = load_definition_rows(
+        client,
+        schemas,
+        CONSTRAINTS_SQL,
+        "query configured-schema constraints",
+    )
+    .await?;
+    Ok(rows.iter().map(constraint_row).collect())
+}
+
+async fn load_definition_rows(
+    client: &Client,
+    schemas: &[String],
+    sql: &str,
+    context: &'static str,
+) -> Result<Vec<Row>, PostgresIntrospectionError> {
     let mut transaction = client
         .begin()
         .await
-        .map_err(|error| database_error("begin constraint catalog read", error))?;
-    // Keep application names qualified in the constraint definitions.
-    sqlx::query("SET LOCAL search_path = pg_catalog")
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| database_error("set constraint catalog search path", error))?;
-    let rows = sqlx::query(AssertSqlSafe((CONSTRAINTS_SQL).to_owned()).into_sql_str())
+        .map_err(|error| database_error("begin catalog definition read", error))?;
+    // Keep application names qualified and use fixed formats for PostgreSQL literals.
+    sqlx::raw_sql(
+        "SET LOCAL search_path = pg_catalog;
+         SET LOCAL TimeZone = 'UTC';
+         SET LOCAL DateStyle = 'ISO, MDY';
+         SET LOCAL IntervalStyle = 'postgres';
+         SET LOCAL extra_float_digits = 1;
+         SET LOCAL bytea_output = 'hex';
+         SET LOCAL lc_monetary = 'C';
+         SET LOCAL standard_conforming_strings = on;
+         SET LOCAL quote_all_identifiers = off;",
+    )
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| database_error("set catalog definition output settings", error))?;
+    let rows = sqlx::query(AssertSqlSafe(sql.to_owned()).into_sql_str())
         .bind(schemas)
         .fetch_all(&mut *transaction)
         .await
-        .map_err(|error| database_error("query configured-schema constraints", error))?;
+        .map_err(|error| database_error(context, error))?;
     transaction
         .commit()
         .await
-        .map_err(|error| database_error("commit constraint catalog read", error))?;
-    Ok(rows.iter().map(constraint_row).collect())
+        .map_err(|error| database_error("commit catalog definition read", error))?;
+    Ok(rows)
 }
 
 // Catalog vectors start at zero. Their subscripts do not change the attribute values.
@@ -935,12 +962,8 @@ async fn load_indexes(
     client: &Client,
     schemas: &[String],
 ) -> Result<Vec<IndexRow>, PostgresIntrospectionError> {
-    sqlx::query(AssertSqlSafe((INDEXES_SQL).to_owned()).into_sql_str())
-        .bind(schemas)
-        .fetch_all(client)
-        .await
-        .map_err(|error| database_error("query ordinary indexes", error))
-        .map(|rows| rows.iter().map(index_row).collect())
+    let rows = load_definition_rows(client, schemas, INDEXES_SQL, "query indexes").await?;
+    Ok(rows.iter().map(index_row).collect())
 }
 
 fn index_row(row: &Row) -> IndexRow {
@@ -963,7 +986,7 @@ fn index_row(row: &Row) -> IndexRow {
         default_operator_classes: row.get("default_operator_classes"),
         default_collations: row.get("default_collations"),
         expression: row.get("has_expression"),
-        predicate: row.get("has_predicate"),
+        predicate: row.get("predicate"),
     }
 }
 
@@ -1476,7 +1499,7 @@ fn map_indexes(
             .collect::<BTreeSet<_>>()
             .len();
         if row.access_method != "btree"
-            || row.unique
+            || row.unique != row.predicate.is_some()
             || row.nulls_not_distinct
             || row.exclusion
             || !row.immediate
@@ -1486,7 +1509,6 @@ fn map_indexes(
             || row.keys <= 0
             || row.attributes != row.keys
             || row.expression
-            || row.predicate
             || row.column_numbers.len() != key_count
             || distinct_column_count != key_count
             || row.options.len() != key_count
@@ -1499,7 +1521,7 @@ fn map_indexes(
                 PostgresIntrospectionErrorType::UnsupportedIndex,
                 Some(&row.schema),
                 Some(&row.name),
-                "only valid non-unique btree indexes over distinct named columns with default operator classes, collations, and null ordering are supported",
+                "supported btree indexes must be valid and use distinct named columns with default operator classes, collations, and null ordering. A predicate is required for unique indexes and forbidden for non-unique indexes",
             ));
         }
 
@@ -1536,7 +1558,7 @@ fn map_indexes(
             };
             columns.push(IndexColumn::new(name, direction));
         }
-        let index = Index::new(row.name.clone(), columns).map_err(|error| {
+        let index = Index::new(row.name.as_str(), columns).map_err(|error| {
             refusal(
                 PostgresIntrospectionErrorType::UnsupportedIndex,
                 Some(&row.schema),
@@ -1552,7 +1574,10 @@ fn map_indexes(
                 "index belongs to a relation that is not an ordinary table",
             ));
         };
-        table.indexes.push(index);
+        table.indexes.push(match row.predicate.as_deref() {
+            Some(predicate) => index.with_unique_predicate(predicate),
+            None => index,
+        });
     }
     Ok(())
 }

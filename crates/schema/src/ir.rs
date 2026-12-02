@@ -649,11 +649,13 @@ impl ExclusionElement {
     }
 }
 
-/// One ordinary, non-constraint-backed btree index.
+/// One non-constraint-backed btree index.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Index {
     name: Box<str>,
     columns: Box<[IndexColumn]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unique_predicate: Option<Box<str>>,
 }
 
 impl Index {
@@ -662,7 +664,20 @@ impl Index {
         Ok(Self {
             name: nonempty_name(name, "index")?,
             columns: columns.into_boxed_slice(),
+            unique_predicate: None,
         })
+    }
+
+    /// Limit a unique index to the rows selected by the server-rendered predicate.
+    #[must_use]
+    pub fn with_unique_predicate(mut self, predicate: impl Into<Box<str>>) -> Self {
+        self.unique_predicate = Some(predicate.into());
+        self
+    }
+
+    /// The predicate as PostgreSQL renders it for a partial unique index.
+    pub fn unique_predicate(&self) -> Option<&str> {
+        self.unique_predicate.as_deref()
     }
 
     /// Explicit authored name used by runtime uniqueness errors.

@@ -684,7 +684,8 @@ fn missing_paged_query_indexes(
                 let [first, second] = index.columns() else {
                     return false;
                 };
-                first.name() == field
+                index.unique_predicate().is_none()
+                    && first.name() == field
                     && second.name() == ID_FIELD
                     && first.direction() == second.direction()
             }) {

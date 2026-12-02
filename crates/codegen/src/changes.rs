@@ -687,10 +687,11 @@ pub(crate) fn missing_indexes(
         for pair in &link.foreign_key_columns {
             let field = pair.column();
             let indexed = table.indexes().iter().any(|index| {
-                index
-                    .columns()
-                    .first()
-                    .is_some_and(|column| column.name() == field)
+                index.unique_predicate().is_none()
+                    && index
+                        .columns()
+                        .first()
+                        .is_some_and(|column| column.name() == field)
             }) || table.constraints().iter().any(|constraint| {
                 match constraint.constraint_type() {
                     ConstraintType::PrimaryKey { columns } | ConstraintType::Unique { columns } => {
@@ -704,7 +705,24 @@ pub(crate) fn missing_indexes(
             if !indexed {
                 let index =
                     wamn_schema::ir::authored_object_name(&from.table, &[field.to_owned()], "idx");
-                missing.insert(format!("{name} linking column {} on {}.{} has no index. Add to the package's migrations: CREATE INDEX {index} ON {}.{} ({field});", link.linking_column, from.schema, from.table, from.schema, from.table));
+                let name_in_use = catalog
+                    .tables()
+                    .iter()
+                    .filter(|table| table.schema() == from.schema)
+                    .flat_map(Table::indexes)
+                    .any(|existing| existing.name() == index);
+                let advice = if name_in_use {
+                    format!("Add a full index with {field} as its first column.")
+                } else {
+                    format!(
+                        "Add `CREATE INDEX {index} ON {}.{} ({field});` to the package migrations.",
+                        from.schema, from.table
+                    )
+                };
+                missing.insert(format!(
+                    "{name} linking column {} on {}.{} has no full index. {advice}",
+                    link.linking_column, from.schema, from.table
+                ));
             }
         }
     }
@@ -855,28 +873,32 @@ mod tests {
             .iter()
             .find(|table| table.name() == "line")
             .unwrap();
-        let indexed = Table::new(
-            "app",
-            "line",
-            line.columns().to_vec(),
-            line.constraints().to_vec(),
-            ["item_id", "order_id"]
-                .into_iter()
-                .map(|field| {
-                    Index::new(
-                        format!("line_{field}_idx"),
-                        vec![IndexColumn::new(field, IndexDirection::Asc)],
-                    )
-                    .unwrap()
-                })
-                .collect(),
-        );
-        let indexed = CatalogIr::new(vec![indexed, table("item", &[]), table("orders", &[])]);
-        assert!(
-            missing_indexes(&indexed, &"changes.load".parse().unwrap(), &source)
-                .unwrap()
-                .is_empty()
-        );
+        let index = |field| {
+            Index::new(
+                format!("line_{field}_idx"),
+                vec![IndexColumn::new(field, IndexDirection::Asc)],
+            )
+            .unwrap()
+        };
+        let warnings_with_item_index = |item_index| {
+            let indexed = Table::new(
+                "app",
+                "line",
+                line.columns().to_vec(),
+                line.constraints().to_vec(),
+                vec![item_index, index("order_id")],
+            );
+            let indexed = CatalogIr::new(vec![indexed, table("item", &[]), table("orders", &[])]);
+            missing_indexes(&indexed, &"changes.load".parse().unwrap(), &source).unwrap()
+        };
+        assert!(warnings_with_item_index(index("item_id")).is_empty());
+        let warnings =
+            warnings_with_item_index(index("item_id").with_unique_predicate("item_id <> order_id"));
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one warning, got {warnings:?}");
+        };
+        assert!(warning.contains("item_id as its first column"));
+        assert!(!warning.contains("CREATE INDEX"));
     }
 
     #[test]

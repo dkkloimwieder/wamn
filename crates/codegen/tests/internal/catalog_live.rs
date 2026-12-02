@@ -137,50 +137,119 @@ async fn selected_columns_fit_the_action() {
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn partial_unique_index_keeps_its_predicate() {
+    let server = wamn_test_infrastructure::containers::start_postgres()
+        .await
+        .unwrap();
+    let database = server.create_database("tests").await.unwrap();
+    let pool = wamn_postgres::pool(database.as_str(), 1).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA app;
+         SET search_path = app, pg_catalog;
+         CREATE FUNCTION app.is_active(value boolean) RETURNS boolean LANGUAGE SQL IMMUTABLE
+             RETURN value;
+         CREATE TABLE app.item (
+             name text,
+             active boolean,
+             recorded_at timestamptz CONSTRAINT item_recorded_at_check
+                 CHECK (recorded_at >= TIMESTAMPTZ '2026-12-02 00:00:00+00')
+         );
+         CREATE UNIQUE INDEX item_name_idx ON app.item (name) WHERE is_active(active);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let catalog = read_catalog(&pool, &["app"]).await.unwrap();
+    let index = catalog
+        .table("app", "item")
+        .unwrap()
+        .indexes()
+        .iter()
+        .find(|index| index.name() == "item_name_idx")
+        .unwrap();
+    let [column] = index.columns() else {
+        panic!("expected one index column, got {:?}", index.columns());
+    };
+    assert_eq!(column.name(), "name");
+    assert_eq!(index.unique_predicate(), Some("app.is_active(active)"));
+
+    sqlx::raw_sql(
+        "SET TimeZone = 'America/New_York';
+         SET DateStyle = 'SQL, DMY';
+         SET quote_all_identifiers = on;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(catalog, read_catalog(&pool, &["app"]).await.unwrap());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn selected_column_and_constraint_refusals_remain() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    for (case, (definition, expected)) in [
+    for (case, (definition, expected, object)) in [
         (
             "CREATE TABLE app.dock (dock_id uuid NOT NULL, CONSTRAINT incorrect EXCLUDE USING gist (dock_id WITH =))",
             PostgresIntrospectionErrorType::UnsupportedConstraint,
+            None,
         ),
         (
             "CREATE TABLE app.dock (dock_id uuid NOT NULL, CONSTRAINT dock_dock_id_excl EXCLUDE USING btree (dock_id WITH =))",
             PostgresIntrospectionErrorType::UnsupportedConstraint,
+            None,
         ),
         (
             "CREATE TABLE app.dock (dock_id uuid NOT NULL, starts_at timestamptz NOT NULL, ends_at timestamptz NOT NULL, CONSTRAINT dock_excl EXCLUDE USING gist (dock_id WITH =, tstzrange(starts_at, ends_at) WITH &&) WHERE (ends_at > starts_at))",
             PostgresIntrospectionErrorType::UnsupportedConstraint,
+            None,
         ),
         (
             "CREATE TABLE app.dock (dock_id uuid NOT NULL, CONSTRAINT dock_dock_id_excl EXCLUDE USING gist (dock_id WITH =) DEFERRABLE INITIALLY DEFERRED)",
             PostgresIntrospectionErrorType::UnsupportedConstraint,
+            None,
         ),
         (
             "CREATE TABLE app.item (id date)",
             PostgresIntrospectionErrorType::UnsupportedColumnType,
+            None,
         ),
         (
             "CREATE TABLE app.item (name text, computed text GENERATED ALWAYS AS (lower(name)) VIRTUAL)",
             PostgresIntrospectionErrorType::UnsupportedGeneratedColumn,
+            None,
         ),
         (
             "CREATE TABLE app.item (name text); CREATE INDEX item_name_expression_idx ON app.item(lower(name))",
             PostgresIntrospectionErrorType::UnsupportedIndex,
+            None,
         ),
         (
             "CREATE TABLE app.item (name text); CREATE INDEX refused_name ON app.item(name)",
             PostgresIntrospectionErrorType::UnsupportedIndex,
+            None,
         ),
         (
             "CREATE TABLE app.item (name text); CREATE INDEX item_name_name_idx ON app.item(name,name)",
             PostgresIntrospectionErrorType::UnsupportedIndex,
+            None,
+        ),
+        (
+            "CREATE TABLE app.item (name text);
+             CREATE UNIQUE INDEX item_name_idx ON app.item (name);
+             CREATE TABLE app.child (item_name text
+                 CONSTRAINT child_item_name_fkey REFERENCES app.item (name));",
+            PostgresIntrospectionErrorType::UnsupportedIndex,
+            Some("item_name_idx"),
         ),
         (
             "CREATE TABLE app.item (name text CONSTRAINT refused_name CHECK (name <> ''))",
             PostgresIntrospectionErrorType::UnsupportedConstraint,
+            None,
         ),
     ]
     .into_iter()
@@ -200,13 +269,11 @@ async fn selected_column_and_constraint_refusals_remain() {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            read_catalog(&pool, &["app"])
-                .await
-                .unwrap_err()
-                .error_type(),
-            expected
-        );
+        let error = read_catalog(&pool, &["app"]).await.unwrap_err();
+        assert_eq!(error.error_type(), expected);
+        if let Some(object) = object {
+            assert_eq!(error.object.as_deref(), Some(object));
+        }
         pool.close().await;
     }
 }

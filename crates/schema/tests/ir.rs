@@ -75,7 +75,8 @@ fn complete_ir(reverse_collections: bool) -> CatalogIr {
             "widget_status_idx",
             vec![IndexColumn::new("status", IndexDirection::Asc)],
         )
-        .unwrap(),
+        .unwrap()
+        .with_unique_predicate("enabled"),
         Index::new(
             "widget_created_at_idx",
             vec![IndexColumn::new("created_at", IndexDirection::Desc)],
@@ -158,7 +159,7 @@ fn canonical_bytes_freeze_the_complete_ir() {
         r#"{"name":"widget_id_pkey","type":"primary_key","columns":["id"]},"#,
         r#"{"name":"widget_status_id_key","type":"unique","columns":["status","id"]}],"#,
         r#""indexes":[{"name":"widget_created_at_idx","columns":[{"name":"created_at","direction":"desc"}]},"#,
-        r#"{"name":"widget_status_idx","columns":[{"name":"status","direction":"asc"}]}]},"#,
+        r#"{"name":"widget_status_idx","columns":[{"name":"status","direction":"asc"}],"unique_predicate":"enabled"}]},"#,
         r#"{"schema":"inventory","name":"widget_line","columns":["#,
         r#"{"name":"id","type":"uuid","nullable":false,"default":null,"generation":null},"#,
         r#"{"name":"widget_id","type":"uuid","nullable":false,"default":null,"generation":null}],"#,
@@ -169,7 +170,7 @@ fn canonical_bytes_freeze_the_complete_ir() {
     .as_bytes();
 
     assert_eq!(ir.canonical_json_bytes(), expected);
-    assert_eq!(ir.canonical_json_bytes(), ir.canonical_json_bytes());
+    assert_eq!(serde_json::from_slice::<CatalogIr>(expected).unwrap(), ir);
 }
 
 #[test]

@@ -111,6 +111,7 @@ CREATE TABLE inv.unit_of_measure (
     CONSTRAINT unit_of_measure_base_conversion_rate_check CHECK (NOT base OR conversion_rate = 1)
 );
 CREATE INDEX unit_of_measure_id_code_idx ON inv.unit_of_measure (code, id);
+CREATE UNIQUE INDEX unit_of_measure_uom_type_id_idx ON inv.unit_of_measure (uom_type_id) WHERE base;
 
 CREATE TABLE inv.facility (
     id uuid CONSTRAINT facility_id_pkey PRIMARY KEY DEFAULT uuidv7(),

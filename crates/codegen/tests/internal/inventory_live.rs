@@ -155,6 +155,19 @@ async fn inventory_migration_enforces_its_foreign_keys_and_checks() -> anyhow::R
     sqlx::raw_sql(include_str!("../support/inventory_rows.sql"))
         .execute(&mut writer)
         .await?;
+    let error = sqlx::query(
+        "INSERT INTO inv.unit_of_measure
+             (uom_type_id, code, name, base, conversion_rate, created_at, created_by, updated_at, updated_by)
+         SELECT uom_type_id, 'second-base', name, true, 1, created_at, created_by, updated_at, updated_by
+         FROM inv.unit_of_measure WHERE base",
+    )
+    .execute(&mut writer)
+    .await
+    .expect_err("a second base unit for the same type must be refused");
+    let refusal = error.as_database_error().context("expected a PostgreSQL refusal")?;
+    assert_eq!(refusal.code().as_deref(), Some("23505"));
+    assert_eq!(refusal.constraint(), Some("unit_of_measure_uom_type_id_idx"));
+
     for constraint in constraints {
         let column_type = postgres_type(&constraint.column_type);
         let (values, code): (&[&str], _) = if constraint.foreign_key {
