@@ -4,10 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use fallible_iterator::FallibleIterator as _;
+use pg_query::NodeEnum;
+use pg_query::protobuf::{AExprKind, JsonAggConstructor, JsonValueExpr, Node, SelectStmt, WindowDef};
 use postgres_protocol::types;
 use sqlx::postgres::PgRow as Row;
 use sqlx::{
-    AssertSqlSafe, Executor as _, PgPool as Client, Row as _, SqlSafeStr as _, Statement as _,
+    AssertSqlSafe, Executor as _, PgPool as Client, Postgres, Row as _, SqlSafeStr as _,
+    Statement as _, Transaction,
 };
 use wamn_package::record_history::is_history_table_name;
 use wamn_schema::ir::authored_object_name;
@@ -223,14 +226,38 @@ SELECT namespace.nspname::text AS schema_name,
 const VIEW_DEFINITIONS_SQL: &str = r"
 SELECT namespace.nspname::text AS schema_name,
        relation.relname::text AS view_name,
-       pg_catalog.pg_get_viewdef(rewrite.ev_class, false) AS definition,
-       rewrite.ev_action::text LIKE '%:hasTargetSRFs true%' AS target_srfs
+       pg_catalog.pg_get_viewdef(rewrite.ev_class, false) AS definition
   FROM pg_catalog.pg_rewrite AS rewrite
   JOIN pg_catalog.pg_class AS relation ON relation.oid = rewrite.ev_class
   JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
  WHERE namespace.nspname = ANY($1::text[])
    AND relation.relkind = 'v'
    AND rewrite.rulename = '_RETURN'
+";
+
+const VIEW_CALLS_SQL: &str = r"
+SELECT requested.schema_name, requested.call_name, requested.is_operator,
+       bool_or(candidate.proretset) AS any_returns_set,
+       bool_and(candidate.proretset) AS all_return_sets
+  FROM unnest($1::text[], $2::text[], $3::boolean[])
+       AS requested(schema_name, call_name, is_operator)
+  LEFT JOIN pg_catalog.pg_namespace AS namespace ON namespace.nspname = requested.schema_name
+  LEFT JOIN LATERAL (
+    SELECT routine.proretset
+      FROM pg_catalog.pg_proc AS routine
+     WHERE NOT requested.is_operator
+       AND routine.pronamespace = namespace.oid
+       AND routine.proname = requested.call_name
+    UNION ALL
+    SELECT routine.proretset
+      FROM pg_catalog.pg_operator AS catalog_operator
+      JOIN pg_catalog.pg_proc AS routine ON routine.oid = catalog_operator.oprcode
+     WHERE requested.is_operator
+       AND catalog_operator.oprnamespace = namespace.oid
+       AND catalog_operator.oprname = requested.call_name
+  ) AS candidate ON true
+ GROUP BY requested.schema_name, requested.call_name, requested.is_operator
+ ORDER BY requested.schema_name, requested.call_name, requested.is_operator
 ";
 
 const VIEW_BASE_TABLES_SQL: &str = r"
@@ -530,6 +557,284 @@ async fn validate_schemas(
     Ok(())
 }
 
+enum TargetCall<'a> {
+    Function(&'a [Node]),
+    Operator(&'a [Node]),
+}
+
+fn target_calls(select: &SelectStmt) -> impl Iterator<Item = TargetCall<'_>> {
+    // Walk only projection expressions. The pg_query convenience walk also enters
+    // subqueries and skips some expression children, including array subscripts.
+    let mut pending: Vec<_> = select.target_list.iter().collect();
+    std::iter::from_fn(move || {
+        while let Some(node) = pending.pop() {
+            match node.node.as_ref() {
+                Some(NodeEnum::FuncCall(call)) => {
+                    pending.extend(&call.args);
+                    pending.extend(&call.agg_order);
+                    pending.extend(call.agg_filter.as_deref());
+                    if let Some(window) = call.over.as_deref() {
+                        add_window_expressions(&mut pending, window);
+                    }
+                    return Some(TargetCall::Function(&call.funcname));
+                }
+                Some(NodeEnum::ResTarget(target)) => pending.extend(target.val.as_deref()),
+                Some(NodeEnum::TypeCast(cast)) => pending.extend(cast.arg.as_deref()),
+                Some(NodeEnum::CollateClause(collation)) => pending.extend(collation.arg.as_deref()),
+                Some(NodeEnum::NamedArgExpr(arg)) => pending.extend(arg.arg.as_deref()),
+                Some(NodeEnum::AExpr(expr)) => {
+                    pending.extend(expr.lexpr.as_deref());
+                    pending.extend(expr.rexpr.as_deref());
+                    if matches!(
+                        expr.kind(),
+                        AExprKind::AexprOp
+                            | AExprKind::AexprOpAny
+                            | AExprKind::AexprOpAll
+                            | AExprKind::AexprDistinct
+                            | AExprKind::AexprNotDistinct
+                            | AExprKind::AexprNullif
+                            | AExprKind::AexprIn
+                            | AExprKind::AexprLike
+                            | AExprKind::AexprIlike
+                            | AExprKind::AexprSimilar
+                    ) {
+                        return Some(TargetCall::Operator(&expr.name));
+                    }
+                }
+                Some(NodeEnum::AArrayExpr(array)) => pending.extend(&array.elements),
+                Some(NodeEnum::AIndirection(expr)) => {
+                    pending.extend(expr.arg.as_deref());
+                    pending.extend(&expr.indirection);
+                }
+                Some(NodeEnum::AIndices(indices)) => {
+                    pending.extend(indices.lidx.as_deref());
+                    pending.extend(indices.uidx.as_deref());
+                }
+                Some(NodeEnum::BoolExpr(expr)) => pending.extend(&expr.args),
+                Some(NodeEnum::NullTest(test)) => pending.extend(test.arg.as_deref()),
+                Some(NodeEnum::BooleanTest(test)) => pending.extend(test.arg.as_deref()),
+                Some(NodeEnum::CaseExpr(expr)) => {
+                    pending.extend(expr.arg.as_deref());
+                    pending.extend(&expr.args);
+                    pending.extend(expr.defresult.as_deref());
+                }
+                Some(NodeEnum::CaseWhen(branch)) => {
+                    pending.extend(branch.expr.as_deref());
+                    pending.extend(branch.result.as_deref());
+                }
+                Some(NodeEnum::CoalesceExpr(expr)) => pending.extend(&expr.args),
+                Some(NodeEnum::MinMaxExpr(expr)) => pending.extend(&expr.args),
+                Some(NodeEnum::GroupingFunc(expr)) => pending.extend(&expr.args),
+                Some(NodeEnum::RowExpr(row)) => pending.extend(&row.args),
+                Some(NodeEnum::List(list)) => pending.extend(&list.items),
+                Some(NodeEnum::SortBy(sort)) => pending.extend(sort.node.as_deref()),
+                // The comparison operand belongs to this SELECT. The subquery owns its list.
+                Some(NodeEnum::SubLink(link)) => {
+                    pending.extend(link.testexpr.as_deref());
+                    if !link.oper_name.is_empty() {
+                        return Some(TargetCall::Operator(&link.oper_name));
+                    }
+                }
+                Some(NodeEnum::XmlExpr(expr)) => {
+                    pending.extend(&expr.args);
+                    pending.extend(&expr.named_args);
+                }
+                Some(NodeEnum::XmlSerialize(expr)) => pending.extend(expr.expr.as_deref()),
+                Some(NodeEnum::JsonIsPredicate(expr)) => pending.extend(expr.expr.as_deref()),
+                Some(NodeEnum::JsonScalarExpr(expr)) => pending.extend(expr.expr.as_deref()),
+                Some(NodeEnum::JsonValueExpr(expr)) => pending.extend(expr.raw_expr.as_deref()),
+                Some(NodeEnum::JsonParseExpr(expr)) => {
+                    pending.extend(json_value_expression(expr.expr.as_deref()));
+                }
+                Some(NodeEnum::JsonSerializeExpr(expr)) => {
+                    pending.extend(json_value_expression(expr.expr.as_deref()));
+                }
+                Some(NodeEnum::JsonKeyValue(pair)) => {
+                    pending.extend(pair.key.as_deref());
+                    pending.extend(json_value_expression(pair.value.as_deref()));
+                }
+                Some(NodeEnum::JsonObjectConstructor(expr)) => pending.extend(&expr.exprs),
+                Some(NodeEnum::JsonArrayConstructor(expr)) => pending.extend(&expr.exprs),
+                Some(NodeEnum::JsonArgument(arg)) => {
+                    pending.extend(json_value_expression(arg.val.as_deref()));
+                }
+                Some(NodeEnum::JsonFuncExpr(expr)) => {
+                    pending.extend(json_value_expression(expr.context_item.as_deref()));
+                    pending.extend(expr.pathspec.as_deref());
+                    pending.extend(&expr.passing);
+                    for behavior in expr.on_empty.iter().chain(&expr.on_error) {
+                        pending.extend(behavior.expr.as_deref());
+                    }
+                }
+                Some(NodeEnum::JsonObjectAgg(expr)) => {
+                    if let Some(pair) = expr.arg.as_deref() {
+                        pending.extend(pair.key.as_deref());
+                        pending.extend(json_value_expression(pair.value.as_deref()));
+                    }
+                    if let Some(aggregate) = expr.constructor.as_deref() {
+                        add_json_aggregate_expressions(&mut pending, aggregate);
+                    }
+                }
+                Some(NodeEnum::JsonArrayAgg(expr)) => {
+                    pending.extend(json_value_expression(expr.arg.as_deref()));
+                    if let Some(aggregate) = expr.constructor.as_deref() {
+                        add_json_aggregate_expressions(&mut pending, aggregate);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+fn json_value_expression(value: Option<&JsonValueExpr>) -> Option<&Node> {
+    value.and_then(|value| value.raw_expr.as_deref())
+}
+
+fn add_window_expressions<'a>(pending: &mut Vec<&'a Node>, window: &'a WindowDef) {
+    pending.extend(&window.partition_clause);
+    pending.extend(&window.order_clause);
+    pending.extend(window.start_offset.as_deref());
+    pending.extend(window.end_offset.as_deref());
+}
+
+fn add_json_aggregate_expressions<'a>(pending: &mut Vec<&'a Node>, aggregate: &'a JsonAggConstructor) {
+    pending.extend(&aggregate.agg_order);
+    pending.extend(aggregate.agg_filter.as_deref());
+    if let Some(window) = aggregate.over.as_deref() {
+        add_window_expressions(pending, window);
+    }
+}
+
+async fn view_target_srfs(
+    transaction: &mut Transaction<'_, Postgres>,
+    schema: &str,
+    view: &str,
+    definition: &str,
+) -> Result<bool, PostgresIntrospectionError> {
+    let unsupported = |detail: String| {
+        refusal(
+            PostgresIntrospectionErrorType::UnsupportedRelation,
+            Some(schema),
+            Some(view),
+            detail,
+        )
+    };
+    let parsed = pg_query::parse(definition, pg_query::ParserOptions::DEFAULT)
+        .map_err(|error| unsupported(format!("parse the view definition: {error}")))?;
+    let [statement] = parsed.protobuf.stmts.as_slice() else {
+        return Err(unsupported("expected one view definition".into()));
+    };
+    let node = statement.stmt.as_deref().and_then(|node| node.node.as_ref());
+    let Some(NodeEnum::SelectStmt(select)) = node else {
+        return Err(unsupported("expected a SELECT view definition".into()));
+    };
+
+    let mut qualified_calls = BTreeSet::new();
+    for call in target_calls(select) {
+        let (parts, is_operator) = match call {
+            TargetCall::Function(parts) => (parts, false),
+            TargetCall::Operator(parts) => (parts, true),
+        };
+        let (namespace, name) = match parts {
+            [Node { node: Some(NodeEnum::String(name)) }] => ("pg_catalog", name.sval.as_str()),
+            [
+                Node { node: Some(NodeEnum::String(namespace)) },
+                Node { node: Some(NodeEnum::String(name)) },
+            ] => (namespace.sval.as_str(), name.sval.as_str()),
+            _ => {
+                return Err(unsupported(
+                    "expected a function or operator name in the view definition".into(),
+                ));
+            }
+        };
+        qualified_calls.insert((namespace, name, is_operator));
+    }
+    if qualified_calls.is_empty() {
+        return Ok(false);
+    }
+
+    let mut namespaces = Vec::with_capacity(qualified_calls.len());
+    let mut names = Vec::with_capacity(qualified_calls.len());
+    let mut operators = Vec::with_capacity(qualified_calls.len());
+    for (namespace, name, is_operator) in qualified_calls {
+        namespaces.push(namespace);
+        names.push(name);
+        operators.push(is_operator);
+    }
+    let rows = sqlx::query(VIEW_CALLS_SQL)
+        .bind(namespaces)
+        .bind(names)
+        .bind(operators)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|error| database_error("query view select-list functions and operators", error))?;
+    let mut target_srfs = false;
+    for row in rows {
+        let any_returns_set: Option<bool> = row.get("any_returns_set");
+        let all_return_sets: Option<bool> = row.get("all_return_sets");
+        match (any_returns_set, all_return_sets) {
+            (Some(false), Some(false)) => {}
+            (Some(true), Some(true)) => target_srfs = true,
+            _ => {
+                let namespace: &str = row.get("schema_name");
+                let name: &str = row.get("call_name");
+                let is_operator: bool = row.get("is_operator");
+                let (object_type, catalog) = if is_operator {
+                    ("operator", "pg_operator")
+                } else {
+                    ("function", "pg_proc")
+                };
+                let reason = if any_returns_set.is_none() {
+                    "no matching entry"
+                } else {
+                    "ambiguous proretset values"
+                };
+                return Err(unsupported(format!(
+                    "{}::view_target_srfs: {object_type} {namespace}.{name}: {reason} in {catalog}",
+                    file!(),
+                )));
+            }
+        }
+    }
+    Ok(target_srfs)
+}
+
+async fn load_view_definitions(
+    client: &Client,
+    schemas: &[String],
+    excluded_relations: &[(&str, &str)],
+) -> Result<BTreeMap<TableKey, (String, bool)>, PostgresIntrospectionError> {
+    let mut transaction = client
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|error| database_error("begin view definition read", error))?;
+    let rows = query_definition_rows(
+        &mut transaction,
+        schemas,
+        VIEW_DEFINITIONS_SQL,
+        "read view definitions",
+    )
+    .await?;
+    let mut definitions = BTreeMap::new();
+    for row in rows {
+        let schema: String = row.get("schema_name");
+        let name: String = row.get("view_name");
+        if relation_is_excluded(excluded_relations, &schema, &name) {
+            continue;
+        }
+        let definition: String = row.get("definition");
+        let target_srfs = view_target_srfs(&mut transaction, &schema, &name, &definition).await?;
+        definitions.insert((schema, name), (definition, target_srfs));
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_error("commit view definition read", error))?;
+    Ok(definitions)
+}
+
 async fn load_views(
     client: &Client,
     schemas: &[String],
@@ -578,23 +883,12 @@ async fn load_views(
             .or_default()
             .push(ViewBaseTable::new(base_schema, base_name));
     }
-    let mut definitions = load_definition_rows(
-        client,
-        schemas,
-        VIEW_DEFINITIONS_SQL,
-        "read view definitions",
-    )
-    .await?
-    .into_iter()
-    .map(|row| ((row.get("schema_name"), row.get("view_name")), row))
-    .collect::<BTreeMap<TableKey, _>>();
+    let mut definitions = load_view_definitions(client, schemas, excluded_relations).await?;
     let mut views = Vec::new();
     for (key, columns) in columns {
-        let row = definitions
+        let (definition, target_srfs) = definitions
             .remove(&key)
             .ok_or_else(|| database_error("read the view definition", sqlx::Error::RowNotFound))?;
-        let definition: String = row.get("definition");
-        let target_srfs: bool = row.get("target_srfs");
         let statement = client
             .prepare(AssertSqlSafe(definition.clone()).into_sql_str())
             .await
@@ -804,13 +1098,27 @@ async fn load_constraints(
 async fn load_definition_rows(
     client: &Client,
     schemas: &[String],
-    sql: &str,
+    sql: &'static str,
     context: &'static str,
 ) -> Result<Vec<Row>, PostgresIntrospectionError> {
     let mut transaction = client
         .begin()
         .await
         .map_err(|error| database_error("begin catalog definition read", error))?;
+    let rows = query_definition_rows(&mut transaction, schemas, sql, context).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_error("commit catalog definition read", error))?;
+    Ok(rows)
+}
+
+async fn query_definition_rows(
+    transaction: &mut Transaction<'_, Postgres>,
+    schemas: &[String],
+    sql: &'static str,
+    context: &'static str,
+) -> Result<Vec<Row>, PostgresIntrospectionError> {
     // Keep application names qualified and use fixed formats for PostgreSQL literals.
     sqlx::raw_sql(
         "SET LOCAL search_path = pg_catalog;
@@ -823,19 +1131,14 @@ async fn load_definition_rows(
          SET LOCAL standard_conforming_strings = on;
          SET LOCAL quote_all_identifiers = off;",
     )
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await
     .map_err(|error| database_error("set catalog definition output settings", error))?;
-    let rows = sqlx::query(AssertSqlSafe(sql.to_owned()).into_sql_str())
+    sqlx::query(sql)
         .bind(schemas)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **transaction)
         .await
-        .map_err(|error| database_error(context, error))?;
-    transaction
-        .commit()
-        .await
-        .map_err(|error| database_error("commit catalog definition read", error))?;
-    Ok(rows)
+        .map_err(|error| database_error(context, error))
 }
 
 // Catalog vectors start at zero. Their subscripts do not change the attribute values.

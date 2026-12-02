@@ -237,6 +237,7 @@ manifest.Package {
                     fetch = "bounded_list"
                     binds = ["id", "item_id", "facility_id", "location_id", "status_id", "after_cursor"]
                 }
+                validate_cursor = {fetch = "one", binds = ["after_cursor"]}
             }
         }
     }

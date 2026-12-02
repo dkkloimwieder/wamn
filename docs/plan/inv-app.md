@@ -56,11 +56,11 @@ Use `pkey` for primary keys, `key` for unique constraints, `fkey` for foreign ke
 
 The catalog skips `validate_authored_name` for `NOT NULL` constraints and exclusion constraints with expression keys. Choose any valid PostgreSQL name for those constraints.
 
-**Identifiers.** Master data, transaction headers and lines use UUIDv7 ids.
+**Identifiers.** The database generates UUIDv7 IDs for master data, transaction headers and lines.
 
 - Every UUID key uses `id uuid CONSTRAINT <table>_id_pkey PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). The build preserves the default expression text from PostgreSQL.
 - Command SQL and seed rows leave `id` out and take the default.
-- A generated create takes the `id` from the caller (`crates/codegen/src/sql.rs::create` binds it), so the caller supplies a UUIDv7.
+- A generated create accepts any valid UUID from the caller (`crates/codegen/src/sql.rs::create` binds it as `id`).
 
 **Excluded columns (not nullable dangling references):**
 
@@ -242,9 +242,15 @@ input: {
 
 `facility`, `location`, `item` and `item_revision` each have generated `get`, `query`, `create` and `update`. No delete. `unit_of_measure_type`, `unit_of_measure` and the ten lookups have generated `get` and `query` only.
 
-- Create takes the caller's UUIDv7 `id` and the model's business fields.
+- Create takes the caller's UUID `id` and the model's business fields.
 - Update uses `revision_field = "row_version"`. Its writable fields are names, descriptions and status. Not writable, because existing stock depends on them: `item` type and unit fields, `location.facility_id`, `item_revision.item_id`.
-- Their permissions are `facility.create`, `item.update` and so on. Grant them only to the role that maintains master data.
+- Their permissions are `facility.create`, `item.update` and so on. A tenant grants these eight permissions to the roles it chooses.
+
+The tenant admin holds all operation permissions. Tests that call these routes grant the permissions in their setup.
+
+The item foreign key requires the stock unit to belong to the item's unit type when a stock unit is present.
+
+Single-word seed codes use the same word with an uppercase first letter as the display name. Reason display names replace underscores with spaces and use an uppercase first letter. The `quantity` unit type is named Quantity. Unit `EA` is named Each and has no symbol.
 
 ## 4. Read model: two authored views
 
@@ -263,6 +269,8 @@ Use ordinary read-only PostgreSQL views in the application migration; do not cre
 | `inventory.trace` | Bounded forward, backward or between-identity traversal over the ledger |
 
 Expose generated `inventory.get` and `inventory.query` as deliberate primitive reads (also the live text-key consumer). Keep the ledger models without generated operations so raw history reads do not bypass the history, transaction and trace permissions. No optional balance-summary view in Cut 1.
+
+`inventory.get` returns `row_version`. `inventory.current` sorts by `(created_at, id)` in ascending order and returns up to 100 rows per page. The last row's inventory ID is the cursor for the next page. An unknown cursor returns `invalid_input` with field `cursor`. The read combines supplied filters with `AND`. It sets `available` to true when the status code is `active`.
 
 **Result shapes** (`authored_wit.rs::read_result`):
 

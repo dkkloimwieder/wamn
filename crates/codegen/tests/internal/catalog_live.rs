@@ -362,12 +362,21 @@ async fn views_preserve_origins_expansion_dependencies_and_set_returning_functio
     sqlx::raw_sql(
         AssertSqlSafe(
             "CREATE SCHEMA app;
+        CREATE SCHEMA helpers;
         CREATE TABLE app.item (id bigint, label text);
         CREATE TABLE app.other (id bigint);
+        CREATE FUNCTION helpers.\"Expand\"(bigint) RETURNS SETOF bigint LANGUAGE sql AS 'SELECT $1';
+        CREATE OPERATOR helpers.~ (FUNCTION = helpers.\"Expand\", RIGHTARG = bigint);
         CREATE VIEW app.inner_view (direct, computed, expanded_id, expanded_label) AS
             SELECT item.id, upper(label), (item).* FROM app.item JOIN app.other USING (id);
         CREATE VIEW app.outer_view AS SELECT * FROM app.inner_view;
-        CREATE VIEW app.expanded AS SELECT id, unnest(ARRAY[id]) AS each FROM app.item"
+        CREATE VIEW app.expanded AS SELECT id, unnest(ARRAY[id]) AS each FROM app.item;
+        CREATE VIEW app.qualified_target AS
+            SELECT (ARRAY[helpers.\"Expand\"(id)])[1] AS each FROM app.item;
+        CREATE VIEW app.operator_target AS
+            SELECT OPERATOR(helpers.~) id AS each FROM app.item;
+        CREATE VIEW app.function_source AS
+            SELECT each FROM helpers.\"Expand\"(0::bigint) AS source(each)"
                 .to_owned(),
         )
         .into_sql_str(),
@@ -414,9 +423,28 @@ async fn views_preserve_origins_expansion_dependencies_and_set_returning_functio
             .collect()
     );
     assert!(view("expanded").has_set_returning_functions());
+    assert!(view("qualified_target").has_set_returning_functions());
+    assert!(view("operator_target").has_set_returning_functions());
+    assert!(!view("function_source").has_set_returning_functions());
     assert!(!inner.has_set_returning_functions());
     assert!(view("expanded").columns()[0].origin().is_some());
     assert!(view("expanded").columns()[1].origin().is_none());
+
+    sqlx::raw_sql(
+        AssertSqlSafe(
+            "CREATE FUNCTION helpers.\"Expand\"() RETURNS bigint LANGUAGE sql AS 'SELECT 0::bigint'"
+                .to_owned(),
+        )
+        .into_sql_str(),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = read_catalog(&pool, &["app"]).await.unwrap_err();
+    assert_eq!(
+        error.error_type(),
+        PostgresIntrospectionErrorType::UnsupportedRelation
+    );
     pool.close().await;
 }
 

@@ -108,6 +108,7 @@ CREATE TABLE inv.unit_of_measure (
     updated_at timestamptz CONSTRAINT unit_of_measure_updated_at_not_null NOT NULL,
     updated_by uuid CONSTRAINT unit_of_measure_updated_by_not_null NOT NULL
         CONSTRAINT unit_of_measure_updated_by_fkey REFERENCES platform."user" (id) ON DELETE RESTRICT,
+    CONSTRAINT unit_of_measure_id_uom_type_id_key UNIQUE (id, uom_type_id),
     CONSTRAINT unit_of_measure_base_conversion_rate_check CHECK (NOT base OR conversion_rate = 1)
 );
 CREATE INDEX unit_of_measure_id_code_idx ON inv.unit_of_measure (code, id);
@@ -179,7 +180,9 @@ CREATE TABLE inv.item (
         CONSTRAINT item_created_by_fkey REFERENCES platform."user" (id) ON DELETE RESTRICT,
     updated_at timestamptz CONSTRAINT item_updated_at_not_null NOT NULL,
     updated_by uuid CONSTRAINT item_updated_by_not_null NOT NULL
-        CONSTRAINT item_updated_by_fkey REFERENCES platform."user" (id) ON DELETE RESTRICT
+        CONSTRAINT item_updated_by_fkey REFERENCES platform."user" (id) ON DELETE RESTRICT,
+    CONSTRAINT item_uom_type_id_stock_uom_id_fkey
+        FOREIGN KEY (stock_uom_id, uom_type_id) REFERENCES inv.unit_of_measure (id, uom_type_id)
 );
 CREATE INDEX item_id_number_idx ON inv.item (number, id);
 

@@ -32,6 +32,14 @@ async fn read(
     let item = uuid_filter("item_id", request.item_id.as_deref())?;
     let facility = uuid_filter("facility_id", request.facility_id.as_deref())?;
     let location = uuid_filter("location_id", request.location_id.as_deref())?;
+    if let Some(cursor) = &request.after_cursor {
+        let validation = statement::validate_cursor(connection, Some(cursor.clone()))
+            .await
+            .map_err(|error| Error::from_statement(&error, &Constraints::NONE, "inventory.current"))?;
+        if let Some(field) = validation.invalid_field {
+            return Err(Error::invalid(&field));
+        }
+    }
     let rows = statement::current(
         connection,
         request.id,
