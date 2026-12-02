@@ -1,0 +1,74 @@
+interface current {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type revision = s32;
+
+  record current-request {
+    id: option<string>,
+    item-id: option<uuid>,
+    facility-id: option<uuid>,
+    location-id: option<uuid>,
+    status-id: option<s32>,
+    after-cursor: option<string>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant current-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record current-item {
+    input: result<current-request, invalid-input-detail>,
+  }
+
+  record current-row {
+    id: string,
+    item-id: uuid,
+    item-number: string,
+    item-name: string,
+    item-revision-id: option<uuid>,
+    item-revision: option<string>,
+    facility-id: uuid,
+    facility-number: string,
+    facility-name: string,
+    location-id: uuid,
+    location-number: string,
+    location-name: option<string>,
+    quantity: numeric,
+    uom-id: uuid,
+    uom-code: string,
+    uom-name: string,
+    type-id: s32,
+    type-code: string,
+    type-name: string,
+    status-id: s32,
+    status-code: string,
+    status-name: string,
+    available: bool,
+    row-version: revision,
+    cursor: string,
+  }
+
+  record current-result {
+    rows: list<current-row>,
+  }
+
+  record current-outcome {
+    outcome: result<current-result, current-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<current-item>) -> result<list<current-outcome>, node-error>;
+}

@@ -299,3 +299,90 @@ CREATE TABLE inv.inv_trx_line (
 );
 CREATE INDEX inv_trx_line_id_created_at_idx ON inv.inv_trx_line (created_at, id);
 CREATE INDEX inv_trx_line_inventory_id_idx ON inv.inv_trx_line (inventory_id);
+
+INSERT INTO inv.item_type (code, name, inventory)
+VALUES ('inventory', 'Inventory', true), ('assembly', 'Assembly', true);
+INSERT INTO inv.item_status (code, name)
+VALUES ('active', 'Active'), ('inactive', 'Inactive');
+INSERT INTO inv.item_revision_status (code, name)
+VALUES ('active', 'Active'), ('inactive', 'Inactive');
+INSERT INTO inv.facility_status (code, name)
+VALUES ('active', 'Active'), ('inactive', 'Inactive');
+INSERT INTO inv.location_type (code, name)
+VALUES ('storage', 'Storage');
+INSERT INTO inv.location_status (code, name)
+VALUES ('active', 'Active'), ('inactive', 'Inactive');
+INSERT INTO inv.inventory_type (code, name, composite)
+VALUES ('stock', 'Stock', false);
+INSERT INTO inv.inventory_status
+    (code, name, active, usable, move, adjust, status_change, split, merge)
+VALUES
+    ('active', 'Active', true, true, true, true, true, true, true),
+    ('defective', 'Defective', true, true, true, true, true, true, true),
+    ('closed', 'Closed', false, false, false, false, false, false, false);
+INSERT INTO inv.inv_trx_line_type (code, name)
+VALUES
+    ('create', 'Create'), ('adjust', 'Adjust'), ('move', 'Move'),
+    ('status', 'Status'), ('split', 'Split'), ('merge', 'Merge');
+INSERT INTO inv.inv_trx_reason (code, name)
+VALUES
+    ('opening_balance', 'Opening balance'),
+    ('found_inventory', 'Found inventory'),
+    ('count_discrepancy', 'Count discrepancy'),
+    ('damage', 'Damage'),
+    ('loss', 'Loss'),
+    ('correction', 'Correction'),
+    ('relocation', 'Relocation'),
+    ('replenishment', 'Replenishment'),
+    ('consolidation', 'Consolidation'),
+    ('inspection', 'Inspection'),
+    ('partial_quantity', 'Partial quantity'),
+    ('repack', 'Repack');
+
+WITH stamp AS (
+    SELECT transaction_timestamp() AS recorded_at,
+           wamn_authority.current_principal_id() AS actor
+), quantity AS (
+    INSERT INTO inv.unit_of_measure_type (code, name, created_at, created_by, updated_at, updated_by)
+    SELECT 'quantity', 'Quantity', recorded_at, actor, recorded_at, actor FROM stamp
+    RETURNING id
+)
+INSERT INTO inv.unit_of_measure
+    (uom_type_id, code, name, base, conversion_rate, created_at, created_by, updated_at, updated_by)
+SELECT quantity.id, 'EA', 'Each', true, 1, recorded_at, actor, recorded_at, actor
+FROM quantity CROSS JOIN stamp;
+
+CREATE VIEW inv.inventory_current AS
+SELECT stock.id,
+       stock.item_id,
+       item.number AS item_number,
+       item.name AS item_name,
+       stock.item_revision_id,
+       revision.revision AS item_revision,
+       facility.id AS facility_id,
+       facility.number AS facility_number,
+       facility.name AS facility_name,
+       stock.location_id,
+       location.number AS location_number,
+       location.name AS location_name,
+       stock.quantity,
+       stock.uom_id,
+       unit.code AS uom_code,
+       unit.name AS uom_name,
+       stock.type_id,
+       stock_type.code AS type_code,
+       stock_type.name AS type_name,
+       stock.status_id,
+       status.code AS status_code,
+       status.name AS status_name,
+       status.code = 'active' AS available,
+       stock.row_version,
+       stock.created_at
+FROM inv.inventory AS stock
+JOIN inv.item AS item ON item.id = stock.item_id
+LEFT JOIN inv.item_revision AS revision ON revision.id = stock.item_revision_id
+JOIN inv.location AS location ON location.id = stock.location_id
+JOIN inv.facility AS facility ON facility.id = location.facility_id
+JOIN inv.unit_of_measure AS unit ON unit.id = stock.uom_id
+JOIN inv.inventory_type AS stock_type ON stock_type.id = stock.type_id
+JOIN inv.inventory_status AS status ON status.id = stock.status_id;

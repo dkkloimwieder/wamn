@@ -6,6 +6,10 @@ _actor_fields = {created_by = {role = "actor"}, updated_by = {role = "actor"}}
 
 manifest.Package {
     package = {id = _package_id, version = "0.1.0"}
+    sequences = {
+        inventory = {pattern = "INV{seq:n,width=6}"}
+        inv_trx = {pattern = "IT{seq:n,width=6}"}
+    }
     models = {
         item_type = manifest.Model("item_type", "inv") {
             table = "item_type"
@@ -135,7 +139,12 @@ manifest.Package {
             default_sort = {field = "number", direction = "ascending"}
             audit_log = {columns = _stamp_columns, retention = "unlimited"}
             fields = _actor_fields
-            operations = {}
+            operations: {
+                get: {result = "one"}
+                query: {result = "page"}
+                create: {writable_fields = ["number", "name", "status_id"], result = "one"}
+                update: {writable_fields = ["name", "status_id"], revision_field = "row_version", result = "one"}
+            }
         }
         location = manifest.Model("location", "inv") {
             table = "location"
@@ -143,7 +152,12 @@ manifest.Package {
             default_sort = {field = "number", direction = "ascending"}
             audit_log = {columns = _stamp_columns, retention = "unlimited"}
             fields = _actor_fields
-            operations = {}
+            operations: {
+                get: {result = "one"}
+                query: {result = "page"}
+                create: {writable_fields = ["facility_id", "number", "name", "type_id", "status_id"], result = "one"}
+                update: {writable_fields = ["name", "status_id"], revision_field = "row_version", result = "one"}
+            }
         }
         item = manifest.Model("item", "inv") {
             table = "item"
@@ -151,7 +165,23 @@ manifest.Package {
             default_sort = {field = "number", direction = "ascending"}
             audit_log = {columns = _stamp_columns, retention = "unlimited"}
             fields = _actor_fields
-            operations = {}
+            operations: {
+                get: {result = "one"}
+                query: {result = "page"}
+                create: {
+                    writable_fields = [
+                        "number", "name", "description", "reference_number", "weight", "weight_uom_id",
+                        "uom_type_id", "stock_uom_id", "purchase_uom_id", "sales_uom_id",
+                        "consumption_uom_id", "type_id", "status_id",
+                    ]
+                    result = "one"
+                }
+                update: {
+                    writable_fields = ["name", "description", "status_id"]
+                    revision_field = "row_version"
+                    result = "one"
+                }
+            }
         }
         item_revision = manifest.Model("item_revision", "inv") {
             table = "item_revision"
@@ -159,7 +189,15 @@ manifest.Package {
             default_sort = {field = "revision", direction = "ascending"}
             audit_log = {columns = _stamp_columns, retention = "unlimited"}
             fields = _actor_fields
-            operations = {}
+            operations: {
+                get: {result = "one"}
+                query: {result = "page"}
+                create: {
+                    writable_fields = ["item_id", "revision", "status_id", "description", "effective_at", "expiration_at"]
+                    result = "one"
+                }
+                update: {writable_fields = ["description", "status_id"], revision_field = "row_version", result = "one"}
+            }
         }
         inventory = manifest.Model("inventory", "inv") {
             table = "inventory"
@@ -169,7 +207,10 @@ manifest.Package {
             fields = _actor_fields
             min_lengths = {id = 1}
             field_text = {id = {label = "Inventory Number"}}
-            operations = {}
+            operations: {
+                get: {result = "one", revision_field = "row_version"}
+                query: {result = "page"}
+            }
         }
         inv_trx = manifest.Model("inv_trx", "inv") {
             table = "inv_trx"
@@ -186,6 +227,17 @@ manifest.Package {
             audit_log = {columns = _stamp_columns, retention = "none"}
             fields = _actor_fields
             operations = {}
+        }
+    }
+    custom_operations = {
+        "inventory.current" = manifest.Projection("inventory.current") {
+            lists = {key_field = "id"}
+            statements = {
+                current = {
+                    fetch = "bounded_list"
+                    binds = ["id", "item_id", "facility_id", "location_id", "status_id", "after_cursor"]
+                }
+            }
         }
     }
     components = {wamn_inventory = {}}
