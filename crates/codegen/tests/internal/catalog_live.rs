@@ -280,6 +280,79 @@ async fn selected_column_and_constraint_refusals_remain() {
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn view_changes_resolve_same_named_tables_by_schema() {
+    use crate::generate::AuthoredSql;
+    use wamn_component_policy::PackageManifest;
+    use wamn_package::local_operation::LocalOperation;
+
+    let server = wamn_test_infrastructure::containers::start_postgres()
+        .await
+        .unwrap();
+    let database = server.create_database("tests").await.unwrap();
+    let pool = wamn_postgres::pool(database.as_str(), 1).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA archive;
+         CREATE SCHEMA work;
+         SET search_path = work, archive, pg_catalog;
+         SET TimeZone = 'America/New_York';
+         CREATE TABLE archive.item (id bigint CONSTRAINT item_id_pkey PRIMARY KEY);
+         CREATE TABLE work.item (
+             id bigint CONSTRAINT item_id_pkey PRIMARY KEY,
+             recorded_at timestamptz DEFAULT TIMESTAMPTZ '2026-12-02 00:00:00+00'
+         );
+         CREATE VIEW work.item_list AS SELECT id FROM work.item;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let catalog = read_catalog(&pool, &["archive", "work"]).await.unwrap();
+    let manifest: PackageManifest = serde_json::from_str(
+        r#"{
+            "package": {"id": "fixture", "version": "1.0.0"},
+            "models": {"item": {
+                "schema": "work", "table": "item", "owner": "fixture", "operations": {},
+                "default_sort": {"field": "id", "direction": "ascending"},
+                "audit_log": {"columns": [], "retention": "P30D"}
+            }},
+            "connections": {}, "components": {},
+            "custom_operations": {"changes.load": {
+                "type": "projection", "visibility": "public", "permission": "changes.load",
+                "changes": true, "input": {"fields": []}, "errors": [],
+                "lists": {"model": "item", "key_field": "id"},
+                "statements": {"load": {
+                    "path": "query/load.sql", "fetch": "bounded_list", "row": []
+                }}
+            }}
+        }"#,
+    )
+    .unwrap();
+    let operation: LocalOperation = "changes.load".parse().unwrap();
+    let source = crate::changes::derive(
+        &catalog,
+        &manifest,
+        &[AuthoredSql::new("query/load.sql", b"SELECT id FROM item_list")],
+        &operation,
+        &manifest.custom_operations[&operation],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(source.read_set, [source.root]);
+
+    let recorded_at = catalog
+        .table("work", "item")
+        .unwrap()
+        .columns()
+        .iter()
+        .find(|column| column.name() == "recorded_at")
+        .unwrap();
+    let default = recorded_at.default().unwrap();
+    assert!(default.contains("2026-12-02 00:00:00+00"));
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn views_preserve_origins_expansion_dependencies_and_set_returning_functions() {
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await

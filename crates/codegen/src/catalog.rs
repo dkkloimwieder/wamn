@@ -220,6 +220,19 @@ SELECT namespace.nspname::text AS schema_name,
  ORDER BY namespace.nspname, relation.relname, attribute.attnum
 ";
 
+const VIEW_DEFINITIONS_SQL: &str = r"
+SELECT namespace.nspname::text AS schema_name,
+       relation.relname::text AS view_name,
+       pg_catalog.pg_get_viewdef(rewrite.ev_class, false) AS definition,
+       rewrite.ev_action::text LIKE '%:hasTargetSRFs true%' AS target_srfs
+  FROM pg_catalog.pg_rewrite AS rewrite
+  JOIN pg_catalog.pg_class AS relation ON relation.oid = rewrite.ev_class
+  JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+ WHERE namespace.nspname = ANY($1::text[])
+   AND relation.relkind = 'v'
+   AND rewrite.rulename = '_RETURN'
+";
+
 const VIEW_BASE_TABLES_SQL: &str = r"
 WITH RECURSIVE dependencies(view_oid, relation_oid) AS (
     SELECT relation.oid, relation.oid
@@ -543,6 +556,9 @@ async fn load_views(
             .map_err(|error| ir_error(&schema, &object, &error))?;
         view_columns.push(ViewColumn::new(column, column_type));
     }
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut base_tables = BTreeMap::<TableKey, Vec<ViewBaseTable>>::new();
     for row in sqlx::query(AssertSqlSafe((VIEW_BASE_TABLES_SQL).to_owned()).into_sql_str())
         .bind(schemas)
@@ -562,28 +578,23 @@ async fn load_views(
             .or_default()
             .push(ViewBaseTable::new(base_schema, base_name));
     }
+    let mut definitions = load_definition_rows(
+        client,
+        schemas,
+        VIEW_DEFINITIONS_SQL,
+        "read view definitions",
+    )
+    .await?
+    .into_iter()
+    .map(|row| ((row.get("schema_name"), row.get("view_name")), row))
+    .collect::<BTreeMap<TableKey, _>>();
     let mut views = Vec::new();
-    for ((schema, name), columns) in columns {
-        let row = sqlx::query(
-            AssertSqlSafe(
-                ("SELECT pg_catalog.pg_get_viewdef(rewrite.ev_class, false),
-                    rewrite.ev_action::text LIKE '%:hasTargetSRFs true%' AS target_srfs
-               FROM pg_catalog.pg_rewrite AS rewrite
-               JOIN pg_catalog.pg_class AS relation ON relation.oid = rewrite.ev_class
-               JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-              WHERE namespace.nspname = $1 AND relation.relname = $2
-                AND rewrite.rulename = '_RETURN'")
-                    .to_owned(),
-            )
-            .into_sql_str(),
-        )
-        .bind(&schema)
-        .bind(&name)
-        .fetch_one(client)
-        .await
-        .map_err(|error| database_error("read the view definition", error))?;
-        let definition: String = row.get(0);
-        let target_srfs: bool = row.get(1);
+    for (key, columns) in columns {
+        let row = definitions
+            .remove(&key)
+            .ok_or_else(|| database_error("read the view definition", sqlx::Error::RowNotFound))?;
+        let definition: String = row.get("definition");
+        let target_srfs: bool = row.get("target_srfs");
         let statement = client
             .prepare(AssertSqlSafe(definition.clone()).into_sql_str())
             .await
@@ -608,9 +619,8 @@ async fn load_views(
                 column
             });
         }
-        let dependencies = base_tables
-            .remove(&(schema.clone(), name.clone()))
-            .unwrap_or_default();
+        let dependencies = base_tables.remove(&key).unwrap_or_default();
+        let (schema, name) = key;
         views.push(
             View::new(schema, name, origins, dependencies).with_definition(definition, target_srfs),
         );
@@ -658,12 +668,9 @@ async fn load_columns(
     client: &Client,
     schemas: &[String],
 ) -> Result<Vec<ColumnRow>, PostgresIntrospectionError> {
-    sqlx::query(AssertSqlSafe((COLUMNS_SQL).to_owned()).into_sql_str())
-        .bind(schemas)
-        .fetch_all(client)
-        .await
-        .map_err(|error| database_error("query configured-schema columns", error))
-        .map(|rows| rows.iter().map(column_row).collect())
+    let rows = load_definition_rows(client, schemas, COLUMNS_SQL, "query configured-schema columns")
+        .await?;
+    Ok(rows.iter().map(column_row).collect())
 }
 
 fn column_row(row: &Row) -> ColumnRow {
