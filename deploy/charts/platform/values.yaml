@@ -201,7 +201,7 @@ opentelemetry-collector:
     limits: {memory: 2Gi}
   image:
     repository: otel/opentelemetry-collector-contrib
-    tag: 0.161.0@sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1
+    tag: 0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
   command:
     name: otelcol-contrib
   podSecurityContext:
