@@ -7,7 +7,7 @@
 # BuildKit locks the shared registry and Git caches and each checkout's target cache.
 # The build-native stage compiles host, control, identity, the CDC reader, and the credential helper together.
 # The host executable links no provisioning or replication credential code.
-FROM rust:1.100-trixie AS toolchain
+FROM rust:1.100.1-trixie AS toolchain
 # libprotobuf-dev carries the well-known types (google/protobuf/*.proto)
 # that protobuf-compiler alone does not ship on Debian.
 RUN apt-get update && apt-get install -y --no-install-recommends clang mold protobuf-compiler libprotobuf-dev git && rm -rf /var/lib/apt/lists/*
