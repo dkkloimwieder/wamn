@@ -127,39 +127,68 @@ pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
     let mut authored = original;
     authored.replace_range(range, &format!("mod {module};"));
     let destination = source.with_file_name(format!("{module}.rs"));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&destination)?;
-    file.write_all(owned.to_string().as_bytes())?;
-    drop(file);
-    let formatting = std::process::Command::new("rustfmt")
-        .args(["--edition", "2024"])
-        .arg(&destination)
-        .output()
-        .context("run rustfmt on the ejected action")
-        .and_then(|output| {
-            anyhow::ensure!(
-                output.status.success(),
-                "format ejected action: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
-        });
-    let update = formatting.and_then(|()| {
-        fs::write(source, authored).with_context(|| format!("write {}", source.display()))
-    });
-    if let Err(error) = update {
-        fs::remove_file(&destination)
-            .with_context(|| format!("{error:#}. Remove {}", destination.display()))?;
-        return Err(error);
-    }
+    write_action(&destination, &owned.to_string(), source, &authored)?;
     Ok(destination)
+}
+
+fn write_action(destination: &Path, owned: &str, source: &Path, authored: &str) -> Result<()> {
+    let directory = destination.parent().context("action directory is absent")?;
+    let mut temporary = tempfile::Builder::new();
+    temporary.suffix(".rs");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Match the usual source file permissions, subject to the process umask.
+        temporary.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut file = temporary
+        .tempfile_in(directory)
+        .with_context(|| format!("create temporary action in {}", directory.display()))?;
+    file.write_all(owned.as_bytes())
+        .with_context(|| format!("write {}", file.path().display()))?;
+    let output = std::process::Command::new("rustfmt")
+        .args(["--edition", "2024"])
+        .arg(file.path())
+        .output()
+        .context("run rustfmt on the ejected action")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "format ejected action: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    file.persist_noclobber(destination)
+        .map_err(|error| error.error)
+        .with_context(|| format!("publish {}", destination.display()))?;
+
+    fs::write(source, authored)
+        .with_context(|| format!("write {}", source.display()))
+        .map_err(|error| match fs::remove_file(destination) {
+            Ok(()) => error,
+            Err(removal) => error.context(format!("remove {}: {removal}", destination.display())),
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatting_failure_leaves_only_the_original_source() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("lib.rs");
+        let original = b"impl generated::thing::get::Action for Component {}\n";
+        fs::write(&source, original).unwrap();
+        let destination = scratch.path().join("thing_get.rs");
+
+        assert!(write_action(&destination, "fn", &source, "mod thing_get;").is_err());
+        assert!(!destination.try_exists().unwrap());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let entries: Vec<_> = fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries, [source]);
+    }
 
     #[test]
     fn ejected_action_owns_the_default() {

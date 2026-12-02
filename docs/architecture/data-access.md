@@ -28,8 +28,9 @@ The host uses the configured schema for unqualified SQL in the application's tra
 
 Package migrations run through SQLx under one restricted login for the project database.
 PostgreSQL ownership and privileges govern their effects.
-Project initialization installs an event trigger that refuses privilege changes by that login.
-It covers `GRANT`, `REVOKE`, and `ALTER DEFAULT PRIVILEGES`, including commands inside routines.
+WAMN requires `wamn_migration` to own the project database before it runs package SQL.
+It rejects a login with `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, or `BYPASSRLS`.
+Project setup revokes default `EXECUTE` access for `PUBLIC` on functions that the migration login creates.
 The connection logs in directly as the migration role, so `RESET ROLE` keeps the same restricted identity.
 Trusted catalog writes and grants use a separate connection.
 
