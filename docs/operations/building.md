@@ -3,7 +3,7 @@
 Run commands from the repository root with the pinned toolchain and committed lock files.
 The pinned Rust 1.100.1 toolchain includes Clippy, rustfmt, and the `wasm32-wasip2` and `wasm32-wasip3` targets.
 Native builds require system compiler tools and `protoc`.
-The web workspace uses Node 24.21.0 LTS and pnpm 12.9.1.
+The web workspace uses Node 26.14.0 LTS and pnpm 12.9.1. Mise reads the Node version from `.node-version`.
 TypeScript 7 compiles the web packages. The TypeScript 6 compatibility package supplies the API that ESLint requires.
 The guest workspace is `apps/Cargo.toml`.
 It includes application components, platform components under `apps/guests/`, and guest libraries under `apps/crates/`.
