@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, ensure};
 use serde_json::json;
-use wamn_component_policy::{ComponentImports, PolicyProfile, analyze, instance_type};
+use wamn_component_policy::{PolicyProfile, analyze, instance_type};
 use wamn_connection_type::RuntimeType;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
 use wamn_oci::package_artifact::{
@@ -128,11 +128,7 @@ fn validate_imports(bytes: &[u8], code: &IntegrationCode) -> anyhow::Result<()> 
             _ => {}
         }
     }
-    analyze(
-        &ComponentImports::new(names),
-        PolicyProfile::Integration,
-        code.as_str(),
-    )?;
+    analyze(&names, PolicyProfile::Integration, code.as_str())?;
     Ok(())
 }
 

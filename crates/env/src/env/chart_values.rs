@@ -1,11 +1,13 @@
 //! Project deployment chart values.
 
-use crate::app_chart::plan::{release_name, workload_name};
+use crate::app_chart::plan::workload_name;
 use serde_json::{Value, json};
 use wamn_event::reader::CDC_PUBLISH;
 use wamn_platform_install::{org::SYSTEM_DATABASE_CA, provision_org::APPLY_SECRET};
 use wamn_postgres::database::{ConnectionConfig, capture_configuration};
-use wamn_registry::{AppName, Triple, instance_suffix::InstanceSuffix, name};
+use wamn_registry::{
+    AppName, Triple, instance_suffix::InstanceSuffix, name, resource_names::app_release_name,
+};
 
 use anyhow::Context as _;
 
@@ -78,7 +80,7 @@ pub fn set_operation_values<'a>(
     let mut workloads = Vec::new();
     let mut policies = Vec::new();
     for app in apps {
-        let release = release_name(&triple.org, &triple.project, &triple.env, app);
+        let release = app_release_name(&triple.org, &triple.project, &triple.env, app);
         workloads.push(workload_name(&release));
         policies.push(format!("{release}-allow-public-integration-ports"));
     }

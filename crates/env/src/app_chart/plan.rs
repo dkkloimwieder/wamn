@@ -19,20 +19,6 @@ use super::binding::Binding;
 const WORKFLOW_BINDING: &str = "workflow";
 const NATS_VERSION: &str = "0.1.3";
 
-/// The Helm release name of an application: `r-<slug>-<hash>`.
-///
-/// The slug is the env name cut to 24 characters. The hash is the first 20 hex
-/// characters of SHA-256 over `org/env/project/app`. The name is at most
-/// 47 characters, inside Helm's bound of 53.
-pub fn release_name(
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-    env: &wamn_registry::EnvName,
-    app: &wamn_registry::AppName,
-) -> String {
-    wamn_registry::resource_names::app_release_name(org, project, env, app)
-}
-
 const HTTP_SUFFIX: &str = "http";
 
 /// The route WorkloadDeployment and its Service share the name `<release>-http`.

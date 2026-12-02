@@ -22,26 +22,6 @@ pub use signed_file_read::signed_file_reads;
 /// The package document with the descriptor publication writes.
 pub type PackageManifest = wamn_package::manifest::PackageManifest<ComponentDescriptor>;
 
-/// Ordered top-level imports declared by a component world.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComponentImports {
-    names: Box<[String]>,
-}
-
-impl ComponentImports {
-    /// Build an import list without reordering or normalizing wire names.
-    pub fn new(names: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            names: names.into_iter().collect(),
-        }
-    }
-
-    /// Iterate over full import names in declaration order.
-    pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(String::as_str)
-    }
-}
-
 use std::collections::BTreeSet;
 
 /// Component declaration plus its exact admitted platform imports.
@@ -95,8 +75,11 @@ pub enum PolicyProfile {
 pub struct PolicyReport;
 
 /// Analyze imports under the selected admission profile.
+///
+/// Pass the result of [`instance_type(name, implements)`](instance_type) for each
+/// top-level import in declaration order.
 pub fn analyze(
-    imports: &ComponentImports,
+    imports: &[String],
     profile: PolicyProfile,
     label: &str,
 ) -> Result<PolicyReport, EgressGuardError> {
@@ -104,7 +87,7 @@ pub fn analyze(
         let denied = imports
             .iter()
             .filter(|name| !integration_import(name))
-            .map(str::to_owned)
+            .cloned()
             .collect::<Vec<_>>();
         if !denied.is_empty() {
             return Err(EgressGuardError::IntegrationImport {
@@ -453,9 +436,7 @@ pub fn import_pkg(import_name: &str) -> &str {
     head.split('@').next().unwrap_or(head)
 }
 
-/// The subset of `import_names` that import the denied egress package, in the
-/// order given. This is the one structural rule; [`screen_imports`] and the
-/// condition both go through it. Empty result == the component clears the guard.
+/// Return the names that import the denied egress package, in input order.
 pub fn denied_imports<'a>(import_names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     import_names
         .into_iter()
@@ -466,8 +447,8 @@ pub fn denied_imports<'a>(import_names: impl IntoIterator<Item = &'a str>) -> Ve
 
 /// Screen a compiled component: `Err` iff its world imports the denied egress
 /// package. `label` names the component in the refusal.
-pub fn screen_imports(imports: &ComponentImports, label: &str) -> Result<(), EgressGuardError> {
-    let denied = denied_imports(imports.iter());
+pub fn screen_imports(imports: &[String], label: &str) -> Result<(), EgressGuardError> {
+    let denied = denied_imports(imports.iter().map(String::as_str));
     if denied.is_empty() {
         Ok(())
     } else {
@@ -519,12 +500,7 @@ mod tests {
             "application",
         )
         .expect_err("application has no sockets or binding");
-        analyze(
-            &ComponentImports::new(imports),
-            PolicyProfile::Integration,
-            "integration",
-        )
-        .expect("bound sockets");
+        analyze(&imports, PolicyProfile::Integration, "integration").expect("bound sockets");
         for effect in [
             "wamn:postgres/statements@0.4.0",
             "wasmcloud:blobstore/blobstore@0.1.0",
@@ -533,7 +509,7 @@ mod tests {
             "wamn:modbus/read@1.0.0",
         ] {
             analyze(
-                &ComponentImports::new([effect.to_owned()]),
+                &[effect.to_owned()],
                 PolicyProfile::Integration,
                 "integration",
             )
