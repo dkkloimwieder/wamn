@@ -1,6 +1,13 @@
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use wamn_component_policy::PackageManifest;
+use wamn_guest::data_access::{
+    Page,
+    cursor::{
+        Direction,
+        id::{decode_with_id, encode_with_id},
+    },
+};
 use wamn_package::manifest::CursorDirection;
 
 use super::{GenerationInput, StatementTransactionality, derive_model, sql_corpus};
@@ -228,6 +235,7 @@ fn scanned_rows(plan: &serde_json::Value) -> f64 {
 async fn text_keys_support_crud_and_tied_page_order() {
     const PAGE_SIZE: u16 = 2;
     const DATABASE: &str = "tests";
+    const SORT: &str = "rank";
 
     let server = wamn_test_infrastructure::containers::start_postgres()
         .await
@@ -308,32 +316,42 @@ async fn text_keys_support_crud_and_tied_page_order() {
     );
 
     entries.sort_unstable();
-    for direction in ["ascending", "descending"] {
-        if direction == "descending" {
+    for direction in [Direction::Ascending, Direction::Descending] {
+        if direction == Direction::Descending {
             entries.reverse();
         }
-        let query = generated_sql(&catalog, &operations, &format!("query_rank_{direction}"));
-        let (mut cursor_rank, mut cursor_id) = (None, None);
-        for expected in entries
-            .chunks(usize::from(PAGE_SIZE))
-            .chain(std::iter::once(&[][..]))
-        {
+        let suffix = direction.as_str();
+        let query = generated_sql(&catalog, &operations, &format!("query_{SORT}_{suffix}"));
+        let mut cursor: Option<String> = None;
+        let mut expected_pages = entries.chunks(usize::from(PAGE_SIZE)).peekable();
+        while let Some(expected) = expected_pages.next() {
+            let (cursor_rank, cursor_id) = cursor.as_deref().map_or((None, None), |cursor| {
+                let (rank, id) = decode_with_id::<i64, String>(cursor, SORT, direction).unwrap();
+                (Some(rank), Some(id))
+            });
             let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                 .bind(cursor_rank)
                 .bind(cursor_id.as_deref())
-                .bind(i64::from(PAGE_SIZE))
+                .bind(i64::from(PAGE_SIZE) + 1)
                 .fetch_all(&mut observer)
                 .await
-                .unwrap();
-            let page = rows
-                .iter()
-                .map(|row| (row.get::<i64, _>("rank"), row.get::<&str, _>("id")))
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.get::<i64, _>(SORT), row.get::<String, _>("id")))
                 .collect::<Vec<_>>();
-            assert_eq!(page, expected, "{direction}");
-            if let Some((rank, id)) = page.last() {
-                cursor_rank = Some(*rank);
-                cursor_id = Some((*id).to_owned());
-            }
+            let (page, next) = Page::new(rows, i64::from(PAGE_SIZE), |(rank, id)| {
+                encode_with_id(SORT, direction, rank, id)
+            })
+            .unwrap()
+            .into_parts();
+            assert!(
+                page.iter()
+                    .map(|(rank, id)| (*rank, id.as_str()))
+                    .eq(expected.iter().copied()),
+                "{suffix}: expected {expected:?}, got {page:?}"
+            );
+            assert_eq!(next.is_some(), expected_pages.peek().is_some());
+            cursor = next;
         }
     }
 

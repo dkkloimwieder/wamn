@@ -2,6 +2,7 @@ use std::fs;
 
 use crate::build::{BuildRequest, DescribeMode, generate_prepared, package_output, prepare_source};
 use sqlx::Row as _;
+use wamn_guest::data_access::changes::{self, ChangeColumns, id::Cursor};
 use wamn_test_infrastructure::containers::Postgres;
 
 async fn install_changes(
@@ -217,4 +218,101 @@ async fn affected_keys_follow_each_link_and_both_images() {
         .unwrap();
     let changed: Vec<i32> = rows.iter().filter_map(|row| row.get("change_id")).collect();
     assert_eq!(changed, [1, 2]);
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn text_key_changes_return_inserts_and_updates_once_across_pages() {
+    const DATABASE: &str = "text_key_changes";
+    const QUERY: &str = "changes.load";
+    const PAGE_SIZE: usize = 2;
+
+    let server = wamn_test_infrastructure::containers::start_postgres()
+        .await
+        .unwrap();
+    let (mut writer, sql) = install_changes(
+        &server,
+        DATABASE,
+        &["line"],
+        "string",
+        "CREATE TABLE app.line (id text CONSTRAINT line_id_pkey PRIMARY KEY, quantity int NOT NULL);
+         CREATE VIEW app.screen AS SELECT id FROM app.line;",
+    )
+    .await;
+    let mut observer = wamn_test_infrastructure::database::observer(&server, DATABASE)
+        .await
+        .unwrap();
+    let updated = "a.1";
+    sqlx::query("INSERT INTO line (id, quantity) VALUES ($1, 1)")
+        .bind(updated)
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let transaction =
+        sqlx::query_scalar("SELECT pg_snapshot_xmin(pg_current_snapshot())::text::int8")
+            .fetch_one(&mut observer)
+            .await
+            .unwrap();
+    let mut cursor = changes::id::encode::<String>(
+        QUERY,
+        &Cursor {
+            transaction,
+            after: None,
+        },
+    )
+    .unwrap();
+    let inserted = ["b-10", "c:02", "d/3"];
+    sqlx::query("INSERT INTO line (id, quantity) SELECT id, 1 FROM unnest($1::text[]) AS id")
+        .bind(&inserted[..])
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE line SET quantity = 2 WHERE id = $1")
+        .bind(updated)
+        .execute(&mut writer)
+        .await
+        .unwrap();
+
+    let expected: Vec<_> = inserted.into_iter().chain([updated]).collect();
+    let mut expected_pages = expected.chunks(PAGE_SIZE).peekable();
+    let limit = i64::try_from(PAGE_SIZE).unwrap();
+    while let Some(expected) = expected_pages.next() {
+        let (transaction, after) = changes::position::<String>(QUERY, Some(&cursor)).unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(transaction)
+            .bind(after)
+            .bind(limit + 1)
+            .fetch_all(&mut observer)
+            .await
+            .unwrap();
+        let page = changes::changes(
+            QUERY,
+            Some(&cursor),
+            limit,
+            rows,
+            |row| ChangeColumns::<String> {
+                end: row.get("changes_end"),
+                expired: row.get("expired"),
+                id: row.get("change_id"),
+                transaction: row.get("change_transaction"),
+                present: row.get("present"),
+            },
+            |row, _| Ok(row.get::<Option<String>, _>("id")),
+        )
+        .unwrap();
+        let live_rows: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.data.as_deref()))
+            .collect();
+        assert!(
+            live_rows
+                .iter()
+                .copied()
+                .eq(expected.iter().map(|&id| (id, Some(id)))),
+            "expected live rows for {expected:?}, got {live_rows:?}"
+        );
+        assert_eq!(page.complete, expected_pages.peek().is_none());
+        cursor = page.next_cursor;
+    }
 }

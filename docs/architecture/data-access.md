@@ -183,6 +183,9 @@ The build refuses a plain integer key.
 The database generates the integer id, and create returns it.
 A request that supplies a database-generated id is refused.
 Only database-generated keys can appear in `server_owned_fields`.
+A primary key can also use a text type such as `text` or `varchar`.
+Commands create rows for a text-key model and assign their IDs.
+Clients never generate these IDs. The build refuses a generated create on a text-key model.
 
 Offline creates with integer keys replay by the write log’s `request_id`, not by `id`, and the client learns the id from the reply.
 

@@ -1849,31 +1849,30 @@ fn text_keys_use_string_data_and_operation_contracts() {
         );
     }
 
-    // Text query cursors need the guest's String ID implementation.
-    manifest["models"]["gadget"]["operations"]
-        .as_object_mut()
-        .unwrap()
-        .remove("query");
-    let mutations_and_get = run(&catalog, &manifest, &[]).unwrap();
     let root = tempfile::tempdir().unwrap();
-    for file in mutations_and_get.files() {
+    for file in package.files() {
         let path = root.path().join(file.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, file.bytes()).unwrap();
     }
     let source = root.path().join("consumer.rs");
-    std::fs::write(&source, r#"
+    std::fs::write(
+        &source,
+        r#"
         #[path = "generated/data/mod.rs"]
         pub mod data;
 
         use wamn_guest::postgres_statements::{Connection, Transaction};
 
-        pub async fn access(connection: &mut Connection, transaction: &mut Transaction, id: String) {
-            let _ = data::gadget::get(connection, id.clone()).await;
-            let _ = data::gadget::update(transaction, id.clone(), 1, None).await;
-            let _ = data::gadget::delete(transaction, id, 1).await;
+        pub async fn access(connection: &mut Connection, transaction: &mut Transaction, id: &str) {
+            let _ = data::gadget::get(connection, id.to_owned()).await;
+            let _ = data::gadget::query(connection, data::gadget::QueryInput::default()).await;
+            let _ = data::gadget::update(transaction, id.to_owned(), 1, None).await;
+            let _ = data::gadget::delete(transaction, id.to_owned(), 1).await;
         }
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let (library, dependencies) = super::sql_layout_tests::guest_library();
     super::sql_layout_tests::compile_guest_source(&source, &library, &dependencies);
 }
