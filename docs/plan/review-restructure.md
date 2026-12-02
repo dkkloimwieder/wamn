@@ -431,7 +431,7 @@ Do not build a fault-injection framework, a crash-point matrix, a WIT-wide prope
 - [wasmCloud v2.12.3 source](https://github.com/wasmCloud/wasmCloud/tree/8358f1f56a66c43aedc49f30e2c5d4fa2b4f7ca1): `runtime-operator/internal/controller/runtime/workload_deployment_controller.go`, `deployment_lifecycle_test.go`, `crates/wash-runtime/src/host/http.rs` and `host/mod.rs`.
 - [wasmCloud THREAT\_MODEL.md](https://github.com/wasmCloud/wasmCloud/blob/main/THREAT_MODEL.md): hosts are trusted.
 - [wasmCloud operator Helm values](https://wasmcloud.com/docs/kubernetes-operator/operator-manual/helm-values/): `allowSharedHosts`.
-- [Helm 4.2.2 upgrade failure path](https://github.com/helm/helm/blob/v4.2.2/pkg/action/upgrade.go): the rollback copies the upgrade's timeout and wait settings.
+- The rollback copies the upgrade timeout and wait settings. [Helm 4.3.2 upgrade failure path](https://github.com/helm/helm/blob/v4.3.2/pkg/action/upgrade.go#L580-L590)
 - [Helm CRD practices](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/): CRDs in `crds/` are not upgraded.
 - [Cargo feature resolution](https://doc.rust-lang.org/cargo/reference/resolver.html#features).
 - [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md#definitions): digests and tags.
