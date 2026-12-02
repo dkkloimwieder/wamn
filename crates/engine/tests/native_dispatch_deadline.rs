@@ -186,6 +186,7 @@ async fn target(engine: &Engine, components: Vec<Component>) -> DispatchTarget {
             Workload {
                 name: "deadline-test".to_owned(),
                 namespace: "deadline-test".to_owned(),
+                owner: None,
                 annotations: HashMap::new(),
                 service: None,
                 components,
@@ -193,6 +194,7 @@ async fn target(engine: &Engine, components: Vec<Component>) -> DispatchTarget {
                 volumes: Vec::new(),
             },
         )
+        .await
         .expect("initialize the public native workload");
     let egress: Arc<dyn HostHandler> = Arc::new(NullServer::default());
     let workload = unresolved

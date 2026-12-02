@@ -675,6 +675,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap-fs-ext"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56ff379b70af8e08307a8f65e7040c7301cb4a572538ade16b4984f0da77847f"
+dependencies = [
+ "cap-primitives",
+ "io-lifetimes 3.0.1",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "cap-primitives"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1725,9 +1736,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -4268,12 +4279,14 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "aws-lc-rs",
  "pem 4.0.0",
  "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
  "yasna",
+ "zeroize",
 ]
 
 [[package]]
@@ -6060,9 +6073,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -6300,7 +6313,6 @@ dependencies = [
  "wamn-connection-type",
  "wamn-digest",
  "wamn-engine",
- "wamn-env",
  "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",
@@ -7433,15 +7445,18 @@ dependencies = [
 
 [[package]]
 name = "wash-runtime"
-version = "2.12.3"
-source = "git+https://github.com/wasmCloud/wasmCloud?tag=v2.12.3#8358f1f56a66c43aedc49f30e2c5d4fa2b4f7ca1"
+version = "2.13.0"
+source = "git+https://github.com/wasmCloud/wasmCloud?tag=v2.13.0#bb0b17b4cfa6b13bffb11fa9c25fa0c128d93021"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-nats",
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "bon",
  "bytes",
+ "cap-fs-ext",
  "cap-primitives",
  "docker_credential",
  "etcetera 0.10.0",
@@ -7459,6 +7474,7 @@ dependencies = [
  "io-lifetimes 2.0.4",
  "jiff 1.0.1",
  "libc",
+ "memchr",
  "moka",
  "names",
  "nkeys",
@@ -7474,15 +7490,18 @@ dependencies = [
  "pbjson-types",
  "prost 0.14.4",
  "rand 0.10.3",
+ "rcgen",
  "rustix 1.1.6",
  "rustls",
  "rustls-native-certs",
+ "rustls-webpki",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sysinfo",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -8820,6 +8839,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",

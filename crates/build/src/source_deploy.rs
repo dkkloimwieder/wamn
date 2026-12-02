@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint};
 use wamn_component_policy::PackageManifest;
-#[cfg(target_os = "linux")]
-use wamn_env::env::document::EnvDocument;
 use wamn_oci::package_artifact::PackageRegistry;
 use wamn_package::PackageName;
 use wamn_package::manifest::BaseDependencyRequirement;
@@ -39,7 +37,7 @@ pub async fn publish_from_env(
     .await
 }
 
-/// Build and publish the source documents already compiled for this dev pass.
+/// Build and publish the source inputs for this development pass.
 #[cfg(target_os = "linux")]
 pub async fn publish_development(
     build: &SourceBuilder<'_>,
@@ -47,9 +45,8 @@ pub async fn publish_development(
     registry: &PackageRegistry,
     component_artifact_base: &str,
     pass: crate::dev::development::Pass,
-) -> anyhow::Result<(EnvDocument, wamn_registry::AppName, wamn_digest::Digest)> {
-    let app = selected_app(&pass.document)?.clone();
-    let digest = build_and_publish(
+) -> anyhow::Result<wamn_digest::Digest> {
+    build_and_publish(
         build,
         publisher,
         registry,
@@ -57,8 +54,7 @@ pub async fn publish_development(
         pass.sources,
         BuildMode::Development,
     )
-    .await?;
-    Ok((pass.document, app, digest))
+    .await
 }
 
 async fn build_and_publish(
@@ -126,15 +122,6 @@ pub(crate) async fn sources(root: &Path) -> anyhow::Result<Vec<SourceInputs>> {
         Ok(SourceInputs { source, paths })
     })
     .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn selected_app(document: &EnvDocument) -> anyhow::Result<&wamn_registry::AppName> {
-    ensure!(
-        document.apps.len() == 1,
-        "select one application before publishing source"
-    );
-    Ok(document.apps.keys().next().expect("one application"))
 }
 
 /// The coordinate and authored base dependencies used to order the source dependency set.

@@ -238,6 +238,7 @@ mod tests {
                     workload: Workload {
                         namespace: "test".into(),
                         name: workload_id.into(),
+                        owner: None,
                         annotations: std::collections::HashMap::new(),
                         service: None,
                         components: Vec::new(),
