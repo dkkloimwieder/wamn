@@ -1,9 +1,9 @@
 # WAMN — Inventory Operations MVP
 
-**Status:** DRAFT v0.11 · 2026-11-27 (revision of v0.10)  
+**Status:** DRAFT v0.12 · 2026-12-01 (revision of v0.11)  
 **Basis:** *WAMN Operational Base Schema Catalog* v0.95, inventory subset and amendments in §2 and §9.2; selective seed alignment with *Operational Base Seed Data Catalog* proposed v0.5. No full schema rebase.  
-**Platform baseline:** wamn `main` at `03996f014`, read 2026-11-27. No builds or tests were run for this revision.  
-**Schedule:** after Cleanup.\
+**Platform baseline:** wamn `main` at `47c4d5bf6`, read 2026-12-01  
+**Schedule:** next, after the audit (merged)\
 **Intent:** The smallest usable inventory application that proves multiline inventory posting, identity creation and redistribution, reconcilable transaction history, bidirectional inventory tracing, and permission-scoped reads. It becomes the repository's example application. Follow-ups extend it with an overlay, a declared connection, and a separately built UI.
 
 ## 1. Scope
@@ -39,14 +39,14 @@ Three operational tables, six master-data tables and ten lookups (including the 
 **Common audit (stamp columns).** Business and master records carry `created_at`, `created_by`, `updated_at` and `updated_by` as the catalog states; pure lookup records carry none.
 
 - The application's migration declares the four columns as `NOT NULL`, with no default.
-- `created_by` and `updated_by` each carry a foreign key to `platform."user" (id)`, named `<table>_<column>_fkey`. This is the catalog's requirement. It depends on the platform change in §9.1a.
+- `created_by` and `updated_by` each carry a foreign key to `platform."user" (id)`, named `<table>_<column>_fkey`. This is the catalog's requirement. main enforces it (`crates/codegen/src/generate/validation.rs::validate_audit_log_columns`).
 - Each model declares `audit_log` in `wamn.k`: the stamped models select the four columns, the lookups select `columns = []`.
 - The platform fills the stamps with a generated trigger. Command SQL and generated SQL write no stamp value.
 - The audit tables (`<relation>_history`) hold no keys.
 
 **Identifiers.** Master data, transaction headers and lines use UUIDv7 ids.
 
-- Every uuid key is `id uuid PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). This depends on the platform change in §9.1b. The build preserves the default expression text from PostgreSQL.
+- Every uuid key is `id uuid PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). The build preserves the default expression text from PostgreSQL.
 - Command SQL and seed rows leave `id` out and take the default.
 - A generated create takes the `id` from the caller (`crates/codegen/src/sql.rs::create` binds it), so the caller supplies a UUIDv7.
 
@@ -123,7 +123,33 @@ Reasons are required for open, adjust and status change, optional for move, spli
   - Fractional quantities are valid even with the seeded EA unit. No implicit rounding.
 - All moves stay within the current facility. `inventory.quantity` is the materialized current balance. For each affected identity, `src_quantity` and `dst_quantity` are its before/after balance; their difference is the signed quantity delta. Record before/after status and location and other retained state fields, including automatic closure; state-only effects have equal quantities. For an opening, source quantity is 0 and absent source state fields are NULL.
 - Ledger history is append-only through normal application behavior. No update or delete operation on `inv_trx` or `inv_trx_line`; no command modifies existing postings. Both ledger models use `audit_log.retention = "none"`; there is no change feed on them. Do not claim database-role immutability: the application login holds `SELECT, INSERT, UPDATE, DELETE` on every table of the schema by default (`crates/env/src/project_migration.rs`).
-- **Business chronology:** `occurred_at` is required caller-supplied business time (`timestamptz`). Backdated and future-dated business times are allowed; posting changes current inventory immediately. `created_at` is system-filled recording time. History and trace presentation default to `occurred_at`, then `created_at`, then transaction ID and line number for deterministic ties. Post against actual current locked state, not a reconstructed past balance. Do not replay stock or change existing effects when a backdated transaction is entered. Trace connectivity follows explicit split/merge effects, not business-time adjacency (§4). Reconcile quantities using the recorded signed deltas; do not promise exact reconstruction of successive historical states.
+- **Business chronology:** `inv_trx` has no scheduled date. `occurred_at` (`NOT NULL`) is its only business time (owner ruling 2026-12-01). `occurred_at` is required caller-supplied business time (`timestamptz`). Backdated and future-dated business times are allowed; posting changes current inventory immediately. `created_at` is system-filled recording time. History and trace presentation default to `occurred_at`, then `created_at`, then transaction ID and line number for deterministic ties. Post against actual current locked state, not a reconstructed past balance. Do not replay stock or change existing effects when a backdated transaction is entered. Trace connectivity follows explicit split/merge effects, not business-time adjacency (§4). Reconcile quantities using the recorded signed deltas; do not promise exact reconstruction of successive historical states.
+
+### 2.5 Default sort
+
+Master and seed data sort by their label field (`code`, `name` or `number`), then `id`; transactional models sort by `created_at`, then `id`. Every model declares `default_sort` in `wamn.k` (it is required). The migration adds an index on `(field, id)`, in the same direction, for each sort field that is not `id`.
+
+| Model | Default sort |
+|---|---|
+| `item_type` | `code`, `id` |
+| `item_status` | `code`, `id` |
+| `item_revision_status` | `code`, `id` |
+| `facility_status` | `code`, `id` |
+| `location_type` | `code`, `id` |
+| `location_status` | `code`, `id` |
+| `inventory_type` | `code`, `id` |
+| `inventory_status` | `code`, `id` |
+| `inv_trx_line_type` | `code`, `id` |
+| `inv_trx_reason` | `code`, `id` |
+| `unit_of_measure_type` | `code`, `id` |
+| `unit_of_measure` | `code`, `id` |
+| `facility` | `number`, `id` |
+| `location` | `number`, `id` |
+| `item` | `number`, `id` |
+| `item_revision` | `revision`, `id` |
+| `inventory` | `created_at`, `id` |
+| `inv_trx` | `created_at`, `id` |
+| `inv_trx_line` | `created_at`, `id` |
 
 ## 3. Write operations
 
@@ -228,7 +254,7 @@ Expose generated `inventory.get` and `inventory.query` as deliberate primitive r
 
 **Result shapes** (`authored_wit.rs::read_result`):
 
-- A list read has a `row` type, and its result record holds exactly one field: `rows`. Paging is a `cursor` field on each row and an `after-cursor` input. Stable keyset paging, not offset.
+- A list read has a `row` type, and its result record holds exactly one field: `rows`. An authored list result holds exactly one field, `rows` (`crates/codegen/src/authored_wit.rs::read_result`), so its keyset cursor is a field on each row, with an `after-cursor` input. Generated queries and the fixture's feed page by a `next-cursor` on the page instead.
 - `inventory.trace` returns one record with no `row` type: its identities, effects and edges as nested lists, and the `truncated` flag. Three nested lists in one result are not used on main yet; verify in A6.
 - Transaction detail bounds follow the write command's line limit.
 
@@ -325,13 +351,13 @@ The post-install script calls the create routes over HTTP with an access token, 
 
 The `wamn` CLI binary rebuilds when `wamn-codegen` changes. The host does not link `wamn-codegen`. The guest crate change rebuilds every application component. No host image rebuild is expected (read from the manifests, not built).
 
-### 9.1a Platform prerequisite: stamp keys
+### 9.1a Stamp keys (Done on main)
 
-The catalog requires `created_by` and `updated_by` to reference `platform."user" (id)`. On main no stamp column has a key, and `crates/codegen/src/catalog.rs::platform_reference_is_permitted` admits application keys only to `platform.external_system` and `platform.file`. The owner ruled on 2026-11-27 that the keys are added (project database to `platform."user"`, system database to `identity.principal`, `deleted_by` included, audit tables excluded). That work is handed over separately and must be on main before slice A1.
+The catalog requires `created_by` and `updated_by` to reference `platform."user" (id)`. `crates/codegen/src/catalog.rs::PLATFORM_REFERENCE_TABLES` admits application keys to `platform."user"`, and `crates/codegen/src/generate/validation.rs::validate_audit_log_columns` enforces the stamp references. The owner ruled on 2026-11-27 that the keys are added (project database to `platform."user"`, system database to `identity.principal`, `deleted_by` included, audit tables excluded).
 
-### 9.1b Platform prerequisite: `uuidv7()` defaults
+### 9.1b `uuidv7()` defaults (Done on main)
 
-The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. The `wamn` CLI binary rebuilds because it links `wamn-schema` through `wamn-codegen`. The work must be on main before slice A1.
+The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. See the defaults in `deploy/sql/app-schema.sql`, `deploy/sql/catalog-schema.sql`, `deploy/sql/system-schema.sql`, `apps/platform_fixture/migrations/0001_initial.sql` and `apps/rest_consumer_fixture/migrations/0001_initial.sql`. The `wamn` CLI binary rebuilds because it links `wamn-schema` through `wamn-codegen`.
 
 ### 9.2 Catalog amendments and subset
 
@@ -365,9 +391,9 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 | Numbering | A numbered field is filled only by a generated insert; a command calls the sequence itself (`crates/codegen/src/generate/numbering.rs`). |
 | Record history | The application declares the stamp columns; the platform generates the stamp and log triggers into `apps/<app>/history/`, numbered after the application's migrations (`crates/codegen/src/history.rs::migrations`). |
 | Grants | The application login has full DML on every table of the schema by default (`crates/env/src/project_migration.rs`). Omitting an operation does not revoke database access. |
-| Column defaults | The catalog stores the default expression text that PostgreSQL returns from `pg_get_expr`. `uuidv7()` is added by §9.1b. |
+| Column defaults | The catalog stores the default expression text that PostgreSQL returns from `pg_get_expr`. `uuidv7()` is admitted. |
 | Seed | No package seed mechanism. Migrations are plain SQL with no statement policy. |
-| Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised only by the journeys on kind (`tests/journeys`). |
+| Tests | `crates/codegen/tests/statement_admission_live.rs` runs application SQL against PostgreSQL. Routes, claims and permissions are exercised only by the journeys on kind (`tests/journey-tests`). |
 | Deployment | The CLI and `wamn dev` take the application source (`services/cli/src/app_verbs.rs`, `services/cli/src/dev/command.rs`). No application is selected by name. |
 | Build cost | The Dockerfile copies `apps/` into the native build stage, so any change under `apps/` re-runs that stage. |
 
@@ -380,6 +406,7 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 | UI | Independently built application UI consuming generated contracts; graph visualization only when suitable components exist. |
 | Deployment | Install this application through the current deployment commands. |
 | Additional domains | Add the omitted catalog models and columns only as an actual application needs them. |
-| Retire old examples | Owner decision; do not remove other applications in this cut. |
 
 **Review notes:** v0.10 applies the owner rulings of 2026-11-27 and corrects v0.8 against main `03996f014`. Rulings: no schema cuts; uuid keys default to `uuidv7()`, on the platform's tables and existing applications as well; `row_version` on the four master models; one operation namespace with `inventory.open` and `inventory.status_change`; stamp columns keyed to `platform."user"`, audit tables not keyed; lookups and units seeded by the migration, facility, location, item and item revision created by tests or a post-install script; generated create and update on those four models; the `inventory_status.active` column keeps its name; the application starts after Epic 6; the test level is deferred. Corrections: no package seed mechanism exists; no manifest declaration of platform relations exists; `uuidv7()` is not an admitted column default on main; a generated update needs a revision field; `numeric` admits `NaN` and `Infinity`; list reads page by a cursor on each row; the former `tests/receiving-tests` did not run the component. Seed changes suggested elsewhere and not adopted (revision lifecycle vocabulary, additional location types, `on_hold`, effect-code renaming, KG) remain pending review. v0.11 adds the owner rulings of 2026-11-27 on the inventory status attributes (§2.2, §3, §7, §9.2) and names the containment overlay spec (§10).
+
+v0.12 re-reads main `47c4d5bf6` after the audit: stamp keys and `uuidv7()` are done, default sort per model added, `inv_trx` has `occurred_at` only, paging wording, stale paths.

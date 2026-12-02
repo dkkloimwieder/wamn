@@ -2,7 +2,7 @@
 
 **Status:** DRAFT v0.1 · 2026-11-27  
 **Base:** package `wamn_inventory`, spec [inventory-app](inv-app.md) v0.11.  
-**Platform baseline:** wamn `main` at `03996f014`, read 2026-11-27. No builds or tests were run.  
+**Platform baseline:** wamn `main` at `47c4d5bf6`, read 2026-12-01  
 **Schedule:** not scheduled. It needs the inventory app and the platform change in §4 first.  
 **Intent:** The overlay follow-up of the example application. The overlay and its base make a new application, and this document is its spec. The base application and its spec do not change for the overlay.
 
