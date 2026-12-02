@@ -1730,6 +1730,252 @@ fn integer_keys_use_typed_data_and_server_generated_create_ids() {
 }
 
 #[test]
+fn text_keys_use_string_data_and_operation_contracts() {
+    let catalog = catalog_with_gadget_key(&catalog(false), SqlValueType::Text);
+    let mut manifest = manifest();
+    let model = &mut manifest["models"]["gadget"];
+    model["delete_mode"] = json!("hard");
+    model["operations"]["query"]
+        .as_object_mut()
+        .unwrap()
+        .remove("authored_sql");
+    model["operations"]["delete"] = json!({
+        "permission": "gadget.delete", "revision_field": "row_version", "result": "one"
+    });
+    let package = run(&catalog, &manifest, &[]).unwrap();
+    let source = |path| {
+        package
+            .files()
+            .iter()
+            .find(|file| file.path() == path)
+            .unwrap()
+            .bytes()
+    };
+    let accessors =
+        syn::parse_file(std::str::from_utf8(source("generated/wamn/gadget.rs")).unwrap()).unwrap();
+    let row_id = accessors.items.iter().find_map(|item| match item {
+        syn::Item::Struct(row) if row.ident == "GadgetRow" => row
+            .fields
+            .iter()
+            .find(|field| field.ident.as_ref().is_some_and(|name| name == "id")),
+        _ => None,
+    });
+    assert!(matches!(&row_id.unwrap().ty, syn::Type::Path(ty) if ty.path.is_ident("String")));
+
+    let mut wit = wit_parser::Resolve::default();
+    wit.push_source(
+        "node.wit",
+        include_str!("../../../../wit/wamn-node/package.wit"),
+    )
+    .unwrap();
+    let wit_package = wit
+        .push_source(
+            "gadget.wit",
+            std::str::from_utf8(source(
+                "generated/wit/deps/platform-gadget-gadget/package.wit",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let openapi: Value = serde_json::from_slice(source("generated/openapi.json")).unwrap();
+    for (local, operation) in &package.operations {
+        let (model, action) = local.as_str().split_once('.').unwrap();
+        let interface = &wit.interfaces[wit.packages[wit_package].interfaces[action]];
+        let record = if action == "query" {
+            "query-row".to_owned()
+        } else {
+            format!("{action}-request")
+        };
+        let wit_parser::TypeDefKind::Record(record) = &wit.types[interface.types[&record]].kind
+        else {
+            panic!("{local} must expose an ID field");
+        };
+        assert_eq!(
+            record
+                .fields
+                .iter()
+                .find(|field| field.name == "id")
+                .unwrap()
+                .ty,
+            wit_parser::Type::String
+        );
+
+        let bind = if action == "query" { "cursor_id" } else { "id" };
+        for statement in &operation.operation.statements {
+            let parameter = statement
+                .binds
+                .iter()
+                .find(|parameter| parameter.name == bind)
+                .unwrap();
+            assert_eq!(parameter.ty, SqlValueType::Text, "{local}");
+        }
+        let path = wamn_routes::route_path("", model, action);
+        let method = operation.operation.type_.http_method().to_ascii_lowercase();
+        let route = &openapi["paths"][path][method];
+        let key = if action == "query" {
+            let result = operation.result.as_ref().unwrap();
+            assert_eq!(
+                result
+                    .fields
+                    .iter()
+                    .find(|field| field.path == "id")
+                    .unwrap()
+                    .ty,
+                SqlValueType::Text
+            );
+            route.pointer(concat!(
+                "/responses/200/content/application~1json/schema/items/oneOf/0/properties/value",
+                "/properties/item/items/properties/id"
+            )).unwrap()
+        } else {
+            assert_eq!(operation.input.scalar_inputs["id"].ty, "text");
+            if operation.operation.type_.is_read() {
+                &route["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|parameter| parameter["name"] == "id")
+                    .unwrap()["content"]["application/json"]["schema"]
+            } else {
+                route
+                    .pointer("/requestBody/content/application~1json/schema/items/properties/id")
+                    .unwrap()
+            }
+        };
+        assert_eq!(key["type"], "string", "{local}");
+        assert!(
+            key.get("pattern").is_none() && key.get("format").is_none(),
+            "{local}"
+        );
+    }
+
+    // Text query cursors need the guest's String ID implementation.
+    manifest["models"]["gadget"]["operations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("query");
+    let mutations_and_get = run(&catalog, &manifest, &[]).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for file in mutations_and_get.files() {
+        let path = root.path().join(file.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, file.bytes()).unwrap();
+    }
+    let source = root.path().join("consumer.rs");
+    std::fs::write(&source, r#"
+        #[path = "generated/data/mod.rs"]
+        pub mod data;
+
+        use wamn_guest::postgres_statements::{Connection, Transaction};
+
+        pub async fn access(connection: &mut Connection, transaction: &mut Transaction, id: String) {
+            let _ = data::gadget::get(connection, id.clone()).await;
+            let _ = data::gadget::update(transaction, id.clone(), 1, None).await;
+            let _ = data::gadget::delete(transaction, id, 1).await;
+        }
+    "#).unwrap();
+    let (library, dependencies) = super::sql_layout_tests::guest_library();
+    super::sql_layout_tests::compile_guest_source(&source, &library, &dependencies);
+}
+
+#[test]
+fn authored_command_accepts_text_key_references_and_line_revision_guards() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("wamn.k"),
+        r#"
+import manifest
+
+manifest.Package {
+    package = {id = "fixture", version = "1.0.0"}
+    models = {
+        gadget = manifest.Model("gadget", "inventory") {
+            table = "gadget"
+            owner = "fixture"
+            default_sort = {field = "id", direction = "ascending"}
+            audit_log = {columns = ["created_at"], retention = "none"}
+            operations: {get: {result = "one"}}
+        }
+    }
+    custom_operations = {
+        "gadget.merge" = manifest.Command("gadget.merge") {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            input: {
+                line = {minimum = 2, maximum = 100}
+                revision_guards = {"line[].expected_revision" = "line[].gadget_id"}
+                labels = {
+                    "destination_id" = {references = {model = "gadget"}}
+                    "line[].gadget_id" = {references = {model = "gadget"}}
+                }
+            }
+        }
+    }
+    components = {fixture = {}}
+}
+"#,
+    )
+    .unwrap();
+    let wit = root.path().join("component/wit/deps/fixture-gadget");
+    std::fs::create_dir_all(&wit).unwrap();
+    std::fs::write(wit.join("custom.wit"), r"
+interface merge {
+    use wamn:node/types@0.2.0.{node-context, node-error};
+    type revision-long = s64;
+    record merge-line { gadget-id: string, expected-revision: revision-long }
+    record merge-request { destination-id: string, line: list<merge-line> }
+    record invalid-input-detail {
+        field: string,
+        minimum: option<string>,
+        maximum: option<string>,
+        observed: option<string>,
+    }
+    record permission-denied-detail { operation: string }
+    variant merge-error {
+        invalid-input(invalid-input-detail),
+        permission-denied(permission-denied-detail),
+        internal-error,
+    }
+    record merge-item { request-id: string, input: result<merge-request, invalid-input-detail> }
+    record merge-result { id: string }
+    record merge-outcome { request-id: string, outcome: result<merge-result, merge-error> }
+    run: async func(ctx: node-context, input: list<merge-item>) -> result<list<merge-outcome>, node-error>;
+}
+").unwrap();
+    let source = crate::build::prepare_source(root.path()).unwrap();
+    let mut manifest = crate::build::apply_statement_types(
+        source.manifest().clone(),
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let catalog = catalog_with_gadget_key(&catalog(false), SqlValueType::Text);
+    super::derive_model(&catalog, &mut manifest, &[], &[]).unwrap();
+    let transactions = super::StatementTransactionality::default();
+    let input = super::GenerationInput::new(&catalog, &[], &transactions);
+    let corpus = super::sql_corpus(&input, &manifest).unwrap();
+    let package = super::generate_described(&input, &manifest, &corpus).unwrap();
+    let fields = package.operations["gadget.merge"]
+        .input
+        .fields
+        .as_ref()
+        .unwrap();
+    let field = |path| fields.iter().find(|field| field.path == path).unwrap();
+    let line = field("value.line[].gadget_id");
+    for reference in [field("value.destination_id"), line] {
+        assert_eq!(reference.ty, SqlValueType::Text);
+        assert_eq!(
+            reference.references.as_ref().unwrap().model.as_str(),
+            "gadget"
+        );
+    }
+    let revision = field("value.line[].expected_revision");
+    assert_eq!(revision.ty, SqlValueType::Int64);
+    assert_eq!(revision.revision.guards(), Some(line.path.as_str()));
+}
+
+#[test]
 fn generated_operations_require_a_supported_single_column_key() {
     let base = catalog(false);
     let gadget = table(&base, "gadget");

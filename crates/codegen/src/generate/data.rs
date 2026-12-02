@@ -187,25 +187,29 @@ fn statement_error(action: CrudAction, constraints: &TokenStream) -> TokenStream
     quote!(|error| Error::from_statement(&error, &#constraints, #permission))
 }
 
-/// The data layer receives integers already parsed by the operation.
+/// Text and integer keys reach the data layer in their request types.
 fn key_request(
     table: &super::operations::ModelShape<'_>,
 ) -> (TokenStream, TokenStream, TokenStream, TokenStream) {
+    // Statement accessors take ownership. Keep the key for a missing row.
     match table.key {
         KeyType::Uuid => (
             quote!(&str),
             quote!(let id = wamn_guest::data_access::scalar::uuid(id).map_err(|_| Error::invalid("id"))?;),
             quote!(id.clone()),
-            quote!(Error::not_found(&id)),
+            quote!(Error::not_found(id.0)),
         ),
-        key => (
+        KeyType::Text => (
+            request_type(SqlValueType::Text),
+            TokenStream::new(),
+            quote!(id.clone()),
+            quote!(Error::not_found(id)),
+        ),
+        key @ (KeyType::Int32 | KeyType::Int64) => (
             request_type(key.column_type()),
             TokenStream::new(),
             quote!(id),
-            quote!(Error::NotFound {
-                field: "id".to_owned(),
-                id: id.to_string()
-            }),
+            quote!(Error::not_found(id.to_string())),
         ),
     }
 }
@@ -536,7 +540,7 @@ fn emit_query(
     });
     let changes_wrap =
         changes.then(|| quote!(.map(|page| page.with_changes_cursor(changes_cursor))));
-    let arms = query_variants(operation, default_sort).into_iter().map(|(field, direction)| {
+    let variants = query_variants(operation, default_sort).into_iter().map(|(field, direction)| {
         let direction_name = sql::direction_name(direction);
         let direction = direction_tokens(direction);
         let function = rust_ident(&["query_", field, "_", direction_name].concat());
@@ -611,7 +615,7 @@ fn emit_query(
             };
             #binds
             match sort {
-                #(#arms)*
+                #(#variants)*
                 _ => Err(Error::invalid("sort")),
             }
         }

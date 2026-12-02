@@ -12,7 +12,7 @@ use wamn_component_policy::PackageManifest;
 /// Cargo places each library in a directory of its own, so the test asks
 /// Cargo for the artifacts of the build of this unit test target. That build
 /// is fresh while the test runs, so Cargo only reports the paths.
-fn guest_library() -> (PathBuf, BTreeSet<PathBuf>) {
+pub(super) fn guest_library() -> (PathBuf, BTreeSet<PathBuf>) {
     let output =
         std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .args([
@@ -60,6 +60,33 @@ fn guest_library() -> (PathBuf, BTreeSet<PathBuf>) {
         library.expect("Cargo built the guest library dependency"),
         directories,
     )
+}
+
+pub(super) fn compile_guest_source(
+    source: &Path,
+    library: &Path,
+    dependencies: &BTreeSet<PathBuf>,
+) {
+    let output = std::process::Command::new("rustc")
+        .args(["--edition=2024", "--crate-type=lib", "--emit=metadata"])
+        .arg("--extern")
+        .arg(format!("wamn_guest={}", library.display()))
+        .args(dependencies.iter().flat_map(|directory| {
+            [
+                "-L".to_owned(),
+                format!("dependency={}", directory.display()),
+            ]
+        }))
+        .arg("--out-dir")
+        .arg(source.parent().unwrap())
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "generated guest source did not compile: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -138,31 +165,7 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
                 let _ = location_lookup::lookup(connection).await;
             }
         "#).unwrap();
-        let output = std::process::Command::new("rustc")
-            .args([
-                "--edition=2024",
-                "--crate-type=lib",
-                "--crate-name=sql_layout",
-                "--emit=metadata",
-            ])
-            .arg("--extern")
-            .arg(format!("wamn_guest={}", library.display()))
-            .args(dependencies.iter().flat_map(|directory| {
-                [
-                    "-L".to_owned(),
-                    format!("dependency={}", directory.display()),
-                ]
-            }))
-            .arg("--out-dir")
-            .arg(generated_root)
-            .arg(consumer)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "generated accessor did not compile: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        compile_guest_source(&consumer, &library, &dependencies);
     }
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -101,10 +101,10 @@ impl Error {
         }
     }
     /// No row carries this key.
-    pub fn not_found(id: &crate::postgres_statements::Uuid) -> Self {
+    pub fn not_found(id: String) -> Self {
         Self::NotFound {
             field: "id".to_owned(),
-            id: id.0.clone(),
+            id,
         }
     }
     /// The changes cursor expired.
@@ -195,6 +195,15 @@ impl Constraints {
 #[cfg(test)]
 mod tests {
     use super::{Constraints, Error, StatementErrorType};
+
+    #[test]
+    fn not_found_preserves_the_text_key() {
+        let id = "SKU/004-a";
+        let error = Error::not_found(id.to_owned());
+        assert_eq!(error.literal(), "not_found");
+        assert_eq!(error.detail("field").as_deref(), Some("id"));
+        assert_eq!(error.detail("id").as_deref(), Some(id));
+    }
 
     #[test]
     fn exclusion_violations_report_only_declared_constraints() {

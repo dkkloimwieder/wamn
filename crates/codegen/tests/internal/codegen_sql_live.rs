@@ -16,7 +16,7 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
         .columns()
         .iter()
         .any(|column| column.name() == "created_at");
-    let manifest = json!({
+    let mut manifest = json!({
         "package": {"id": "fixture", "version": "1.0.0"},
         "models": {(relation): {
             "schema": table.schema(), "table": relation, "owner": "fixture",
@@ -26,6 +26,9 @@ fn generated_sql(catalog: &CatalogIr, operations: &Value, statement: &str) -> St
         }},
         "connections": {}, "components": {"fixture": {}}
     });
+    if operations.get("delete").is_some() {
+        manifest["models"][relation]["delete_mode"] = json!("hard");
+    }
     let mut manifest =
         PackageManifest::parse_authored(&serde_json::to_vec(&manifest).unwrap()).unwrap();
     derive_model(catalog, &mut manifest, &[], &[]).unwrap();
@@ -218,4 +221,160 @@ fn scanned_rows(plan: &serde_json::Value) -> f64 {
     plan["Plans"]
         .as_array()
         .map_or(0.0, |plans| plans.iter().map(scanned_rows).sum())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn text_keys_support_crud_and_tied_page_order() {
+    const PAGE_SIZE: u16 = 2;
+    const DATABASE: &str = "tests";
+
+    let server = wamn_test_infrastructure::containers::start_postgres()
+        .await
+        .unwrap();
+    // Give the database a different default collation from the key column.
+    let mut admin = wamn_postgres::connect(server.admin_url()).await.unwrap();
+    wamn_test_infrastructure::database::execute(
+        &mut admin,
+        &format!(
+            "CREATE DATABASE {DATABASE} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US'"
+        ),
+    )
+    .await
+    .unwrap();
+    drop(admin);
+    let database =
+        wamn_test_infrastructure::database::database_admin_url(&server, DATABASE).unwrap();
+    let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
+    sqlx::raw_sql(
+        r#"CREATE TABLE key_row (
+            id text COLLATE "C" PRIMARY KEY,
+            rank bigint NOT NULL,
+            row_version bigint NOT NULL
+        );"#,
+    )
+    .execute(&mut client)
+    .await
+    .unwrap();
+    let mut entries = [
+        (1_i64, "sku'02"),
+        (1, "SKU-10"),
+        (1, "sku/2"),
+        (2, "sku_3"),
+        (2, "SKU.01"),
+        (2, "SKU-02"),
+    ];
+    for (rank, id) in entries {
+        sqlx::query("INSERT INTO key_row (id, rank, row_version) VALUES ($1, $2, 1)")
+            .bind(id)
+            .bind(rank)
+            .execute(&mut client)
+            .await
+            .unwrap();
+    }
+    let catalog = CatalogIr::new(vec![Table::new(
+        "public",
+        "key_row",
+        vec![
+            Column::new("id", SqlValueType::Text, false, None, None),
+            Column::new("rank", SqlValueType::Int64, false, None, None),
+            Column::new("row_version", SqlValueType::Int64, false, None, None),
+        ],
+        vec![Constraint::primary_key("key_row_pkey", ["id"]).unwrap()],
+        Vec::new(),
+    )]);
+    let operations = json!({
+        "get": {"permission": "key_row.get", "result": "one"},
+        "update": {"permission": "key_row.update", "result": "one",
+                   "writable_fields": ["rank"], "revision_field": "row_version"},
+        "delete": {"permission": "key_row.delete", "result": "one",
+                   "revision_field": "row_version"},
+        "query": {"permission": "key_row.query", "result": "page",
+                  "sort": {"fields": ["id", "rank"], "directions": ["ascending", "descending"]}}
+    });
+    let (rank, id) = entries[0];
+    let mut observer = wamn_test_infrastructure::database::observer(&server, DATABASE)
+        .await
+        .unwrap();
+    let get = generated_sql(&catalog, &operations, "get");
+    let row = sqlx::query(sqlx::AssertSqlSafe(get.as_str()))
+        .bind(id)
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.get::<i64, _>("rank"), row.get::<&str, _>("id")),
+        (rank, id)
+    );
+
+    entries.sort_unstable();
+    for direction in ["ascending", "descending"] {
+        if direction == "descending" {
+            entries.reverse();
+        }
+        let query = generated_sql(&catalog, &operations, &format!("query_rank_{direction}"));
+        let (mut cursor_rank, mut cursor_id) = (None, None);
+        for expected in entries
+            .chunks(usize::from(PAGE_SIZE))
+            .chain(std::iter::once(&[][..]))
+        {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+                .bind(cursor_rank)
+                .bind(cursor_id.as_deref())
+                .bind(i64::from(PAGE_SIZE))
+                .fetch_all(&mut observer)
+                .await
+                .unwrap();
+            let page = rows
+                .iter()
+                .map(|row| (row.get::<i64, _>("rank"), row.get::<&str, _>("id")))
+                .collect::<Vec<_>>();
+            assert_eq!(page, expected, "{direction}");
+            if let Some((rank, id)) = page.last() {
+                cursor_rank = Some(*rank);
+                cursor_id = Some((*id).to_owned());
+            }
+        }
+    }
+
+    let update = generated_sql(&catalog, &operations, "update");
+    let revision = row.get::<i64, _>("row_version");
+    let new_rank = rank + 10;
+    let updated = sqlx::query(sqlx::AssertSqlSafe(update))
+        .bind(id)
+        .bind(revision)
+        .bind(true)
+        .bind(new_rank)
+        .fetch_one(&mut client)
+        .await
+        .unwrap();
+    assert_eq!(updated.get::<&str, _>("outcome"), "updated");
+    assert_eq!(updated.get::<&str, _>("id"), id);
+    assert_eq!(updated.get::<i64, _>("rank"), new_rank);
+    let new_revision = updated.get::<i64, _>("row_version");
+    assert_eq!(new_revision, revision + 1);
+
+    let delete = generated_sql(&catalog, &operations, "delete");
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(delete.as_str()))
+        .bind(id)
+        .bind(new_revision)
+        .fetch_one(&mut client)
+        .await
+        .unwrap();
+    assert_eq!(deleted.get::<&str, _>("outcome"), "deleted");
+    assert!(
+        sqlx::query(sqlx::AssertSqlSafe(get))
+            .bind(id)
+            .fetch_optional(&mut observer)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let missing = sqlx::query(sqlx::AssertSqlSafe(delete))
+        .bind(id)
+        .bind(new_revision)
+        .fetch_one(&mut client)
+        .await
+        .unwrap();
+    assert_eq!(missing.get::<&str, _>("outcome"), "not_found");
 }
