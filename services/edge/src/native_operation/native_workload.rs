@@ -307,6 +307,7 @@ async fn load_component_workload(
     let workload = Workload {
         namespace: namespace.to_owned(),
         name: name.to_owned(),
+        owner: None,
         annotations: HashMap::new(),
         service: None,
         components: vec![component],
@@ -317,10 +318,9 @@ async fn load_component_workload(
             .collect(),
         volumes: Vec::new(),
     };
-    let engine = Arc::clone(engine);
-    let unresolved = tokio::task::spawn_blocking(move || engine.initialize_workload(&id, workload))
+    let unresolved = engine
+        .initialize_workload(&id, workload)
         .await
-        .context("join native application workload initialization")?
         .context("initialize native application workload")?;
     let resolved = unresolved
         .resolve(Some(plugins), plugin_bindings, host, meters)

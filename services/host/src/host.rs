@@ -15,7 +15,7 @@ use wash_runtime::engine::WasmProposal;
 use wash_runtime::engine::guest_memory::GuestMemoryMode;
 use wash_runtime::engine::host_memory::HostMemoryBudgets;
 use wash_runtime::host::HostConfig;
-use wash_runtime::host::http::{HostHandler as _, Ingress};
+use wash_runtime::host::http::{HostHandler as _, Ingress, TlsConfig};
 use wash_runtime::host::probes::{self, Liveness, ProbeState};
 use wash_runtime::observability::{MeterKind, Meters};
 use wash_runtime::plugin;
@@ -514,12 +514,11 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         routing,
         workflow,
     } = plugins(&mut settings, &mut args, &host_memory).await?;
-    let host_config = HostConfig {
-        allow_oci_insecure: settings.insecure_registry,
-        oci_pull_timeout: Some(Duration::from_secs(30)),
-        oci_cache_dir: args.oci_cache_dir.clone(),
-        oci_ca_paths,
-    };
+    let host_config = HostConfig::default()
+        .with_allow_oci_insecure(settings.insecure_registry)
+        .with_oci_pull_timeout(Some(Duration::from_secs(30)))
+        .with_oci_cache_dir(args.oci_cache_dir.clone())
+        .with_oci_ca_paths(oci_ca_paths);
     for plugin in handlers {
         host_builder = host_builder.with_plugin(plugin)?;
     }
@@ -790,7 +789,8 @@ async fn ingress(
         ingress = ingress.max_connections(max);
     }
     if let (Some(cert), Some(key)) = (&args.tls_cert_path, &args.tls_key_path) {
-        ingress = ingress.tls(wash_runtime::host::http::TlsConfig::new(cert, key));
+        // Match the wasmCloud runtime chart's default interval.
+        ingress = ingress.tls(TlsConfig::new(cert, key).with_reload_interval(Duration::from_secs(30))?);
     }
     let server = Arc::new(ingress.build().await?);
     let handler = Arc::new(platform_http::PlatformHttp::new(

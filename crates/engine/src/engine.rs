@@ -531,6 +531,7 @@ pub(crate) mod tests {
                 wash_runtime::types::Workload {
                     namespace: "test".to_owned(),
                     name: "socket-policy-test".to_owned(),
+                    owner: None,
                     annotations: HashMap::new(),
                     service: None,
                     components: vec![wash_runtime::types::Component {
@@ -542,6 +543,7 @@ pub(crate) mod tests {
                     volumes: Vec::new(),
                 },
             )
+            .await
             .expect("initialize the socket guest workload")
             .resolve(
                 None,

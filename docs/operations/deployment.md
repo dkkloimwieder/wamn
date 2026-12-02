@@ -21,15 +21,16 @@ Use `wamn env apply` to roll out a host image.
 Set `registryEgress` to the registry's CIDR blocks and TCP ports. If the list is empty, the command uses the IP address and port from `registryEndpoint`.
 The platform install requires one of these inputs and records the resolved list in `wamn-org-inputs`.
 
-## Upgrade the runtime operator to 2.12.3
+## Upgrade the runtime operator to 2.13.0
 
-On an existing cluster, apply the four updated workload custom resource definitions (CRDs) before you run `wamn platform deploy`.
+On an existing cluster, apply the five updated custom resource definitions (CRDs) before you run `wamn platform deploy`.
 Helm installs these definitions on a fresh cluster and skips existing definitions in the chart's `crds/` directory. [Helm CRD handling](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/)
 
 Run this command from the repository root with the target Kubernetes context selected.
 
 ```bash
-tar -xOzf deploy/charts/platform/charts/runtime-operator-2.12.3.tgz \
+tar -xOzf deploy/charts/platform/charts/runtime-operator-2.13.0.tgz \
+  runtime-operator/crds/runtime.wasmcloud.dev_hosts.yaml \
   runtime-operator/crds/runtime.wasmcloud.dev_workloaddaemonsets.yaml \
   runtime-operator/crds/runtime.wasmcloud.dev_workloaddeployments.yaml \
   runtime-operator/crds/runtime.wasmcloud.dev_workloadreplicasets.yaml \
@@ -479,7 +480,7 @@ CloudNativePG creates the database and assigns ownership to `wamn_migration`. Th
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
 The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project's applied configuration.
 The reader stays paused while a capture gap is open.
-The shared host group uses the runtime operator chart at version 2.12.3.
+The shared host group uses the runtime operator chart at version 2.13.0.
 At startup, the host uses `POD_NAME` as its host ID and generates a scheduler user key in memory.
 It sends the public key and its projected service account token to identity over HTTPS using `/etc/identity-ca/ca.crt`.
 The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the broker CA at `/etc/wamn/nats-ca/ca.crt`.

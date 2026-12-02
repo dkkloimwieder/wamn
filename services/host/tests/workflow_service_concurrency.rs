@@ -182,6 +182,7 @@ async fn entry_call_returns_while_cli_run_waits() {
             workload: Workload {
                 namespace: "test".to_owned(),
                 name: "workflow".to_owned(),
+                owner: None,
                 annotations: HashMap::new(),
                 service: Some(Service {
                     bytes: bytes.into(),
